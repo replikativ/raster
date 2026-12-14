@@ -4890,21 +4890,40 @@
                   {:ok? true :locals #{}}
                   bindings))))
 
+(defn- scalar-carry-exit?
+  "A straight-line scalar expression of the final carry and invariants.
+  Leave control flow, effects, representation boundaries and escaping
+  induction variables on the general loop path."
+  [expr acc idx]
+  (letfn [(scalar? [x]
+            (or (number? x)
+                (and (symbol? x) (not= idx x))
+                (and (seq? x) (op/scalar-op? (op/semantic-op x))
+                     (= :pure (effects/analyze-effect x))
+                     (every? scalar? (op/call-args x)))))]
+    (and (seq? expr) (contains? (util/free-syms expr) acc)
+         (not (value-completion/contains-completion? expr))
+         (scalar? expr))))
+
 (defn- emit-carry-recurrence
   "A pure carry recurrence (no stored out buffer) as par/reduce when its step
   is additive — the reduction's pullback needs no carry tape — else as the
   synthesized-out scan. `body` may be a let* prelude ending in the update."
-  [{:keys [acc idx bound init body dtype] :as spec}]
+  [{:keys [acc idx bound init body dtype exit] :as spec}]
   (let [tail (loop [e body] (if (and (seq? e) (contains? #{'let 'let*} (first e))) (recur (last e)) e))
         prelude-reads-acc? (and (seq? body) (contains? #{'let 'let*} (first body))
                                 (some (fn [[_ init]] (contains? (util/free-syms init) acc))
                                       (partition 2 (second body))))]
     (if (and (additive-step tail acc) (not prelude-reads-acc?))
       (with-ad-gensym
-        (let [init-sym (ad-gensym "carry_init" (case dtype :float 'float :double 'double nil))]
-          (list 'let* [init-sym init]
-                (list 'raster.par/reduce acc init-sym idx bound body))))
-      (emit-carry-scan spec))))
+        (let [tag (case dtype :float 'float :double 'double nil)
+              init-sym (ad-gensym "carry_init" tag)
+              fold (list 'raster.par/reduce acc init-sym idx bound body)]
+          (if exit
+            (let [result (ad-gensym "carry_result" tag)]
+              (list 'let* [init-sym init result fold] (util/subst-syms {acc result} exit)))
+            (list 'let* [init-sym init] fold))))
+      (when-not exit (emit-carry-scan spec)))))
 
 (defn- carry-loop->scan
   "Rewrite a carry loop into its canonical par/scan form, or nil when the
@@ -4964,11 +4983,18 @@
                                (= 'recur (first (last then-branch))))
                       (partition 2 (second then-branch)))
            dtype (or (carry-scan-dtype acc-init)
-                     (carry-scan-dtype scoped-update-expr))]
-       (when (and (seq bindings)
+                     (carry-scan-dtype scoped-update-expr))
+           exit (when-not (patterns/acc-ref? else-expr acc-sym) else-expr)]
+       (when (and (or (seq bindings) (and exit (seq? then-branch) (= 'recur (first then-branch))))
                   (= 0 index-init)
                   (= :exclusive bound-mode)
-                  (patterns/acc-ref? else-expr acc-sym)
+                  (or (patterns/acc-ref? else-expr acc-sym)
+                      (and (scalar-carry-exit? else-expr acc-sym index-sym)
+                           (not (patterns/contains-sym? acc-init index-sym))
+                           (= :pure (effects/analyze-effect bound-expr))
+                           (= :pure (effects/analyze-effect (if (seq bindings)
+                                                              (last scoped-update-expr)
+                                                              scoped-update-expr)))))
                   (not (patterns/contains-sym? bound-expr index-sym))
                   (not (patterns/contains-sym? bound-expr acc-sym))
                   (every? (fn [[_ init]] (= :pure (effects/analyze-effect init)))
@@ -4985,7 +5011,7 @@
                            :cast (case dtype :float 'float :double nil)
                            :acc acc-sym :idx index-sym
                            :bound bound-expr :init acc-init
-                           :body scoped-update-expr}))))))
+                           :body scoped-update-expr :exit exit}))))))
 
 (defn- canonicalize-carry-loops
   "Walk a (post-lift) prep form and materialize surviving carry loops as
