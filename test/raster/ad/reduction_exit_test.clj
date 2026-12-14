@@ -107,3 +107,15 @@
                             '(raster.numeric/* s carry_result__3)))]
       (is (some? result))
       (is (not-any? #{'carry_init__1 'carry_result__3} (take-nth 2 (second result)))))))
+
+(deftest lifted-reads-require-a-closed-array-root
+  (let [form '(loop* [i 0 s 0.0]
+                (if (clojure.core/< i 3)
+                  (let* [a xs]
+                    (recur (clojure.core/inc i)
+                           (raster.numeric/+ s (clojure.core/aget a i))))
+                  (raster.numeric/* s scale)))]
+    (is (nil? (#'rev/carry-loop->scan form)))
+    (is (some? (#'rev/carry-loop->scan
+                (walk/postwalk-replace {'(clojure.core/aget a i) '(clojure.core/aget xs i)}
+                                       form))))))

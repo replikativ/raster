@@ -2919,6 +2919,13 @@
            (catch clojure.lang.ExceptionInfo error
              (if (::index-replay-decline (ex-data error)) false (throw error)))))))
 
+(defn- unclosed-read-locals
+  "A lifted read runs before the scalar bindings of the replayed step."
+  [idx-sym local-ids array index visible-locals]
+  (binding [util/*shadowing-locals* (into util/*shadowing-locals*
+                                         (conj (into local-ids visible-locals) idx-sym))]
+    (set/intersection visible-locals (conj (util/free-syms index) array))))
+
 (defn- analyze-par-map-body
   "Analyze a par/map! body for aget references and free scalars.
   Returns {:agets [{:sym :arr :idx} ...], :scalar-bindings [[sym init] ...],
@@ -2954,11 +2961,7 @@
         local-ids (set (map first bindings))
         assert-closed-read!
         (fn [array index visible-locals]
-          (let [unclosed (binding [util/*shadowing-locals*
-                                   (into util/*shadowing-locals*
-                                         (conj (into local-ids visible-locals) idx-sym))]
-                           (set/intersection visible-locals
-                                             (conj (util/free-syms index) array)))]
+          (let [unclosed (unclosed-read-locals idx-sym local-ids array index visible-locals)]
             (when (seq unclosed)
               (throw (ex-info "AD lifted array read retains step-local dependencies"
                               {:reason :ad-unclosed-lifted-read-index
@@ -4878,17 +4881,19 @@
   "True when every active array read in the supplied ordered bindings is one the
   par/scan pullback can replay and scatter into (scan-read-lifter)."
   [bindings index-sym]
-  (let [lift (scan-read-lifter index-sym true (fn [_ _ _] '_read))]
-    (:ok? (reduce (fn [{:keys [locals]} [sym init]]
-                    (let [ok? (if (gradient-bearing-array-read? init)
-                                (= '_read (lift init false locals))
-                                (not-any? gradient-bearing-array-read?
-                                          (tree-seq coll? seq (lift init false locals))))]
-                      (if ok?
-                        {:ok? true :locals (conj locals sym)}
-                        (reduced {:ok? false}))))
-                  {:ok? true :locals #{}}
-                  bindings))))
+  (let [local-ids (set (keep first bindings))
+        unclosed (Object.)
+        lift (scan-read-lifter index-sym true
+                               (fn [array index locals]
+                                 (if (seq (unclosed-read-locals index-sym local-ids array index locals))
+                                   unclosed
+                                   '_read)))
+        unsafe? #(or (identical? unclosed %) (gradient-bearing-array-read? %))]
+    (loop [locals #{} remaining (seq bindings)]
+      (if-let [[sym init] (first remaining)]
+        (and (not-any? unsafe? (tree-seq coll? seq (lift init false locals)))
+             (recur (conj locals sym) (next remaining)))
+        true))))
 
 (defn- int-reduction-bound?
   "par/reduce uses an int trip count. Purity alone says nothing about
