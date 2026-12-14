@@ -4874,8 +4874,8 @@
               false))
           (filter gradient-bearing-array-read? (tree-seq coll? seq expr))))
 
-(defn- scan-prelude-reads-replayable?
-  "True when every active array read in a carry-loop let prelude is one the
+(defn- scan-reads-replayable?
+  "True when every active array read in the supplied ordered bindings is one the
   par/scan pullback can replay and scatter into (scan-read-lifter)."
   [bindings index-sym]
   (let [lift (scan-read-lifter index-sym true (fn [_ _ _] '_read))]
@@ -4889,6 +4889,16 @@
                         (reduced {:ok? false}))))
                   {:ok? true :locals #{}}
                   bindings))))
+
+(defn- int-reduction-bound?
+  "par/reduce uses an int trip count. Purity alone says nothing about
+  truncation or overflow, so only accept an already int-sized domain."
+  [bound]
+  (or (and (integer? bound) (<= Integer/MIN_VALUE bound Integer/MAX_VALUE))
+      (and (symbol? bound) (= 'int (:raster.type/tag (meta bound))))
+      (and (= 1 (count (op/call-args bound)))
+           (contains? '#{int clojure.core/int clojure.core/alength raster.arrays/alength}
+                      (op/semantic-op bound)))))
 
 (defn- scalar-carry-exit?
   "A straight-line scalar expression of the final carry and invariants.
@@ -4920,10 +4930,16 @@
     (if (and (additive-step tail acc) (not prelude-reads-acc?))
       (with-ad-gensym
         (let [tag (case dtype :float 'float :double 'double nil)
-              init-sym (ad-gensym "carry_init" tag)
+              ;; During preparation the shared AD context may not yet exist.
+              ;; Neither binder may capture a free name in the user's loop.
+              reserved (into #{} (filter symbol?) (tree-seq coll? seq [init bound body exit]))
+              fresh (fn [prefix]
+                      (loop [s (ad-gensym prefix tag)]
+                        (if (reserved s) (recur (ad-gensym prefix tag)) s)))
+              init-sym (fresh "carry_init")
               fold (list 'raster.par/reduce acc init-sym idx bound body)]
           (if exit
-            (let [result (ad-gensym "carry_result" tag)]
+            (let [result (fresh "carry_result")]
               (list 'let* [init-sym init result fold] (util/subst-syms {acc result} exit)))
             (list 'let* [init-sym init] fold))))
       (when-not exit (emit-carry-scan spec)))))
@@ -4987,18 +5003,18 @@
                       (partition 2 (second then-branch)))
            dtype (or (carry-scan-dtype acc-init)
                      (carry-scan-dtype scoped-update-expr))
-           exit (when-not (patterns/acc-ref? else-expr acc-sym) else-expr)]
+           exit (when-not (patterns/acc-ref? else-expr acc-sym) else-expr)
+           update-tail (if (seq bindings) (last scoped-update-expr) scoped-update-expr)]
        (when (and (or (seq bindings) (and exit (seq? then-branch) (= 'recur (first then-branch))))
                   (= 0 index-init)
                   (= :exclusive bound-mode)
                   (or (patterns/acc-ref? else-expr acc-sym)
-                      (and (scalar-carry-exit? else-expr acc-sym index-sym dtype)
+                      (and (int-reduction-bound? bound-expr)
+                           (scalar-carry-exit? else-expr acc-sym index-sym dtype)
                            (= dtype (or (carry-scan-dtype scoped-update-expr) dtype))
                            (not (patterns/contains-sym? acc-init index-sym))
                            (= :pure (effects/analyze-effect bound-expr))
-                           (= :pure (effects/analyze-effect (if (seq bindings)
-                                                              (last scoped-update-expr)
-                                                              scoped-update-expr)))))
+                           (= :pure (effects/analyze-effect update-tail))))
                   (not (patterns/contains-sym? bound-expr index-sym))
                   (not (patterns/contains-sym? bound-expr acc-sym))
                   (every? (fn [[_ init]] (= :pure (effects/analyze-effect init)))
@@ -5006,7 +5022,10 @@
                   ;; The scan pullback replays the prelude's active array reads
                   ;; and scatter-adds their cotangents. Reads it cannot replay
                   ;; keep the loop on its existing AD path.
-                  (scan-prelude-reads-replayable? bindings index-sym)
+                  (scan-reads-replayable? (if exit
+                                            (concat bindings [[nil update-tail]])
+                                            bindings)
+                                          index-sym)
                   (some? dtype)
                   (carry-dtype-consistent? dtype scoped-update-expr)
                   (active-reads-match-dtype? dtype scoped-update-expr))

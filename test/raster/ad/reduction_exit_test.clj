@@ -1,5 +1,6 @@
 (ns raster.ad.reduction-exit-test
   (:require [clojure.test :refer [deftest is]]
+            [clojure.walk :as walk]
             [raster.core :refer [deftm]]
             [raster.numeric :as n]
             [raster.arrays :as ra]
@@ -7,7 +8,7 @@
 
 (deftm scaled-squares [x :- Double, scale :- Double, cnt :- Long] :- Double
   (loop [i 0 acc 1.0]
-    (if (< i cnt)
+    (if (< i (int cnt))
       (let [term (n/* x x)]
         (recur (inc i) (n/+ acc term)))
       (n/* scale (n/* acc acc)))))
@@ -22,7 +23,7 @@
 (defn- rewrite [step exit]
   (#'rev/carry-loop->scan
    (list 'loop* '[i 0 s 0.0]
-         (list 'if '(clojure.core/< i cnt)
+         (list 'if '(clojure.core/< i (clojure.core/int cnt))
                (list 'recur '(clojure.core/inc i) step) exit))))
 
 (deftest terminal-eligibility
@@ -39,12 +40,12 @@
 (deftm grouped-loss [b :- Double, offsets :- (Array double), groups :- (Array long),
                      n-groups :- Long, cnt :- Long] :- Double
   (let [prior (loop [i 0 s (n/* b b)]
-                (if (< i n-groups)
+                (if (< i (int n-groups))
                   (let [z (ra/aget offsets i)]
                     (recur (inc i) (n/+ s (n/* z z))))
                   (n/* 0.25 s)))]
     (loop [i 0 s prior]
-      (if (< i cnt)
+      (if (< i (int cnt))
         (let [r (n/+ b (ra/aget offsets (ra/aget groups i)))]
           (recur (inc i) (n/+ s (n/* r r))))
         (n/* -0.5 s)))))
@@ -67,8 +68,9 @@
 
 (deftm nonlinear-exit [x :- Double, cnt :- Long] :- Double
   (loop [i 0 s x]
-    (if (< i cnt)
-      (recur (inc i) (n/+ s (n/* x x)))
+    (if (< i (int cnt))
+      (let [z (n/* x x)]
+        (recur (inc i) (n/+ s z)))
       (Math/log s))))
 
 (deftest nonlinear-exit-and-active-initializer
@@ -88,3 +90,20 @@
     (is (nil? (rewrite step (with-meta exit {:raster.op/lexical-callee true}))))
     (is (nil? (rewrite step '(raster.numeric/+ s (loop* [j 0] j)))))
     (is (nil? (rewrite '(raster.numeric/+ s (raster.numeric/* s x)) exit)))))
+
+(deftest preserve-domain-replay-and-free-identifiers
+  (let [loop-form '(loop* [i 0 s 0.0]
+                     (if (clojure.core/< i 3)
+                       (let* [z (raster.numeric/* x x)]
+                         (recur (clojure.core/inc i) (raster.numeric/+ s z)))
+                       (raster.numeric/* s scale)))]
+    (doseq [bound [1.5 'unknown 2147483648 -2147483649]]
+      (is (nil? (#'rev/carry-loop->scan (walk/postwalk-replace {3 bound} loop-form)))))
+    (is (some? (#'rev/carry-loop->scan loop-form)))
+    (is (nil? (rewrite '(raster.numeric/+ s (clojure.core/aget xs k))
+                       '(raster.numeric/* s scale))))
+    (let [result (with-bindings {#'rev/*gensym-counter* (atom 0)}
+                   (rewrite '(raster.numeric/+ s carry_init__1)
+                            '(raster.numeric/* s carry_result__3)))]
+      (is (some? result))
+      (is (not-any? #{'carry_init__1 'carry_result__3} (take-nth 2 (second result)))))))
