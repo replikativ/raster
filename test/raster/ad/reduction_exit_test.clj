@@ -2,6 +2,7 @@
   (:require [clojure.test :refer [deftest is]]
             [raster.core :refer [deftm]]
             [raster.numeric :as n]
+            [raster.arrays :as ra]
             [raster.ad.reverse :as rev]))
 
 (deftm scaled-squares [x :- Double, scale :- Double, cnt :- Long] :- Double
@@ -34,3 +35,56 @@
     (is (nil? (rewrite step '(if flag s 0.0))))
     (is (nil? (rewrite '(raster.numeric/+ s (unknown x)) exit)))
     (is (nil? (rewrite '(raster.numeric/* s x) exit)))))
+
+(deftm grouped-loss [b :- Double, offsets :- (Array double), groups :- (Array long),
+                     n-groups :- Long, cnt :- Long] :- Double
+  (let [prior (loop [i 0 s (n/* b b)]
+                (if (< i n-groups)
+                  (let [z (ra/aget offsets i)]
+                    (recur (inc i) (n/+ s (n/* z z))))
+                  (n/* 0.25 s)))]
+    (loop [i 0 s prior]
+      (if (< i cnt)
+        (let [r (n/+ b (ra/aget offsets (ra/aget groups i)))]
+          (recur (inc i) (n/+ s (n/* r r))))
+        (n/* -0.5 s)))))
+
+(deftest repeated-gathers-and-two-reductions
+  (doseq [compile? [false true]]
+    (let [f (rev/value+grad #'grouped-loss :wrt [0 1] :compile? compile?)]
+      (when compile? (is (::rev/compiled? (meta f))))
+      (doseq [ids [[] [1 0 1] [0 0 0 0]]]
+        (let [xs [1.0 -3.0 0.5]
+              b 2.0
+              [v db dx] (f b (double-array xs) (long-array ids) 3 (count ids))
+              residuals (map #(+ b (xs %)) ids)
+              squares #(reduce + 0.0 (map (fn [x] (* x x)) %))]
+          (is (= (* -0.5 (+ (* 0.25 (squares (conj xs b))) (squares residuals))) v))
+          (is (= (- (* -0.25 b) (reduce + 0.0 residuals)) db))
+          (is (= (reduce (fn [grad i] (update grad i - (+ b (xs i))))
+                         (mapv #(* -0.25 %) xs) ids)
+                 (vec dx))))))))
+
+(deftm nonlinear-exit [x :- Double, cnt :- Long] :- Double
+  (loop [i 0 s x]
+    (if (< i cnt)
+      (recur (inc i) (n/+ s (n/* x x)))
+      (Math/log s))))
+
+(deftest nonlinear-exit-and-active-initializer
+  (let [f (rev/value+grad #'nonlinear-exit :wrt [0] :compile? true)]
+    (is (::rev/compiled? (meta f)))
+    (doseq [cnt [0 1 11]]
+      (let [[v dx] (f 2.0 cnt)
+            s (+ 2.0 (* cnt 4.0))]
+        (is (< (abs (- v (Math/log s))) 1e-12))
+        (is (< (abs (- dx (/ (+ 1.0 (* 4.0 cnt)) s))) 1e-12))))))
+
+(deftest decline-unsupported-shapes
+  (let [step '(raster.numeric/+ s x)
+        exit '(raster.numeric/* scale s)]
+    (is (nil? (rewrite step '(clojure.core/float s))))
+    (is (nil? (rewrite (with-meta step {:raster.type/tag 'float}) exit)))
+    (is (nil? (rewrite step (with-meta exit {:raster.op/lexical-callee true}))))
+    (is (nil? (rewrite step '(raster.numeric/+ s (loop* [j 0] j)))))
+    (is (nil? (rewrite '(raster.numeric/+ s (raster.numeric/* s x)) exit)))))

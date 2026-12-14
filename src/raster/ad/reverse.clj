@@ -4894,16 +4894,19 @@
   "A straight-line scalar expression of the final carry and invariants.
   Leave control flow, effects, representation boundaries and escaping
   induction variables on the general loop path."
-  [expr acc idx]
+  [expr acc idx dtype]
   (letfn [(scalar? [x]
-            (or (number? x)
-                (and (symbol? x) (not= idx x))
-                (and (seq? x) (op/scalar-op? (op/semantic-op x))
-                     (= :pure (effects/analyze-effect x))
-                     (every? scalar? (op/call-args x)))))]
+            (and (= dtype (or (carry-scan-dtype x) dtype))
+                 (or (number? x)
+                     (and (symbol? x) (not= idx x))
+                     (when-let [operation (op/semantic-op x)]
+                       (and (op/scalar-op? operation)
+                            (not (op/cast-op? operation))
+                            (every? scalar? (op/call-args x)))))))]
     (and (seq? expr) (contains? (util/free-syms expr) acc)
          (not (value-completion/contains-completion? expr))
-         (scalar? expr))))
+         (scalar? expr)
+         (= :pure (effects/analyze-effect expr)))))
 
 (defn- emit-carry-recurrence
   "A pure carry recurrence (no stored out buffer) as par/reduce when its step
@@ -4989,7 +4992,8 @@
                   (= 0 index-init)
                   (= :exclusive bound-mode)
                   (or (patterns/acc-ref? else-expr acc-sym)
-                      (and (scalar-carry-exit? else-expr acc-sym index-sym)
+                      (and (scalar-carry-exit? else-expr acc-sym index-sym dtype)
+                           (= dtype (or (carry-scan-dtype scoped-update-expr) dtype))
                            (not (patterns/contains-sym? acc-init index-sym))
                            (= :pure (effects/analyze-effect bound-expr))
                            (= :pure (effects/analyze-effect (if (seq bindings)
