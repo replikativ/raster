@@ -1826,6 +1826,13 @@
 (defn- loop-init? [init]
   (and (seq? init) (contains? #{'loop 'loop*} (first init))))
 
+(defn- output-seeds [value-facts sym seed]
+  (if-let [{:keys [active-paths]} (get-in value-facts [sym :product])]
+    (into {} (map (fn [path]
+                    [(product-ports/field-port sym path)
+                     [(product-leaf-expression seed path)]])) active-paths)
+    {sym [seed]}))
+
 (defn- let-gradient-pieces
   "Run the shared reverse engine once and expose its flat forward and reverse
   bindings. Both a reified pullback and an in-loop step gradient consume this
@@ -1837,11 +1844,7 @@
         (process-bindings norm-bindings active-params
                           {:seed-projection
                            (fn [{:keys [value-facts]}]
-                             (if-let [{:keys [active-paths]} (get-in value-facts [body-sym :product])]
-                               (into {} (map (fn [path]
-                                               [(product-ports/field-port body-sym path)
-                                                [(product-leaf-expression dy-sym path)]])) active-paths)
-                               {body-sym [dy-sym]}))})]
+                             (output-seeds value-facts body-sym dy-sym))})]
     {:body-sym body-sym :dy dy-sym
      :fwd-bindings fwd-bindings
      :rev-bindings (vec (:bindings rev-ctx))
@@ -1975,11 +1978,12 @@
                     inner-body (drop 2 expr)
                     last-form (last inner-body)]
                 (when (and (seq? last-form) (= 'recur (first last-form)))
-                  {:recur-expr last-form :recur-bindings inner-bindings}))
+                  {:recur-expr last-form :recur-bindings inner-bindings
+                   :statements (vec (butlast inner-body))}))
               :else nil))
           then-recur (extract-recur then-expr)
           else-recur (extract-recur else-expr)
-          [{:keys [recur-expr recur-bindings]} result-expr recur-in-then?]
+          [{:keys [recur-expr recur-bindings statements]} result-expr recur-in-then?]
           (cond
             then-recur [then-recur else-expr true]
             else-recur [else-recur then-expr false]
@@ -1992,7 +1996,7 @@
        :recur-args recur-args
        :result-expr result-expr
        :recur-in-then? recur-in-then?
-       :recur-bindings recur-bindings})))
+       :recur-bindings recur-bindings :statements statements})))
 
 (defn- loop-var-activity
   "Determine which loop vars are active.
@@ -2099,12 +2103,38 @@
 (defn- gen-reverse-loop [loop-form active-params]
   (:form (gen-reverse-loop-program loop-form active-params)))
 
+(defn- shared-loop-region
+  "Evaluate the lexical prelude and recur arguments once in source order.
+   Project each active output independently through the same forward records
+   so the existing carry/parameter accumulation order remains unchanged."
+  [prelude args loop-syms active-vars inputs]
+  (let [outputs (mapv #(ad-gensym "next" (:raster.type/tag (meta %))) args)
+        bindings (anf-normalize-bindings
+                  (into (vec (mapcat identity prelude)) (interleave outputs args)))]
+    (binding [util/*shadowing-locals* (into (into util/*shadowing-locals* inputs)
+                                         (take-nth 2 bindings))]
+      (let [{:keys [aliases writes value-facts fwd-bindings] :as forward}
+            (forward-pass bindings inputs)
+            project
+            (fn [out]
+              (let [dy (ad-gensym "step_dy")
+                    {:keys [rev-ctx param-adj-syms pullback-replays]}
+                    (reverse-program-projection forward inputs (output-seeds value-facts out dy))]
+                {:form [out (list 'fn* [dy] (list 'let* (vec (:bindings rev-ctx)) (vec param-adj-syms)))]
+                 :writes writes :aliases aliases :value-facts value-facts
+                 :replays (memory/transitive-closure pullback-replays aliases)
+                 :result-aliases (memory/transitive-closure #{out} aliases)}))]
+        {:bindings fwd-bindings :outputs outputs
+         :programs (into {} (map (fn [lv] [lv (project (nth outputs (.indexOf loop-syms lv)))])
+                                 active-vars))}))))
+
 (defn- gen-reverse-loop-program*
   "Core reverse-mode loop transform (all init expressions are trivial)."
   [loop-form active-params]
   (let [{:keys [bindings loop-syms test-expr recur-args
-                result-expr recur-in-then? recur-bindings]} (parse-loop-form loop-form)
-        recur-bindings (or recur-bindings [])
+                result-expr recur-in-then? recur-bindings statements]} (parse-loop-form loop-form)
+        ;; Statements before recur belong to the shared forward region too.
+        recur-bindings (into recur-bindings (map (fn [expr] [(ad-gensym "stmt") expr])) statements)
 
         ;; Determine active loop vars (include recur-binding dependencies)
         active-loop-vars (loop-var-activity bindings recur-args active-params recur-bindings)
@@ -2156,6 +2186,13 @@
             (gen-reverse-let-program bindings body iter-active)))
         terminal-transform (:form terminal-program)
 
+        ;; Single-output nested loops still need the tail-loop lifting path.
+        shared (when (and (seq recur-bindings)
+                          (not (and (= 1 (count active-loop-vars))
+                                    (or (some (comp loop-init? second) recur-bindings)
+                                        (some loop-init? recur-args)))))
+                 (shared-loop-region recur-bindings recur-args loop-syms active-loop-vars iter-active))
+
         per-var-data
         (mapv (fn [lv]
                 (let [idx (.indexOf loop-syms lv)
@@ -2169,16 +2206,18 @@
                       pb-sym (ad-gensym (str "pb_" (name lv)))
                       ;; Include recur-branch let bindings so the AD transform
                       ;; differentiates through aget/math inside the loop body.
-                      all-bindings (vec (concat (mapcat identity recur-bindings)
-                                                [nv-sym update-expr]))]
-                  (let [program (gen-reverse-let-program all-bindings [nv-sym] iter-active)]
+                      program (if shared
+                                (get-in shared [:programs lv])
+                                (gen-reverse-let-program
+                                 (into (vec (mapcat identity recur-bindings)) [nv-sym update-expr])
+                                 [nv-sym] iter-active))]
                   {:lv lv
                    :idx idx
                    :nv-sym nv-sym
                    :vpb-sym vpb-sym
                    :val-sym val-sym
                    :pb-sym pb-sym
-                   :program program :transform (:form program)})))
+                   :program program :transform (:form program)}))
               active-loop-vars)
 
         ;; These summaries describe the existing emitted transforms. Raw known
@@ -2246,9 +2285,9 @@
               idx->val (into {} (map (fn [{:keys [idx val-sym]}] [idx val-sym])
                                      per-var-data))
               new-recur-args (mapv (fn [i arg] (get idx->val i arg))
-                                   (range) recur-args)
+                                   (range) (or (:outputs shared) recur-args))
 
-              body (list 'let* transform-bindings
+              body (list 'let* (into (vec (:bindings shared)) transform-bindings)
                          (list 'do store-expr (cons 'recur new-recur-args)))
               ;; Keep the exit pullback beside its primal on the existing tape.
               terminal-expr (if result-var
@@ -2919,6 +2958,13 @@
            (catch clojure.lang.ExceptionInfo error
              (if (::index-replay-decline (ex-data error)) false (throw error)))))))
 
+(defn- unclosed-read-locals
+  "A lifted read runs before the scalar bindings of the replayed step."
+  [idx-sym local-ids array index visible-locals]
+  (binding [util/*shadowing-locals* (into util/*shadowing-locals*
+                                         (conj (into local-ids visible-locals) idx-sym))]
+    (set/intersection visible-locals (conj (util/free-syms index) array))))
+
 (defn- analyze-par-map-body
   "Analyze a par/map! body for aget references and free scalars.
   Returns {:agets [{:sym :arr :idx} ...], :scalar-bindings [[sym init] ...],
@@ -2954,11 +3000,7 @@
         local-ids (set (map first bindings))
         assert-closed-read!
         (fn [array index visible-locals]
-          (let [unclosed (binding [util/*shadowing-locals*
-                                   (into util/*shadowing-locals*
-                                         (conj (into local-ids visible-locals) idx-sym))]
-                           (set/intersection visible-locals
-                                             (conj (util/free-syms index) array)))]
+          (let [unclosed (unclosed-read-locals idx-sym local-ids array index visible-locals)]
             (when (seq unclosed)
               (throw (ex-info "AD lifted array read retains step-local dependencies"
                               {:reason :ad-unclosed-lifted-read-index
@@ -4874,37 +4916,77 @@
               false))
           (filter gradient-bearing-array-read? (tree-seq coll? seq expr))))
 
-(defn- scan-prelude-reads-replayable?
-  "True when every active array read in a carry-loop let prelude is one the
+(defn- scan-reads-replayable?
+  "True when every active array read in the supplied ordered bindings is one the
   par/scan pullback can replay and scatter into (scan-read-lifter)."
   [bindings index-sym]
-  (let [lift (scan-read-lifter index-sym true (fn [_ _ _] '_read))]
-    (:ok? (reduce (fn [{:keys [locals]} [sym init]]
-                    (let [ok? (if (gradient-bearing-array-read? init)
-                                (= '_read (lift init false locals))
-                                (not-any? gradient-bearing-array-read?
-                                          (tree-seq coll? seq (lift init false locals))))]
-                      (if ok?
-                        {:ok? true :locals (conj locals sym)}
-                        (reduced {:ok? false}))))
-                  {:ok? true :locals #{}}
-                  bindings))))
+  (let [local-ids (set (keep first bindings))
+        unclosed (Object.)
+        lift (scan-read-lifter index-sym true
+                               (fn [array index locals]
+                                 (if (seq (unclosed-read-locals index-sym local-ids array index locals))
+                                   unclosed
+                                   '_read)))
+        unsafe? #(or (identical? unclosed %) (gradient-bearing-array-read? %))]
+    (loop [locals #{} remaining (seq bindings)]
+      (if-let [[sym init] (first remaining)]
+        (and (not-any? unsafe? (tree-seq coll? seq (lift init false locals)))
+             (recur (conj locals sym) (next remaining)))
+        true))))
+
+(defn- int-reduction-bound?
+  "par/reduce uses an int trip count. Purity alone says nothing about
+  truncation or overflow, so only accept an already int-sized domain."
+  [bound]
+  (or (and (integer? bound) (<= Integer/MIN_VALUE bound Integer/MAX_VALUE))
+      (and (symbol? bound) (= 'int (:raster.type/tag (meta bound))))
+      (and (= 1 (count (op/call-args bound)))
+           (contains? '#{int clojure.core/int clojure.core/alength raster.arrays/alength}
+                      (op/semantic-op bound)))))
+
+(defn- scalar-carry-exit?
+  "A straight-line scalar expression of the final carry and invariants.
+  Leave control flow, effects, representation boundaries and escaping
+  induction variables on the general loop path."
+  [expr acc idx dtype]
+  (letfn [(scalar? [x]
+            (and (= dtype (or (carry-scan-dtype x) dtype))
+                 (or (number? x)
+                     (and (symbol? x) (not= idx x))
+                     (when-let [operation (op/semantic-op x)]
+                       (and (op/scalar-op? operation)
+                            (not (op/cast-op? operation))
+                            (every? scalar? (op/call-args x)))))))]
+    (and (seq? expr) (contains? (util/free-syms expr) acc)
+         (not (value-completion/contains-completion? expr))
+         (scalar? expr)
+         (= :pure (effects/analyze-effect expr)))))
 
 (defn- emit-carry-recurrence
   "A pure carry recurrence (no stored out buffer) as par/reduce when its step
   is additive — the reduction's pullback needs no carry tape — else as the
   synthesized-out scan. `body` may be a let* prelude ending in the update."
-  [{:keys [acc idx bound init body dtype] :as spec}]
+  [{:keys [acc idx bound init body dtype exit] :as spec}]
   (let [tail (loop [e body] (if (and (seq? e) (contains? #{'let 'let*} (first e))) (recur (last e)) e))
         prelude-reads-acc? (and (seq? body) (contains? #{'let 'let*} (first body))
                                 (some (fn [[_ init]] (contains? (util/free-syms init) acc))
                                       (partition 2 (second body))))]
     (if (and (additive-step tail acc) (not prelude-reads-acc?))
       (with-ad-gensym
-        (let [init-sym (ad-gensym "carry_init" (case dtype :float 'float :double 'double nil))]
-          (list 'let* [init-sym init]
-                (list 'raster.par/reduce acc init-sym idx bound body))))
-      (emit-carry-scan spec))))
+        (let [tag (case dtype :float 'float :double 'double nil)
+              ;; During preparation the shared AD context may not yet exist.
+              ;; Neither binder may capture a free name in the user's loop.
+              reserved (into #{} (filter symbol?) (tree-seq coll? seq [init bound body exit]))
+              fresh (fn [prefix]
+                      (loop [s (ad-gensym prefix tag)]
+                        (if (reserved s) (recur (ad-gensym prefix tag)) s)))
+              init-sym (fresh "carry_init")
+              fold (list 'raster.par/reduce acc init-sym idx bound body)]
+          (if exit
+            (let [result (fresh "carry_result")]
+              (list 'let* [init-sym init result fold] (util/subst-syms {acc result} exit)))
+            (list 'let* [init-sym init] fold))))
+      (when-not exit (emit-carry-scan spec)))))
 
 (defn- carry-loop->scan
   "Rewrite a carry loop into its canonical par/scan form, or nil when the
@@ -4964,11 +5046,19 @@
                                (= 'recur (first (last then-branch))))
                       (partition 2 (second then-branch)))
            dtype (or (carry-scan-dtype acc-init)
-                     (carry-scan-dtype scoped-update-expr))]
-       (when (and (seq bindings)
+                     (carry-scan-dtype scoped-update-expr))
+           exit (when-not (patterns/acc-ref? else-expr acc-sym) else-expr)
+           update-tail (if (seq bindings) (last scoped-update-expr) scoped-update-expr)]
+       (when (and (or (seq bindings) (and exit (seq? then-branch) (= 'recur (first then-branch))))
                   (= 0 index-init)
                   (= :exclusive bound-mode)
-                  (patterns/acc-ref? else-expr acc-sym)
+                  (or (patterns/acc-ref? else-expr acc-sym)
+                      (and (int-reduction-bound? bound-expr)
+                           (scalar-carry-exit? else-expr acc-sym index-sym dtype)
+                           (= dtype (or (carry-scan-dtype scoped-update-expr) dtype))
+                           (not (patterns/contains-sym? acc-init index-sym))
+                           (= :pure (effects/analyze-effect bound-expr))
+                           (= :pure (effects/analyze-effect update-tail))))
                   (not (patterns/contains-sym? bound-expr index-sym))
                   (not (patterns/contains-sym? bound-expr acc-sym))
                   (every? (fn [[_ init]] (= :pure (effects/analyze-effect init)))
@@ -4976,7 +5066,10 @@
                   ;; The scan pullback replays the prelude's active array reads
                   ;; and scatter-adds their cotangents. Reads it cannot replay
                   ;; keep the loop on its existing AD path.
-                  (scan-prelude-reads-replayable? bindings index-sym)
+                  (scan-reads-replayable? (if exit
+                                            (concat bindings [[nil update-tail]])
+                                            bindings)
+                                          index-sym)
                   (some? dtype)
                   (carry-dtype-consistent? dtype scoped-update-expr)
                   (active-reads-match-dtype? dtype scoped-update-expr))
@@ -4985,7 +5078,7 @@
                            :cast (case dtype :float 'float :double nil)
                            :acc acc-sym :idx index-sym
                            :bound bound-expr :init acc-init
-                           :body scoped-update-expr}))))))
+                           :body scoped-update-expr :exit exit}))))))
 
 (defn- canonicalize-carry-loops
   "Walk a (post-lift) prep form and materialize surviving carry loops as

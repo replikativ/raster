@@ -106,6 +106,11 @@
   (cond
     (known-impure-ops op-sym)                          :impure
     (known-pure-ops op-sym)                            :pure
+    ;; JVM lowering qualifies Math calls. Use exactly the existing
+    ;; allowlist for that spelling too, never the entire class.
+    (and (qualified-symbol? op-sym)
+         (= "java.lang.Math" (namespace op-sym))
+         (known-pure-ops (symbol "Math" (name op-sym)))) :pure
     (and (qualified-symbol? op-sym)
          (impure-mutating-op? op-sym))                 :impure
     ;; Check beichte registry for vars
