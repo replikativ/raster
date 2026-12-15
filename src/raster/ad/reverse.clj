@@ -1826,6 +1826,13 @@
 (defn- loop-init? [init]
   (and (seq? init) (contains? #{'loop 'loop*} (first init))))
 
+(defn- output-seeds [value-facts sym seed]
+  (if-let [{:keys [active-paths]} (get-in value-facts [sym :product])]
+    (into {} (map (fn [path]
+                    [(product-ports/field-port sym path)
+                     [(product-leaf-expression seed path)]])) active-paths)
+    {sym [seed]}))
+
 (defn- let-gradient-pieces
   "Run the shared reverse engine once and expose its flat forward and reverse
   bindings. Both a reified pullback and an in-loop step gradient consume this
@@ -1837,11 +1844,7 @@
         (process-bindings norm-bindings active-params
                           {:seed-projection
                            (fn [{:keys [value-facts]}]
-                             (if-let [{:keys [active-paths]} (get-in value-facts [body-sym :product])]
-                               (into {} (map (fn [path]
-                                               [(product-ports/field-port body-sym path)
-                                                [(product-leaf-expression dy-sym path)]])) active-paths)
-                               {body-sym [dy-sym]}))})]
+                             (output-seeds value-facts body-sym dy-sym))})]
     {:body-sym body-sym :dy dy-sym
      :fwd-bindings fwd-bindings
      :rev-bindings (vec (:bindings rev-ctx))
@@ -1975,11 +1978,12 @@
                     inner-body (drop 2 expr)
                     last-form (last inner-body)]
                 (when (and (seq? last-form) (= 'recur (first last-form)))
-                  {:recur-expr last-form :recur-bindings inner-bindings}))
+                  {:recur-expr last-form :recur-bindings inner-bindings
+                   :statements (vec (butlast inner-body))}))
               :else nil))
           then-recur (extract-recur then-expr)
           else-recur (extract-recur else-expr)
-          [{:keys [recur-expr recur-bindings]} result-expr recur-in-then?]
+          [{:keys [recur-expr recur-bindings statements]} result-expr recur-in-then?]
           (cond
             then-recur [then-recur else-expr true]
             else-recur [else-recur then-expr false]
@@ -1992,7 +1996,7 @@
        :recur-args recur-args
        :result-expr result-expr
        :recur-in-then? recur-in-then?
-       :recur-bindings recur-bindings})))
+       :recur-bindings recur-bindings :statements statements})))
 
 (defn- loop-var-activity
   "Determine which loop vars are active.
@@ -2099,12 +2103,38 @@
 (defn- gen-reverse-loop [loop-form active-params]
   (:form (gen-reverse-loop-program loop-form active-params)))
 
+(defn- shared-loop-region
+  "Evaluate the lexical prelude and recur arguments once in source order.
+   Project each active output independently through the same forward records
+   so the existing carry/parameter accumulation order remains unchanged."
+  [prelude args loop-syms active-vars inputs]
+  (let [outputs (mapv #(ad-gensym "next" (:raster.type/tag (meta %))) args)
+        bindings (anf-normalize-bindings
+                  (into (vec (mapcat identity prelude)) (interleave outputs args)))]
+    (binding [util/*shadowing-locals* (into (into util/*shadowing-locals* inputs)
+                                         (take-nth 2 bindings))]
+      (let [{:keys [aliases writes value-facts fwd-bindings] :as forward}
+            (forward-pass bindings inputs)
+            project
+            (fn [out]
+              (let [dy (ad-gensym "step_dy")
+                    {:keys [rev-ctx param-adj-syms pullback-replays]}
+                    (reverse-program-projection forward inputs (output-seeds value-facts out dy))]
+                {:form [out (list 'fn* [dy] (list 'let* (vec (:bindings rev-ctx)) (vec param-adj-syms)))]
+                 :writes writes :aliases aliases :value-facts value-facts
+                 :replays (memory/transitive-closure pullback-replays aliases)
+                 :result-aliases (memory/transitive-closure #{out} aliases)}))]
+        {:bindings fwd-bindings :outputs outputs
+         :programs (into {} (map (fn [lv] [lv (project (nth outputs (.indexOf loop-syms lv)))])
+                                 active-vars))}))))
+
 (defn- gen-reverse-loop-program*
   "Core reverse-mode loop transform (all init expressions are trivial)."
   [loop-form active-params]
   (let [{:keys [bindings loop-syms test-expr recur-args
-                result-expr recur-in-then? recur-bindings]} (parse-loop-form loop-form)
-        recur-bindings (or recur-bindings [])
+                result-expr recur-in-then? recur-bindings statements]} (parse-loop-form loop-form)
+        ;; Statements before recur belong to the shared forward region too.
+        recur-bindings (into recur-bindings (map (fn [expr] [(ad-gensym "stmt") expr])) statements)
 
         ;; Determine active loop vars (include recur-binding dependencies)
         active-loop-vars (loop-var-activity bindings recur-args active-params recur-bindings)
@@ -2156,6 +2186,13 @@
             (gen-reverse-let-program bindings body iter-active)))
         terminal-transform (:form terminal-program)
 
+        ;; Single-output nested loops still need the tail-loop lifting path.
+        shared (when (and (seq recur-bindings)
+                          (not (and (= 1 (count active-loop-vars))
+                                    (or (some (comp loop-init? second) recur-bindings)
+                                        (some loop-init? recur-args)))))
+                 (shared-loop-region recur-bindings recur-args loop-syms active-loop-vars iter-active))
+
         per-var-data
         (mapv (fn [lv]
                 (let [idx (.indexOf loop-syms lv)
@@ -2169,16 +2206,18 @@
                       pb-sym (ad-gensym (str "pb_" (name lv)))
                       ;; Include recur-branch let bindings so the AD transform
                       ;; differentiates through aget/math inside the loop body.
-                      all-bindings (vec (concat (mapcat identity recur-bindings)
-                                                [nv-sym update-expr]))]
-                  (let [program (gen-reverse-let-program all-bindings [nv-sym] iter-active)]
+                      program (if shared
+                                (get-in shared [:programs lv])
+                                (gen-reverse-let-program
+                                 (into (vec (mapcat identity recur-bindings)) [nv-sym update-expr])
+                                 [nv-sym] iter-active))]
                   {:lv lv
                    :idx idx
                    :nv-sym nv-sym
                    :vpb-sym vpb-sym
                    :val-sym val-sym
                    :pb-sym pb-sym
-                   :program program :transform (:form program)})))
+                   :program program :transform (:form program)}))
               active-loop-vars)
 
         ;; These summaries describe the existing emitted transforms. Raw known
@@ -2246,9 +2285,9 @@
               idx->val (into {} (map (fn [{:keys [idx val-sym]}] [idx val-sym])
                                      per-var-data))
               new-recur-args (mapv (fn [i arg] (get idx->val i arg))
-                                   (range) recur-args)
+                                   (range) (or (:outputs shared) recur-args))
 
-              body (list 'let* transform-bindings
+              body (list 'let* (into (vec (:bindings shared)) transform-bindings)
                          (list 'do store-expr (cons 'recur new-recur-args)))
               ;; Keep the exit pullback beside its primal on the existing tape.
               terminal-expr (if result-var
