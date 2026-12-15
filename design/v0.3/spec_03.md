@@ -1,0 +1,340 @@
+# Raster 0.3 — modular rebuild by extraction (spec v1, 2026-12-01)
+
+Status: draft for review; supersedes v0 of this file. Basis: `origin/main` @ 55006365f
+(2026-11-04). §2 numbers are measured (static analysis plus two JVM probes on standard JDK);
+everything marked **[confirm]** is inferred and must be checked before an agent relies on it.
+Companion: `design/v0.3/ledger_03.tsv` (one row per source namespace; the
+`disposition` column is a mechanical first pass, not a decision).
+
+## 1. Decision
+
+Raster 0.3 is built in a new module layout. Code enters it by being ported from 0.2 under the
+rules in §4 and the gates in §6. What is never ported remains on `archive/0.2`. Nothing is
+rewritten from scratch except the pieces listed in §5.3.
+
+- Git: tag current main `v0.2-final`, branch `archive/0.2`, keep history. 0.2.x jars stay published.
+- One repository, several modules under `modules/`, each with its own `deps.edn`, source root and
+  test root. One CI. Module boundaries are classpath boundaries.
+- Pre-release policy is unchanged: no compatibility shims between 0.2 and 0.3.
+
+Non-goals until §8 phase E: new backends, new schedules, new workloads, new AD rules, performance
+work. The bar is "same numbers, same speed, less code".
+
+## 2. Measured starting point
+
+Size: compiler 130k lines / 256 files; gpu runtime 19k / 30; ad 18k / 16; all source 214k;
+all tests 182k (7,091 deftests); design docs 17.8k.
+
+Runtime load probes (standard JDK, fresh JVM, counting `raster.*` in `loaded-libs`):
+
+| Step | Namespaces loaded | Notes |
+|---|---|---|
+| `require raster.core` | 18 | |
+| + numeric, math, arrays | 22 | |
+| + define and call a scalar and a loop `deftm` (lazy JIT) | 29 | adds `bytecode`, `split`, `tc-extensions`, `passes.parallel.materialize`, `runtime.callsites` |
+| + ode.core, linalg.core, sci.optim/roots/special, par | 39 | |
+| + ad.forward | 40 | 32.0k lines total; no GPU namespace |
+| + call a `par/reduce` `deftm` | 40 | nothing new |
+| + `require raster.ad.reverse` | 143 | +103 |
+| `require raster.compiler.pipeline` | 225 | includes 20 `backend.gpu.*` namespaces |
+| JVM `compile-aot` of a dot product | 234 | additionally loads `gpu.ocl-runtime`, `gpu.ze-runtime`, `gpu.cuda-driver-probe`, `raster.dl.loss` |
+
+Conclusions:
+- The Julia-style CPU surface is already a closed set of 40 namespaces. `raster-core` and
+  `raster-sci` can be cut with no compiler surgery.
+- Reverse AD and `compile-aot` are not separable from the GPU compiler today. A JVM AOT compile
+  loads GPU driver bindings.
+
+Static structure:
+- Typed door and compatibility door share files; no namespace belongs to the old door only.
+- Upward edges: `ir → passes.parallel` 10, `passes.parallel → backend.gpu` 11, `core → ad` 4,
+  `core → backend.jvm` 3, `core → passes.parallel` 2, `backend.gpu → gpu runtime` 3.
+  `ir → gpu runtime`: 1 real (`distributed-plan → gpu.measurement`); the other three are
+  docstring mentions.
+- GPU coverage corpus (`:ocl:0`, f32): 252 functions; 239 typed-soac, 1 typed-structured-control,
+  7 host-only, 5 scalar.
+
+Downstream (`pretrained-rstr`): `gpu.core` (9 requires), `gpu.link` (3), `compiler.pipeline` (3,
+via `compile-gpu-program`), `ir.link-plan` (3), and single requires of `ir.numerical-state`,
+`ir.paged-kv-append`, `ir.program-stage`, `ir.kernel-executable`, `ir.attention`,
+`paged-kv-append-route`, `attention-route`, `runtime.numerical-content`. Datahike and konserve are
+dependencies of `pretrained-rstr` only, not of raster source.
+
+## 3. Modules
+
+| Module | Contents (0.2 paths) | May depend on |
+|---|---|---|
+| `raster-core` | `core`, `numeric`, `math`, `arrays`, `par` (macros), `types/*`, `complex`, `strings`, `traits`, `random`, `ad/forward`, `ad/jet`; `compiler/core/*`, `ir/form`, `ir/par`, `backend/jvm/{bytecode,split,valhalla}`, `backend/intrinsics`, `runtime/{callsites,native-call}` | TypedClojure, beichte, pattern |
+| `raster-sci` | `linalg`, `sci`, `ode/{core,sde,pde}`, `sym`, `ga`, `spatial` | core |
+| `raster-compiler` | TypedSOAC IR and passes, SegOp, scalar passes, JVM SIMD, CPU-C AOT, `compile-aot` for JVM/CPU targets, reverse AD (`ad/reverse`, `ad/normalized-*`, `ad/templates`, `ad/rrule`) | core |
+| `raster-gpu` | KernelBody, kernel graph/artifact/dispatch, schedules, C-family emitters, InvocationPlan, LinkPlan, executor, drivers (ze, ocl, cuda), measurement, tuning | compiler |
+| `raster-dl` | `dl`, `nn`, `quant` | compiler; gpu optional |
+| `raster-state` | `ir/numerical-state`, `runtime/numerical-content`, `runtime/resident-state`, paged-KV append, KV transfer | gpu |
+| not in 0.3 `modules/` | `vk`, `render`, `abm`, games, `cljs-emit`, wasm, WGSL, Vulkan par, distributed and AMR plans, `ode/multilevel_compiler`, `ode/amr_cycle_*` | stay on `archive/0.2` until re-proposed |
+
+Notes:
+- `passes.parallel.materialize` is loaded by the lazy JIT today. It either moves to core as a small
+  form-level pass or the JIT stops calling it. **[confirm]** which call needs it.
+- `linalg/lapack` and `linalg/blas` bind native libraries; they live in `raster-sci` and load
+  lazily. Core has no native dependency.
+- `raster-state` is the seam to the Datahike/konserve stack. It defines content-addressed
+  snapshots of resident buffers and the read/write/fork operations against the executor (§5.2).
+  It contains no store handles; `pretrained-rstr` supplies the store.
+- Whether reverse AD stays inside `raster-compiler` or becomes `raster-ad` is decided when it is
+  ported; it depends on V2 and nothing in gpu.
+
+## 4. Rules
+
+R1 **Module direction.** A module's `deps.edn` lists only modules to its right in §3's
+"may depend on" column. No `requiring-resolve`, `resolve`, or `Class/forName` reaches a namespace
+outside the declared dependencies. Allowed exception: an optional-dependency probe behind a
+single named function per module, listed in that module's README.
+
+R2 **Layers inside `raster-compiler` and `raster-gpu`.**
+```
+ir (value definitions + validators) → passes → backend → plan → runtime
+```
+A namespace requires only its own layer or one to the left. Enforced by a test that parses `ns`
+forms and lazy-resolve symbols; the allow-list starts empty in 0.3.
+
+R3 **Values are data with one validator each.** No consumer recovers meaning from symbol names,
+marker arities or emitted text.
+
+R4 **Declines are data.** A transformation returns a validated value or
+`{:declined reason :op op}`. It never selects another route silently. The coverage report is the
+aggregation of declines.
+
+R5 **One door, one executor.** The only public GPU entry is `compile`/`lower` returning
+`Compiled`/`Prepared`. The only runtime that executes device work is the LinkPlan executor.
+
+R6 **No workload names in passes or backends.** Attention, GEMM, paged-KV and the like are either
+a schedule of a structural SOAC pattern or a registered intrinsic with an op-descriptor (§5.4).
+
+R7 **AD is a client.** `compiler/core` does not require `ad`; AD registers its type-checker
+extensions and descriptors from its own side.
+
+R8 **Port rule.** A file enters 0.3 only if (a) its module's tests pass with only that module's
+declared dependencies on the classpath, (b) it brings the tests that pin its behaviour, minus
+any that assert on emitted source text, and (c) files over 1,500 lines are split by value or
+phase as part of the port.
+
+## 5. Compiler and GPU model
+
+### 5.1 Values
+
+| # | Value | 0.2 namespace | Produced by | Consumed by | Module |
+|---|---|---|---|---|---|
+| V1 | walked typed form | `core.walker`, `core.inference` | frontend | all | core |
+| V2 | TypedSOAC program | `ir.soac-dialect` | typed frontend | fusion, AD, scheduling | compiler |
+| V3 | ParallelProgram | `ir.parallel-program` | typed route | scheduling, emission | compiler |
+| V4 | SegOp | `ir.segop` | `soac-lower` | JVM SIMD, kernel bodies | compiler |
+| V5 | KernelBody | `ir.kernel-body` | body passes | C-family emit | gpu |
+| V6 | KernelArtifact, KernelGraph, KernelDispatch | `ir.kernel-*` | emit | LinkPlan | gpu |
+| V7 | InvocationPlan | `ir.invocation-plan` | `lower` | LinkPlan | gpu |
+| V8 | LinkPlan | `ir.link-plan` | `invocation-link` | executor | gpu |
+| V9 | Compiled, Prepared | `gpu.compiled` | `compile`, `lower` | user | gpu |
+
+V1–V8 are pure. The CPU pipeline is V1 → V2 → V3 → V4 → {JVM SIMD, CPU-C}; the GPU pipeline
+continues V4 → V5 → … → V9. The split point between `raster-compiler` and `raster-gpu` is V4/V5.
+**[confirm]** that V5 has no CPU consumer other than `core/intel_block_io.clj`, which then moves to gpu.
+
+### 5.2 Executor (rewritten, §5.3)
+
+Input: a validated LinkPlan and a device. State: one allocation per owned LinkNode plus imported
+caller buffers; one bound step per LinkInstance in plan order; logical events mapped to driver
+handles.
+
+Operations: `instantiate`, `write` (host → node, whole or range), `run`, `read` (node → host,
+whole or range), `lease`/`release` an output, `snapshot`/`restore` a node (used by
+`raster-state`), `measure`, `close`.
+
+Driver interface (per backend: Level Zero, OpenCL, CUDA): compile module, allocate, free, copy
+in/out with ranges, launch with a concrete LaunchGeometry, event wait/release. Nothing else.
+
+Adaptation attaches at two points only: `measure` returns device timings keyed by LinkInstance id,
+and KernelDispatch is the only place an alternative schedule is selected.
+
+Multi-device is out of scope for 0.3 but the executor must not preclude it: a LinkPlan names its
+target, and the executor holds no global session state.
+
+### 5.3 Written fresh rather than ported
+
+- The executor and driver interface (§5.2), replacing the session API, record/replay, chains,
+  bare kernel-graph binding, `PreparedParallelProgram`, and the non-plan parts of `gpu.link`.
+- Pipeline orchestration: one entry namespace per target, each requiring only its own passes.
+  JVM `compile-aot` must not load any gpu namespace or driver.
+- Hardware detection: a description passed in as data. The compiler does not probe drivers.
+
+### 5.4 Workload-named code
+
+Each of the 35 `FOLD-GENERIC` ledger rows (11k lines) is ported as exactly one of: a schedule
+entry keyed by a structural pattern and named for the structure; a registered intrinsic; or not
+ported. `raster-state` keeps paged-KV append as an intrinsic because `pretrained-rstr` depends on it.
+
+## 6. Gates
+
+A module is released, and a port PR merges, only if all hold.
+
+G1 **Numerical.**
+
+| Workload | Module under test | Oracle |
+|---|---|---|
+| DP5 Lorenz, lazy JIT | core + sci | reference trajectory |
+| Lotka-Volterra Dual4 sensitivity | core + sci | finite differences |
+| DP5 Lorenz, `compile-aot` | compiler | lazy JIT result |
+| MLP and LeNet train step, `compile-aot` | compiler + dl | uncompiled `deftm` |
+| MLP train step via `Compiled` | gpu + dl | JVM result |
+| Gemma decode N tokens, contiguous and paged cache | gpu + state (in `pretrained-rstr`) | CPU token ids |
+| QLoRA step | gpu + dl | CPU gradients |
+| One PDE stencil step | gpu | JVM result |
+
+G2 **Performance.** Within 5% of the number recorded for the same workload on `archive/0.2`, same
+machine, Valhalla JDK for CPU, one named device for GPU. The March figures in CLAUDE.md are not
+the baseline; phase A re-measures.
+
+G3 **Coverage.** The corpus ratchet, re-based onto the 0.3 door, does not regress.
+
+G4 **Isolation.** Each module's test suite passes with only its declared dependencies. For
+`raster-core`: `loaded-libs` after the G1 core workloads contains no namespace outside core and sci.
+
+G5 **Size.** Each module has a line budget set when its port starts (source and tests
+separately). Exceeding it needs a written reason in the PR.
+
+Test policy: validator tests per value are the unit tier; G1 is the integration tier; tests that
+assert on emitted source text are not ported; a test of an unported module is not ported.
+
+## 7. Formal model (Ansatz)
+
+Not on the critical path. Candidates, in order, each a small pure function with a silent failure
+mode: index and bounds algebra (`ir.index-algebra`); LaunchSpec → LaunchGeometry arithmetic;
+LinkPlan alias-freedom and effect ordering; fusion legality predicates. The first is attempted
+only after `raster-gpu`'s IR layer is ported, as a proof about the ported validator, kept in a
+separate `verified/` source root. **[confirm]** feasibility against Ansatz's current surface
+before committing to any of it.
+
+## 8. Phases and packages
+
+| Phase | Package | Output | Owner / reviewer |
+|---|---|---|---|
+| A | A1 Baseline | G1 harness and G2 numbers recorded on `archive/0.2`; tag and branch | Fable / — |
+| A | A2 Ledger review | every `REVIEW*` row and every **[confirm]** resolved | Fable / — |
+| B | B1 `raster-core` | 40-namespace set ported; G1 core rows, G4; released as 0.3.0-alpha | Sol / Opus |
+| B | B2 `raster-sci` | ported on core | Sol / Opus |
+| C | C1 `raster-compiler` IR + passes | V2–V4 with validators, R2 test | Opus / Sol |
+| C | C2 JVM/CPU AOT entry | `compile-aot` without gpu on the classpath | Opus / Sol |
+| C | C3 Reverse AD | ported onto C1; R7 | Opus / Sol |
+| D | D1 `raster-gpu` IR + emit | V5–V8, C-family emitters | Sol / Opus |
+| D | D2 Executor | §5.2 written fresh against one driver (OpenCL), then ze and cuda | Sol / Opus |
+| D | D3 `raster-state` | snapshot/restore and paged-KV on the executor | Sol / Opus |
+| D | D4 Decoder cut-over | `pretrained-rstr` on `Compiled`; remaining declines listed | Fable / both |
+| D | D5 `raster-dl` | ported; GPU rows of G1 | Sol / Opus |
+| E | E1 Adaptation | measurement-driven KernelDispatch selection | — |
+| E | E2 Multi-device | LinkPlans across devices; re-propose distributed/AMR from the archive | — |
+
+Order and risk:
+- A and B are cheap and independent of every open question about the GPU. B1 ships something
+  users asked for.
+- C2 is the first real test of the split: it fails if the typed route cannot be separated from
+  the GPU emitters at V4/V5.
+- D4 is the test of the last three months of GPU work. If the decoder cannot reach parity on the
+  typed door, its decline list is the backlog, and `compile-gpu-program` is ported temporarily
+  into a clearly named `compat` namespace in `raster-gpu` rather than kept as a second door.
+
+Each package brief given to an agent contains: this spec's relevant sections, the ledger rows in
+scope, the module line budget, and the exact gate commands. Review is by the other model family.
+
+## 8a. Process
+
+Lessons from 0.2, each paired with the rule that replaces it.
+
+| What happened in 0.2 | Rule in 0.3 |
+|---|---|
+| New layers were added beside old ones; nothing was retired | A package that introduces a replacement names what it removes, and the removal is in the same PR series |
+| Performance regressed unnoticed (`compile-aot` DP5 3.2x slower than lazy JIT) | G2 runs on every package merge, on one fixed machine and JVM; a surviving-dispatch warning on a gated workload is a failure |
+| Work was specified by campaign prose and grew by ledger entries | Work is specified by this document's hierarchy: module → value/layer → package → brief. A package brief fits on one page and cites the sections it implements |
+| Tests pinned emitted text and accumulated per PR | Two tiers only: one validator test per value, end-to-end oracles per module. Line budgets for source and tests are part of the brief |
+| Scope expanded (distributed, AMR, web) before the single-GPU path was adopted | A capability enters a module only when a gated workload needs it. Anything else is a proposal against the archive |
+| Agents reviewed their own family's code | Author and reviewer are from different model families; the reviewer gets the brief and the diff, not the author's rationale |
+| Environment drifted silently (the Valhalla build directory was removed on 2026-09-01 and benchmarks stopped being run on it) | Gate commands check their prerequisites and fail loudly; the baseline file records JVM build, commit and device |
+| Agent worktrees piled up (577 registered on 2026-12-01: 486 under `.internal/worktrees`, 7.5 GB; 69 pointing at deleted `/tmp` paths) on a disk that is 99% full | A package brief names its worktree. The worktree is removed when its PR merges or is abandoned; `git worktree list` is checked at every package boundary and must show only active packages |
+
+Hierarchy of documents (nothing else is normative):
+1. This spec — modules, values, rules, gates. Changes by explicit revision.
+2. One page per module — its values, its public surface, its line budget.
+3. One page per package — scope, ledger rows, removals, gate commands, done-criteria.
+
+Cadence: one package at a time per module; at each package boundary a short review against the
+spec (does the spec still describe what was built?) before the next brief is written. If a
+package cannot meet a gate, the outcome is a spec revision or a recorded decline, never a
+workaround in code.
+
+## 9. Documentation
+
+0.3 `design/` holds this spec (promoted from `.internal/` once agreed), the type-system and
+autodiff documents, and one page per module. Campaign and evidence ledgers stay on `archive/0.2`.
+PR-level evidence lives in the PR.
+
+## 10. Phase A findings (2026-12-01)
+
+Work happens on branch `v0.3` (worktree `~/Development/raster-0.3`, from `origin/main` @ 55006365f).
+`main` keeps receiving 0.2 fixes; the archive tag and branch are cut when `v0.3` merges.
+Module assignment for all 430 source namespaces: `design/v0.3/ledger_03.tsv`.
+
+| Module | Files | Lines today | Note |
+|---|---|---|---|
+| core | 45 | 27.9k | 40 from the load probe plus small leaf namespaces (`noise`, `tree`, `knn`, `tausworthe`, extra `types/*`) assigned by default — review |
+| sci | 36 | 14.9k | |
+| compiler | 117 | 67.6k | includes reverse AD |
+| gpu | 135 | 67.3k | includes ~11k workload-named, ~11k executor to rewrite |
+| dl | 22 | 13.7k | |
+| state | 9 | 2.5k | |
+| pipeline.clj | 1 | 3.0k | rewritten as per-target entries |
+| archive | 65 | 17.3k | distributed, AMR, wasm/WGSL, Vulkan, `vk`, `render`, `abm`, compatibility-door-only files, dead leaves |
+
+Resolved:
+1. `passes.parallel.materialize` (131 lines) is called once from `bytecode.clj:1084`. It moves
+   into core with the bytecode backend.
+2. KernelBody has four consumers outside gpu paths: `ir.index-expression`, `ir.matrix-stage`,
+   `ir.scheduled-kernel-body`, `core.intel-block-io`. All are GPU-scheduling code and move to gpu.
+   The V4/V5 split point stands.
+3. `raster.dl.loss` is loaded by any `compile-aot` because `ad/templates.clj` registers templates
+   that name it. Under R7 these registrations move to `raster-dl`.
+4. Three of four `ir → gpu runtime` edges were docstring mentions. The real one
+   (`distributed-plan → gpu.measurement`) is archived with distributed.
+5. AMR and multilevel code (`ode/amr_*`, `ode/multilevel*`, `ir/amr_*`) has no user outside its own
+   11 test files and no downstream user. Archived.
+6. Dead-leaf check (no source referrer, no downstream referrer): archived are
+   `passes.parallel.simd`, `core.shared-memory`, `passes.parallel.schedule-support`,
+   `passes.placement`, `gpu.structured-loop`, `passes.scalar.hoist`, `ad.fixed-point`, `raster.gpu`.
+   Kept for now because tests exercise them as entry points: `ad.normalized-device` (4 test
+   files), `ad.normalized-map-runtime` (15), `gpu.dispatch-benchmark` (6),
+   `backend.gpu.layout-transform` (5), `compiler.coverage` (2). `ir.program-stage` goes to state
+   (one downstream user).
+
+Baseline (G2):
+- The Valhalla source checkout is intact (`~/Development/valhalla-jdk`, `lworld` @ 775bcc5bdf2,
+  clean), but its `build/` directory had been removed (directory mtime 2026-09-01). Rebuilt
+  2026-12-02 from the same commit with capstone hsdis bundled; GCC 15.2 needs
+  `--disable-warnings-as-errors`. Upstream `lworld` is now at 12e87d09246 (not fetched, more than
+  nine months ahead). Decision: baseline on the February build; a current-`lworld` build is a
+  later comparison, not a prerequisite. The committed `perf_baseline.edn` is keyed to a different, 8-core
+  machine. G2 therefore needs a decision: restore a Valhalla build here, or fix the baseline JVM
+  as stock JDK 25 and accept that Dual4/value-class rows are skipped.
+- Provisional DP5 Lorenz run on JDK 25, this machine (`.internal/baseline_ode_jdk25.txt`), medians:
+  type-hinted Clojure 1121 µs, lazy JIT 534 µs, `compile-aot` 1730 µs. `compile-aot` is 3.2x
+  slower than the lazy JIT and the compiler warns that two dispatch calls
+  (`ode.core/make-cache`, `ode.core/->DP5`) survive undevirtualized. In March (Valhalla, other
+  machine) `compile-aot` was the fastest tier at 400 µs versus 741 µs lazy. Treat as a suspected
+  0.2 regression in the AOT ODE path: G2 for this row is gated against the lazy-JIT number, and
+  the surviving-dispatch warning must be gone in 0.3.
+- The same run ends at different states for the Clojure and Raster solvers at t=100. Lorenz is
+  chaotic, so this is not evidence of a bug by itself, but t=100 is not an oracle. G1 for DP5
+  compares solvers at a short horizon (t=1) to a stated tolerance, plus step count.
+- Devices visible to OpenCL here: Intel Arc (integrated), PoCL CPU, Intel CPU runtime.
+
+## 11. Open items
+
+1. Baseline JVM: decided (February Valhalla build, plus stock JDK 25 as a second row).
+2. Review the default-assigned core leaves and the gpu rows without a note in the ledger.
+3. Decide `raster-ad` versus AD inside `raster-compiler` at package C3.
+4. Ansatz feasibility (§7).

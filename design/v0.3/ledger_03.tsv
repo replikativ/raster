@@ -1,0 +1,431 @@
+module	namespace	loc	src_referrers	test_loc_refs	churn_since_sep	note
+archive	raster.compiler.ir.distributed-plan	1907	6	5956	1443	parked scope (distributed/AMR/web/vulkan)
+archive	raster.compiler.backend.wasm.emit	1093	1	764	44	parked scope (distributed/AMR/web/vulkan)
+archive	raster.compiler.ir.amr-plan	620	4	2242	22	parked scope (distributed/AMR/web/vulkan)
+archive	raster.vk.texture	619				application code
+archive	raster.abm.firms	597				application code
+archive	raster.compiler.backend.gpu.par-vulkan	573	0	0	0	parked scope (distributed/AMR/web/vulkan)
+archive	raster.gpu.link-module	548	1	3230	548	parked scope (distributed/AMR/web/vulkan)
+archive	raster.abm.firms.phases	507				application code
+archive	raster.gpu.distributed	482	2	3350	728	parked scope (distributed/AMR/web/vulkan)
+archive	raster.compiler.ir.distributed-compute	471	2	0	629	parked scope (distributed/AMR/web/vulkan)
+archive	raster.vk.stream	455				application code
+archive	raster.vk.core	440				application code
+archive	raster.compiler.passes.parallel.simd	389	0	245	0	no source referrer; ≤2 test files
+archive	raster.compiler.ir.link-module-plan	380	2	1252	392	parked scope (distributed/AMR/web/vulkan)
+archive	raster.compiler.ir.soac	358	2	13193	506	compatibility door
+archive	raster.vk.pipeline	349				application code
+archive	raster.abm.firms.differentiable	347				application code
+archive	raster.vk.frame	314				application code
+archive	raster.vk.compute	261				application code
+archive	raster.vk.mem	255				application code
+archive	raster.render.shader	246				application code
+archive	raster.vk.window	240				application code
+archive	raster.abm.firms.gpu	225				application code
+archive	raster.compiler.cljs-emit	223	0	0	0	parked scope (distributed/AMR/web/vulkan)
+archive	raster.ode.amr-subcycle	219				parked scope (distributed/AMR/web/vulkan)
+archive	raster.vk.text	219				application code
+archive	raster.runtime.display	212				application code
+archive	raster.vk.input	212				application code
+archive	raster.vk.shaders	206				application code
+archive	raster.compiler.backend.wasm.encoder	202	1	0	0	parked scope (distributed/AMR/web/vulkan)
+archive	raster.render.vulkan	187				parked scope (distributed/AMR/web/vulkan)
+archive	raster.ode.amr-cycle-execution	186				parked scope (distributed/AMR/web/vulkan)
+archive	raster.abm.firms.membership	173				application code
+archive	raster.ode.amr-cycle-state	169				parked scope (distributed/AMR/web/vulkan)
+archive	raster.abm.firms.econ	167				application code
+archive	raster.compiler.backend.gpu.wgsl	163	1	0	7	parked scope (distributed/AMR/web/vulkan)
+archive	raster.compiler.passes.parallel.collective-combine	162	1	2137	162	parked scope (distributed/AMR/web/vulkan)
+archive	raster.ode.amr-geometry	162				parked scope (distributed/AMR/web/vulkan)
+archive	raster.vk.audio	154				application code
+archive	raster.compiler.passes.parallel.speculative	150	0	155	0	parked scope (distributed/AMR/web/vulkan)
+archive	raster.vk.math	149				application code
+archive	raster.compiler.backend.wasm.transcendental	143	1	0	0	parked scope (distributed/AMR/web/vulkan)
+archive	raster.vk.camera	137				application code
+archive	raster.compiler.ir.distributed-readiness	132	1	0	146	parked scope (distributed/AMR/web/vulkan)
+archive	raster.vk.gpu	129				application code
+archive	raster.compiler.ir.amr-execution	126	1	556	126	parked scope (distributed/AMR/web/vulkan)
+archive	raster.vk.mesh	122				application code
+archive	raster.ode.amr-transfer	121				parked scope (distributed/AMR/web/vulkan)
+archive	raster.vk.atlas	111				application code
+archive	raster.compiler.core.shared-memory	110	0	58	0	no source referrer; ≤2 test files
+archive	raster.vk.screenshot	110				application code
+archive	raster.ad.fixed-point	108	0	705	63	no source referrer; ≤2 test files
+archive	raster.compiler.passes.parallel.schedule-support	102	0	0	0	no source referrer; ≤2 test files
+archive	raster.compiler.ir.transfer-capabilities	101	0	358	101	parked scope (distributed/AMR/web/vulkan)
+archive	raster.compiler.passes.placement	97	0	50	0	no source referrer; ≤2 test files
+archive	raster.vk.shader	90				application code
+archive	raster.ode.multilevel-compiler	89				parked scope (distributed/AMR/web/vulkan)
+archive	raster.ode.amr-cycle-contract	86				parked scope (distributed/AMR/web/vulkan)
+archive	raster.render	84				application code
+archive	raster.ode.amr-cycle-lowering	67				parked scope (distributed/AMR/web/vulkan)
+archive	raster.gpu.structured-loop	63	0	703	35	no source referrer; ≤2 test files
+archive	raster.gpu	57	0	0	0	no source referrer; ≤2 test files
+archive	raster.compiler.passes.scalar.hoist	38	0	404	0	no source referrer; ≤2 test files
+archive	raster.ode.multilevel	28				parked scope (distributed/AMR/web/vulkan)
+archive	raster.abm	14				application code
+compiler	raster.ad.reverse	7857	15	21383	7464	reverse AD (may become raster-ad)
+compiler	raster.compiler.passes.parallel.typed-soac-frontend	6403	6	20063	8568	
+compiler	raster.ad.normalized-scalar	3703	5	12636	6465	reverse AD (may become raster-ad)
+compiler	raster.compiler.ir.soac-dialect	3067	57	48250	2384	
+compiler	raster.compiler.passes.scalar.inline	1939	5	6122	978	
+compiler	raster.ad.templates	1836	18	8030	278	reverse AD (may become raster-ad)
+compiler	raster.compiler.passes.parallel.typed-soac-route	1801	6	27731	2631	
+compiler	raster.compiler.passes.parallel.typed-soac-fusion	1650	5	6598	821	
+compiler	raster.compiler.passes.parallel.scalar-expression-body	1605	12	5154	2399	
+compiler	raster.compiler.passes.parallel.soac-lower	1385	2	15941	1121	
+compiler	raster.compiler.passes.parallel.structured-control-route	1367	5	10245	1638	
+compiler	raster.compiler.backend.jvm.segop-simd	1333	2	2891	454	
+compiler	raster.compiler.core.params-flatten	1254	5	815	133	
+compiler	raster.compiler.passes.parallel.patterns	1113	8	5441	490	
+compiler	raster.compiler.passes.parallel.segred-body	1003	6	7862	1352	
+compiler	raster.compiler.passes.parallel.segmap-body	994	2	3913	1531	
+compiler	raster.compiler.backend.cpu.aot	987	2	1632	717	
+compiler	raster.ad.normalized-device	975	0	2477	1961	reverse AD (may become raster-ad)
+compiler	raster.tooling.inspect	956				support
+compiler	raster.compiler.passes.parallel.segop-lower-pass	949	6	19029	1060	
+compiler	raster.ad.jvp	888	2	6128	865	reverse AD (may become raster-ad)
+compiler	raster.compiler.passes.parallel.segfoldmap-body	872	1	1057	1215	
+compiler	raster.compiler.ir.index-algebra	724	6	3535	800	
+compiler	raster.compiler.backend.jvm.par-simd	710	2	7190	431	
+compiler	raster.compiler.core.closure	636	2	261	139	
+compiler	raster.compiler.ir.dialects	614	3	3162	38	
+compiler	raster.compiler.passes.parallel.segscan-body	564	2	2761	252	
+compiler	raster.compiler.passes.scalar.pe	558	1	1050	57	
+compiler	raster.compiler.passes.scalar.mem-merge	555	1	925	59	
+compiler	raster.compiler.passes.parallel.loop-lift	529	2	390	7	
+compiler	raster.compiler.passes.parallel.map-read-requirements	519	7	2640	831	
+compiler	raster.compiler.passes.scalar.soa-lower	491	6	995	340	
+compiler	raster.compiler.ir.core	461	1	381	0	
+compiler	raster.compiler.passes.parallel.typed-soac-projection	461	8	11985	275	
+compiler	raster.compiler.ir.segop	443	33	15387	241	
+compiler	raster.ad.jet	435	3	2134	0	reverse AD (may become raster-ad)
+compiler	raster.compiler.backend.cpu.quant	421	5	1625	10	
+compiler	raster.compiler.backend.cpu.csimd	408	1	952	166	
+compiler	raster.compiler.core.layout	404	29	10128	0	
+compiler	raster.compiler.ir.axis-map	400	26	14770	126	
+compiler	raster.compiler.passes.parallel.structured-control-frontend	381	1	2518	0	
+compiler	raster.compiler.passes.parallel.write-read-fuse	380	1	8	0	
+compiler	raster.compiler.ir.invariants	371	2	248	4	
+compiler	raster.compiler.backend.jvm.hoisted	361	1	261	66	
+compiler	raster.ad.normalized-map-runtime	344	0	4464	754	reverse AD (may become raster-ad)
+compiler	raster.ad.activity	341	1	183	0	reverse AD (may become raster-ad)
+compiler	raster.compiler.passes.scalar.host-abstract-value	341	2	138	0	
+compiler	raster.compiler.passes.scalar.effects	339	19	2857	239	
+compiler	raster.compiler.passes.parallel.typed-soac-ownership	336	1	236	434	
+compiler	raster.compiler.ir.buffer-view	335	19	16286	175	
+compiler	raster.compiler.ir.reduction	331	17	5977	110	
+compiler	raster.compiler.passes.scalar.dce	309	3	788	43	
+compiler	raster.compiler.passes.parallel.compound-detect	300	1	121	33	
+compiler	raster.compiler.passes.scalar.local-products	300	2	2248	408	
+compiler	raster.compiler.ir.write-coverage	291	4	867	449	
+compiler	raster.ad.normalized-program-bundle	276	2	6378	566	reverse AD (may become raster-ad)
+compiler	raster.compiler.ir.scan	275	12	13883	236	
+compiler	raster.compiler.core.hoist	268	2	427	71	
+compiler	raster.compiler.ir.parallel-program	267	15	15509	38	
+compiler	raster.compiler.backend.cpu.codegen	263	2	1202	389	
+compiler	raster.compiler.backend.jvm.typed-scalar	249	2	6520	39	
+compiler	raster.compiler.passes.scalar.resolve-alength	247	1	156	0	
+compiler	raster.compiler.ir.structured-control	246	9	3363	0	
+compiler	raster.compiler.passes.parallel.segstencil-body	246	1	1795	89	
+compiler	raster.compiler.passes.parallel.typed-soac-initialization	243	2	473	297	
+compiler	raster.compiler.coverage	242	0	262	370	
+compiler	raster.runtime.hardware-catalogue	240				support
+compiler	raster.analysis.memory	226				support
+compiler	raster.ad.tangent	219	5	2390	170	reverse AD (may become raster-ad)
+compiler	raster.compiler.ad.flatten	214	2	625	0	
+compiler	raster.compiler.ir.scalar-range	201	11	107	219	
+compiler	raster.compiler.ad.mode-select	199	1	96	0	
+compiler	raster.compiler.support.spirv-cache	198	3	608	0	
+compiler	raster.compiler.core.outline	195	1	104	195	
+compiler	raster.compiler.passes.parallel.device-scalar-schedule	194	5	0	204	
+compiler	raster.compiler.passes.scalar.normal-return	192	2	985	338	
+compiler	raster.compiler.passes.parallel.effect-source	190	2	88	336	
+compiler	raster.compiler.passes.region-copy	185	1	166	275	
+compiler	raster.ad.reverse.normalize	184	3	505	224	reverse AD (may become raster-ad)
+compiler	raster.compiler.ir.semantic-fingerprint	184	36	11955	184	
+compiler	raster.compiler.ir.extent-proof	178	5	569	216	
+compiler	raster.compiler.report	178	2	2911	12	
+compiler	raster.compiler.passes.scalar.simplify	172	3	682	160	
+compiler	raster.compiler.passes.parallel.layout-transform-schedule	165	2	172	185	
+compiler	raster.ad.purity	160	5	93	20	reverse AD (may become raster-ad)
+compiler	raster.compiler.passes.scalar.peephole	160	2	119	7	
+compiler	raster.compiler.passes.scalar.buffer-fuse	159	2	831	84	
+compiler	raster.compiler.passes.scalar.cse	155	2	216	68	
+compiler	raster.compiler.passes.parallel.scalar-region-lower	153	6	2348	324	
+compiler	raster.compiler.core.ordered-call	144	2	300	146	
+compiler	raster.ad.product-ports	130	1	56	144	reverse AD (may become raster-ad)
+compiler	raster.compiler.passes.parallel.fusion-placement	130	1	83	41	
+compiler	raster.compiler.ir.abstract-value	127	29	43812	0	
+compiler	raster.compiler.ir.scheduled-graph-refinement	122	5	4234	208	
+compiler	raster.compiler.core.scalar-conversion	113	14	1685	131	
+compiler	raster.runtime.microbench	101				support
+compiler	raster.compiler.passes.parallel.device	92	5	738	0	
+compiler	raster.compiler.passes.scalar.rewalk	87	1	57	23	
+compiler	raster.ad.accumulation	86	3	0	88	reverse AD (may become raster-ad)
+compiler	raster.compiler.backend.jvm.source-owner	85	2	1090	85	
+compiler	raster.compiler.passes.parallel.descriptors	85	3	325	0	
+compiler	raster.compiler.ir.structured-control-schedule	84	5	2363	0	
+compiler	raster.compiler.passes.scalar.validate-types	83	1	0	0	
+compiler	raster.compiler.core.numeric-constant	76	25	824	116	
+compiler	raster.compiler.ir.layout-stage	76	4	4501	76	
+compiler	raster.compiler.ir.extent-expression	69	9	1638	69	
+compiler	raster.compiler.core.call-boundary	59	1	159	59	
+compiler	raster.ad	57	6	0	0	reverse AD (may become raster-ad)
+compiler	raster.compiler.ad.bind-ctx	56	2	1016	0	
+compiler	raster.compiler.core.value-product	48	3	45	76	
+compiler	raster.compiler.ir.validate	46	17	0	46	
+compiler	raster.compiler.passes.parallel.fusion-support	44	1	0	0	
+compiler	raster.compiler.ir.static-validation	39	5	85	39	
+compiler	raster.compiler.passes.parallel.packed-stage-fragment	39	2	0	39	
+compiler	raster.compiler.passes.parallel.structured-control-lower	37	1	1043	0	
+compiler	raster.compiler.core.params	33	3	48	0	
+compiler	raster.runtime.artifact-provenance	23				support
+compiler+gpu	raster.compiler.pipeline	2972	13	40748	1425	REWRITE: split into per-target entry namespaces
+core	raster.compiler.backend.jvm.bytecode	6790	8	4437	2761	in CPU probe set
+core	raster.compiler.core.inference	2258	21	4949	446	in CPU probe set
+core	raster.core	2127				in CPU probe set
+core	raster.compiler.core.walker	1852	5	2491	366	in CPU probe set
+core	raster.compiler.core.op-descriptor	1458	89	7235	600	in CPU probe set
+core	raster.compiler.core.dispatch	1431	17	6033	357	in CPU probe set
+core	raster.compiler.ir.par	981	26	9245	50	in CPU probe set
+core	raster.ad.forward	897	5	3645	6	in CPU probe set
+core	raster.compiler.ir.form	858	48	873	569	in CPU probe set
+core	raster.par	837				in CPU probe set
+core	raster.compiler.core.types	805	48	8932	72	in CPU probe set
+core	raster.compiler.core.tc-extensions	710	1	0	0	in CPU probe set
+core	raster.compiler.core.util	668	82	7986	186	in CPU probe set
+core	raster.compiler.core.method-entry	665	16	4980	792	in CPU probe set
+core	raster.numeric	626				in CPU probe set
+core	raster.compiler.backend.intrinsics	582	21	6110	407	in CPU probe set
+core	raster.compiler.backend.jvm.valhalla	331	2	0	0	in CPU probe set
+core	raster.compiler.core.specialize	324	2	88	0	in CPU probe set
+core	raster.math	262				in CPU probe set
+core	raster.arrays	249				in CPU probe set
+core	raster.compiler.core.value-completion	248	12	6540	296	in CPU probe set
+core	raster.runtime.native-call	221				in CPU probe set
+core	raster.compiler.backend.jvm.split	205	1	325	0	in CPU probe set
+core	raster.types.complex	204				
+core	raster.compiler.core.typed-dispatch	197	2	0	13	in CPU probe set
+core	raster.compiler.core.dtype	196	127	7835	17	in CPU probe set
+core	raster.noise	182				
+core	raster.tree	159				
+core	raster.compiler.core.macroexpand	150	4	104	37	in CPU probe set
+core	raster.types.promote	149				in CPU probe set
+core	raster.runtime.callsites	140				in CPU probe set
+core	raster.compiler.passes.parallel.materialize	131	4	798	16	in CPU probe set
+core	raster.types.float16	126				
+core	raster.types.algebraic-types	108				in CPU probe set
+core	raster.random	106				
+core	raster.types.int8	106				
+core	raster.knn	92				
+core	raster.types.traits	83				
+core	raster.compiler.core.source-arithmetic	76	2	94	76	in CPU probe set
+core	raster.types.number-types	63				
+core	raster.par.runtime	59				
+core	raster.compiler.support.mangled	50	6	0	16	in CPU probe set
+core	raster.compiler.core.callee-identity	42	2	0	42	in CPU probe set
+core	raster.tausworthe	35				
+core	raster.support	11				
+dl	raster.dl.nn	2718				
+dl	raster.dl.attention	2311				
+dl	raster.dl.gsdm	1512				
+dl	raster.dl.array-ops	1397				
+dl	raster.quant.ggml	822				
+dl	raster.dl.einsum	725				
+dl	raster.quant.kernels-k	690				
+dl	raster.params	618				
+dl	raster.quant.ggml-kernels	425				
+dl	raster.quant.kernels	395				
+dl	raster.nn	366				
+dl	raster.dl.optim	276				
+dl	raster.dl.loss	258				
+dl	raster.dl.dnnl	238				
+dl	raster.dl.tensor	233				
+dl	raster.quant.train	155				
+dl	raster.dl.diffusion	122				
+dl	raster.quant.op	118				
+dl	raster.dl.train	90				
+dl	raster.dl	83				
+dl	raster.quant.pack	81				
+dl	raster.quant.core	75				
+gpu	raster.gpu.ze-runtime	3178	7	7553	3707	driver: port behind §5.2 driver interface
+gpu	raster.gpu.core	3098	15	35908	3157	executor: REWRITE per §5.2/5.3; port plan-facing parts only
+gpu	raster.compiler.ir.kernel-body	2747	35	23619	1075	
+gpu	raster.compiler.backend.gpu.c-emit	2388	13	3575	523	
+gpu	raster.gpu.compiled	2282	6	20374	3066	executor: REWRITE per §5.2/5.3; port plan-facing parts only
+gpu	raster.compiler.ir.invocation-link	2046	5	11346	2308	
+gpu	raster.gpu.ocl-runtime	2036	5	7629	2126	driver: port behind §5.2 driver interface
+gpu	raster.gpu.link	1996	8	23514	3113	executor: REWRITE per §5.2/5.3; port plan-facing parts only
+gpu	raster.compiler.ir.link-plan	1909	21	22967	1696	
+gpu	raster.compiler.passes.parallel.contract-route	1871	1	9158	1547	
+gpu	raster.compiler.backend.gpu.kernel-body-opencl	1816	10	6339	1552	
+gpu	raster.compiler.passes.parallel.segmented-weighted-reduction-body	1781	1	848	562	workload-named: schedule entry, intrinsic, or drop (§5.4)
+gpu	raster.compiler.passes.parallel.typed-soac-resident	1678	5	3369	1854	
+gpu	raster.compiler.backend.gpu.segop-opencl	1452	3	23182	2259	
+gpu	raster.compiler.backend.gpu.opencl-pass	1303	3	9724	1357	
+gpu	raster.compiler.passes.parallel.scheduled-equation-graph	1062	15	14638	1335	
+gpu	raster.compiler.core.hardware	1051	25	21831	173	
+gpu	raster.compiler.ir.emitted-parallel-program-call	1041	6	8693	1271	
+gpu	raster.compiler.ir.invocation-plan	940	8	5156	668	
+gpu	raster.compiler.equation-first	837	4	25387	1137	
+gpu	raster.compiler.passes.parallel.contraction-schedule	832	8	8842	695	
+gpu	raster.compiler.passes.parallel.indexed-weighted-reduction-body	721	3	1225	915	workload-named: schedule entry, intrinsic, or drop (§5.4)
+gpu	raster.compiler.ir.attention	700	6	3124	171	workload-named: schedule entry, intrinsic, or drop (§5.4)
+gpu	raster.compiler.ir.link-composition	648	3	1607	383	
+gpu	raster.compiler.passes.parallel.register-tiled-body	624	4	2206	422	
+gpu	raster.compiler.ir.kernel-launch	613	60	37787	358	
+gpu	raster.gpu.parallel-program	609	2	9229	973	executor: REWRITE per §5.2/5.3; port plan-facing parts only
+gpu	raster.runtime.hardware	604				
+gpu	raster.compiler.ir.contraction-facts	603	22	13448	413	
+gpu	raster.compiler.passes.parallel.product-consumer-body	597	1	57	825	workload-named: schedule entry, intrinsic, or drop (§5.4)
+gpu	raster.compiler.ir.scheduled-kernel-body	596	21	16431	732	
+gpu	raster.compiler.ir.invocation-materialization	593	4	5561	421	
+gpu	raster.compiler.backend.gpu.gemm	565	2	7317	3185	workload-named: schedule entry, intrinsic, or drop (§5.4)
+gpu	raster.compiler.ir.kernel-graph	551	30	16963	268	
+gpu	raster.compiler.ir.segmented-weighted-reduction	535	24	5335	158	workload-named: schedule entry, intrinsic, or drop (§5.4)
+gpu	raster.compiler.passes.parallel.matrix-body-plan	535	4	209	96	workload-named: schedule entry, intrinsic, or drop (§5.4)
+gpu	raster.compiler.passes.parallel.mixed-matrix-schedule	533	4	4322	557	workload-named: schedule entry, intrinsic, or drop (§5.4)
+gpu	raster.compiler.backend.gpu.attention	532	1	1894	319	workload-named: schedule entry, intrinsic, or drop (§5.4)
+gpu	raster.compiler.ir.kernel-call	501	9	14887	287	
+gpu	raster.compiler.ir.kernel-dispatch	495	19	13136	262	
+gpu	raster.compiler.backend.gpu.kernel-body-c-dialect	480	11	1122	252	
+gpu	raster.gpu.cuda-runtime	476	1	850	594	driver: port behind §5.2 driver interface
+gpu	raster.compiler.passes.parallel.product-consumer-region	456	2	466	582	workload-named: schedule entry, intrinsic, or drop (§5.4)
+gpu	raster.gpu.resource-cleanup	455	14	13438	561	driver: port behind §5.2 driver interface
+gpu	raster.gpu.dispatch-tuning	452	2	7588	276	measurement/tuning: port in phase E unless executor needs it
+gpu	raster.compiler.ir.resident-plan	437	3	4211	119	
+gpu	raster.compiler.passes.parallel.mixed-matrix-body	418	2	982	440	workload-named: schedule entry, intrinsic, or drop (§5.4)
+gpu	raster.gpu.schedule	410	4	385	160	measurement/tuning: port in phase E unless executor needs it
+gpu	raster.gpu.dispatch-benchmark	388	0	2034	88	measurement/tuning: port in phase E unless executor needs it
+gpu	raster.compiler.ir.emitted-parallel-program	378	9	14778	516	
+gpu	raster.compiler.passes.parallel.contraction-body	378	2	0	307	
+gpu	raster.compiler.backend.gpu.parallel-program-c-family	369	4	9597	472	
+gpu	raster.compiler.ir.kernel-abi	366	27	19351	75	
+gpu	raster.compiler.ir.index-expression	365	22	1334	18	
+gpu	raster.compiler.ir.kernel-graph-call	364	7	13418	321	
+gpu	raster.compiler.passes.parallel.product-reduction-body	364	1	646	542	workload-named: schedule entry, intrinsic, or drop (§5.4)
+gpu	raster.gpu.program-tuning	357	1	3621	150	measurement/tuning: port in phase E unless executor needs it
+gpu	raster.compiler.backend.gpu.indexed-attention	351	1	1046	417	workload-named: schedule entry, intrinsic, or drop (§5.4)
+gpu	raster.compiler.ir.invocation-source	346	4	2881	362	
+gpu	raster.gpu.value	333	2	11381	42	executor: REWRITE per §5.2/5.3; port plan-facing parts only
+gpu	raster.compiler.backend.gpu.opencl-codegen	314	2	2088	519	
+gpu	raster.compiler.ir.kernel-executable	313	16	17114	230	
+gpu	raster.compiler.ir.structured-loop-call	305	4	3265	76	
+gpu	raster.compiler.passes.parallel.segmented-weighted-reduction-schedule	303	1	1894	39	workload-named: schedule entry, intrinsic, or drop (§5.4)
+gpu	raster.compiler.reference.attention	295	0	760	48	workload-named: schedule entry, intrinsic, or drop (§5.4)
+gpu	raster.compiler.backend.gpu.par-opencl	283	2	2423	715	
+gpu	raster.compiler.ir.emitted-parallel-equation	266	9	12152	452	
+gpu	raster.compiler.passes.parallel.indexed-attention-recognize	255	1	2872	8	workload-named: schedule entry, intrinsic, or drop (§5.4)
+gpu	raster.compiler.equation-artifact	254	1	5833	282	
+gpu	raster.compiler.backend.gpu.kernel-body-target	248	4	11765	264	
+gpu	raster.gpu.runtime-root	248	5	4727	280	driver: port behind §5.2 driver interface
+gpu	raster.compiler.ir.contract-stages	235	7	535	51	
+gpu	raster.compiler.passes.parallel.matrix-input-fusion	233	1	266	269	workload-named: schedule entry, intrinsic, or drop (§5.4)
+gpu	raster.compiler.passes.parallel.attention-route	232	0	2542	29	workload-named: schedule entry, intrinsic, or drop (§5.4)
+gpu	raster.compiler.reference.segmented-weighted-reduction	229	0	1216	11	workload-named: schedule entry, intrinsic, or drop (§5.4)
+gpu	raster.gpu.measurement	226	4	3926	194	measurement/tuning: port in phase E unless executor needs it
+gpu	raster.compiler.ir.emitted-equation-dispatch	207	5	7055	331	
+gpu	raster.compiler.ir.numerical-contract	202	41	11854	212	
+gpu	raster.gpu.cuda-nvrtc	198	1	562	202	driver: port behind §5.2 driver interface
+gpu	raster.gpu.cuda-driver	194	1	1017	194	driver: port behind §5.2 driver interface
+gpu	raster.compiler.backend.gpu.matrix-fragment-source	192	2	606	204	workload-named: schedule entry, intrinsic, or drop (§5.4)
+gpu	raster.compiler.backend.gpu.emitted-graph-interface	188	2	5220	206	
+gpu	raster.gpu.cuda-execution	187	1	226	187	driver: port behind §5.2 driver interface
+gpu	raster.compiler.ir.execution-plan	182	4	1001	0	
+gpu	raster.compiler.source-dependencies	182	1	108	182	
+gpu	raster.compiler.ir.contraction-closure	179	8	726	231	
+gpu	raster.compiler.passes.parallel.staged-scalar-body	173	2	667	221	
+gpu	raster.compiler.ir.segmented-weighted-reduction-schedule	171	3	848	5	workload-named: schedule entry, intrinsic, or drop (§5.4)
+gpu	raster.compiler.analysis.physical-liveness	169	1	1018	197	
+gpu	raster.gpu.cuda-transfer	158	1	0	158	driver: port behind §5.2 driver interface
+gpu	raster.compiler.ir.attention-ad	157	1	344	0	workload-named: schedule entry, intrinsic, or drop (§5.4)
+gpu	raster.compiler.ir.kernel-artifact	156	31	32445	59	
+gpu	raster.compiler.passes.parallel.resident-program-projection	151	1	0	155	
+gpu	raster.compiler.passes.parallel.product-reduction-regions	147	3	567	199	workload-named: schedule entry, intrinsic, or drop (§5.4)
+gpu	raster.compiler.passes.parallel.staged-contraction-body	146	1	2027	398	
+gpu	raster.gpu.cuda-driver-probe	145	1	427	155	driver: port behind §5.2 driver interface
+gpu	raster.compiler.passes.parallel.contract-lower	138	3	7190	82	
+gpu	raster.compiler.passes.parallel.segmented-weighted-reduction-route	138	2	743	4	workload-named: schedule entry, intrinsic, or drop (§5.4)
+gpu	raster.compiler.passes.parallel.indexed-attention-route	135	1	281	62	workload-named: schedule entry, intrinsic, or drop (§5.4)
+gpu	raster.compiler.equation-artifact-store	134	1	1746	152	
+gpu	raster.compiler.passes.parallel.segmented-weighted-reduction-fuse	124	3	615	0	workload-named: schedule entry, intrinsic, or drop (§5.4)
+gpu	raster.compiler.ir.matrix-stage	118	5	4566	160	workload-named: schedule entry, intrinsic, or drop (§5.4)
+gpu	raster.compiler.passes.parallel.product-consumer-route	117	1	320	153	workload-named: schedule entry, intrinsic, or drop (§5.4)
+gpu	raster.compiler.passes.parallel.staged-contraction-admission	107	2	0	111	
+gpu	raster.gpu.storage-representation	103	2	107	103	executor: REWRITE per §5.2/5.3; port plan-facing parts only
+gpu	raster.compiler.passes.parallel.staged-contraction-schedule	96	4	323	96	
+gpu	raster.compiler.backend.gpu.matrix-target	94	3	2122	372	workload-named: schedule entry, intrinsic, or drop (§5.4)
+gpu	raster.compiler.backend.gpu.storage-representation	94	1	3804	94	
+gpu	raster.compiler.passes.parallel.mixed-matrix-validation	94	2	3425	122	workload-named: schedule entry, intrinsic, or drop (§5.4)
+gpu	raster.compiler.build-manifest	93	1	2806	95	
+gpu	raster.compiler.passes.parallel.mixed-matrix-candidate	92	2	3425	100	workload-named: schedule entry, intrinsic, or drop (§5.4)
+gpu	raster.compiler.passes.parallel.typed-contraction-context	92	6	7858	102	
+gpu	raster.compiler.core.intel-block-io	90	7	885	96	workload-named: schedule entry, intrinsic, or drop (§5.4)
+gpu	raster.compiler.passes.parallel.staged-scalar-admission	86	1	0	108	
+gpu	raster.compiler.ir.emitted-structured-loop	85	5	3422	39	
+gpu	raster.compiler.passes.parallel.attention-lower	85	1	145	12	workload-named: schedule entry, intrinsic, or drop (§5.4)
+gpu	raster.compiler.passes.scalar.host-entry-contract	84	1	80	84	
+gpu	raster.gpu.resident-value	82	5	2618	49	executor: REWRITE per §5.2/5.3; port plan-facing parts only
+gpu	raster.compiler.ir.kernel-body-abi	79	7	877	44	
+gpu	raster.compiler.ir.kernel-precondition	79	8	2617	149	
+gpu	raster.compiler.passes.parallel.indexed-weighted-reduction-capability	70	2	462	70	workload-named: schedule entry, intrinsic, or drop (§5.4)
+gpu	raster.compiler.passes.parallel.product-consumer-schedule	67	1	0	71	workload-named: schedule entry, intrinsic, or drop (§5.4)
+gpu	raster.gpu.compatibility-map	61	2	721	61	driver: port behind §5.2 driver interface
+gpu	raster.compiler.backend.gpu.matrix-target-names	58	2	0	58	workload-named: schedule entry, intrinsic, or drop (§5.4)
+gpu	raster.gpu.cuda-prepared-execution	58	2	417	62	driver: port behind §5.2 driver interface
+gpu	raster.gpu.tuning-cache	56	1	1412	0	measurement/tuning: port in phase E unless executor needs it
+gpu	raster.compiler.backend.gpu.layout-transform	55	0	1185	101	
+gpu	raster.gpu.invocation-observation	55	3	317	57	executor: REWRITE per §5.2/5.3; port plan-facing parts only
+gpu	raster.compiler.backend.gpu.target	40	6	1750	0	
+gpu	raster.gpu.runtime-backend	39	2	1063	39	driver: port behind §5.2 driver interface
+gpu	raster.compiler.passes.parallel.execution-plan	37	2	0	0	
+gpu	raster.compiler.passes.local-storage-reuse	34	1	345	34	
+gpu	raster.compiler.backend.gpu.parallel-program-opencl	25	1	2862	0	
+gpu	raster.compiler.backend.gpu.entry	16	1	0	0	
+gpu	raster.compiler.backend.gpu.cuda-codegen	10	1	1189	367	
+sci	raster.ode.core	2052				in CPU probe set
+sci	raster.sci.distributions	1146				
+sci	raster.linalg.blas	1128				
+sci	raster.linalg.core	923				in CPU probe set
+sci	raster.sci.optim	827				in CPU probe set
+sci	raster.ga.core	805				
+sci	raster.linalg.lapack	748				in CPU probe set
+sci	raster.linalg.iterative	626				
+sci	raster.ga.compile	579				
+sci	raster.sci.special	558				in CPU probe set
+sci	raster.linalg.sparse	528				
+sci	raster.sym.core	435				
+sci	raster.spatial.nndescent	427				
+sci	raster.sci.interpolation	386				
+sci	raster.sci.signal	325				
+sci	raster.sci.stats	301				
+sci	raster.sym.fn-algebra	286				
+sci	raster.linalg.pca	279				
+sci	raster.sym.taylor	267				
+sci	raster.ode.pde	263				
+sci	raster.sym.diff	254				
+sci	raster.sci.fft	221				
+sci	raster.spatial.kdtree	201				
+sci	raster.sci.roots	185				in CPU probe set
+sci	raster.sci.quadrature	143				
+sci	raster.ode.sde	141				
+sci	raster.sym.analysis	139				
+sci	raster.linalg.svd	131				
+sci	raster.linalg.native-library	122				in CPU probe set
+sci	raster.sci	113				
+sci	raster.ode.finite-volume	71				
+sci	raster.spatial.rptree	67				
+sci	raster.linalg.qr	57				
+sci	raster.linalg.contract	54				
+sci	raster.ode	46				
+sci	raster.linalg.eigen	24				
+state	raster.runtime.numerical-content	742				used by pretrained-rstr continuation
+state	raster.runtime.resident-state	512				used by pretrained-rstr continuation
+state	raster.compiler.ir.numerical-state	433	4	5018	176	used by pretrained-rstr continuation
+state	raster.compiler.ir.kv-transfer	230	0	181	230	used by pretrained-rstr continuation
+state	raster.compiler.ir.program-stage	218	0	125	25	used by pretrained-rstr continuation
+state	raster.compiler.ir.paged-kv-append	155	4	1218	0	used by pretrained-rstr continuation
+state	raster.compiler.backend.gpu.paged-kv-append	104	1	1137	108	used by pretrained-rstr continuation
+state	raster.compiler.passes.parallel.paged-kv-append-body	100	1	0	100	used by pretrained-rstr continuation
+state	raster.compiler.passes.parallel.paged-kv-append-route	54	0	172	0	used by pretrained-rstr continuation
