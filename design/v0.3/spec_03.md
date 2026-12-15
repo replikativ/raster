@@ -73,8 +73,8 @@ dependencies of `pretrained-rstr` only, not of raster source.
 | not in 0.3 `modules/` | `vk`, `render`, `abm`, games, `cljs-emit`, wasm, WGSL, Vulkan par, distributed and AMR plans, `ode/multilevel_compiler`, `ode/amr_cycle_*` | stay on `archive/0.2` until re-proposed |
 
 Notes:
-- `passes.parallel.materialize` is loaded by the lazy JIT today. It either moves to core as a small
-  form-level pass or the JIT stops calling it. **[confirm]** which call needs it.
+- `passes.parallel.materialize` is loaded by the lazy JIT today. It moves to core with the
+  bytecode backend (§10 item 1).
 - `linalg/lapack` and `linalg/blas` bind native libraries; they live in `raster-sci` and load
   lazily. Core has no native dependency.
 - `raster-state` is the seam to the Datahike/konserve stack. It defines content-addressed
@@ -136,7 +136,7 @@ phase as part of the port.
 
 V1–V8 are pure. The CPU pipeline is V1 → V2 → V3 → V4 → {JVM SIMD, CPU-C}; the GPU pipeline
 continues V4 → V5 → … → V9. The split point between `raster-compiler` and `raster-gpu` is V4/V5.
-**[confirm]** that V5 has no CPU consumer other than `core/intel_block_io.clj`, which then moves to gpu.
+See §10 item 2 for the V5 consumer audit.
 
 ### 5.2 Executor (rewritten, §5.3)
 
@@ -216,7 +216,7 @@ before committing to any of it.
 
 | Phase | Package | Output | Owner / reviewer |
 |---|---|---|---|
-| A | A1 Baseline | G1 harness and G2 numbers recorded on `archive/0.2`; tag and branch | Fable / — |
+| A | A1 Baseline | G1 harness and G2 numbers on a pinned 0.2 commit. Archive at cut-over (§10) | Fable / — |
 | A | A2 Ledger review | every `REVIEW*` row and every **[confirm]** resolved | Fable / — |
 | B | B1 `raster-core` | 40-namespace set ported; G1 core rows, G4; released as 0.3.0-alpha | Sol / Opus |
 | B | B2 `raster-sci` | ported on core | Sol / Opus |
@@ -318,8 +318,8 @@ Baseline (G2):
   `--disable-warnings-as-errors`. Upstream `lworld` is now at 12e87d09246 (not fetched, more than
   nine months ahead). Decision: baseline on the February build; a current-`lworld` build is a
   later comparison, not a prerequisite. The committed `perf_baseline.edn` is keyed to a different, 8-core
-  machine. G2 therefore needs a decision: restore a Valhalla build here, or fix the baseline JVM
-  as stock JDK 25 and accept that Dual4/value-class rows are skipped.
+  machine. Record fresh runs per host and JVM as decided in §11. The provisional numbers below
+  were collected without reliable load isolation and cannot serve as G2 baselines.
 - Provisional DP5 Lorenz run on JDK 25, this machine (`.internal/baseline_ode_jdk25.txt`), medians:
   type-hinted Clojure 1121 µs, lazy JIT 534 µs, `compile-aot` 1730 µs. `compile-aot` is 3.2x
   slower than the lazy JIT and the compiler warns that two dispatch calls
@@ -338,3 +338,63 @@ Baseline (G2):
 2. Review the default-assigned core leaves and the gpu rows without a note in the ledger.
 3. Decide `raster-ad` versus AD inside `raster-compiler` at package C3.
 4. Ansatz feasibility (§7).
+
+## 12. Proposed revision for the CUDA host (2026-12-15)
+
+The 0.2 reference here is `676ac1f2`, including #1575–1577. The earlier measurements in
+§2 and §10 describe the original host. The local branch combines this reference with the
+design commit `f225a297`. Keep both parents. At cut-over archive the then-current 0.2 tip,
+check for missed fixes and merge normally. A new source layout needs no history rewrite.
+
+### Start with evidence on both sides of the compiler
+
+Keep B1 first for delivery. Before extraction, pin one example each of scalar dispatch,
+a differentiated recurrence, and a dependent GPU launch pair. Preserve their observable
+behaviour through each move. Use JDK 25 locally for A1 and collect Valhalla separately.
+The ODE suite belongs in cross-module tests. Test the core jar alone in a fresh JVM too.
+
+The CUDA probe uses the existing typed array fixture, one emitted KernelArtifact, two
+KernelCalls with reversed buffers and three ordered replays per upload. The tail crosses a
+256-thread block boundary. Every element must equal its input divided by 64, on both runs.
+Run in a fresh JDK 25 process with CUDA headers in CUDA_HOME/include and NVRTC on the loader path.
+
+```sh
+clojure -J--enable-native-access=ALL-UNNAMED -J--add-modules=jdk.incubator.vector -J-Xss8m \
+  -Sdeps '{:paths ["src" "test" "bench"]}' -M -m raster.cuda-handoff
+```
+
+On the RTX 3080 Ti the low-level path passes and reports zero child leases. The public
+Compiled path reaches instantiate! and rejects :cuda:0 as compile-only. runtime-root's
+shutdown-construction! deliberately refuses teardown of an ever-live root. Zero child
+leases alone cannot certify a clean shutdown. cuda-execution submits individual launches
+on a stream. This is neither a native CUDA Graph measurement nor a public G1 pass.
+
+### Decisions to test before moving large files
+
+1. **Core and AD.** Trace a resolved numeric overload from V1 to V2. Preserve operand and
+   result types, promotion, overflow and floating-point behaviour. Test constant evaluation,
+   differentiation and lowering independently. An extensible dispatch name alone licenses
+   none of them. Put optional rules with their owners and test unsupported overloads.
+   Use a recurrent sum with a nonlinear exit, zero trips, shared bindings and a retained
+   trajectory. Compare primal results, gradients, saved bytes and allocation growth.
+   Foerster's 608-observation and panel models are external stress cases.
+2. **Planning.** Draw the actual producers and consumers of V6–V9 before porting. Prepared
+   should contain reusable data. An instantiated executable owns live resources. Use the
+   same validated LinkPlan for execution and inspection. Check read/write ranges, aliasing,
+   ownership and completion dependencies before allocating. Keep device identity explicit.
+3. **Execution.** Try CUDA first for D2 here. Keep the proven ABI, launch, NVRTC and transfer
+   tests. Replace session orchestration once. Run the pair through the public entry and
+   trace transfers, allocations, compilation count and completion. Require a fresh input,
+   a leased output held across reuse, partial initialization failure, a failed submission,
+   explicit close and successful reopen. Compare an equivalent OpenCL or Level Zero run on
+   the laptop before fixing the driver contract. Native capture is a later optimization
+   of a validated plan if host submission time warrants it.
+4. **Adoption.** Use one real decoder block and a forked cache before scaling to Gemma.
+   Check logits and untouched sibling state against CPU. Verify training with the pinned
+   finetune source and CPU gradients once that checkout is available. Distributed simulation
+   can later compose device-local plans through explicit transfers and completion events.
+   Leave transport, storage and cluster scheduling outside the compiler.
+
+For every migrated example record the old route to retire. Remove it after its last
+caller moves. A decline is useful evidence. A second production path would invalidate
+the exercise.

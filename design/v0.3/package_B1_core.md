@@ -70,9 +70,11 @@ Run on the Valhalla build (`lworld` @ 775bcc5bdf2, see spec §10) and on stock J
   relative difference ≤ 1e-9 per component, equal step count.
 - G1 Lotka-Volterra Dual4 sensitivity against central finite differences, relative error ≤ 1e-6
   (Valhalla only).
-- G2 DP5 lazy JIT median within 5% of the number in `.internal/baseline_ode_valhalla.txt`.
+- G2 DP5 lazy JIT median within 5% of a fresh, load-checked A1 run on the
+  same machine and JVM at the pinned 0.2 commit. Discard the provisional December run.
 - G4 `clojure -M:test` inside `modules/raster-core` passes with only that module's `deps.edn`;
-  after the G1 workloads, `(loaded-libs)` contains no `raster.*` namespace outside the module.
+  the core-only smoke test loads only core. Run G1 ODE workloads separately with sci
+  sources available and reject any loaded Raster namespace outside core and sci.
 - G5 source ≤ 28.0k lines, tests ≤ 8.7k lines, both measured by `wc -l` over the module roots.
 
 ## Done when
