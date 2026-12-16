@@ -81,3 +81,32 @@
       (is (zero? @calls))
       (is (= 8 (r/interpret region targets [8]) (emitted 8)))
       (is (= 2 @calls)))))
+
+(deftest value-block-is-strict-and-lexically-scoped
+  (let [region {:params [0 1]
+                :body {:bindings [[2 [:call :trace [1]]]
+                                  [3 [:block {:bindings []
+                                              :exit [:if 0
+                                                     {:bindings [[4 [:call :trace [2]]]]
+                                                      :exit [:return 4]}
+                                                     {:bindings [] :exit [:return 1]}]}]]
+                                  [5 [:call :trace [3]]]]
+                       :exit [:return 5]}}
+        targets {:trace #'*callback*}
+        compiled (eval (list 'fn '[flag x]
+                             (r/emit-body region {:trace 'raster.compiler.core.resolved-test/*callback*}
+                                          '[flag x])))
+        calls (atom [])]
+    (binding [*callback* (fn [x] (swap! calls conj x) (inc x))]
+      ;; No slot leaks out of the selected arm. A binding cannot jump back
+      ;; to the enclosing method, even if the operand count matches.
+      (doseq [invalid [(assoc-in region [:body :exit] [:return 4])
+                       (assoc-in region [:body :bindings 1 1 1 :exit 3 :exit] [:recur [0 1]])
+                       (assoc-in region [:body :bindings 1 1 1 :exit 3 :exit] [:return 3])]]
+        (is (thrown? clojure.lang.ExceptionInfo (r/interpret invalid targets [true 0]))))
+      (is (empty? @calls))
+      (doseq [run [compiled #(r/interpret region targets [%1 %2])]]
+        (doseq [[flag expected trace] [[true 3 [0 1 2]] [false 1 [0 0]]]]
+          (reset! calls [])
+          (is (= expected (run flag 0)))
+          (is (= trace @calls)))))))

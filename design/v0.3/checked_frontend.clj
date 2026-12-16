@@ -63,6 +63,15 @@
                              (not (contains? env (:atom b)))) :binder b)
               (assoc env (:atom b) id))
             (expr [env out n target-id]
+              ;; A value has one continuation, shared by all of its exits.
+              ;; No recur may cross it, including a zero-argument recur.
+              (if (and (nil? target-id) (#{:if :loop} (:op n)))
+                (let [body (block env n ::join)
+                      id (id! n)]
+                  (vswap! out conj [id [:block body]])
+                  id)
+                (import-node env out n target-id)))
+            (import-node [env out n target-id]
               (case (:op n)
                 :local (or (get env (:atom n)) (require! false :unbound n))
                 :const (let [v (:val n) id (id! n)]
@@ -74,12 +83,10 @@
                 :let (let [scope (reduce (fn [e b] (bind e b (expr e out (:init b) nil)))
                                          env (:bindings n))]
                        (expr scope out (:body n) target-id))
-                :if (do (require! target-id :non-tail-branch n)
-                        [:if (expr env out (:test n) nil)
-                         (block env (:then n) target-id) (block env (:else n) target-id)])
+                :if [:if (expr env out (:test n) nil)
+                     (block env (:then n) target-id) (block env (:else n) target-id)]
                 :loop
-                (do (require! target-id :non-tail-loop n)
-                    (require! (and (:loop-id n) (not= target-id (:loop-id n))) :loop-target n)
+                (do (require! (and (:loop-id n) (not= target-id (:loop-id n))) :loop-target n)
                     ;; Initializers see earlier initial values. Only the body
                     ;; sees the fresh carry slots, which change on backedges.
                     (let [bs (:bindings n)
@@ -89,7 +96,7 @@
                       [:loop slots (mapv #(get init-env (:atom %)) bs)
                        (block scope (:body n) (:loop-id n))]))
                 :recur
-                (do (require! (and target-id (= target-id (:loop-id n))) :recur-target n)
+                (do (require! (and (symbol? target-id) (= target-id (:loop-id n))) :recur-target n)
                     [:recur (mapv #(expr env out % nil) (:exprs n))])
                 (:invoke :static-call)
                 (let [f (:fn n) v (:var f)
@@ -131,15 +138,21 @@
     (require! (and (= params (mapv tags (:params region))) (<= (count params) 20)
                    (every? some? (::core/deftm-annotations m))
                    (every? '#{double long boolean} (conj (vec params) ret))) :signature nil)
-    (letfn [(adapt [expected {:keys [bindings exit] :as block}]
-              (doseq [[id [op v]] bindings :when (= :const op)]
-                (require! (and (some? v) (= (class v) (types/primitive-info (tags id))))
-                          :constant-carrier nil))
+    (letfn [(adapt [expected join {:keys [bindings exit] :as block}]
+              (doseq [[id [op v]] bindings]
+                (case op
+                  :const (require! (and (some? v) (= (class v) (types/primitive-info (tags id))))
+                                   :constant-carrier nil)
+                  :block (do (require! ('#{long double boolean} (tags id)) :join-carrier nil)
+                             (adapt nil (tags id) v))
+                  :call nil))
               (let [[op id yes no] exit]
                 (case op
                   :return
-                  (if (= ret (tags id))
-                    block
+                  (cond
+                    join (do (require! (= join (tags id)) :join-carrier nil) block)
+                    (= ret (tags id)) block
+                    :else
                     (let [result (count @carriers)
                           site (keyword (str "convert-" result))]
                       (vswap! calls assoc site (conversion-site (tags id) ret id result))
@@ -147,16 +160,16 @@
                       {:bindings (conj bindings [result [:call site [id]]])
                        :exit [:return result]}))
                   :if (do (require! (= 'boolean (tags id)) :condition-carrier nil)
-                          (assoc block :exit [:if id (adapt expected yes) (adapt expected no)]))
+                          (assoc block :exit [:if id (adapt expected join yes) (adapt expected join no)]))
                   :loop (let [[_ slots inits body] exit
                               types (mapv tags slots)]
                           (require! (and (every? '#{long double boolean} types)
                                          (= types (mapv tags inits))) :loop-carrier nil)
-                          (assoc block :exit [:loop slots inits (adapt types body)]))
+                          (assoc block :exit [:loop slots inits (adapt types join body)]))
                   :recur (do (require! (= expected (mapv tags id)) :recur-carrier nil)
                              block)
                   (require! false :exit nil))))]
-      (let [adapted (update region :body (partial adapt params))]
+      (let [adapted (update region :body (partial adapt params nil))]
         (require! (= (set (keys @calls)) (ir/validate! adapted)) :sites nil)
         (assoc program :region adapted :tags @carriers :sites @calls
                :parameters (mapv types/primitive-info params)

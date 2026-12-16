@@ -24,21 +24,33 @@ typing, argument or return conversions, and stale dependencies. The
 prototype has no automatic fallback. Check failures before execution.
 A guard failure during execution terminates the invocation.
 
-**Scoped tail loops.** The B2 resolved unit owns the semantics of
+**Scoped loops.** The B2 resolved unit owns the semantics of
 `[:loop slots initial-ids body]`. Initializers run in order once, with each
 earlier value available to later initializers. The body captures the outer
 scope. A backedge evaluates all operands in order before replacing the
 nearest target's slots simultaneously. The importer checks analyzer target
 identity and requires exact checker carriers at entry and on every backedge.
-A loop whose result feeds another operation declines with `:non-tail-loop`.
 
-On stock JDK 25 the isolated suite passed 190 tests (1,549 assertions) and
-the checked experiment passed 11 tests (164 assertions). Ordinary Raster,
-the interpreter and JVM lowering agreed on counted loops, 10,001 swaps,
-nested captures and overflow in an unused carry. Invalid target and carrier
-evidence declined. This extends the experiment only. The production walker
-still owns legacy loop execution until the switch and retirement gates below.
-No speedup or AD coverage is claimed.
+**Expression values.** A `[:block body]` binding evaluates once in the
+enclosing lexical environment. Its return supplies one slot and subsequent
+bindings resume in order. A nested loop owns its backedges. A jump across
+a value boundary is invalid. B2 uses this operation for non-tail branches
+and loops, including arguments to calls and to `recur`. Every returning arm
+must agree with the checked result carrier. Missing or mismatched evidence
+declines with `:join-carrier`. Method return conversions stay at method exits.
+
+**Evidence on stock JDK 25.** The isolated suite passed 191 tests (1,561
+assertions) and the experiment passed 12 tests (204 assertions). Cases
+include 10,001 swaps, nested captures, strict discarded carries, untaken
+overflow, and comparisons with ordinary Raster and the IR interpreter.
+The production walker still owns legacy execution pending the gates below.
+
+The structural audit compared the same 66 checked trees from 98 sampled
+methods against the importer at `dd832d18`. Nine first refusals moved
+past control flow (eight loops and one branch). Six then failed static
+signatures, one a descriptor and two method signatures. Import grew from
+18 to 20 methods. Selection stayed at 12 of 98 with the same methods.
+The audit runs no numerical bodies and establishes no speedup or AD coverage.
 
 **Reproduce.** Use stock JDK 25 and the environment in [Phase A](phase-a.md#running-the-probes).
 Run these separately from the repository root. The two root probes

@@ -1,7 +1,9 @@
 (ns raster.compiler.core.resolved
   "Internal ordered regions. Slots are lexical IDs. A call site denotes an
   already resolved operation, supplied separately by the host. The first
-  fragment has strict calls, tail branches and simultaneous loop carries.
+  fragment has strict calls, branches and simultaneous loop carries.
+  A [:block body] binding evaluates a scoped expression once. Its return
+  supplies the binding, and recur cannot cross that value boundary.
   [:loop slots initial-ids body] binds fresh slots from the surrounding
   scope. A recur targets the nearest enclosing loop or the region entry.")
 
@@ -39,6 +41,8 @@
                          (case (first op)
                            :const (check (and (= 2 (count op)) (scalar-literal? (second op)))
                                          :literal op)
+                           :block (do (check (= 2 (count op)) :operation op)
+                                      (block s nil (second op)))
                            :call (do (check (and (= 3 (count op)) (keyword? (second op)))
                                             :operation op)
                                      (operands s (nth op 2))
@@ -78,20 +82,23 @@
   [{:keys [params body] :as region} targets arguments]
   (check-sites region targets ifn?)
   (check (= (count params) (count arguments)) :arity arguments)
-  (loop [outer {} slots params header body
-         env (zipmap params arguments) {:keys [bindings exit]} body]
-    (let [env (reduce (fn [e [id [op arg ids]]]
-                        (assoc e id (case op
-                                      :const arg
-                                      :call (apply (get targets arg) (mapv e ids)))))
-                      env bindings)
-          [kind arg yes no] exit]
-      (case kind
-        :return (env arg)
-        :if (recur outer slots header env (if (env arg) yes no))
-        :loop (let [[_ ids inits body] exit]
-                (recur env ids body (into env (zipmap ids (mapv env inits))) body))
-        :recur (recur outer slots header (into outer (zipmap slots (mapv env arg))) header)))))
+  (letfn [(run [scope params args body]
+            (loop [outer scope slots params header body
+                   env (into scope (zipmap params args)) {:keys [bindings exit]} body]
+              (let [env (reduce (fn [e [id [op arg ids]]]
+                                  (assoc e id (case op
+                                                :const arg
+                                                :block (run e [] [] arg)
+                                                :call (apply (get targets arg) (mapv e ids)))))
+                                env bindings)
+                    [kind arg yes no] exit]
+                (case kind
+                  :return (env arg)
+                  :if (recur outer slots header env (if (env arg) yes no))
+                  :loop (let [[_ ids inits body] exit]
+                          (recur env ids body (into env (zipmap ids (mapv env inits))) body))
+                  :recur (recur outer slots header (into outer (zipmap slots (mapv env arg))) header)))))]
+    (run {} params arguments body)))
 
 (defn- emit* [{:keys [params body]} targets locals]
   (check (and (= (count params) (count locals)) (every? simple-symbol? locals)
@@ -106,6 +113,7 @@
                               (let [local (fresh)
                                     rhs (case op
                                           :const arg
+                                          :block (emit env nil arg)
                                           :call (apply list (get targets arg) (mapv env ids)))]
                                 [(assoc env id local) (conj forms local rhs)]))
                             [scope []] bindings)

@@ -43,6 +43,22 @@
 (r/deftm unused-carry [x :- Long limit :- Long] :- Long
   (loop [i 0 a x]
     (if (< i limit) (recur (inc i) (inc a)) x)))
+(r/deftm branch-arg [x :- Long y :- Long] :- Long
+  (n/+ (if (< x y) x y) x))
+(r/deftm loop-arg [x :- Long y :- Long] :- Long
+  (n/+ (loop [i x] (if (< i y) (recur (inc i)) i)) y))
+(r/deftm carry-branch [x :- Long y :- Long] :- Long
+  (loop [i x] (if (< i y) (recur (if (< x i) y (inc i))) i)))
+(r/deftm branch-local [flag :- Boolean x :- Long] :- Double
+  (let [v (if flag (inc x) x)] (n/+ v 0)))
+(r/deftm nested-value [x :- Long y :- Long] :- Long
+  (let [start (if (< x y) x y)]
+    (n/+ (if (< start y)
+           (loop [i start] (if (< i y) (recur (inc i)) i))
+           (inc start))
+         (if (< y x) y x))))
+(r/deftm host-branch [x :- Long y :- Long] :- Long
+  (inc (if (< x y) y x)))
 (r/deftm discard [x :- Long] :- Long (do (n/+ x 1) x))
 (r/deftm captured [x :- Double] :- Double ((fn [y] (n/+ y x)) x))
 (r/deftm wide [x :- Double] :- Double
@@ -69,6 +85,11 @@
                       [#'shadow [[-1.0] [3.0]]]
                       [#'rotate [[3 7 0] [3 7 1] [3 7 2] [3 7 10001]]]
                       [#'nested [[3 0] [0 4] [-1 1]]]
+                      [#'branch-arg [[1 4] [4 1] [-1 -1]]]
+                      [#'nested-value [[1 5] [5 1] [1 1]]]
+                      [#'loop-arg [[4 1] [1 4] [0 10001]]]
+                      [#'carry-branch [[0 8] [4 4] [3 2]]]
+                      [#'branch-local [[true 2] [false 3] [false Long/MAX_VALUE]]]
                       [#'counted [[0] [-2] [3] [1000]]]
                       [#'long-sum [[3 5] [0 -7]]]
                       [#'choose [[true 4.0] [false 4.0]]]
@@ -142,9 +163,6 @@
     (is (= :recur-target
            (failure #(b/import-region (assoc-in ast (conj recur-path :loop-id)
                                                 (get-in ast [:methods 0 :loop-id]))))))
-    (is (= :non-tail-loop
-           (failure #(b/import-region (assoc-in ast [:methods 0 :body :statements]
-                                                [(get-in ast loop-path)])))))
     (is (= :loop-carrier
            (failure #(b/verify-abi (assoc-in program [:tags (first slots)] 'double) (meta v)))))
     (is (= :recur-carrier
@@ -152,6 +170,18 @@
                       (assoc-in program [:region :body :exit 3 :exit 2 :exit 1 0]
                                 (get-in program [:region :body :exit 3 :exit 1]))
                       (meta v)))))))
+
+(deftest expression-boundaries
+  (let [v (backing #'branch-arg)
+        program (b/import-region (b/checked v))
+        id (ffirst (get-in program [:region :body :bindings]))]
+    (doseq [bad [nil 'double]]
+      (is (= :join-carrier
+             (failure #(b/verify-abi (assoc-in program [:tags id] bad) (meta v)))))))
+  (is (= :join-carrier (:declined (plan #'host-branch))))
+  (let [{:keys [jvm reference]} (plan #'branch-local)]
+    (doseq [run [jvm reference branch-local]]
+      (is (thrown? ArithmeticException (run true Long/MAX_VALUE))))))
 
 (deftest strict-loop
   (let [{:keys [jvm reference]} (plan #'unused-carry)]
