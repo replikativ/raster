@@ -18,8 +18,8 @@
     {:bytes-per-call (/ (double (- end start)) n) :sum result}))
 
 (doseq [v [#'f/affine #'f/reduce-sum #'f/dot #'f/mixed]]
-  (let [{:keys [dynamic run]} (f/inspect v)]
-    (prn (symbol v) dynamic)
+  (let [{:keys [typed-calls run]} (f/inspect v)]
+    (prn (symbol v) typed-calls)
     (when (#{#'f/reduce-sum #'f/dot} v)
       (doseq [size [0 64 4096 64]]
         (let [xs (float-array size 0.5)

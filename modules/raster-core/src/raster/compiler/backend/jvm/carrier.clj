@@ -69,6 +69,13 @@
 (defn- layout [^Class cls]
   {:class cls :class-desc (class-desc-of cls) :stack-type (class-type->stack cls)})
 
+(defn static-signature [owner ^Method method]
+  {:owner (class-desc-of owner)
+   :method-name (.getName method)
+   :method-type (method-desc method)
+   :param-infos (mapv layout (.getParameterTypes method))
+   :return-stack-type (class-type->stack (.getReturnType method))})
+
 (defn- named-class [tag]
   (when tag
     (try (Class/forName (str tag) false (.getClassLoader (class named-class)))

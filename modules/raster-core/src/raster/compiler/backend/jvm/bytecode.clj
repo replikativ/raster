@@ -303,52 +303,6 @@
         ;; Default: unknown
     :else nil))
 
-(defn- resolve-static-call
-  "Given a deftm walked body that is a single static method call,
-  extract class, method name, and method descriptor via reflection."
-  [body params tags return-tag]
-  (when (and (= 1 (count body))
-             (seq? (first body))
-             (symbol? (ffirst body))
-             (let [s (str (ffirst body))]
-               (and (.contains s "/") (not (.startsWith s ".")))))
-    (let [s (str (ffirst body))
-          slash-idx (.indexOf s "/")
-          cls-short (subs s 0 slash-idx)
-          meth-name (subs s (inc slash-idx))
-          call-args (rest (first body))
-          cls-class (or (try (Class/forName cls-short) (catch Exception _ nil))
-                        (when-let [resolved (ns-resolve *ns* (symbol cls-short))]
-                          (when (class? resolved) resolved)))
-          n-args (count call-args)
-          candidates (when cls-class
-                       (filterv #(and (= (.getName ^java.lang.reflect.Method %) meth-name)
-                                      (= (.getParameterCount ^java.lang.reflect.Method %) n-args))
-                                (.getMethods cls-class)))
-          ;; Match overload by deftm parameter types
-          tag->class (fn [t] (case t (double Double) Double/TYPE (long Long) Long/TYPE
-                                   (int Integer) Integer/TYPE (float Float) Float/TYPE nil))
-          method (when (seq candidates)
-                   (if (= 1 (count candidates))
-                     (first candidates)
-                     (or (first (filter (fn [^java.lang.reflect.Method m]
-                                          (let [ptypes (.getParameterTypes m)]
-                                            (every? true?
-                                                    (map (fn [^Class pt tag]
-                                                           (if-let [tc (tag->class tag)]
-                                                             (= pt tc)
-                                                             true))
-                                                         ptypes tags))))
-                                        candidates))
-                         (first candidates))))]
-      (when method
-        {:class (class-desc-of cls-class)
-         :method meth-name
-         :method-type (carrier/method-desc method)
-         :deftm-params params
-         :deftm-call-args call-args
-         :java-param-types (vec (.getParameterTypes method))}))))
-
 ;; ================================================================
 ;; Bytecode coercion
 ;; ================================================================
@@ -465,13 +419,7 @@
 
 ;; Metadata-preserving walk + macroexpand live in the shared leaf ns
 ;; raster.compiler.core.macroexpand (the wasm backend uses them too).
-(def ^:private walk-preserving-meta mex/walk-preserving-meta)
 (def ^:private macroexpand-all-preserving mex/macroexpand-all-preserving)
-
-(defn- postwalk-preserving
-  "Like clojure.walk/postwalk but preserves metadata."
-  [f form]
-  (walk-preserving-meta (partial postwalk-preserving f) f form))
 
 (defn desugar-invk
   "Process walker .invk forms for bytecode compilation.
@@ -2779,28 +2727,23 @@
                       (and (identical? (the-ns 'clojure.core) (.ns ^clojure.lang.Var v))
                            (= head (.sym ^clojure.lang.Var v))))))))))
 
-(defn- emit-deftm-invokestatic
-  "Emit invokestatic for a compiled deftm method with typed argument coercions."
-  [code bc-info caller-args locals ctx]
-  (let [{:keys [class-desc method-type return-stack-type]} bc-info]
-    (doseq [[arg i] (map vector caller-args (range (.parameterCount method-type)))]
-      (let [target-cd (.parameterType method-type i)
-            t         (if (.equals target-cd obj-cd)
-                        (emit-object-value code arg locals ctx)
-                        (emit-form code arg locals ctx))
-            target-st (cond
-                        (.equals target-cd D-cd) :double
-                        (.equals target-cd J-cd) :long
-                        (.equals target-cd I-cd) :int
-                        (.equals target-cd F-cd) :float
-                        (.equals target-cd Z-cd) :bool
-                        :else :ref)]
-        (if (and (= t :ref) (= target-st :ref) (not (.equals target-cd obj-cd)))
-          (.checkcast code target-cd)
-          (when (not= t target-st)
-            (emit-coerce code t target-st)))))
-    (.invokestatic code class-desc "invoke" method-type)
-    return-stack-type))
+(defn- emit-static-call!
+  "Generated helpers and reflected methods carry a complete physical
+   signature. Never infer the stack type again from the descriptor."
+  [code {:keys [owner method-name method-type param-infos return-stack-type]} args locals ctx]
+  (when-not (= (count args) (count param-infos))
+    (throw (ex-info "Wrong number of JVM static call operands"
+                    {:reason :jvm-static-arity :method method-name
+                     :expected (count param-infos) :actual (count args)})))
+  (doseq [[arg {:keys [class-desc stack-type]}] (map vector args param-infos)]
+    (let [t (if (= class-desc obj-cd)
+              (emit-object-value code arg locals ctx)
+              (emit-form code arg locals ctx))]
+      (cond
+        (not= t stack-type) (emit-coerce code t stack-type)
+        (and (= t :ref) (not= class-desc obj-cd)) (.checkcast code class-desc))))
+  (.invokestatic code owner method-name method-type)
+  return-stack-type)
 
 ;; Numeric widening ranks for overload selection (int < long < float < double).
 ;; A boxed/unknown numeric arg (:ref/nil) ranks as double so we never pick a
@@ -2929,8 +2872,7 @@
                 (.checkcast code (class-desc-of pt))
                 (when (not= t target) (emit-coerce code t target))))))
         (let [^Class ret-class (.getReturnType method)
-              mt (MethodTypeDesc/of (class-desc-of ret-class)
-                                    (into-array ClassDesc (mapv class-desc-of (.getParameterTypes method))))]
+              mt (carrier/method-desc method)]
           ;; Interface static methods require the isInterface flag
           (if (.isInterface cls)
             (.invokestatic code (class-desc-of cls) meth-name mt true)
@@ -2958,52 +2900,15 @@
     (or current (compile-and-cache-deftm! v))))
 
 (defn- emit-deftm-call
-  "Emit bytecode for a mangled deftm call using a three-tier dispatch strategy:
-  1. Already compiled to bytecode → invokestatic via bc-info metadata
-  2. Fallback static-call lowering when bytecode metadata is absent
-  3. Compile deftm body on demand → invokestatic"
-  [code head head-name args locals ctx]
-  (let [v  (ns-resolve (or (:source-ns ctx) *ns*) head)
-        m  (meta v)]
-      ;; 1. Already compiled to bytecode → invokestatic
-    (if-let [bc-info (:raster.core/deftm-bytecode m)]
-      (emit-deftm-invokestatic code (consumed-static-input! v (current-cached-deftm! v bc-info)) args locals ctx)
-        ;; 2. Fallback static-call lowering when bytecode metadata is absent
-      (let [si (resolve-static-call
-                ((requiring-resolve 'raster.core/ensure-walked-body!) v) (:raster.core/deftm-params m)
-                (:raster.core/deftm-tags m) (:raster.core/return-tag m))]
-        (if si
-          (let [{:keys [class method method-type deftm-call-args java-param-types]} si
-                param-map (zipmap (:raster.core/deftm-params m) args)]
-            (doseq [[call-arg ^Class jpt] (map vector deftm-call-args
-                                               (or java-param-types (repeat nil)))]
-              (let [resolved-arg (if (and (symbol? call-arg) (get param-map call-arg))
-                                   (get param-map call-arg)
-                                   (postwalk-preserving
-                                    (fn [form]
-                                      (if (and (symbol? form) (get param-map form))
-                                        (let [replacement (get param-map form)
-                                              orig-meta (meta form)]
-                                          (if (and orig-meta
-                                                   (instance? clojure.lang.IObj replacement))
-                                            (with-meta replacement
-                                              (merge (meta replacement) orig-meta))
-                                            replacement))
-                                        form))
-                                    call-arg))
-                    t (emit-form code resolved-arg locals ctx)]
-                (cond
-                  (and jpt (.equals jpt Double/TYPE) (not= t :double))
-                  (emit-coerce code t :double)
-                  (and jpt (not (.isPrimitive jpt)) (= t :ref) (not (.equals jpt Object)))
-                  (.checkcast code (class-desc-of jpt)))))
-            (.invokestatic code class method method-type)
-            (let [ret-str (str (.descriptorString (.returnType method-type)))]
-              (case (first ret-str)
-                \D :double \J :long \I :int \V :void :ref)))
-            ;; 3. Compile deftm body on demand → invokestatic
-          (let [bc-info (consumed-static-input! v (compile-and-cache-deftm! v))]
-            (emit-deftm-invokestatic code bc-info args locals ctx)))))))
+  "Use the same invocation boundary on cache miss and hit. The call owns
+   operand evaluation even when the callee ultimately delegates to Java."
+  [code head args locals ctx]
+  (let [v (ns-resolve (or (:source-ns ctx) *ns*) head)
+        artifact (if-let [cached (:raster.core/deftm-bytecode (meta v))]
+                   (current-cached-deftm! v cached)
+                   (compile-and-cache-deftm! v))
+        {:keys [class method]} (consumed-static-input! v artifact)]
+    (emit-static-call! code (carrier/static-signature class method) args locals ctx)))
 
 (defn- emit-boxed-ifn-call
   "Consume an IFn already on the stack, evaluating each argument once in source order.
@@ -3067,24 +2972,6 @@
   (.checkcast code callable-class)
   (doseq [slot argument-slots] (.aload code slot))
   (.invokevirtual code callable-class "invoke" method-type))
-
-(defn- emit-sibling-call!
-  "Both generated helpers and discovered methods carry a complete physical
-   signature. Never infer the stack type again from the descriptor."
-  [code {:keys [owner method-name method-type param-infos return-stack-type]} args locals ctx]
-  (when-not (= (count args) (count param-infos))
-    (throw (ex-info "Wrong number of JVM sibling operands"
-                    {:reason :jvm-sibling-arity :method method-name
-                     :expected (count param-infos) :actual (count args)})))
-  (doseq [[arg {:keys [class-desc stack-type]}] (map vector args param-infos)]
-    (let [t (if (= class-desc obj-cd)
-              (emit-object-value code arg locals ctx)
-              (emit-form code arg locals ctx))]
-      (cond
-        (not= t stack-type) (emit-coerce code t stack-type)
-        (and (= t :ref) (not= class-desc obj-cd)) (.checkcast code class-desc))))
-  (.invokestatic code owner method-name method-type)
-  return-stack-type)
 
 (defn- emit-fn-call
   "Emit bytecode for function calls (Java static, deftm, sibling, var, local IFn)."
@@ -3180,19 +3067,19 @@
 
     ;; ---- Typed deftm sibling method (same-class, JIT-friendly) ----
         sibling
-        (emit-sibling-call! code sibling args locals ctx)
+        (emit-static-call! code sibling args locals ctx)
 
-    ;; ---- Mangled deftm call → three-tier dispatch ----
+    ;; ---- External deftm call ----
     ;; Skip ^:no-inline deftms (BLAS, etc.) — call via IFn fallback
         (and (symbol? head)
              (when-let [v (ns-resolve (or (:source-ns ctx) *ns*) head)]
                (and (:raster.core/deftm (meta v))
                     (not (no-inline-deftm? v)))))
-        (emit-deftm-call code head head-name args locals ctx)
+        (emit-deftm-call code head args locals ctx)
 
     ;; ---- Sibling method call ----
         (and (symbol? head) (get (:sibling-methods ctx) (str head)))
-        (emit-sibling-call! code (get (:sibling-methods ctx) (str head)) args locals ctx)
+        (emit-static-call! code (get (:sibling-methods ctx) (str head)) args locals ctx)
 
     ;; ---- Bytecode-compiled var (has ::bytecode-class metadata) ----
         (and (symbol? head)
@@ -3200,44 +3087,9 @@
                (:raster.core/bytecode-class (meta v))))
         (let [v   (ns-resolve (or (:source-ns ctx) *ns*) head)
               m   (meta v)
-              bc-class (:raster.core/bytecode-class m)
-              bc-method ^java.lang.reflect.Method (:raster.core/bytecode-method m)
-              bc-cls-cd (class-desc-of bc-class)
-              bc-meth-name (.getName bc-method)
-              param-types (.getParameterTypes bc-method)
-              param-cds (mapv class-desc-of param-types)
-              ret-cd-actual (class-desc-of (.getReturnType bc-method))
-              bc-mt (MethodTypeDesc/of ret-cd-actual (into-array ClassDesc param-cds))]
-          (doseq [[a pd] (map vector args param-cds)]
-            (let [t (if (.equals ^ClassDesc pd obj-cd)
-                      (emit-object-value code a locals ctx)
-                      (emit-form code a locals ctx))
-                  target-st (cond (.equals ^ClassDesc pd D-cd) :double
-                                  (.equals ^ClassDesc pd J-cd) :long
-                                  (.equals ^ClassDesc pd I-cd) :int
-                                  (.equals ^ClassDesc pd F-cd) :float
-                                  (.equals ^ClassDesc pd Z-cd) :bool
-                                  :else :ref)]
-              (cond
-            ;; Box primitives to Object when method expects Object
-                (and (primitive? t)
-                     (or (nil? pd) (= pd obj-cd)))
-                (emit-box-to-ref code t)
-            ;; Coerce to primitive when method expects primitive
-                (and (not= t target-st) (not= target-st :ref))
-                (emit-coerce code t target-st)
-            ;; Checkcast ref to specific ref type when method expects specific ref type
-                (and (= t :ref) (= target-st :ref) (not= pd obj-cd))
-                (.checkcast code pd))))
-          (.invokestatic code bc-cls-cd bc-meth-name bc-mt)
-          ;; Return stack type from actual method return type
-          (cond (.equals ^ClassDesc ret-cd-actual D-cd) :double
-                (.equals ^ClassDesc ret-cd-actual J-cd) :long
-                (.equals ^ClassDesc ret-cd-actual I-cd) :int
-                (.equals ^ClassDesc ret-cd-actual F-cd) :float
-                (.equals ^ClassDesc ret-cd-actual Z-cd) :bool
-                (.equals ^ClassDesc ret-cd-actual V-cd) :void
-                :else :ref))
+              signature (carrier/static-signature (:raster.core/bytecode-class m)
+                                                  (:raster.core/bytecode-method m))]
+          (emit-static-call! code signature args locals ctx))
 
     ;; ---- Deftype/defvalue factory fn (->ClassName args...) → new ClassName ----
     ;; Emit `new ClassName(...)` instead of var-deref + IFn.invoke.

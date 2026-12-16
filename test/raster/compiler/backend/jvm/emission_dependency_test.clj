@@ -431,3 +431,31 @@
                  (try (#'bytecode/compile-and-cache-deftm! source) nil
                       (catch clojure.lang.ExceptionInfo e (:reason (ex-data e))))))))
       (finally (remove-ns (ns-name scope))))))
+
+(deftest static-helper-call-preserves-strict-arguments-on-first-and-cached-use
+  (let [scope (create-ns (gensym "raster.strict."))]
+    (try
+      (binding [*ns* scope]
+        (refer 'clojure.core)
+        (eval '(raster.core/deftm duplicate [x :- Double y :- Double] :- Double
+                 (java.lang.Math/max x x)))
+        (eval '(raster.core/deftm middle [xs :- (Array double)] :- Double
+                 (clojure.core/aget xs 0))))
+      (let [leaf (core/resolve-deftm-var (ns-resolve scope 'duplicate))
+            middle (core/resolve-deftm-var (ns-resolve scope 'middle))
+            ;; Only middle is a sibling. Its callee goes through the external
+            ;; static method path. The first input is used twice in the body
+            ;; and the second is unused. Both must execute exactly once.
+            body [(list (symbol leaf)
+                        '(clojure.core/aset xs 0 (clojure.core/+ 1.0 (clojure.core/aget xs 0)))
+                        '(clojure.core/aset xs 0 10.0))]]
+        (alter-meta! middle assoc :raster.core/deftm-walked-body body
+                     :raster.core/deftm-walked-body-typed body)
+        (dotimes [_ 2]
+          (let [compiled (bytecode/compile-deftm-method!
+                          "raster.test.StrictInputs" "run" '[xs] '[doubles] 'double
+                          [(list (symbol middle) 'xs)] scope)
+                xs (double-array 1)]
+            (is (= 1.0 (.invoke (:method compiled) nil (object-array [xs]))))
+            (is (= [10.0] (vec xs))))))
+      (finally (remove-ns (ns-name scope))))))
