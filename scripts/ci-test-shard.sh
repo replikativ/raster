@@ -42,7 +42,7 @@ if [[ ! -f "${timings}" && -z "${RASTER_TEST_TIMINGS+x}" ]]; then
 fi
 
 selected_files() {
-  find test -type f -name '*_test.clj' -printf '%s\t%p\n' \
+  find test modules/raster-core/test -type f -name '*_test.clj' -printf '%s\t%p\n' \
     | while IFS=$'\t' read -r bytes file; do
         if [[ "${selection}" == "opencl" ]] \
            && ! grep -Eq 'opencl-(fp16-|fp64-|gpu-|subgroups-)?available\?|:raster.test/opencl-gate[[:space:]]+true' "${file}"; then

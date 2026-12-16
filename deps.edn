@@ -31,7 +31,7 @@
          :exec-fn cognitect.test-runner.api/test
          :exec-args {:dirs ["test" "modules/raster-core/test"] :excludes [:perf :statistical]}}
   :statistical {:main-opts ["-m" "cognitect.test-runner" "-i" ":statistical"]}
-  :ci-timed {:main-opts ["-m" "raster.ci.timed-runner" "-e" ":perf" "-e" ":statistical"]}
+  :ci-timed {:main-opts ["-m" "raster.ci.timed-runner" "-d" "test" "-d" "modules/raster-core/test" "-e" ":perf" "-e" ":statistical"]}
   ;; Combine with :test for the normal compiler JVM options; explicitly opt in to timing.
   :production-canary {:main-opts ["-m" "raster.perf.production-canary"]}
   ;; The perf-regression ratchet — INCLUDES only ^:perf, opposite of :test. Local

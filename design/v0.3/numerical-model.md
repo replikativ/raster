@@ -31,7 +31,7 @@ implement the other's checker or embed a device runtime.
 
 ### Structured inputs are a useful first boundary
 
-Raster's [current adapter](../../src/raster/compiler/core/params_flatten.clj)
+Raster's [current adapter](../../modules/raster-core/src/raster/compiler/core/params_flatten.clj)
 flattens before TypedClojure checks the kernel. It sorts HMap keys by string
 and walks HVec indices in order. Raster treats its shorthand as closed.
 TypedClojure's HMap parser defaults to open. The concurrent Ansatz CljCore

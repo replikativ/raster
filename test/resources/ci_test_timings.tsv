@@ -91,7 +91,7 @@ test/raster/compiler/core/calibration_admission_test.clj	42
 test/raster/compiler/core/contraction_scope_test.clj	53
 test/raster/compiler/core/cross_vendor_descriptor_test.clj	100
 test/raster/compiler/core/dispatch_test.clj	98
-test/raster/compiler/core/dtype_test.clj	14
+modules/raster-core/test/raster/compiler/core/dtype_test.clj	14
 test/raster/compiler/core/gemm_tile_test.clj	85
 test/raster/compiler/core/hardware_roofline_test.clj	51
 test/raster/compiler/core/hardware_scalar_capability_test.clj	31
@@ -103,8 +103,8 @@ test/raster/compiler/core/layout_test.clj	2723
 test/raster/compiler/core/macroexpand_test.clj	103
 test/raster/compiler/core/numeric_constant_test.clj	67
 test/raster/compiler/core/op_descriptor_test.clj	42
-test/raster/compiler/core/params_flatten_test.clj	270
-test/raster/compiler/core/params_test.clj	29
+modules/raster-core/test/raster/compiler/core/params_flatten_test.clj	270
+modules/raster-core/test/raster/compiler/core/params_test.clj	29
 test/raster/compiler/core/shared_memory_test.clj	190
 test/raster/compiler/core/type_flow_test.clj	37
 test/raster/compiler/core/util_test.clj	154

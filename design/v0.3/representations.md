@@ -42,7 +42,7 @@ representation. Example of a closed two-field parameter after checking:
   may pack into a container without changing path identity or calling order.
 
 **Current failure.** In [the tree probe](tree_probe.clj), `defmodel` computes
-5 − 2 as 0. The [flattening pass](../../src/raster/compiler/core/params_flatten.clj)
+5 − 2 as 0. The [flattening pass](../../modules/raster-core/src/raster/compiler/core/params_flatten.clj)
 generates `[w__w w__w]` and reads the same binding twice. The diagnostic
 tests a fixed two-slot mapping in an isolated expansion. B1 must create this
 mapping once at shape preparation and carry it to deferred body rewriting.
@@ -78,8 +78,8 @@ evaluation, lexical or global lookup, selection policy, invocation target,
 argument and result conversions, guards, failure behavior and dependencies.
 A dynamic receiver is itself an ordered operand. Preserve separate source
 and implementation identities from
-[call-description](../../src/raster/compiler/core/op_descriptor.clj).
-[Selected signatures](../../src/raster/compiler/core/dispatch.clj) provide
+[call-description](../../modules/raster-core/src/raster/compiler/core/op_descriptor.clj).
+[Selected signatures](../../modules/raster-core/src/raster/compiler/core/dispatch.clj) provide
 candidate facts. Require actual dispatch correspondence before specialization.
 A result type alone grants no right to substitute an intrinsic.
 

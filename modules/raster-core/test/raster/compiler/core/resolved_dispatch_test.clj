@@ -25,3 +25,14 @@
           actual (apply affine-cpu args)]
       (is (= expected actual))
       (is (= (class expected) (class actual))))))
+
+(core/deftm structured-difference
+  "Read two fields with the same unqualified name."
+  [w :- (HMap {:k/w (Array double) :q/w (Array double)})]
+  :- Double
+  (n/- (aget (:k/w w) 0) (aget (:q/w w) 0)))
+
+(deftest core-only-structured-call
+  (is (= 3.0 (structured-difference {:k/w (double-array [5.0]) :q/w (double-array [2.0])})))
+  (is (= "Read two fields with the same unqualified name." (:doc (meta #'structured-difference))))
+  (is (thrown? clojure.lang.ExceptionInfo (structured-difference {:k/w (double-array [5.0])}))))

@@ -20,7 +20,8 @@
 
 (defn test-paths []
   (into {}
-        (for [file (file-seq (io/file "test"))
+        (for [root ["test" "modules/raster-core/test"]
+              file (file-seq (io/file root))
               :when (and (.isFile file) (str/ends-with? (.getName file) "_test.clj"))]
           (with-open [reader (java.io.PushbackReader. (io/reader file))]
             (let [form (binding [*read-eval* false] (read reader))]

@@ -831,7 +831,7 @@
         ;;   (HMap ...)       — bare HMap annotation
         ;;   (HVec [...])     — bare HVec annotation
         ;;   (Params <inner>) — back-compat alias; <inner> must be HMap/HVec
-        ;; Forward to raster.params/defmodel which owns that machinery. The
+        ;; Use the same CPU frontend as raster.params/defmodel. The
         ;; owner is loaded lazily at expansion time; callers need only raster.core.
         tree-head? #{'Params 'HMap 'HVec}
         params-arg? (and (not parametric?)
@@ -845,9 +845,8 @@
                                      annotations))))]
     (cond
       params-arg?
-      (do
-        (requiring-resolve 'raster.params/defmodel)
-        `(raster.params/defmodel ~fn-name ~@(if docstring (cons docstring rest-args) rest-args)))
+      ((requiring-resolve 'raster.compiler.core.model/expand-model)
+       (cond-> fn-name docstring (vary-meta assoc :doc docstring)) rest-args)
       parametric?
       ;; === Parametric deftm: register template + generate concrete double ===
       (do
