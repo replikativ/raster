@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# Experimental Linux launcher for the standalone core. Cache checker classes
+# only. Use the same jar graph for compile and execution, without user aliases.
+set -euo pipefail
+cd "$(dirname "$0")/../modules/raster-core"
+cp=$(clojure -Srepro -Sdeps '{:paths []}' -Spath)
+IFS=: read -r -a jars <<< "$cp"
+for jar in "${jars[@]}"; do
+  [[ -f "$jar" && "$jar" == *.jar ]] || {
+    echo "Expected an immutable jar dependency, got $jar" >&2
+    exit 1
+  }
+done
+key=$({
+  java -version 2>&1
+  printf '%s\n' "checker-image-v1" "${JAVA_TOOL_OPTIONS-}" "${JDK_JAVA_OPTIONS-}" "${_JAVA_OPTIONS-}"
+  sha256sum -- "${jars[@]}"
+} | sha256sum | cut -d' ' -f1)
+base=target/checker
+classes="$base/$key"
+mkdir -p "$base"
+if [[ ! -d "$classes" ]]; then (
+  tmp=$(mktemp -d "$base/build.XXXXXXXX")
+  trap 'rm -rf -- "$tmp"' EXIT
+  java -cp "$cp" -Dchecker.output="$tmp" clojure.main -e \
+    "(binding [*compile-path* (System/getProperty \"checker.output\")]
+       (compile 'typed.clj.checker.check) nil)" >&2
+  test -f "$tmp/typed/clj/checker/check__init.class"
+  mv -T "$tmp" "$classes" 2>/dev/null || test -d "$classes"
+  # The trap removes a private build if another process published first.
+); fi
+test -f "$classes/typed/clj/checker/check__init.class"
+exec java -Xss8m -cp "src:$classes:$cp" clojure.main "$@"

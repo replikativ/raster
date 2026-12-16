@@ -33,15 +33,14 @@ are still being separated.
   Host records may supply fields, but the adapter does not promise nominal
   record reconstruction. Runtime wrappers reject shared array identities
   within a tree.
-* The [shared frontend](src/raster/compiler/core/frontend.clj) resolves
-  simple source expressions to [ordered regions](src/raster/compiler/core/resolved.clj)
-  before the required source walk. When there are no local bindings, the
-  lazy JIT and AOT can omit the checker query for their tags. This is
-  automatic. See [scope and startup measurements](../../design/v0.3/binding-query.md).
-* The [reference interpreter](src/raster/compiler/core/source_region.clj)
-  can run a supported method against guarded definitions. The lower-level
-  region language also supports simultaneous loop carries. Source loops
-  still use the regular frontend.
+* Lazy JIT and AOT use the [same frontend](src/raster/compiler/core/frontend.clj)
+  to request TypedClojure evidence for annotated programs. The
+  [region interpreter](src/raster/compiler/core/resolved.clj) is an
+  independent reference for explicit IR tests. Ordinary code still uses
+  the existing walker, including its structural fallbacks.
+* For a standalone Linux REPL, run `bin/core-with-checker` from the repository
+  root to try precompiled checker classes. The first launch builds them.
+  See [scope, cache ownership and measurements](../../design/v0.3/binding-query.md).
 * The [B1 design](../../design/v0.3/representations.md) describes further
   work including definition guards and memory planning. The region emitter
   requires trusted compiler-owned symbols and a matching definition
