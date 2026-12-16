@@ -370,3 +370,11 @@
             ":nn is orientation-legal for dpas (it may still fail on pitch alignment)")
         (is (= :non-canonical-orientation (:reason (gate nt-sr :half)))
             ":nt is orientation-ILLEGAL for dpas — same verdict the table gives")))))
+
+(deftest contraction-combine-identity
+  (doseq [[opts expected] [[{} 'clojure.core/+]
+                           [{:combine 'clojure.core/* :init 1.0} 'clojure.core/*]
+                           [{:combine '+} '+]]]
+    (let [facts (cf/from-components {:out 'out :free-axes [] :contract-axes [['i 3]]
+                                     :dtype :double :body '(aget xs i) :opts opts})]
+      (is (= expected (:combine (cf/scalar-reduction-view facts)))))))

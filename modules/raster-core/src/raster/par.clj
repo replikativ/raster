@@ -325,7 +325,7 @@
     contract-axes— [[idx-sym bound] ...] the reduced axes: 0 (outer product / pure map),
                    1, or n (n≥2 are flattened into one innermost reduced dim)
     body         — the summand expression; may reference every free and contract idx
-    opts         — :init (accumulator init, default 0.0), :combine (default +),
+    opts         — :init (accumulator init, default 0.0), :combine (default clojure.core/+),
                    :epilogue (a result transform applied to every completed segment result:
                    {:acc sym :expr form :operands [{:sym array :map axis-map :dtype dt}]
                     :scalars [{:sym s :dtype dt}]}; `expr` reads each operand at the element
@@ -346,7 +346,7 @@
     (raster.par/contract C [[i m] [j n]] [[l k]]
       (* (aget A (+ (* i k) l)) (aget B (+ (* l n) j))))"
   [out free-axes contract-axes body & {:keys [init combine stages epilogue decode]
-                                       :or {init 0.0 combine '+}}]
+                                       :or {init 0.0 combine contract/default-combine}}]
   (assert (vector? free-axes) "par/contract: free-axes must be a vector of [idx bound]")
   (assert (vector? contract-axes)
           "par/contract: contract-axes must be a vector (0 → outer product/map; n≥1 → contraction, n≥2 flattened)")

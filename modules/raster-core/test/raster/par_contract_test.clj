@@ -140,3 +140,11 @@
                   (let [k (+ k 1)]
                     (if (= 'b (symbol "b")) (+ (* 10.0 b) k) -100.0)))
     (is (= [42.0] (vec out)))))
+
+(deftest default-combiner-is-hygienic
+  (let [+ (fn [a b] (double (- a b)))
+        out (double-array 1)]
+    (par/contract out [] [[i 3]] (double i))
+    (is (= 3.0 (aget out 0)))
+    (par/contract out [] [[i 3]] (double i) :combine +)
+    (is (= -3.0 (aget out 0)))))

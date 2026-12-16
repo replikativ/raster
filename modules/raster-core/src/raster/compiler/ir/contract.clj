@@ -4,6 +4,10 @@
   (:require [raster.compiler.core.op-descriptor :as od]
             [raster.compiler.core.util :as util]))
 
+(def default-combine
+  "The implicit contraction sum must survive projection into any caller namespace."
+  'clojure.core/+)
+
 (defn extent-product
   "Product that folds literals and stays symbolic otherwise."
   [xs]

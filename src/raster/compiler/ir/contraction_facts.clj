@@ -82,7 +82,7 @@
             :dtype (or (:acc-dtype opts) dtype)
             :result out
             :index index
-            :step-result (list (get opts :combine '+) accumulator flat-body)
+            :step-result (list (get opts :combine contract/default-combine) accumulator flat-body)
             :algebra (or (:algebra opts) {})
             :attributes {:source :raster.par/contract
                          :contract-axes (mapv vec contract-axes)
@@ -186,7 +186,7 @@
               :operands terms
       ;; Compatibility projections. New semantic and schedule passes consume :reduction; leaf
       ;; gates still read these until the contraction KernelBody vertical is complete.
-              :combine (get opts :combine '+)
+              :combine (get opts :combine contract/default-combine)
               :init (get opts :init 0.0)
               :dtype dtype
               :out-dtype (get opts :out-dtype)

@@ -182,15 +182,52 @@ clojure -Srepro -J--add-modules=jdk.incubator.vector -J-Xss8m -M design/v0.3/dis
 ```
 
 The probe passes the multiplication generic as a function and repeats
-the same Long pair before and after loading raster.sym.core. The latter
-adds abstract methods, which currently cause the dispatcher to filter the
-whole arity table and compare applicable tuples. This measures residual
-dynamic calls, including ordinary JVM boxing. It does not measure a
-devirtualized multiply or establish how often a kernel retains dispatch.
+the same Long pair before and after loading raster.sym.core. Adding
+abstract methods used to force a scan of the entire arity table. The
+dispatcher now indexes unique exact class tuples in those tables. The
+index holds positions in the immutable method vector, so JIT replacement
+can change a target without leaving behind an obsolete implementation.
+Registration rebuilds the index. Duplicate tuples, nil, widened arguments
+and tables containing shape constraints retain the full selector. Neither
+selected subtypes nor failed lookups are cached.
 
-Stack samples during the CPU JIT/AOT differential suite reached this
-selection path inside compiled helpers. Investigate where argument evidence
-was lost before optimizing dispatch itself. A possible secondary optimization
-is to index unique exact class tuples at registration. Test ambiguous and
-shape-dependent methods, subtype registration, redefinition and replacement
-of a JIT target before trusting such an index.
+Signed JVM byte multiplication has a separate contract. A Byte pair
+widens to Long before accumulation. This makes the product width explicit
+even when loading symbolic methods would otherwise change selection
+between an Integer overload and the Number fallback. It does not specify
+the width of a later kernel accumulator or the Int8 value type.
+
+## Compiled contraction cost
+
+Run the [linear probe](contraction_cost.clj) in a fresh process at the root.
+
+```sh
+clojure -Srepro -J--add-modules=jdk.incubator.vector -J--enable-native-access=ALL-UNNAMED \
+  -J-Xss8m -M design/v0.3/contraction_cost.clj
+```
+
+The 4 × 8 input and 16 × 8 weight matrix require 512 products. The
+typed contraction projected a bare + into CPU code, where raster.dl.nn
+refers to raster.numeric/+. Capturing the operator in that namespace
+caused a dynamic call for every accumulation. The shared contract IR now
+defines the default as clojure.core/+. Both the fallback macro and
+scheduled lowering preserve that identity. Explicit combiners keep their
+source meaning.
+
+On JDK 25 with symbolic methods loaded, comparison against 99d251e2
+gave the following medians of five 25-call batches after ten warmup
+calls. Allocation is current-thread JVM allocation, including the
+returned array. The trace is collected outside the timed loop.
+
+| CPU linear | Generic additions | Time per call | Bytes per call |
+| --- | ---: | ---: | ---: |
+| Float64 before | 512 | 5.017 ms | 3,966,994 |
+| Float64 after | 0 | 0.062 ms | 2,066 |
+| Float32 before | 512 | 5.333 ms | 3,962,642 |
+| Float32 after | 0 | 0.057 ms | 1,810 |
+
+This isolates a small generated CPU loop. Compilation is excluded and
+JVM warmup affects individual batches. No claim follows about BLAS,
+GPU execution or end-to-end training. Other compiled helpers still emit
+Object parameter diagnostics. Establish presence as well as scalar type
+before changing their calling conventions.

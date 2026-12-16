@@ -51,7 +51,7 @@
         (is (= '(* m n) (segop/seg-space-num-segments-expr (:space sr)))))
       (testing "reduce-op: init 0.0, combine +, product in the element slot; map-lambda nil"
         (is (= 0.0 (:init (segop/scalar-reduce-op sr))))
-        (is (= '+ (first (:lambda (segop/scalar-reduce-op sr)))))
+        (is (= 'clojure.core/+ (first (:lambda (segop/scalar-reduce-op sr)))))
         ;; combine is (+ acc <product>) — the product is the last operand
         (is (= '(* (aget A (+ (* i k) l)) (aget B (+ (* l n) j)))
                (last (:lambda (segop/scalar-reduce-op sr)))))

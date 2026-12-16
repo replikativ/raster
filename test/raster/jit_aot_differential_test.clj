@@ -20,6 +20,7 @@
             [raster.nn :as snn]
             [raster.dl.optim :as optim]
             [raster.ad.reverse :as rev]
+            [raster.compiler.core.dispatch :as dispatch]
             [raster.compiler.pipeline :as pl]))
 
 ;; ---------------------------------------------------------------------------
@@ -162,3 +163,17 @@
           (is (<= (:maxdiff r) tol)
               (str (:name entry) " @ " dt " diverged: maxdiff=" (:maxdiff r)))
           (is false (str (:name entry) " @ " dt " errored: " (:error r))))))))
+
+(deftest linear-contraction-does-not-dispatch-its-default-sum
+  ;; This namespace refers raster.numeric/+. An unqualified accumulator
+  ;; operator in the generated loop would dispatch once per inner iteration.
+  (doseq [dt [:float :double]]
+    (let [f (pl/compile-aot #'nn/linear :dtype dt)
+          args [(ramp dt 32) (ramp dt 128) (ramp dt 16) 4 8 16]
+          expected (result-vec (apply nn/linear args))
+          run #(result-vec (apply f args))]
+      (is (<= (maxdiff expected (run)) tol))
+      (let [trace (with-out-str
+                    (binding [dispatch/*trace-dispatch* true]
+                      (is (<= (maxdiff expected (run)) tol))))]
+        (is (not (str/includes? trace "DISPATCH + ")) (subs trace 0 (min 200 (count trace))))))))
