@@ -93,13 +93,13 @@
 ;; Polymorphic division
 ;; ================================================================
 
-(deftm / "Divide two numbers. Dispatches on argument types with promotion fallback."
-  [x :- Long, y :- Long] :- Long (clojure.core// x y))
+(deftm / "Divide two numbers. Integer pairs use floating division. Use quot for a truncated integer result."
+  [x :- Long, y :- Long] :- Double (clojure.core// (double x) (double y)))
 (deftm / [x :- Double, y :- Double] :- Double (clojure.core// x y))
 (deftm / [x :- Long, y :- Double] :- Double (clojure.core// x y))
 (deftm / [x :- Double, y :- Long] :- Double (clojure.core// x y))
 (deftm / [x :- Float, y :- Float] :- Float (float (clojure.core// x y)))
-(deftm / [x :- Integer, y :- Integer] :- Integer (unchecked-divide-int x y))
+(deftm / [x :- Integer, y :- Integer] :- Double (clojure.core// (double x) (double y)))
 (deftm / [x :- Number, y :- Number] :- Number
   (if-let [[px py] (promote/promote x y)]
     (if (and (identical? (class px) (class x))
@@ -435,8 +435,8 @@
 (deftm rem [x :- Double, y :- Double] :- Double (clojure.core/rem x y))
 
 (deftm quot "Return the integer quotient of x / y (truncated toward zero)."
-  [x :- Long, y :- Long] :- Long (clojure.core/quot x y))
-(deftm quot [x :- Integer, y :- Integer] :- Integer (unchecked-divide-int x y))
+  [x :- Long, y :- Long] :- Long (Math/divideExact x y))
+(deftm quot [x :- Integer, y :- Integer] :- Integer (Math/divideExact x y))
 (deftm quot [x :- Double, y :- Double] :- Double (double (clojure.core/quot x y)))
 
 ;; ================================================================

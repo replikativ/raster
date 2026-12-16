@@ -2,8 +2,8 @@
   "TypedClojure extensions for Raster type checking.
 
   1. Value type propagation: (* 32 64) → (t/Val 2048) for shape inference.
-  2. Numeric promotion: (+ Long Integer) → Long instead of Number.
-     Mirrors Julia/Raster's runtime promotion rules at type-check time.
+  2. Clojure core arithmetic and array access.
+  Raster generics use their registered signatures, including left folds.
 
   Must be loaded before type-checking code that relies on shape inference.
   Safe to load multiple times (defmethod is idempotent for same dispatch val)."
@@ -216,16 +216,7 @@
                                   opts))))))))
 
 ;; ================================================================
-;; Numeric promotion for raster.numeric ops
-;;
-;; When raster.numeric/+ sees (+ Long Integer), the deftm dispatch
-;; table has [Long Long → Long] and [Integer Integer → Integer] but
-;; no cross-type entry. TC falls to [Number Number → Number].
-;;
-;; These invoke-special handlers apply Julia/Raster promotion rules
-;; at type-check time: mixed integer types → Long, any float type
-;; present → Double (or Float if all are Float).
-;; ================================================================
+;; Clojure numeric types for core arithmetic and array indexing.
 
 (def ^:private numeric-type-classes
   "Map of TC type class symbols to their numeric category and rank.
@@ -319,7 +310,7 @@
   fully checked expr, never nil-falling-through to TC's normal re-checking.
 
   Checking args once is load-bearing for performance: the arguments of a
-  nested arithmetic expression are themselves raster.numeric calls, so any
+  nested arithmetic expression can be core arithmetic calls, so any
   re-check of the args re-invokes this handler on the whole subtree. The old
   shape (probe via value-handler — which checks all args — then re-check all
   args to promote) doubled the work at every nesting level, compounding to
@@ -351,11 +342,7 @@
 ;; clojure.core// is intentionally excluded: it can yield a Ratio (e.g. (/ 1 2)),
 ;; which numeric promotion would mis-type — it falls through to TC's builtin.
 (def ^:private promoted-ops
-  {'raster.numeric/*  *
-   'raster.numeric/+  +
-   'raster.numeric/-  -
-   'raster.numeric//  /
-   'clojure.core/*    *
+  {'clojure.core/*    *
    'clojure.core/+    +
    'clojure.core/-    -})
 

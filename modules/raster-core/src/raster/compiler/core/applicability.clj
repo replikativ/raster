@@ -17,11 +17,29 @@
     (and (not= ca cb)
          (every? true? (map assignable-from? cb ca)))))
 
-(defn index-methods [methods]
-  ;; Preserve the fast loop for tables without logical interfaces.
-  (if (some #(some types/abstract-dispatch? (:check-classes %)) methods)
-    (vary-meta methods assoc ::logical true)
-    methods))
+(defn- widens-to? [a b]
+  (or (= a b) (contains? (get types/numeric-widening a) b)))
+
+(defn- insert-method [ordered entry]
+  ;; Widening is a partial order. A pairwise sort comparator with ties
+  ;; for incomparable tuples would violate the comparator contract.
+  (let [src (:check-classes entry)]
+    (if (some types/numeric-widening src)
+      (if-some [i (first (keep-indexed
+                          (fn [i m]
+                            (let [dst (:check-classes m)]
+                              (when (and (not= src dst) (every? true? (map widens-to? src dst))) i)))
+                          ordered))]
+        (into (conj (subvec ordered 0 i) entry) (subvec ordered i))
+        (conj ordered entry))
+      (conj ordered entry))))
+
+(defn index-methods [entries]
+  (let [methods (reduce insert-method [] entries)]
+    ;; Preserve the fast loop for tables without logical interfaces.
+    (if (some #(some types/abstract-dispatch? (:check-classes %)) methods)
+      (vary-meta methods assoc ::logical true)
+      methods)))
 
 (defn logical? [methods] (::logical (meta methods)))
 

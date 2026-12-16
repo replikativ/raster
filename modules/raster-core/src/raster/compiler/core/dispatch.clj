@@ -277,23 +277,24 @@
           (::result boxed)
           (throw-no-method fn-name full-args dispatch-table)))
       (let [m (first ms)]
-        (if (case n
-              1 (and (check-type (nth (:check-classes m) 0) a0)
-                     (or (not (:has-compound-tags m))
-                         (shape-matches? (nth (:tags m) 0) a0)))
-              2 (and (check-type (nth (:check-classes m) 0) a0)
-                     (check-type (nth (:check-classes m) 1) a1)
-                     (or (not (:has-compound-tags m))
-                         (and (shape-matches? (nth (:tags m) 0) a0)
-                              (shape-matches? (nth (:tags m) 1) a1))))
-              3 (and (check-type (nth (:check-classes m) 0) a0)
-                     (check-type (nth (:check-classes m) 1) a1)
-                     (check-type (nth (:check-classes m) 2) a2)
-                     (or (not (:has-compound-tags m))
-                         (and (shape-matches? (nth (:tags m) 0) a0)
-                              (shape-matches? (nth (:tags m) 1) a1)
-                              (shape-matches? (nth (:tags m) 2) a2))))
-              (entry-matches? m (case n 0 [] 4 [a0 a1 a2 a3] args)))
+        (if (or (app/logical? methods)
+                (case n
+                  1 (and (check-type (nth (:check-classes m) 0) a0)
+                         (or (not (:has-compound-tags m))
+                             (shape-matches? (nth (:tags m) 0) a0)))
+                  2 (and (check-type (nth (:check-classes m) 0) a0)
+                         (check-type (nth (:check-classes m) 1) a1)
+                         (or (not (:has-compound-tags m))
+                             (and (shape-matches? (nth (:tags m) 0) a0)
+                                  (shape-matches? (nth (:tags m) 1) a1))))
+                  3 (and (check-type (nth (:check-classes m) 0) a0)
+                         (check-type (nth (:check-classes m) 1) a1)
+                         (check-type (nth (:check-classes m) 2) a2)
+                         (or (not (:has-compound-tags m))
+                             (and (shape-matches? (nth (:tags m) 0) a0)
+                                  (shape-matches? (nth (:tags m) 1) a1)
+                                  (shape-matches? (nth (:tags m) 2) a2))))
+                  (entry-matches? m (case n 0 [] 4 [a0 a1 a2 a3] args))))
           (do
             (when *trace-dispatch*
               (let [arg-types (case n 0 [] 1 [(type a0)] 2 [(type a0) (type a1)]
@@ -607,6 +608,21 @@
        :sig (vec (concat param-types
                          [:-> (or (tag->tc-ann ret-tag) 'clojure.core.typed/Any)]))})))
 
+(defn- fold-signatures
+  "A binary A,B -> R can consume more Bs if R,B -> R. Only claim
+  signatures for concrete scalar methods. An explicit higher arity
+  bypasses the runtime fold, even when that arity has no matching entry."
+  [table ret-tags qsym]
+  (when (and (:raster.core/reducible (meta (find-var qsym)))
+             (not-any? #(> % 2) (keys table)))
+    (let [scalars (set (map primitive-tc-ann (keys types/primitive-info)))
+          results (into {} (for [{:keys [tags]} (get table 2)
+                                 :when (every? types/primitive-info tags)]
+                             [(mapv primitive-tc-ann tags) (get ret-tags tags)]))]
+      (for [[[a b] r] results
+            :when (and (scalars r) (= r (get results [r b])))]
+        [a b b b :* :-> r]))))
+
 (defn- build-tc-ann [table-atom ret-tags qsym]
   (let [table @table-atom
         sigs (vec (for [[_arity methods] table
@@ -623,7 +639,7 @@
         extra (->> (parametric-tc-sigs qsym)
                    (remove #(contains? registered (:tags %)))
                    (mapv :sig))
-        all (into sigs extra)]
+        all (into (into sigs extra) (fold-signatures table ret-tags qsym))]
     (when (seq all)
       (list* 'typed.clojure/IFn all))))
 
@@ -818,7 +834,7 @@
        v))))
 
 (defn set-reducible!
-  "Mark a generic function as reducible (associative)."
+  "Enable a left fold when no explicit higher arity exists."
   [fn-var]
   (alter-meta! fn-var assoc :raster.core/reducible true)
   (let [table-atom (:raster.core/dispatch-table (meta fn-var))
@@ -829,7 +845,9 @@
                        (let [make-td (resolve 'raster.compiler.core.typed-dispatch/make-typed-dispatch)]
                          (if make-td (make-td fn-name table-atom dfn) dfn))
                        (catch Exception _ dfn))]
-    (publish-dispatch! fn-var dispatch-obj table-atom))
+    (publish-dispatch! fn-var dispatch-obj table-atom)
+    (when @tc-annotations-ready?
+      (emit-tc-ann! target-ns fn-name table-atom)))
   (bump-compiler-definition-revision!)
   fn-var)
 
