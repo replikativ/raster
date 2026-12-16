@@ -569,3 +569,36 @@ call the sibling only with matching evidence. Fall back to the already
 selected receiver on any miss. Never retry a kernel after it starts
 writing. Exercise replacement during operand evaluation and changes to
 nested definitions before enabling that route.
+
+### Guard experiment
+
+Run the [training probe](training-calls.clj) with `--guarded-sibling` in a
+fresh process from the repository root. The [experiment](guarded-sibling.clj)
+temporarily replaces private emission functions in that process only.
+It tests methods with primitive array inputs and an in-place destination
+descriptor. It uses the selected definition, its original Clojure body,
+the actual pre-qualification forms and the exact selected receiver.
+A guard miss calls that same receiver with the completed argument slots.
+There is no recovery after the kernel begins writing.
+
+Three dense backward methods qualified. At width 160 the two experimental
+routes allocated about 241 kB versus 303 kB per step. Losses and finite
+difference checks agreed. Timings on the shared machine varied substantially.
+The ordered variant captures each nested typed receiver before operands
+and uses its Object-returning interface. The other variant retains the
+existing invokedynamic lowering. Replacing the nested addition receiver
+with an invalid Object produces a ClassCastException in source and a
+call-site relink ExceptionInfo in the invokedynamic variant. Matching the
+outer receiver alone is insufficient.
+
+This is a research fixture. The buffer registration does not prove
+actual alias behavior. Checked source identity does not prove equivalence
+of macroexpansion, conversions, intermediate operands or nested dispatch.
+No automatic sibling substitution is enabled.
+
+A valid receiver replacement also changes numeric results. The probe's
+multiplication implementation replaces the addition implementation while
+evaluating the right operand of the first addition. Source and ordered
+execution return [6 7]. The invokedynamic sibling returns [7 7] because
+it selects the new addition target after evaluating the multiplication.
+The next call after restoration returns [6 8] on all three paths.

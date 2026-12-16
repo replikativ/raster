@@ -147,6 +147,7 @@
 
 (try
   (cond
+    (= ["--guarded-sibling"] (vec *command-line-args*)) (load-file "design/v0.3/guarded-sibling.clj")
     (= ["--dense-sibling"] (vec *command-line-args*)) (compare-sibling)
     (System/getProperty "raster.probe.jfr") (profile-step (System/getProperty "raster.probe.jfr"))
     :else (compare-steps))

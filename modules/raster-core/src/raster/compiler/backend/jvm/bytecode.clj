@@ -3172,6 +3172,15 @@
             {:source v :callable-class (class-desc-of callable-class)
              :method-type (MethodTypeDesc/of obj-cd (into-array ClassDesc (repeat (count args) obj-cd)))}))))))
 
+(defn- emit-concrete-source-call!
+  "The receiver has passed its class guard and every operand is in an
+   Object slot. Invoke that exact instance with the original erased ABI."
+  [code {:keys [callable-class method-type]} receiver-slot argument-slots _ctx]
+  (.aload code receiver-slot)
+  (.checkcast code callable-class)
+  (doseq [slot argument-slots] (.aload code slot))
+  (.invokevirtual code callable-class "invoke" method-type))
+
 (defn- emit-fn-call
   "Emit bytecode for function calls (Java static, deftm, sibling, var, local IFn)."
   [code head head-name args locals ctx]
@@ -3222,10 +3231,7 @@
             (.astore code slot))
           (.iload code fast-slot)
           (.ifeq code slow)
-          (.aload code receiver-slot)
-          (.checkcast code callable-class)
-          (doseq [slot argument-slots] (.aload code slot))
-          (.invokevirtual code callable-class "invoke" method-type)
+          (emit-concrete-source-call! code source-call receiver-slot argument-slots ctx)
           (.goto_ code done)
           (.labelBinding code slow)
           (.aload code checked-slot)
@@ -5531,9 +5537,11 @@
                                                           (into-array ClassDesc param-cds))
                                 ;; Qualify symbols in the walked body using the deftm's source ns
                                     param-set (set (map #(if (symbol? %) % (symbol (name %))) deftm-params))
+                                    original-body ((requiring-resolve 'raster.core/ensure-walked-body!) v)
                                     qualified-wb (mapv #(inf/qualify-body-symbols % deftm-ns param-set)
-                                                       ((requiring-resolve 'raster.core/ensure-walked-body!) v))]
-                                {:method-name (clojure.lang.Compiler/munge (str (:name m)))
+                                                       original-body)]
+                                {:source-var v :original-body original-body
+                                 :method-name (clojure.lang.Compiler/munge (str (:name m)))
                                  :method-type mt
                                  :params deftm-params
                                  :tags deftm-tags
@@ -5747,7 +5755,7 @@
                                                        (do (.aconst_null code) (.areturn code)))))))))
                     ;; Emit typed deftm methods as same-class siblings
                           (doseq [{:keys [method-name method-type params tags param-infos
-                                          return-info walked-body source-ns]} deftm-method-specs]
+                                          return-info walked-body source-ns source-var]} deftm-method-specs]
                             (.withMethodBody cb method-name method-type
                                              (int 0x0009)  ;; PUBLIC + STATIC
                                              (reify java.util.function.Consumer
@@ -5781,6 +5789,7 @@
                                                                                                           (not (typed-interface? tag))))})))
                                                                {} (map vector params param-infos tags))
                                                        ctx {:class-desc class-desc
+                                                            :source-var source-var
                                                             :literal-owner literal-owner
                                                             :object-result? (= :ref (:stack-type return-info))
                                                             :next-slot  next-slot
