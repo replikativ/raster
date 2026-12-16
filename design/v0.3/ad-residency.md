@@ -126,3 +126,26 @@ export CUDA_HOME="$HOME/opt/raster-ref/jax/lib/python3.12/site-packages/nvidia/c
 export LD_LIBRARY_PATH="$CUDA_HOME/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 raster_probe "$ref" design/v0.3/cuda_ad.clj
 ```
+
+### JVM cross-check for simultaneous loop updates
+
+Run the isolated experiment from modules/raster-core with
+`clojure -Srepro -J-Xmx2500m -J-Xss8m -M ../../design/v0.3/checked_ad_cases.clj`.
+The six cases passed 294 assertions on JDK 25 after the receiver and
+static-call changes. The experiment exercises the resolved interpreter,
+its emitted JVM implementation and ordinary Raster calls.
+
+The coupled recurrence starts with x = a and y = b, then advances both
+to (x × y + a, x), using the old values. Thirty seeded cases include
+negative, zero and positive trip counts through 23 iterations. Directional
+finite differences check the forward derivative. The inner product with
+the reverse derivative checks the transpose. A second primal with
+different inputs runs before a repeated pull on the first linearization.
+An inactive input has no contribution, which stays distinct from a
+numerical zero seed.
+
+For an additive recurrence with a squared exit, the two edges of the
+square need one saved final coefficient, even after 1,000 iterations.
+This counts saved scalar values. The interpreter still builds linear
+rows per executed operation. A production constant-space lowering would
+also have to eliminate those rows or replace them with a loop plan.

@@ -112,3 +112,31 @@ All gates pass on both JVMs; the module page above is committed as
 
 Performance work, API changes, new types, and the `compile-aot` DP5 regression (that belongs to
 package C2).
+
+## JVM invocation and specialization
+
+The JVM backend consumes resolved methods, physical signatures and lexical
+bindings. TypedClojure and Raster dispatch retain source type and overload
+selection. The backend must preserve these observations independently of
+whether HotSpot inlines the resulting calls.
+
+| Decision | Owner | Evidence and invariant |
+| --- | --- | --- |
+| Physical layout | [carrier](../../modules/raster-core/src/raster/compiler/backend/jvm/carrier.clj) | Existing tag definitions and ABI context, or the actual reflected method. The hoisted wrapper consumes this directly. Narrow descriptors remain distinct on the JVM int stack. |
+| Live typed invocation | [invocation](../../modules/raster-core/src/raster/compiler/backend/jvm/invocation.clj) | One resolved interface method. Evaluate and cast the receiver before operands. A later root change applies to subsequent reads. Only an immediate floating input can absorb a Number conversion. |
+| Same-owner methods | [bytecode](../../modules/raster-core/src/raster/compiler/backend/jvm/bytecode.clj) | Discover inputs in each body's own source namespace. Key typed siblings by Var. Generated binary names must be unique even when two Vars share a name. |
+| Static application | Same emitter | Check arity before emitting operands. Evaluate operands exactly once in order on first and cached calls. Use the same signature contract for siblings and external compiled methods. |
+| Conditional values | Scoped predicate emitter | Only fold branches after resolving lexical shadowing. Preserve let bindings and all body expressions through pre-expansion. |
+
+This retires late receiver selection in new code, private wrapper lookups,
+the unscoped and/or rewrite and static Java body substitution. The latter
+duplicated and dropped observable operands even in a one-expression helper.
+Legacy call-site support stays available. Source-call substitution with an
+identity guard remains an isolated experiment. The general Java overload
+resolver, source reconstruction and class emission still require review.
+
+The [measurement history](jvm-float.md#receiver-order-in-the-production-jvm-emitter)
+records the allocation regression that ruled out a plain interface call
+for all inputs. At d8429236 the isolated module has 28,855 source lines.
+The size gate remains open. The DP5 setup still reports dynamic make-cache,
+and training still reports Object-carried helper parameters.

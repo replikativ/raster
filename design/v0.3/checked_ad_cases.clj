@@ -9,6 +9,14 @@
   (loop [i 0 a x] (if (< i steps) (recur (inc i) (n/+ (n/* a a) x)) a)))
 (r/deftm sum-x [x :- Double steps :- Long] :- Double
   (loop [i 0 a x] (if (< i steps) (recur (inc i) (n/+ a x)) a)))
+(r/deftm square-sum [x :- Double steps :- Long] :- Double
+  (loop [i 0 a x]
+    (if (< i steps) (recur (inc i) (n/+ a x)) (n/* a a))))
+(r/deftm coupled [a :- Double b :- Double steps :- Long] :- Double
+  (loop [i 0 x a y b]
+    (if (< i steps)
+      (recur (inc i) (n/+ (n/* x y) a) x)
+      x)))
 (r/deftm product [x :- Double y :- Double] :- Double (n/* x y))
 (r/deftm narrow [x :- Double] :- Float x)
 (r/deftm widen [x :- Double] :- Double (let [a (narrow x)] a))
@@ -31,6 +39,42 @@
     (let [l (ad/linearize q [1.0 1000])]
       (is (empty? (:saved l)))
       (is (= [1001.0] (ad/pull l 1.0))))))
+
+(deftest nonlinear-exit-needs-only-the-final-coefficient
+  (let [p (plan #'square-sum)]
+    (doseq [n [-1 0 1 37 1000]]
+      (let [k (double (inc (max 0 n)))
+            a (* k 0.5)
+            l (ad/linearize p [0.5 n])]
+        (is (= (* a a) (:value l) (square-sum 0.5 n) ((:jvm p) 0.5 n)))
+        (is (= (* k k) (ad/push l [1.0])))
+        (is (= [(* k k)] (ad/pull l 1.0)))
+        ;; A repeated edge has two contributions but needs one saved value.
+        (is (= [a] (vec (vals (:saved l)))))))))
+
+(deftest simultaneous-carries-and-delayed-pullback
+  ;; y reads the previous x. Updating x in place before that read would
+  ;; change both the trajectory and the coefficients saved for the transpose.
+  (let [p (plan #'coupled)
+        rng (java.util.Random. 47)
+        sample #(- (* 0.5 (.nextDouble rng)) 0.25)
+        solve (fn [a b n]
+                (first (nth (iterate (fn [[x y]] [(+ (* x y) a) x]) [a b]) (max 0 n))))
+        h 1e-6]
+    (doseq [n [-1 0 1 2 7 23] _ (range 5)]
+      (let [[a b u v] (repeatedly 4 sample)
+            l (ad/linearize p [a b n])
+            d (ad/push l [u v])
+            [da db] (ad/pull l 1.0)
+            fd (/ (- (solve (+ a (* h u)) (+ b (* h v)) n)
+                     (solve (- a (* h u)) (- b (* h v)) n)) (* 2 h))]
+        (is (= (solve a b n) (:value l) (coupled a b n) ((:jvm p) a b n)))
+        (is (< (abs (- d fd)) 1e-8))
+        (is (< (abs (- d (+ (* u da) (* v (or db 0.0))))) 1e-12))
+        (is (= (not (pos? n)) (nil? db)))
+        ;; A second primal must not overwrite the first residuals.
+        (ad/linearize p [b a (inc n)])
+        (is (= [da db] (ad/pull l 1.0)))))))
 
 (deftest pairing
   (let [p (plan #'product)

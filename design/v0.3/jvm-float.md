@@ -646,3 +646,27 @@ The isolated sibling experiment used 242,160 in both runs. Loss was
 5.075173815233827 throughout. Both paths matched source in the nested
 replacement, invalid receiver and restoration cases. Timings depend on
 the shared host. The allocation measurements cover the calling thread.
+
+### Recheck after consolidating static calls
+
+At d8429236 the JVM backend suite plus pipeline quality, parallel and
+legacy call-site checks passed 331 tests and 6,527 assertions on JDK 25.
+The standalone module passed 222 tests and 2,463 assertions. Nine focused
+reverse AD namespaces passed 74 tests and 966 assertions. Phase A check
+passed Lorenz (59 attempts in all three implementations), Lotka–Volterra
+finite differences and the MLP and LeNet loss and parameter checks.
+The setup and helper warnings listed in the B1 brief remain.
+
+The production training probe at width 160 used 303,984–304,008 bytes per
+step. The experimental guard used 242,280. Timings overlapped across runs
+and the guard did not consistently win. Both retained the same loss and
+receiver behavior. No automatic promotion is justified by these results.
+
+Run the Java oracle with the target JDK first on PATH and JAVA_HOME
+set to the same installation. Both stock JDK 25 and the local Valhalla
+JDK 28 build with preview passed 30,432 scalar comparisons per JVM, dot
+and SGD. At 65,536 elements the Java and Raster dot loops respectively
+measured 0.913 and 1.385 ns per element on 25, 0.914 and 0.928 on 28.
+Both loops allocated zero bytes per call at all measured sizes. These
+are shared-host medians. The experiment uses primitive arrays and cannot
+attribute the difference to value classes or certify the G2 timing gate.
