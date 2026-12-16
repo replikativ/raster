@@ -32,7 +32,7 @@ bin/core-with-checker ../../design/v0.3/float_probe.clj
 JAVA_TOOL_OPTIONS=--enable-preview bin/core-with-checker ../../design/v0.3/float_probe.clj
 ```
 
-The scalar affine calls use (FF)F. Both loop examples use
+At the original baseline, scalar affine calls used (FF)F. Both loop examples used
 (FF)Ljava/lang/Object; for arithmetic calls. The emitter propagates
 `:preserve-source-call-results?` through loop bodies. Its dot handler
 deliberately suppresses primitive return descriptors in that context.
@@ -119,7 +119,7 @@ matched at 59 attempts in both tiers and the four-partial Lotka–Volterra
 check agreed with central differences. The [Phase A](phase-a.md) setup
 includes both the OpenBLAS path and the loader path for its Fortran runtime.
 
-Two warnings deserve independent follow-up. The wide-call fixtures still
+Two warnings prompted the follow-ups below. The original wide-call fixtures
 report unresolved dispatch after cleanup. The AOT training fixture reports
 Object-typed helper parameters, including extents and cotangents. Check
 the actual descriptors, fallback path and allocations under realistic
@@ -238,3 +238,55 @@ current build agreed on loss and passed the nonzero-rate update check.
 The isolated port run passed 207 tests with 2,268 assertions. The inherited
 JVM, pipeline quality and runtime callsite suites passed 278 tests with
 6,332 assertions. These are CPU results for the training fixture above.
+
+## Dispatch diagnostics, recurrence inputs and outlining
+
+The nine late-cleanup warnings from the wide-arity JVM tests all involved
+ordinary host calls. The tests deliberately vary the function position,
+argument effects, Var root and arity. Replacing these calls with direct
+methods would invalidate the tests. CPU diagnostics and REPL inspection
+now share the core frontend's scan of walked calls. It reads generic Var
+metadata by fully qualified name, skips quoted data, follows completion
+operands and counts exact .invk forms. It can see user-defined generics
+outside Raster. This is a snapshot of loaded declarations. It cannot
+establish dispatch for arbitrary runtime IFn values or historical roots.
+The GPU check still rejects the same conservative set of candidate forms.
+Its namespace heuristic remains a separate limitation of device admission.
+
+For direct recurrence operands, the existing JVM slot join now supplies
+the immediate input carrier. Back-edge conversions still occur in argument
+order before assigning any new locals. A reference slot supplies no
+conversion. The dot probe now emits two (FF)F calls. The JDK 25 Java
+differential tests passed. Warmed dot calls through the exact method handle
+again measured zero allocated bytes at lengths 64, 4096 and 65536. The old
+path already reached zero in warm runs. No throughput gain is claimed.
+
+### Maintenance of the inherited splitter
+
+Run `raster_probe "$ref" design/v0.3/outline-probe.clj` in the Phase A
+environment. A forced cut across a Double binding produced one helper
+but dropped metadata from an unchanged array read. The maintenance fix
+uses the core reconstruction utilities for original nodes and treats
+quoted data as opaque. The occurrence survives with its metadata. The
+root splitter still owns its original cut policy. No new frame semantics
+were introduced there.
+
+The same cut across a float or Object binding inside a loop produces
+zero helpers. A float may be an input, but the inherited live-out frames
+only transport doubles, longs and ints in this mode. The separate
+straight-line path also supports references. A future port should plan
+per-cut physical inputs and outputs, verify lexical scope and use only
+required frame types. Include float[] and test rounding across a real
+helper boundary. A logical Float annotation alone cannot justify a slot.
+
+### Cost observed while compiling huge helpers
+
+Stack samples during both DCE and SOAC source analysis reached Beichte
+and tools.analyzer.jvm/build-ns-map. The [effect probe](effect-cost.clj)
+counts calls to the original builder in a separate process. With 239
+namespaces, 100 distinct arithmetic expressions produced 500 snapshots
+(192 ms of 488 ms). The same expressions repeated immediately produced
+zero snapshots and took 9 ms. This measures one synthetic effect-query
+batch, not a fraction of total compile time. Check snapshot lifetimes
+around macro expansion, Var changes and namespace loading before sharing
+any analyzer environment. Keep Beichte as the effect authority.

@@ -145,7 +145,7 @@
   "Outline oversized blocks inside loops of `form`, tracking binder tags."
   [form env ctx state]
   (cond
-    (not (seq? form)) form
+    (or (not (seq? form)) (= 'quote (first form))) form
 
     (form/binding-form? form)
     (let [[head binds & body] form
@@ -162,19 +162,22 @@
         (do (swap! state (fn [s] (-> s
                                      (update :helpers into helpers)
                                      (update :frame #(merge-with max % frame)))))
-            (list 'let* (vec (mapcat identity new-pairs)) (first body)))
-        (apply list head (vec (mapcat identity pairs)) body)))
+            (util/remake form 'let* (util/remake-if-changed binds (mapcat identity new-pairs))
+                         (first body)))
+        (util/remake-if-changed form
+                                (list* head (util/remake-if-changed binds (mapcat identity pairs)) body))))
 
     (contains? '#{loop loop*} (first form))
     (let [[head binds & body] form
           pairs (partition 2 binds)
           env (into env (map (fn [[s _]] [s (tag-of env s)]) pairs))
           ctx (assoc ctx :in-loop? true)]
-      (apply list head
-             (vec (mapcat (fn [[s init]] [s (walk init env ctx state)]) pairs))
-             (map #(walk % env ctx state) body)))
+      (util/remake-if-changed
+       form (list* head
+                   (util/remake-if-changed binds (mapcat (fn [[s init]] [s (walk init env ctx state)]) pairs))
+                   (map #(walk % env ctx state) body))))
 
-    :else (apply list (map #(walk % env ctx state) form))))
+    :else (util/remake-if-changed form (map #(walk % env ctx state) form))))
 
 (defn outline
   "Outline oversized binding blocks inside loops of `form`. Only primitive

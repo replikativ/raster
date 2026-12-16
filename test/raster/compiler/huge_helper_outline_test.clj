@@ -102,3 +102,20 @@
           expected (reference xs)
           actual (double (f xs))]
       (is (< (Math/abs (- expected actual)) (* 1e-9 (max 1.0 (Math/abs expected))))))))
+
+(deftest outlining-preserves-unchanged-occurrences-and-quoted-data
+  (let [read-x (with-meta '(clojure.core/aget xs i) {:raster.type/tag 'double})
+        block (with-meta (list 'let* [(with-meta 'x {:tag 'double}) read-x
+                                     (with-meta 'y {:tag 'double}) 'x] 'y)
+                {:line 321})
+        literal (list 'quote block)
+        loop-form (list 'loop* [(with-meta 'i {:tag 'long}) 0] literal block)
+        {:keys [helpers form]} (outline/outline loop-form
+                                               {:size-of (constantly 10) :block-threshold 1
+                                                :chunk-budget 10 :new-name #(gensym "chunk_")
+                                                :env '{xs doubles}})
+        rewritten (last form)]
+    (is (= 1 (count helpers)))
+    (is (identical? read-x (second (second (:body (first helpers))))))
+    (is (identical? literal (nth rewritten 2)))
+    (is (= 321 (:line (meta (last rewritten)))))))
