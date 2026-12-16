@@ -14,11 +14,12 @@
    live-outs back with `aget`, so evaluation order and every operation stay
    where they were.
 
-   A value's frame follows its physical tag at the binding site. A binding
+   A primitive frame requires agreement between the binder and the JVM
+   producer on normal return. A binding
    tagged Object (for example a helper result whose presence is unproven) is
    stored as Object and never unboxed by the split."
   (:require [raster.compiler.core.dtype :as dtype]
-            [raster.compiler.core.op-descriptor :as op]
+            [raster.compiler.backend.jvm.carrier :as carrier]
             [raster.compiler.core.util :as util]
             [raster.compiler.ir.form :as form]))
 
@@ -36,27 +37,16 @@
   (binding [util/*shadowing-locals* (into (or util/*shadowing-locals* #{}) (keys env))]
     (util/free-syms form)))
 
-(defn- float-producer?
-  "Require a direct primitive producer. A result stamp alone cannot exclude
-   nil, Object identity or a wider intermediate. Generic calls stay opaque."
-  [env expr]
-  (or (instance? Float expr)
-      (and (seq? expr)
-           (let [[head arg] expr]
-             (and (qualified-symbol? head)
-                  (= "clojure.core" (namespace head))
-                  (not (contains? env head))
-                  (or (and (= 2 (count expr)) (= 'float (op/cast-result-tag head)))
-                      (and (= 'clojure.core/aget head) (= 3 (count expr))
-                           (symbol? arg)
-                           (= 'floats (get env arg))
-                           (every? #{'floats} (vals (select-keys (meta arg) [:tag :raster.type/tag]))))))))))
+(defn- bind-producer [[env carriers] [sym init]]
+  (let [tag (normalize-tag (or (:tag (meta sym)) (:raster.type/tag (meta sym)) (get env sym)))
+        result (carrier/primitive-result init env carriers)]
+    [(assoc env sym tag) (assoc carriers sym result)]))
 
-(defn- frame-of [tag env expr lenient?]
+(defn- frame-of [tag result lenient?]
   (case tag
-    double :double
-    (long int) :long
-    float (when (float-producer? env expr) :float)
+    (double float long int)
+    (when (= result (dtype/dtype-for-scalar-tag tag))
+      (if (= result :int) :long result))
     (boolean byte short char) nil
     (when lenient? :object)))
 
@@ -98,6 +88,7 @@
         tail-pairs (:pairs (last groups))]
     (loop [groups outlined
            env env
+           carriers {}
            out-pairs []
            helpers []
            frame {}
@@ -108,14 +99,15 @@
               remaining (subvec remaining (count gpairs))
               defined (mapv first gpairs)
               defined-set (set defined)
-              env' (into env (map (fn [s] [s (tag-of env s)]) defined))
+              [env' carriers'] (reduce bind-producer [env carriers] gpairs)
               inputs (vec (sort-by str (remove (set exclude)
                                                (free-syms env (list 'let* (vec (mapcat identity gpairs)) nil)))))
               used-later (free-syms env' (list* 'let* (vec (mapcat identity (concat remaining tail-pairs))) body))
               live-outs (filterv #(contains? used-later %) defined)
-              input-tags (mapv #(param-tag (tag-of env %) lenient?) inputs)
-              producers (into {} gpairs)
-              kinds (mapv #(frame-of (tag-of env' %) env' (get producers %) lenient?) live-outs)
+              ;; An occurrence hint cannot change a preceding frame's ABI.
+              input-tags (mapv #(param-tag (if (contains? carriers %) (get env %) (tag-of env %))
+                                           lenient?) inputs)
+              kinds (mapv #(frame-of (get env' %) (get carriers' %) lenient?) live-outs)
               used (filterv (set kinds) frame-order)]
           (when (and (= (count defined-set) (count defined))
                      (every? some? input-tags)
@@ -135,7 +127,7 @@
                   read (fn [s]
                          (let [[k i] (get-in slots [:slot s])
                                value (list 'clojure.core/aget (frames k) i)]
-                           (if (= 'int (tag-of env' s)) (list 'clojure.core/int value) value)))
+                           (if (= 'int (get env' s)) (list 'clojure.core/int value) value)))
                   helper {:name name
                           :params (into (mapv (fn [k] (with-meta (frames k) {:tag (frame-tag k)}))
                                               used)
@@ -144,7 +136,11 @@
                           :body (list 'let* (vec (mapcat identity gpairs))
                                       (list* 'do (concat (map store live-outs) [0.0])))}
                   call-sym (with-meta (gensym "outlined_") {:tag 'double})]
+              ;; A reference frame ends primitive evidence, even when its
+              ;; original initializer emitted a primitive before boxing.
               (recur (rest groups) env'
+                     (reduce #(assoc %1 %2 nil) carriers'
+                             (filter #(= :object (get-in slots [:slot % 0])) live-outs))
                      (-> out-pairs
                          (conj [call-sym (list* name (concat (map frames used) inputs))])
                          (into (map (fn [s] [s (read s)]) live-outs)))
@@ -171,6 +167,7 @@
     (form/binding-form? form)
     (let [[head binds & body] form
           pairs (mapv vec (partition 2 binds))
+          outer-env env
           [pairs env] (reduce (fn [[acc env] [s init]]
                                 [(conj acc [s (walk init env ctx state)])
                                  (assoc env s (tag-of env s))])
@@ -179,7 +176,7 @@
           big? (> ((:size-of ctx) form) (:block-threshold ctx))]
       (if-let [{new-pairs :pairs helpers :helpers frame :frame}
                (when (and (:in-loop? ctx) big? (= 1 (count body)) (every? symbol? (map first pairs)))
-                 (outline-bindings pairs body env ctx))]
+                 (outline-bindings pairs body outer-env ctx))]
         (do (swap! state (fn [s] (-> s
                                      (update :helpers into helpers)
                                      (update :frame #(merge-with max % frame)))))

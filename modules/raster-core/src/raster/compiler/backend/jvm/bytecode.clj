@@ -5,7 +5,8 @@
   Architecture: macroexpand-all first, then handle only Clojure's ~12
   special forms + function calls.  Same approach as partial-cps/ioc.clj.
   This generalizes to arbitrary Clojure code in deftm bodies."
-  (:require [raster.compiler.ir.par :as par]
+  (:require [raster.compiler.backend.jvm.carrier :as carrier :refer [class-type->stack]]
+            [raster.compiler.ir.par :as par]
             [raster.compiler.ir.form :as form-ir]
             [raster.compiler.passes.parallel.materialize :as materialize]
             [raster.compiler.core.method-entry :as me]
@@ -103,24 +104,8 @@
   Distinguished from :void which means 'no value but execution continues'."
   [t] (identical? t :diverge))
 
-(defn- numeric-literal-stack-type
-  "Physical primitive carrier of a supported retained numeric literal. Magnitude
-   is not permission to narrow Long, nor is Float interchangeable with Double.
-   Byte/Short use the JVM int stack; this does not establish their Object boxing
-   class or literal identity. Nonprimitive numbers require a reference lowering."
-  [value]
-  (when (number? value)
-    (cond
-      (instance? Long value) :long
-      (or (instance? Integer value) (instance? Byte value) (instance? Short value)) :int
-      (instance? Float value) :float
-      (instance? Double value) :double
-      :else (throw (ex-info "Numeric literal requires an owned JVM reference lowering"
-                            {:reason :unsupported-jvm-numeric-literal
-                             :literal-class (class value)})))))
-
 (defn- emit-numeric-literal [code value]
-  (let [carrier (numeric-literal-stack-type value)]
+  (let [carrier (carrier/numeric-literal-stack-type value)]
     (case carrier
       :long (.ldc code (long value))
       :int (.ldc code (int value))
@@ -237,30 +222,7 @@
     (ClassDesc/ofDescriptor
      (str "L" (.replace (.getName c) "." "/") ";"))))
 
-(defn- class-type->stack
-  "Map a Java Class to its stack type keyword."
-  [^Class c]
-  (cond (.equals c Double/TYPE) :double
-        (.equals c Long/TYPE) :long
-        (.equals c Integer/TYPE) :int
-        (.equals c Float/TYPE) :float
-        (.equals c Boolean/TYPE) :bool
-        ;; byte, short, char are all int at JVM bytecode level
-        (.equals c Byte/TYPE) :int
-        (.equals c Short/TYPE) :int
-        (.equals c Character/TYPE) :int
-        (.equals c Void/TYPE) :void
-        :else :ref))
-
 (declare infer-arg-stack-type-structural)
-
-(defn- array-read-stack-type
-  "Translate a retained array operand type to its JVM load result type."
-  [arr locals]
-  (let [tag (or (:tag (meta arr)) (:raster.type/tag (meta arr))
-                (when (symbol? arr) (:hint (get locals arr))))]
-    ({'doubles :double 'floats :float 'longs :long 'ints :int
-      'bytes :int 'shorts :int 'objects :ref} tag)))
 
 (defn- infer-arg-stack-type
   "Infer the stack type of a form WITHOUT emitting bytecode.
@@ -270,13 +232,7 @@
     (nil? form) :ref
     (true? form) :bool
     (false? form) :bool
-    (number? form) (numeric-literal-stack-type form)
-    (and (seq? form)
-         (contains? #{:jvm-bytecode-floating-input :jvm-bytecode-integral-input}
-                    (get-in (completion/canonical-parts form) [:contract :source-context])))
-    ;; The completed carrier is an explicit physical result of this validated
-    ;; emitter contract, not a logical metadata hint or operand-type guess.
-    (class-type->stack (get-in (completion/canonical-parts form) [:contract :target-carrier]))
+    (number? form) (carrier/numeric-literal-stack-type form)
     (symbol? form) (or (when-let [{:keys [type]} (get locals form)] type)
                        ;; Fallback: read walker/AD-stamped type tag
                        (when-let [tag (or (:raster.type/tag (meta form))
@@ -290,6 +246,8 @@
         (not (symbol? h)) nil
         :else
         (or
+         ;; A validated bytecode completion owns the physical result.
+         (carrier/completion-result (completion/canonical-parts form))
          ;; Tags first (A1): the walker stamps composed forms (.invk ret-tags,
          ;; casts, control-form results) — read the stamp before any structural
          ;; guessing. Kills the conservative :double guess on opaque-but-tagged
@@ -323,7 +281,7 @@
     ;; may be a local or source-namespace function; this helper has no source
     ;; context and must not resolve it using the caller's ambient namespace.
     (= 'clojure.core/aget h)
-    (array-read-stack-type (second form) locals)
+    (carrier/array-read-stack-type (second form) locals)
         ;; Cast expressions
     (= (name h) "double") :double
     (= (name h) "long")   :long
@@ -2386,7 +2344,7 @@
   "Emit bytecode for aget (array read). Handles typed array checkcast and
    dispatches to the correct JVM *aload instruction based on arr-tag."
   [code args locals ctx]
-  (if-not (and (= 2 (count args)) (array-read-stack-type (first args) locals))
+  (if-not (and (= 2 (count args)) (carrier/array-read-stack-type (first args) locals))
     (emit-untyped-array-call code "aget" args locals ctx)
     (let [[arr idx] args
         arr-tag (or (:tag (meta arr))
@@ -2401,9 +2359,9 @@
     (emit-retained-array-checkcast code arr-tag arr-type arr-verified? ctx)
     (let [proof (atom {:open {} :routes []})
           t (emit-form code idx locals (assoc ctx ::index-proof proof))]
-      (retain-array-read! ctx arr idx t (array-read-stack-type arr locals) locals @proof)
+      (retain-array-read! ctx arr idx t (carrier/array-read-stack-type arr locals) locals @proof)
       (emit-checked-integral code t :int))
-    (case (array-read-stack-type arr locals)
+    (case (carrier/array-read-stack-type arr locals)
       :double (do (.daload code) :double)
       :float  (do (.faload code) :float)
       :long   (do (.laload code) :long)
@@ -2461,7 +2419,7 @@
    void-context optimization (plain store vs temp-local for return value),
    and dispatches to the correct JVM *astore instruction based on arr-tag."
   [code args locals ctx]
-  (if-not (and (= 3 (count args)) (array-read-stack-type (first args) locals))
+  (if-not (and (= 3 (count args)) (carrier/array-read-stack-type (first args) locals))
     (emit-untyped-array-call code "aset" args locals ctx)
     (let [[arr idx val] args
         arr-tag (or (:tag (meta arr))
@@ -3883,7 +3841,7 @@
    from a reference one — without re-deriving types by walking the expression."
   [arg locals]
   (boolean
-   (or (and (number? arg) (numeric-literal-stack-type arg))
+   (or (and (number? arg) (carrier/numeric-literal-stack-type arg))
        (char? arg)
        (instance? Boolean arg)
        (and (symbol? arg)
@@ -5176,8 +5134,7 @@
       (and (seq? form) (= completion/completion-symbol (first form)))
       (if (completion/canonical-form? form)
         (let [parts (completion/canonical-parts form)]
-          (if (contains? #{:jvm-bytecode-floating-input :jvm-bytecode-integral-input}
-                         (get-in parts [:contract :source-context]))
+          (if (carrier/completion-result parts)
             (emit-bytecode-primitive-completion code parts locals ctx)
             (emit-object-value code form locals ctx)))
         (throw (ex-info "Malformed reserved JVM value completion"

@@ -1,6 +1,7 @@
 (ns raster.compiler.core.outline-test
   (:require [clojure.test :refer [deftest is]]
             [raster.compiler.core.outline :as outline]
+            [raster.compiler.core.value-completion :as completion]
             [raster.compiler.backend.jvm.bytecode :as bc]))
 
 (defn- tagged [sym tag] (with-meta sym {:tag tag}))
@@ -86,3 +87,52 @@
     (is (= '[(clojure.core/float-array 1)] (vec (take-nth 2 (rest (second (:form plan)))))))
     (doseq [[input expected] [[[] 0.0] [[16777216 1 -16777216] 0.0] [[2 3 4] 9.0]]]
       (is (= (float expected) (.invoke run nil (object-array [(float-array input)])))))))
+
+(defn- cuts [pairs]
+  (outline/outline-bindings (conj pairs ['out (first (peek pairs))]) '[out] '{xs floats}
+                            {:size-of (constantly 1) :chunk-budget 1 :lenient? true
+                             :new-name #(gensym "chunk_") :frames (outline/new-frames)}))
+
+(deftest primitive-frames-require-matching-producers
+  (doseq [[tag value wrong frame] [['float (float 1) 1.0 :float]
+                                   ['double 1.0 (float 1) :double]
+                                   ['int (int 1) 4294967297 :long]
+                                   ['long 1 (int 1) :long]]]
+    (let [x (tagged 'x tag)]
+      (is (= {frame 1} (:frame (cuts [[x value]]))))
+      (doseq [expr [nil wrong 1/3 (with-meta '(unknown) {:raster.type/tag tag})
+                    (list (symbol "other" (name tag)) 1)
+                    (list (symbol "clojure.core" (name tag)) 1 2)]]
+        (is (nil? (cuts [[x expr]])) (pr-str [tag expr]))))))
+
+(deftest evidence-follows-the-value-through-cuts
+  (let [x (tagged 'x 'float) y (tagged 'y 'float)
+        read-x '(clojure.core/aget xs 0)]
+    (is (= {:float 1} (:frame (cuts [[x read-x] [y 'x]]))))
+    (is (nil? (cuts [[(tagged 'x 'Object) read-x] [y 'x]])))
+    (is (nil? (cuts [[x read-x] [x nil] [y 'x]])))
+    (is (nil? (cuts [[x read-x] [y '(clojure.core/+ x 1.0)]])))
+    (is (= {:float 1 :double 1}
+           (:frame (cuts [[x read-x] [(tagged 'y 'double) '(clojure.core/+ x 1.0)]]))))
+    (is (= {:float 1}
+           (:frame (cuts [[x (completion/complete-value
+                              (completion/bytecode-floating-input-contract
+                               Float/TYPE (completion/bytecode-operand-context {})) 1.0)]]))))))
+
+(deftest emitted-float-fold-and-alias
+  (let [program (list 'loop* [(tagged 'i 'long) 0]
+                      (list 'let* [(tagged 'a 'float) '(clojure.core/aget xs i)
+                                   (tagged 'b 'float) 'a
+                                   (tagged 'c 'float) (list 'clojure.core/+ 'b (float 1) (float -16777216))
+                                   (tagged 'd 'float) 'c] 'd))
+        plan (outline/outline program {:size-of (constantly 1) :block-threshold 0 :chunk-budget 1
+                                       :new-name #(gensym "chunk_") :env '{xs floats}})
+        ^java.lang.reflect.Method run (get (compile-outlined plan) 'run)]
+    (is (= 3 (count (:helpers plan))))
+    (is (= 0.0 (.invoke run nil (object-array [(float-array [16777216])]))))))
+
+(deftest occurrence-hints-cannot-change-a-frame-parameter
+  (let [x (tagged 'x 'float)
+        y (tagged 'y 'float)
+        plan (cuts [[x (float 1)] [y (tagged 'x 'double)]])]
+    (is (= '[floats float] (mapv (comp :tag meta) (:params (second (:helpers plan))))))))

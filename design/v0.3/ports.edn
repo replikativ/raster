@@ -24,7 +24,8 @@
    :tests [raster.compiler.core.dtype-test raster.compiler.core.numeric-constant-test
            raster.compiler.core.source-arithmetic-test]}
   {:owner :b1/jvm
-   :sources [raster.compiler.core.outline raster.compiler.backend.jvm.bytecode raster.compiler.backend.jvm.split
+   :sources [raster.compiler.core.outline raster.compiler.backend.jvm.carrier
+             raster.compiler.backend.jvm.bytecode raster.compiler.backend.jvm.split
              raster.compiler.backend.jvm.valhalla raster.runtime.callsites raster.compiler.support.mangled]
    :tests [raster.compiler.core.outline-test raster.compiler.core.resolved-dispatch-test raster.compiler.core.index-test
            raster.compiler.backend.jvm.float-test raster.compiler.backend.jvm.comparison-test]}

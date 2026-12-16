@@ -394,3 +394,61 @@ tests with 515 assertions. The production-budget regression passed separately.
 No claim about C2 compilation or speed follows from the method count.
 The standalone source size is now 29,133 .clj lines, above the 28,000
 line B1 budget. That acceptance gate remains open.
+
+## Physical evidence for primitive live-outs
+
+The [JVM carrier module](../../modules/raster-core/src/raster/compiler/backend/jvm/carrier.clj)
+owns the physical result of a numeric literal, typed array load and validated
+bytecode input completion. The outliner uses the same decisions as emission
+and the existing source arithmetic plan for ordered primitive folds. Typed
+Clojure remains responsible for source types. A physical result describes
+what is on the operand stack if evaluation returns normally. It gives no
+permission to delete, duplicate or move evaluation.
+
+The outliner follows earlier bindings, including aliases and the result of
+a sequential body. A new binding replaces the prior fact. A reference frame
+ends primitive evidence. The next helper takes its parameter type from the
+preceding frame even when a use carries a conflicting hint. All four scalar
+widths require agreement between the declared binding and the producer.
+An Int uses lossless Long storage and a checked conversion on read.
+
+This is a conservative subset of JVM lowering. An unresolved call, an
+unproven branch join or an opaque recurrence can still prevent the entire
+block from splitting. Existing outer captures and loop parameter decisions
+remain separate responsibilities. Extending coverage requires the selected
+lowering's actual result and parameter contracts. Speculative overload
+predictions and source stamps alone are insufficient.
+
+Run the [controlled probe](outline-bench.clj) in a fresh JDK 25 JVM from
+the repository root. It changes a Var during compilation of the control.
+The three numbers per row are nanoseconds per call, allocated bytes per
+call on the current thread and a checksum. Each call visits eight elements.
+Both paths also check empty input, ordinary values and Float32 rounding at
+2^24 against an independent per-addition reference.
+
+```sh
+clojure -J-Xbatch -J-Xss8m -J--add-modules=jdk.incubator.vector -M design/v0.3/outline-bench.clj
+```
+
+Two local runs with blocking compilation gave overlapping times around
+3.7–4.1 µs for 512 additions. In the second run HotSpot's compilation log
+showed C2 compiling the 4,675-byte unsplit helper. At 1,536 additions the
+15,939-byte unsplit helper had no compilation entry. C2 compiled the
+637-byte driver and all fifteen 708–709-byte chunks. Across both runs the
+unsplit call took 73–123 µs and the split call 11.6–12.0 µs. The split call
+allocated 56 bytes, compared with 32–42 bytes for the control. Reproduce the
+compilation log with `-J-XX:+UnlockDiagnosticVMOptions -J-XX:+LogCompilation`.
+These are synthetic ordered chains on a shared machine. The smaller case
+argues for matching the size estimate to measured bytecode before changing
+budgets. The experiment gives no general AD throughput estimate.
+
+The independent Java Float32 oracle passed 10,144 inputs per operation
+(affine, division and choice), the dot descriptor checks and SGD. The
+standalone suite passed 218 tests with 2,342 assertions. Core source grew
+by 46 lines to 29,179, still above the B1 target.
+The inherited huge-helper, hoisted, loop-carrier and pipeline quality suites
+passed 52 tests with 520 assertions. The training fixture still warns about
+Object parameters for dimensions and cotangents. With matching losses at
+width 160, the existing immediate-consumer optimization allocated 302,640
+versus 1,669,632 bytes per call in the control. This compares call conversion
+policies independently of the outlining experiment.
