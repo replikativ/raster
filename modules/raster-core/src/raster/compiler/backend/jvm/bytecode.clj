@@ -740,6 +740,10 @@
       (me/assert-emission-inputs-current! emission)
       record)))
 
+(defn- typed-sibling [head {:keys [source-ns typed-sibling-methods]}]
+  (when (and (seq typed-sibling-methods) (symbol? head))
+    (get typed-sibling-methods (ns-resolve (or source-ns *ns*) head))))
+
 (defn- method-local-callee-candidate?
   "Conservative denial for operands whose original method-local callees are
    not retained by the input outliner. Match the emitter's actual lookup keys;
@@ -752,7 +756,7 @@
     :else
     (boolean
      (or (and (seq? expression) (symbol? (first expression))
-              (or (contains? (:typed-sibling-methods ctx) (name (first expression)))
+              (or (typed-sibling (first expression) ctx)
                   (contains? (:sibling-methods ctx) (str (first expression)))))
          (and (coll? expression)
               (some #(method-local-callee-candidate? % ctx) expression))))))
@@ -3064,12 +3068,31 @@
   (doseq [slot argument-slots] (.aload code slot))
   (.invokevirtual code callable-class "invoke" method-type))
 
+(defn- emit-sibling-call!
+  "Both generated helpers and discovered methods carry a complete physical
+   signature. Never infer the stack type again from the descriptor."
+  [code {:keys [owner method-name method-type param-infos return-stack-type]} args locals ctx]
+  (when-not (= (count args) (count param-infos))
+    (throw (ex-info "Wrong number of JVM sibling operands"
+                    {:reason :jvm-sibling-arity :method method-name
+                     :expected (count param-infos) :actual (count args)})))
+  (doseq [[arg {:keys [class-desc stack-type]}] (map vector args param-infos)]
+    (let [t (if (= class-desc obj-cd)
+              (emit-object-value code arg locals ctx)
+              (emit-form code arg locals ctx))]
+      (cond
+        (not= t stack-type) (emit-coerce code t stack-type)
+        (and (= t :ref) (not= class-desc obj-cd)) (.checkcast code class-desc))))
+  (.invokestatic code owner method-name method-type)
+  return-stack-type)
+
 (defn- emit-fn-call
   "Emit bytecode for function calls (Java static, deftm, sibling, var, local IFn)."
   [code head head-name args locals ctx]
   (let [object-call-result? (or (:object-call-result? ctx) (:preserve-source-call-results? ctx))
         ctx (dissoc ctx :object-call-result?)
-        source-call (when object-call-result? (owned-source-call head args locals ctx))]
+        source-call (when object-call-result? (owned-source-call head args locals ctx))
+        sibling (when-not (contains? locals head) (typed-sibling head ctx))]
   ;; Try clojure.core intrinsic first (returns nil for unhandled fns → fallthrough)
   (or (when (and (not (contains? locals head)) (is-clojure-core? head ctx))
         (emit-core-intrinsic code head-name args locals ctx))
@@ -3156,22 +3179,8 @@
         (emit-java-static-call code head head-name args locals ctx)
 
     ;; ---- Typed deftm sibling method (same-class, JIT-friendly) ----
-        (and (symbol? head) (:typed-sibling-methods ctx)
-             (get (:typed-sibling-methods ctx) (name head)))
-        (let [{:keys [method-name method-type return-stack-type param-infos]}
-              (get (:typed-sibling-methods ctx) (name head))]
-          (doseq [[arg info] (map vector args param-infos)]
-            (let [target-cd (:class-desc info)
-                  t (if (.equals target-cd obj-cd)
-                      (emit-object-value code arg locals ctx)
-                      (emit-form code arg locals ctx))
-                  target-st (:stack-type info)]
-              (if (and (= t :ref) (= target-st :ref) (not (.equals target-cd obj-cd)))
-                (.checkcast code target-cd)
-                (when (not= t target-st)
-                  (emit-coerce code t target-st)))))
-          (.invokestatic code (:class-desc ctx) method-name method-type)
-          return-stack-type)
+        sibling
+        (emit-sibling-call! code sibling args locals ctx)
 
     ;; ---- Mangled deftm call → three-tier dispatch ----
     ;; Skip ^:no-inline deftms (BLAS, etc.) — call via IFn fallback
@@ -3183,31 +3192,7 @@
 
     ;; ---- Sibling method call ----
         (and (symbol? head) (get (:sibling-methods ctx) (str head)))
-        (let [{:keys [method-name method-type param-descs owner]} (get (:sibling-methods ctx) (str head))]
-          (doseq [[a pd] (map vector args (concat param-descs (repeat obj-cd)))]
-            (let [t (if (.equals ^ClassDesc pd obj-cd)
-                      (emit-object-value code a locals ctx)
-                      (emit-form code a locals ctx))
-                  target-st (cond (.equals ^ClassDesc pd D-cd) :double
-                                  (.equals ^ClassDesc pd J-cd) :long
-                                  (.equals ^ClassDesc pd I-cd) :int
-                                  (.equals ^ClassDesc pd F-cd) :float
-                                  (.equals ^ClassDesc pd Z-cd) :bool
-                                  :else :ref)]
-              (if (and (= t :ref) (= target-st :ref) (not (.equals ^ClassDesc pd obj-cd)))
-                (.checkcast code pd)
-                (when (not= t target-st)
-                  (emit-coerce code t target-st)))))
-          (.invokestatic code (or owner (:class-desc ctx)) method-name method-type)
-          ;; Return type from method descriptor
-          (let [ret-cd (.returnType method-type)]
-            (cond (.equals ^ClassDesc ret-cd D-cd) :double
-                  (.equals ^ClassDesc ret-cd J-cd) :long
-                  (.equals ^ClassDesc ret-cd I-cd) :int
-                  (.equals ^ClassDesc ret-cd F-cd) :float
-                  (.equals ^ClassDesc ret-cd Z-cd) :bool
-                  (.equals ^ClassDesc ret-cd (ClassDesc/ofDescriptor "V")) :void
-                  :else :ref)))
+        (emit-sibling-call! code (get (:sibling-methods ctx) (str head)) args locals ctx)
 
     ;; ---- Bytecode-compiled var (has ::bytecode-class metadata) ----
         (and (symbol? head)
@@ -5207,6 +5192,7 @@
                                 :method-name method-name
                                 :method-type mt
                                 :params method-params
+                                :param-infos param-jvm-infos
                                 :param-descs param-descs
                                 :param-reference-classes
                                 (mapv #(when (= :ref (:stack-type %)) (:class %)) param-jvm-infos)
@@ -5215,12 +5201,14 @@
                            fn-specs)
         sibling-methods (into {} (map (fn [ms] [(str (:name ms)) (assoc ms :owner class-desc)]) method-specs))
         ;; Auto-discover deftm vars referenced in fn-spec bodies
-        src-ns (or (:source-ns (first fn-specs)) *ns*)
-        deftm-refs (scan-deftm-refs (mapcat :walked-body fn-specs) src-ns)
+        deftm-refs (into #{} (mapcat (fn [{:keys [walked-body source-ns]}]
+                                      (scan-deftm-refs walked-body (or source-ns *ns*)))) fn-specs)
+        names (invocation/sibling-names deftm-refs (into #{literal-getter source-call-validator}
+                                                        (map :method-name) method-specs))
         deftm-method-specs (mapv
                             (fn [v]
                               (let [m (meta v)
-                                    deftm-ns (or (:ns m) src-ns)
+                                    deftm-ns (or (:ns m) *ns*)
                                     deftm-params (:raster.core/deftm-params m)
                                     deftm-tags (mapv (partial physical-tag deftm-ns) (:raster.core/deftm-tags m))
                                     return-tag (:raster.core/return-tag m)
@@ -5235,7 +5223,7 @@
                                     qualified-wb (mapv #(inf/qualify-body-symbols % deftm-ns param-set)
                                                        original-body)]
                                 {:source-var v :original-body original-body
-                                 :method-name (clojure.lang.Compiler/munge (str (:name m)))
+                                 :owner class-desc :method-name (names v)
                                  :method-type mt
                                  :params deftm-params
                                  :tags deftm-tags
@@ -5245,9 +5233,8 @@
                                  :return-stack-type (:stack-type return-info)
                                  :walked-body qualified-wb
                                  :source-ns deftm-ns}))
-                            deftm-refs)
-        typed-sibling-methods (into {} (map (fn [ms] [(:method-name ms) ms])
-                                            deftm-method-specs))
+                            (sort-by str deftm-refs))
+        typed-sibling-methods (into {} (map (juxt :source-var identity)) deftm-method-specs)
         source-file (or (:source-file (first fn-specs))
                         (when-let [ns-obj (:source-ns (first fn-specs))]
                           (some-> ns-obj str

@@ -83,3 +83,17 @@
       (.invokeinterface code interface "invk" descriptor))
     (when guard? (.labelBinding code done))
     stack))
+
+(defn sibling-names
+  "Assign distinct binary names within one owner. Lookup uses the original
+   Vars even when namespaces or Clojure munging erase spelling differences."
+  [sources reserved]
+  (second
+   (reduce (fn [[used names] ^clojure.lang.Var source]
+             (let [base (munge (str (.sym source)))
+                   name (loop [candidate base i 1]
+                          (if (contains? used candidate)
+                            (recur (str base "$" i) (inc i))
+                            candidate))]
+               [(conj used name) (assoc names source name)]))
+           [reserved {}] (sort-by str sources))))

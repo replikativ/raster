@@ -11,7 +11,7 @@
   (let [name (symbol (str (.ns ^clojure.lang.Var source)) (str (.sym ^clojure.lang.Var source)))
         operation (mangled/impl->op name)
         dest (:in-place-arg (op/get-buffer-semantics operation))
-        sibling (get (:typed-sibling-methods ctx) (munge (str (.sym ^clojure.lang.Var source))))
+        sibling (get (:typed-sibling-methods ctx) source)
         {:keys [param-infos return-info original-body]} sibling]
     (when (and (nat-int? dest) (< dest (count slots))
                (= (:class-desc ctx) (:owner (:literal-owner ctx)))

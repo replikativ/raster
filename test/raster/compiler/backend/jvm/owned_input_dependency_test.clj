@@ -80,9 +80,10 @@
 
 (deftest dependency-denial-follows-the-original-emitter-lookup-keys
   (let [candidate? #'bytecode/method-local-callee-candidate?
-        typed {:typed-sibling-methods {"local-value" :method}}
+        typed {:typed-sibling-methods {#'local-value :method}
+               :source-ns (.ns #'local-value)}
         ordinary {:sibling-methods {"local-value" :method}}]
-    (is (true? (candidate? '(other/local-value x) typed)))
+    (is (false? (candidate? '(other/local-value x) typed)))
     (is (false? (candidate? '(other/local-value x) ordinary)))
     (is (true? (candidate? '(local-value x) ordinary)))
     (is (true? (candidate? '(fn* [] (local-value x)) typed)))
@@ -103,3 +104,27 @@
            (reason #(bytecode/compile-invocation-input-region
                      (update-in emission [:invocation-contexts token :inputs 0]
                                 dissoc :unretained-sibling-calls?) source 0))))))
+
+(deftest same-named-siblings-have-distinct-source-identities
+  (let [scopes (repeatedly 2 #(create-ns (gensym "raster.sibling.")))]
+    (try
+      (let [methods (mapv (fn [scope result]
+                            (binding [*ns* scope]
+                              (refer 'clojure.core)
+                              (eval (list 'raster.core/deftm 'step '[x :- Long] ':- 'Long result))
+                              (core/resolve-deftm-var (ns-resolve scope 'step))))
+                          scopes [11 22])
+            spec (fn [name scope head]
+                   {:name name :params [] :return-tag 'long :source-ns scope
+                    :walked-body [(list head 7)]})
+            [left right] methods
+            local (:name (meta left))
+            body [(spec 'left (first scopes) local)
+                  (spec 'right (second scopes) local)
+                  (spec 'qualified (first scopes) (symbol right))]
+            compiled (bytecode/compile-specialized-class!
+                      (str "raster.test.SiblingIdentities" (gensym)) body)
+            run (fn [name] (.invoke (get-in compiled [:methods name]) nil (object-array 0)))]
+        (is (= local (:name (meta right))))
+        (is (= [11 22 22] (mapv run '[left right qualified]))))
+      (finally (doseq [scope scopes] (remove-ns (ns-name scope)))))))
