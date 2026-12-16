@@ -5497,6 +5497,13 @@
           (recur (concat (next pending) nested) (assoc observations v snapshot))))
       (mapv observations (sort-by str (keys observations))))))
 
+(defn- physical-tag [source-ns tag]
+  ;; External subtype registrations imply no JVM interface implementation.
+  (if (and (symbol? tag)
+           (types/abstract-dispatch?
+            (types/resolve-type-reference-symbol (or source-ns *ns*) tag false)))
+    'Object tag))
+
 (defn- tag->jvm-info
   "Map a deftm type tag to JVM type information.
   Returns {:class Class, :class-desc ClassDesc, :stack-type keyword}"
@@ -5616,6 +5623,14 @@
         class-desc (ClassDesc/of pkg simple)
         literal-owner {:owner class-desc :indices (java.util.IdentityHashMap.) :values (atom [])
                        :needs-source-call-validator? (atom false)}
+        ;; Erase logical interface parameters before choosing descriptors
+        ;; and emitting entry casts, including helper and sibling methods.
+        fn-specs (mapv (fn [{:keys [source-ns] :as spec}]
+                         (update spec :params
+                                 (fn [ps] (mapv #(if (and (symbol? %) (:tag (meta %)))
+                                                  (vary-meta % update :tag (partial physical-tag source-ns))
+                                                  %) ps))))
+                       fn-specs)
         ;; Build method type descriptors for fn-specs
         ;; Handle both symbol params and destructuring vectors
         ;; Detect ^double/^long hints to generate primitive param types
@@ -5656,7 +5671,7 @@
                               (let [m (meta v)
                                     deftm-ns (or (:ns m) src-ns)
                                     deftm-params (:raster.core/deftm-params m)
-                                    deftm-tags (:raster.core/deftm-tags m)
+                                    deftm-tags (mapv (partial physical-tag deftm-ns) (:raster.core/deftm-tags m))
                                     return-tag (:raster.core/return-tag m)
                                     param-infos (mapv #(tag->jvm-info % deftm-ns) deftm-tags)
                                     return-info (tag->jvm-info (or return-tag 'Object) deftm-ns)

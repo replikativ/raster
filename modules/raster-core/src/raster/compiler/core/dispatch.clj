@@ -12,6 +12,7 @@
   compatibility with bytecode.clj and tooling/inspect.clj."
   (:require [clojure.string :as str]
             [clojure.walk]
+            [raster.compiler.core.applicability :as app]
             [raster.compiler.core.dispatch-errors :as errors]
             [raster.compiler.core.types :as types]
             [raster.compiler.core.method-entry]
@@ -60,7 +61,7 @@
 ;; Subtype Registry
 ;; ================================================================
 
-(defonce subtype-registry (atom {}))
+(def subtype-registry app/subtype-registry)
 
 (defn register-subtype!
   "Register an external class as a subtype of an abstract type."
@@ -83,21 +84,9 @@
           (contains? wider expected-cls))
         (and (contains? @types/fn-interface-by-name (symbol (.getName expected-cls)))
              (instance? clojure.lang.IFn arg))
-        (some (fn [e]
-                (let [^Class registered-child (key e)]
-                  (and (instance? registered-child arg)
-                       (some #(.isAssignableFrom expected-cls ^Class %) (val e)))))
-              @subtype-registry))))
+        (app/assignable-from? expected-cls (class arg)))))
 
-(defn assignable-from?
-  "Like .isAssignableFrom but also considers the subtype registry."
-  [^Class parent ^Class child]
-  (or (.isAssignableFrom parent child)
-      (some (fn [e]
-              (let [^Class registered-child (key e)]
-                (and (.isAssignableFrom registered-child child)
-                     (some #(.isAssignableFrom parent ^Class %) (val e)))))
-            @subtype-registry)))
+(def assignable-from? app/assignable-from?)
 
 (defn- shape-matches?
   "Check if arg's runtime shape matches compound tag parameters."
@@ -271,7 +260,11 @@
 
 (defn- dispatch-arity
   [fn-name methods a0 a1 a2 a3 args n dispatch-table dispatch-var]
-  (loop [ms (seq methods)]
+  (loop [ms (if (app/logical? methods)
+              (let [xs (case n 1 [a0] 2 [a0 a1] 3 [a0 a1 a2] (vec args))
+                    m (app/select (filterv #(entry-matches? % xs) methods) (mapv class xs))]
+                (when m (list m)))
+              (seq methods))]
     (if-not ms
       ;; No concrete match — try parametric specialization before throwing
       (let [full-args (case n 0 [] 1 [a0] 2 [a0 a1] 3 [a0 a1 a2]
@@ -391,19 +384,6 @@
                  (fn [m] (if (contains? m k) m (assoc m k (atom {})))))
           (get @dispatch-tables k))))
 
-(defn- strictly-more-specific?
-  [a b]
-  (let [ca (:check-classes a) cb (:check-classes b) n (:arity a)]
-    (loop [i 0 all-assignable? true any-narrower? false]
-      (if (>= i n)
-        (and all-assignable? any-narrower?)
-        (let [ai (nth ca i) bi (nth cb i)
-              assignable (assignable-from? bi ai)
-              narrower (and assignable (not= ai bi))]
-          (recur (inc i)
-                 (and all-assignable? assignable)
-                 (or any-narrower? narrower)))))))
-
 (defn- types-overlap? [^Class a ^Class b]
   (or (assignable-from? a b)
       (assignable-from? b a)
@@ -414,8 +394,8 @@
   (let [ca (:check-classes a) cb (:check-classes b) n (:arity a)]
     (when (= n (:arity b))
       (and (every? true? (map types-overlap? ca cb))
-           (not (strictly-more-specific? a b))
-           (not (strictly-more-specific? b a))))))
+           (not (app/narrower? a b))
+           (not (app/narrower? b a))))))
 
 (defn- ifn-interface-tag?
   "True if tag names an auto-generated IFn__ typed dispatch interface.
@@ -461,12 +441,12 @@
                                            (cond
                                              (> sa sb) -1
                                              (< sa sb) 1
-                                             (strictly-more-specific? a b) -1
-                                             (strictly-more-specific? b a) 1
+                                             (app/narrower? a b) -1
+                                             (app/narrower? b a) 1
                                              :else 0)))
                                        (conj without entry)))]
                 (check-ambiguities! fn-name without entry)
-                updated))))))
+                (app/index-methods updated)))))))
 
 (defn make-dispatch-fn
   "Create a dispatch function that reads from the dispatch table atom."

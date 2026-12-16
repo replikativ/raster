@@ -1,13 +1,9 @@
 (ns raster.types.number-types-test
-  "Tests for number type predicates.
-
-  Note: isinteger (AbstractInteger/AbstractFloat) and finite?/infinite?/nan?
-  for integer types are defined on abstract types and only resolve through
-  the compiler walker (compile-time dispatch). These tests cover the concrete
-  Double/Float runtime dispatch methods from raster.numeric, and verify the
-  abstract type hierarchy is correctly registered."
+  "Logical number types across dynamic and specialized calls."
   (:require [clojure.test :refer [deftest testing is]]
-            [raster.types.number-types] ;; loads abstract type hierarchy
+            [raster.types.number-types :as nt]
+            [raster.core :refer [deftm]]
+            [raster.compiler.core.inference :as inf]
             [raster.numeric :refer [finite? infinite? nan?]]
             [raster.compiler.core.dispatch :refer [assignable-from?]])
   (:import [raster.types.number_types AbstractFloat AbstractInteger Signed Real]))
@@ -133,3 +129,24 @@
     (is (true? (finite? Double/MIN_NORMAL)))
     (is (false? (nan? Double/MIN_NORMAL)))
     (is (false? (infinite? Double/MIN_NORMAL)))))
+
+(deftm classify [x :- Signed] :signed)
+(deftm classify [x :- Real] :real)
+(deftm classify [x :- Long] :long)
+(deftm classify [x :- Double] :double)
+(deftm classify [x :- AbstractInteger] :integer)
+(deftm classify-pair [x :- Signed y :- Real] :signed-real)
+(deftm classify-pair [x :- Long y :- Double] :long-double)
+(deftm integer-body [x :- Long] :- Boolean (nt/isinteger x))
+
+(deftest logical-number-dispatch
+  (binding [*ns* (the-ns 'raster.types.number-types-test)]
+    (dotimes [_ 2]
+      (doseq [[x tag expected selected] [[1 'long :long 'long] [(int 1) 'int :signed 'Signed]
+                                         [1.0 'double :double 'double] [(float 1) 'float :real 'Real]]]
+        (is (= expected (classify x)))
+        (is (= [selected] (:tags (inf/registered-call-signature 'classify [tag]))))
+        (is (= (integer? x) (nt/isinteger x))))
+      (is (= :long-double (classify-pair 1 2.0)))
+      (is (= :signed-real (classify-pair (int 1) 2.0)))
+      (is (true? (integer-body 1))))))

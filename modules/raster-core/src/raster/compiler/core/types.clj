@@ -71,6 +71,11 @@
 ;; Reverse index: {iface-name-symbol -> registry entry}
 (defonce fn-interface-by-name (atom {}))
 
+;; A defabstract interface admits external members without JVM inheritance.
+(definterface AbstractDispatch)
+(defn abstract-dispatch? [^Class cls]
+  (and (class? cls) (.isInterface cls) (.isAssignableFrom AbstractDispatch cls)))
+
 ;; TypedFn marker interface — all ftm objects and fn-algebra results implement this.
 (definterface TypedFn)
 (def TypedFn-class raster.compiler.core.types.TypedFn)

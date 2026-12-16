@@ -16,6 +16,7 @@
   This is the walker's canonical type representation."
   (:require [clojure.string :as str]
             [clojure.walk]
+            [raster.compiler.core.applicability :as app]
             [raster.compiler.core.op-descriptor :as descriptor]
             [raster.compiler.backend.intrinsics :as intrinsics]
             [raster.compiler.core.dtype :as dtype]
@@ -672,6 +673,8 @@ stable physical-leaf order on every backend."}
      (let [inferred-cls (types/tag->check-class inferred-tag)
            class-ok? (and inferred-cls
                           (or (.isAssignableFrom method-cls inferred-cls)
+                              (and (types/abstract-dispatch? method-cls)
+                                   (app/assignable-from? method-cls inferred-cls))
                               (contains? (get types/numeric-widening inferred-cls) method-cls)))]
        (if (and class-ok? method-tag (types/compound-tag? method-tag))
          (if (types/compound-tag? inferred-tag)
@@ -715,8 +718,10 @@ stable physical-leaf order on every backend."}
       ;; fallback). Both match float args, but the concrete `_m_floats_..` method
       ;; is the one to devirtualize to — otherwise resolution is order-dependent
       ;; (a freshly-registered specialization is appended AFTER the generic).
-      (or (first (filter #(= (:tags %) arg-tags) matches))
-          (first matches)))))
+      (if (app/logical? methods)
+        (app/select matches (mapv types/tag->check-class arg-tags))
+        (or (first (filter #(= (:tags %) arg-tags) matches))
+            (first matches))))))
 
 (def ^:private class->dispatch-tag*
   "Reverse of primitive-info: Class → dispatch tag symbol."

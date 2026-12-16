@@ -479,11 +479,12 @@
                              (fn [table]
                                (into {}
                                      (map (fn [[arity entries]]
-                                            [arity (mapv (fn [entry]
-                                                           (if (identical? (:typed-impl entry) old-impl)
-                                                             (assoc entry :typed-impl impl)
-                                                             entry))
-                                                         entries)])
+                                            [arity (reduce-kv
+                                                    (fn [ms i entry]
+                                                      (if (identical? (:typed-impl entry) old-impl)
+                                                        (assoc-in ms [i :typed-impl] impl)
+                                                        ms))
+                                                    entries entries)])
                                           table)))))))
             ;; Update the dispatch object's impl field for this overload.
             ;; The typed dispatch class holds impl fields for each IFn__
@@ -1155,7 +1156,7 @@
                            (throw (ex-info (str "Cannot resolve abstract type: " s)
                                            {:name s}))))]
     `(let []
-       (gen-interface :name ~full-name :extends ~(mapv resolve-parent extend-spec))
+       (gen-interface :name ~full-name :extends ~(conj (mapv resolve-parent extend-spec) raster.compiler.core.types.AbstractDispatch))
        (import ~full-name)
        ~@(when doc
            [`(types/register-abstract-doc! ~(str full-name) ~doc)]))))
