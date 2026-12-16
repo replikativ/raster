@@ -327,7 +327,6 @@
   (binding [*ns* (or source-ns *ns*)]
     (frontend/walk-source source-body params annotations
                           {:label '<jit> :source-ns *ns*
-                           :diagnostics? *warn-on-boxed-dispatch*
                            :type-env (build-walker-type-env params annotations)
                            :element-dtype (dtype/infer-dtype-from-tags tags)})))
 

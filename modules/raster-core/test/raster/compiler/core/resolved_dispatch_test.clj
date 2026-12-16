@@ -1,7 +1,6 @@
 (ns raster.compiler.core.resolved-dispatch-test
   (:require [clojure.test :refer [deftest is]]
             [raster.compiler.core.resolved :as resolved]
-            [raster.compiler.core.source-region :as source]
             [raster.compiler.core.inference :as inf]
             [raster.core :as core]
             [raster.numeric :as n]))
@@ -44,84 +43,32 @@
 
 (def here (the-ns 'raster.compiler.core.resolved-dispatch-test))
 
-(deftest ordinary-source-has-a-reference-execution
-  (let [m (meta (core/resolve-deftm-var #'choose-product))
-        plan (source/prepare (::core/deftm-params m) (::core/deftm-source-body m) here)]
-    (is (source/current? plan))
-    (doseq [args [[2.0 3.0] [5.0 1.0]]]
-      (let [expected (source/interpret plan args)]
-        (is (= expected (apply choose-product args)))))))
-
-(deftest lexical-and-expansion-boundaries
-  (doseq [body '[(let [x y] x) (if x y (do y x)) (unknown x) (quote x)
-                 (when x y) (x y) (n/* x missing) (fn [z] z)]]
-    (is (nil? (source/prepare '[x y] [body] here)) (pr-str body)))
-  (is (nil? (source/prepare '[+ x] '[(+ x x)] here)))
-  (is (nil? (source/prepare '[x] '[x x] here)))
-  (let [registry inf/typed-macros old @registry]
-    (try
-      (let [plan (source/prepare '[x] '[(n/+ x x)] here)]
-        (inf/register-typed-macro! 'raster.numeric/+ (fn [& _] (throw (AssertionError.))))
-        (is (nil? (source/prepare '[x] '[(n/+ x x)] here)))
-        (is (not (source/current? plan))))
-      (finally (reset! registry old)))))
-
-(deftest stale-lookups-and-in-place-method-changes
-  (let [name (gensym "raster.region.")
-        scope (create-ns name)
-        table (atom {})
-        v (intern scope 'op identity)
-        plan! #(source/prepare '[x] '[(op x)] scope)]
-    (try
-      (alter-meta! v assoc ::core/dispatch-table table)
-      (let [plan (plan!)]
-        (is (= false (source/interpret plan [false])))
-        (swap! table assoc 1 [])
-        (is (not (source/current? plan)))
-        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"dependencies changed"
-                              (source/interpret plan [1]))))
-      (let [plan (plan!)]
-        (alter-var-root v (constantly inc))
-        (is (not (source/current? plan)))
-        (is (= 2 (source/interpret (plan!) [1]))))
-      (let [plan (plan!)]
-        (ns-unmap scope 'op)
-        (intern scope 'op inc)
-        (is (not (source/current? plan))))
-      (finally (remove-ns name)))))
-
-(deftest binding-query-is-optional-but-diagnostics-are-preserved
+(deftest scalar-source-uses-the-same-checker-as-bindings
   (let [calls (atom [])
-        walk #(core/jit-walk-with-tc [%] '[x] '[double] '[Double] here)]
-    (with-redefs [inf/safe-tc-binding-tags (fn [& args] (swap! calls conj args) nil)]
-      (walk '(n/* x x))
-      (is (empty? @calls))
-      (walk '(let [y x] y))
-      (binding [inf/*tc-warn-on-error?* true] (walk '(n/* x x)))
-      (binding [core/*warn-on-boxed-dispatch* true] (walk '(n/* x x)))
-      (is (= 3 (count @calls))))))
+        forms '[(n/* x x) (let [y x] y) (if (< x x) x (n/+ x 1.25))]]
+    (with-redefs [inf/safe-tc-binding-tags
+                  (fn [_ params anns body scope]
+                    (swap! calls conj [params anns body scope]) nil)]
+      (doseq [form forms]
+        (core/jit-walk-with-tc [form] '[x] '[double] '[Double] here))
+      (is (= (mapv #(vector '[x] '[Double] [%] here) forms) @calls)))))
 
 (core/deftm offset-product [x :- Double] :- Double
   (n/+ 1.25 (n/* 2.0 x)))
 
-(deftest method-owner-and-literal-calls
-  (let [v (core/resolve-deftm-var #'offset-product)
-        expected (offset-product 4.0)
-        plan (source/prepare-method v)]
-    (is (= 9.25 expected (source/interpret plan [4.0])))
-    (with-redefs-fn {v identity}
-      #(is (thrown-with-msg? clojure.lang.ExceptionInfo #"dependencies changed"
-                             (source/interpret plan [4.0]))))
-    (is (nil? (source/prepare-method #'offset-product)))))
+(deftest typed-scalar-programs
+  (is (= 9.25 (offset-product 4.0)))
+  (is (= 8.0 (choose-product 2.0 3.0)))
+  (is (= 1.0 (choose-product 5.0 1.0))))
 
-(deftest optional-query-preserves-walked-forms-and-metadata
-  (let [forms '[(n/+ (n/* x y) x) (if (clojure.core/< x y) (n/+ x y) y)
-                (n/* x x) (clojure.core/- y x) (clojure.core/+ 1 x)]
-        capture (fn [body] (mapv #(vector % (meta %)) (tree-seq coll? seq body)))]
-    (doseq [[tag ann] [['double 'Double] ['long 'Long] ['float 'Float]]
-            form forms]
-      (is (source/current? (source/prepare '[x y] [form] here)))
-      (let [walk #(capture (core/jit-walk-with-tc [form] '[x y] [tag tag] [ann ann] here))
-            ordinary (walk)
-            checked (with-redefs [source/prepare (constantly nil)] (walk))]
-        (is (= ordinary checked) (str tag " " form))))))
+(deftest projection-requires-complete-checked-evidence
+  (let [check #(inf/tc-analyze-deftm-body 'probe '[x b] '[Double Boolean] [%] here)
+        nullable (check '(let [y (if b x nil)] y))
+        shadow (check '(let [y x] (let [y nil] x)))
+        known (check '(let [y (clojure.core/+ x 1.0)] y))]
+    (is (map? nullable))
+    (is (nil? (:ret-tag nullable)))
+    (is (not (contains? (:binding-tags nullable) 'y)))
+    (is (= 'double (:ret-tag shadow)))
+    (is (not (contains? (:binding-tags shadow) 'y)))
+    (is (= {'y 'double} (:binding-tags known)))))

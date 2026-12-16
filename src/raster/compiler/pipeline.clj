@@ -129,7 +129,6 @@
   [body params tags annotations source-ns element-dtype]
   (frontend/walk-source body params annotations
                         {:label '<compile> :source-ns source-ns
-                         :diagnostics? rcore/*warn-on-boxed-dispatch*
                          :type-env (inf/build-param-type-env params tags annotations)
                          :element-dtype element-dtype}))
 

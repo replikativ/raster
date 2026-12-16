@@ -96,7 +96,8 @@
                        {:ret {:t nil} :checked-ast {}})))
          #'inference/collect-binding-types-from-checked-ast (constantly {'y 'double})}
         #(is (= {'y 'double} (analysis :safe))))
-      (is (= [{:checked-ast true :check-config {:check-form-eval :never}} {}] @options))))
+      (is (= [{:checked-ast true :check-config {:check-form-eval :never}}
+              {:check-config {:check-form-eval :never}}] @options))))
   (testing "ordinary checker exceptions remain optional rather than misclassified as invariants"
     (with-redefs-fn
       {#'inference/tc-check-form-info (fn [& _] (throw (Exception. "optional checker unavailable")))}

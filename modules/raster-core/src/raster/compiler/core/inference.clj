@@ -168,8 +168,10 @@
               (class-sym->dispatch-tag id)))
 
         "Union"
-        (let [tags (keep tc-type->tag (:types t))]
-          (when (and (seq tags) (apply = tags)) (first tags)))
+        ;; Every alternative must support the same representation. In particular
+        ;; nil in (U nil Double) cannot be dropped to obtain a primitive double.
+        (let [tags (map tc-type->tag (:types t))]
+          (when (and (first tags) (apply = tags)) (first tags)))
 
         ;; Unknown TC type representation — no tag available
         nil))))
@@ -191,54 +193,6 @@
   (if (types/compound-tag? tag)
     (types/compound-tag-base tag)
     (get tag->tc-type tag tag)))
-
-(defn- extract-tc-binding-types
-  "Walk a checked AST form to collect per-binding TC types.
-  Returns {binding-sym → dispatch-tag} for all let bindings."
-  [form]
-  (let [btk (keyword "typed.clj.ext.clojure.core__let" "binding-types")]
-    (when-let [bt (get (meta form) btk)]
-      (reduce-kv (fn [m sym tcr]
-                   ;; Skip uniquified names (foo__#0), keep original names
-                   (if (re-find #"__#\d+$" (name sym))
-                     m
-                     ;; TCResult (from let) has :t field; raw types (from loop) don't.
-                     ;; Also handle [Type FilterSet] vectors.
-                     (let [t (cond
-                               (vector? tcr) (first tcr)
-                               ;; Try :t for TCResult; if it fails, tcr IS the type
-                               :else (try (:t tcr)
-                                          (catch Exception _ tcr)))
-                           ;; Convert TC type to dispatch tag using systematic conversion.
-                           ;; Symbol types (from TC's printed repr) use class-sym resolution.
-                           ;; TC type objects use tc-type->tag.
-                           tag (cond
-                                 (nil? t) nil
-                                 (symbol? t) (or (class-sym->dispatch-tag t)
-                                                 (get tc-alias->dispatch-tag t))
-                                 :else (tc-type->tag t))]
-                       (if tag (assoc m sym tag) m))))
-                 {} bt))))
-
-(defn- collect-binding-types-from-ast
-  "Recursively walk an AST form tree collecting binding types from all
-   let and loop forms. TC attaches ::binding-types metadata to both
-   let* (via core__let extension) and loop* (via check-let)."
-  [form]
-  (cond
-    ;; let* and loop* — both may have TC binding-types metadata
-    (and (seq? form) (or (form/binding-form? form)
-                         (and (symbol? (first form))
-                              (= "loop*" (name (first form))))))
-    (let [local-types (extract-tc-binding-types form)
-          child-types (reduce merge {}
-                              (map collect-binding-types-from-ast (rest form)))]
-      (merge child-types local-types))
-    (seq? form)
-    (reduce merge {} (map collect-binding-types-from-ast form))
-    (vector? form)
-    (reduce merge {} (map collect-binding-types-from-ast form))
-    :else nil))
 
 ;; TC stamps each checked node's type under this key (= typed.cljc.checker.utils/expr-type).
 (def ^:private tc-expr-type-key :typed.cljc.checker.utils/expr-type)
@@ -276,14 +230,16 @@
                     (let [sym (:form b)
                           tag (when-let [tcr (get b tc-expr-type-key)]
                                 (tcr->dispatch-tag tcr))]
-                      (when (and tag (symbol? sym))
+                      ;; Retain missing evidence too. An unrepresentable inner
+                      ;; binding must veto a name-wide hint from an outer one.
+                      (when (symbol? sym)
                         (swap! acc update sym (fnil conj #{}) tag)))))
                 (doseq [k (:children x)]
                   (let [v (get x k)]
                     (if (vector? v) (doseq [c v] (walk c)) (walk v))))))]
       (walk ast))
     (into {} (keep (fn [[sym tags]]
-                     (when (= 1 (count tags)) [sym (first tags)]))
+                     (when (and (= 1 (count tags)) (first tags)) [sym (first tags)]))
                    @acc))))
 
 (defn- raster-ann->tc-type
@@ -321,7 +277,7 @@
     (catch Exception first-error
       (util/rethrow-compiler-invariant! first-error)
       (try
-        (check-fn wrapped {})
+        (check-fn wrapped {:check-config {:check-form-eval :never}})
         (catch Exception retry-error
           (util/rethrow-compiler-invariant! retry-error)
           (when fn-name
