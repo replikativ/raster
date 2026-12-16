@@ -89,3 +89,11 @@
            (miss fold-or-three 1 1 1)
            (miss missing-three 1)))
     (is (= 4 (fold-or-three 1 1 1 1)))))
+
+(deftest signed-byte-product-widens
+  (is (= 'long (:return-tag (inf/registered-call-signature 'raster.numeric/* '[byte byte]))))
+  (doseq [x [Byte/MIN_VALUE (byte -1) (byte 0) Byte/MAX_VALUE]
+          y [Byte/MIN_VALUE (byte -1) (byte 0) Byte/MAX_VALUE]]
+    (let [product (n/* x y)]
+      (is (instance? Long product))
+      (is (= (* (long x) (long y)) product)))))

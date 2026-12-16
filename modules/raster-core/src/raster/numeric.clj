@@ -77,6 +77,9 @@
 (deftm * [x :- Double, y :- Double] :- Double (clojure.core/* x y))
 (deftm * [x :- Float, y :- Float] :- Float (float (clojure.core/* x y)))
 (deftm * [x :- Integer, y :- Integer] :- Integer (unchecked-multiply-int x y))
+;; Signed byte products widen before accumulation. Keep their result width
+;; independent of whether a Number fallback or JVM widening would win.
+(deftm * [x :- Byte, y :- Byte] :- Long (clojure.core/* (long x) (long y)))
 (deftm * [x :- Number, y :- Number] :- Number
   (if-let [[px py] (promote/promote x y)]
     (if (and (identical? (class px) (class x))
