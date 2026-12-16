@@ -859,17 +859,10 @@
   [emission original]
   (retained-call-observation emission original :floating-conversion-contexts))
 
-(defn- comparison-form?
-  "True if form is a comparison call: (< a b), (>= a b), (== a b), etc."
-  [form]
-  (and (seq? form) (symbol? (first form))
-       (contains? #{"<" "<=" ">" ">=" "==" "not="} (name (first form)))))
-
 (defn- pre-expand-par-forms
   "Pre-process forms for bytecode compilation:
-  1. Fuse and/or+comparison patterns into direct (if (cmp) ...) for branch folding
-  2. Replace raster.par/map! and reduce with int-counted loop* expansions
-  3. Replace clojure.core/dotimes with int-counted loop* (dotimes promotes
+  1. Replace raster.par/map! and reduce with int-counted loop* expansions
+  2. Replace clojure.core/dotimes with int-counted loop* (dotimes promotes
      to long, preventing C2 counted loop recognition)
   The par macros and dotimes use long counters for Clojure eval, but the
   bytecode compiler needs int counters for IF_ICMPGE."
@@ -877,31 +870,8 @@
   (cond
     ;; Quoted values are owned data, never executable syntax to rebuild.
     (and (seq? form) (contains? #{'quote 'clojure.core/quote} (first form))) form
-    ;; and/or + comparison fusion:
-    ;; (let* [t (cmp)] (if t expr t)) → (if (cmp) expr false)   [and pattern]
-    ;; (let* [t (cmp)] (if t t expr)) → (if (cmp) true expr)    [or pattern]
-    ;; Safe because comparisons only produce true/false, so t's value
-    ;; can be replaced with the constant. Enables branch folding in
-    ;; emit-if-handler (single IF_ICMPxx instead of Boolean materialization
-    ;; + truthiness test = 10 instructions saved per and/or).
-    (and (seq? form) (= 'let* (first form))
-         (let [bindings (second form)]
-           (and (vector? bindings) (= 2 (count bindings))))
-         (let [[sym pred] (second form)
-               body (nth form 2 nil)]
-           (and (symbol? sym) (comparison-form? pred)
-                (seq? body) (= 'if (first body))
-                (= sym (second body))
-                (or (= sym (nth body 3 nil))   ;; (if t EXPR t) → and
-                    (= sym (nth body 2 nil))))))  ;; (if t t EXPR) → or
-    (let [[sym pred] (second form)
-          [_ _ then-expr else-expr] (nth form 2)]
-      (if (= sym else-expr)
-        ;; and pattern: (let [t (cmp)] (if t expr t)) → (if (cmp) expr false)
-        (pre-expand-par-forms (list 'if pred then-expr false))
-        ;; or pattern: (let [t (cmp)] (if t t expr)) → (if (cmp) true expr)
-        (pre-expand-par-forms (list 'if pred true else-expr))))
-
+    ;; Keep conditional bindings intact here. Only the scoped emitter can
+    ;; establish the identity of a comparison and the lifetime of its value.
     (par/par-map-form? form)
     (try (par/expand-par-map! form)
          (catch Throwable _ form))
@@ -3638,8 +3608,7 @@
   [code args locals ctx]
   (let [[pred then else] args
         ;; Distinguish a PRESENT else expression from a falsy else VALUE: `else`
-        ;; can legitimately be the literal `false` or `nil` (e.g. and/or fusion
-        ;; emits `(if cmp then false)`), so `(if else …)` truthiness would wrongly
+        ;; can legitimately be the literal `false` or `nil`, so truthiness would wrongly
         ;; treat those as "no else branch" and push null instead of emitting them
         ;; — a latent bug that surfaced as a stack-map mismatch once comparison
         ;; then-branches became primitive :bool. Key off the arg count instead.

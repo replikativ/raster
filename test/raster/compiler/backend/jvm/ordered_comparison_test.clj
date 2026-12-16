@@ -46,3 +46,24 @@
       (is (= (if branch? (if (oracle value) 17 -23) (oracle value))
              (.invoke method nil (object-array [value])))
           (pr-str [operation carrier branch? value])))))
+
+(deftest conditional-bindings-retain-values-scope-and-tail
+  (let [specs (mapv (fn [[name params form]]
+                      {:name name :params params :walked-body [form]
+                       :source-ns *ns* :return-tag 'Object})
+                    '[[lexicalOr [<] (let* [t (< 1 2)] (if t t :else))]
+                      [lexicalAnd [<] (let* [t (< 1 2)] (if t :then t))]
+                      [both [] (let* [t (clojure.core/< 1 2)] (if t t t))]
+                      [tail [] (let* [t (clojure.core/< 1 2)] (if t :then t) :tail)]])
+        artifact (bytecode/compile-specialized-class!
+                  (str "raster.test.BoundPredicates" (gensym)) specs)
+        run (fn [method & args]
+              (.invoke (get-in artifact [:methods method]) nil (object-array args)))
+        marker (Object.)
+        calls (atom [])
+        cmp (fn [result] (fn [x y] (swap! calls conj [x y]) result))]
+    (is (identical? marker (run 'lexicalOr (cmp marker))))
+    (is (nil? (run 'lexicalAnd (cmp nil))))
+    (is (= [[1 2] [1 2]] @calls))
+    (is (true? (run 'both)))
+    (is (= :tail (run 'tail)))))
