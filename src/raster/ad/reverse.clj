@@ -7261,13 +7261,10 @@
                                        {:failure {:message (.getMessage e) :data (ex-data e)}}))
                                    selected)
                         carrier? (some dual-tag? tuple)
-                        dual-contract? (some dual-tag? (:tags selected))
-                        casts (:promotion-casts selected)]
+                        dual-contract? (some dual-tag? (:tags selected))]
                     (cond
                       (:failure selected) selected
-                      (and selected (or (not carrier?) dual-contract?)
-                           (not-any? true? (map (fn [tag cast] (and (dual-tag? tag) (some? cast)))
-                                                tuple (or casts (repeat nil)))))
+                      (and selected (or (not carrier?) dual-contract?))
                       (if (and carrier? (:parametric-provenance selected))
                         (let [key [(:mangled-sym selected) tuple]
                               visiting (:visiting validation-state)
@@ -7291,8 +7288,7 @@
                                   (if (and (seq retained) ns' (= (count tuple) (count ps) (count ts)))
                                     (let [plan (forward-conversion-plan
                                                 (first retained) ps
-                                                (mapv (fn [tag cast] (or cast tag))
-                                                      tuple (or casts (repeat nil))) ns'
+                                                tuple ns'
                                                 {:validate-only? true :validation-state validation-state})]
                                       (if (and (empty? (:declines plan)) (empty? (:call-declines plan)))
                                         selected

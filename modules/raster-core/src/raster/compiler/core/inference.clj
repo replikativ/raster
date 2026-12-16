@@ -740,44 +740,13 @@ stable physical-leaf order on every backend."}
           (when-let [result-cls (promote-type-fn cls-a cls-b)]
             (get class->dispatch-tag* result-cls)))))))
 
-(defn- try-promote-tags
-  "Try to promote scalar arg-tags to match a method entry (Julia-style).
-  Uses the canonical promotion registry (raster.types.promote) to determine
-  valid promotions. Only promotes when the promoted type matches the method's
-  expected type. Returns {:entry method-entry, :casts [cast-tag-or-nil ...]} or nil."
-  [methods arg-tags]
-  (when (every? some? arg-tags)
-    ;; Try each method entry, preferring most specific match
-    (some
-     (fn [entry]
-       (let [method-tags (:tags entry)
-             check-classes (:check-classes entry)]
-          ;; Skip Object/Number fallback entries
-         (when-not (some #{'Object 'Number} method-tags)
-           (let [casts (mapv
-                        (fn [arg-tag method-tag method-cls]
-                          (cond
-                              ;; Already matches exactly
-                            (tag-matches? arg-tag method-cls method-tag) nil
-                              ;; Promotable: check if [arg-tag, method-tag] promotes to method-tag
-                            (= method-tag (promote-tag arg-tag method-tag))
-                            method-tag  ;; cast arg to the method's expected type
-                              ;; Not promotable to this method's type
-                            :else ::no-match))
-                        arg-tags method-tags check-classes)]
-             (when-not (some #{::no-match} casts)
-               {:entry entry :casts casts})))))
-     methods)))
-
 (defn- resolve-method-entry
-  "Honor an applicable runtime method, including Number and Object methods.
-  Its body owns any promotion and can implement arbitrary user semantics.
-  Keep the compiler's implicit conversion search for absent methods only."
+  "Match the supplied tuple. Conversion belongs to the caller or to an
+  applicable method body. A missing method must remain a dispatch miss."
   [dispatch-table arg-tags]
   (when-let [methods (get dispatch-table (count arg-tags))]
-    (if-let [entry (resolve-method-entry-exact methods arg-tags)]
-      {:entry entry}
-      (try-promote-tags methods arg-tags))))
+    (when-let [entry (resolve-method-entry-exact methods arg-tags)]
+      {:entry entry})))
 
 (defn- parametric-template-registered?
   "True when a parametric (All [T]) template is registered for `fn-sym` (bare or
@@ -859,7 +828,6 @@ stable physical-leaf order on every backend."}
   [fn-sym result]
   (when result
     (let [entry (:entry result)
-          casts (:casts result)
           mangled-sym (symbol (str (types/mangle fn-sym (:tags entry))))
           v (resolve fn-sym)
           ns-str (str (:ns (meta v)))
@@ -882,9 +850,7 @@ stable physical-leaf order on every backend."}
           (assoc :parametric-provenance
                  (select-keys (:warning-meta entry)
                               [:raster.compiler.core.dispatch/parametric-bindings
-                               :raster.compiler.core.dispatch/parametric-annotations]))
-          (and casts (some some? casts))
-          (assoc :promotion-casts casts))))))
+                               :raster.compiler.core.dispatch/parametric-annotations])))))))
 
 (defn registered-call-selection
   "Retain selected method priority even if implementation evidence is unavailable.
@@ -898,7 +864,7 @@ stable physical-leaf order on every backend."}
 
 (defn registered-call-signature
   "Query existing compiler dispatch selection for an exact argument-tag tuple.
-   Returns selected implementation, declared result tag and any promotion casts.
+   Returns selected implementation and declared result tag.
    Requires known tags; unlike try-resolve-call, never synthesizes arguments or
    specializes a parametric template. A nil result is not evidence of safety."
   [fn-sym arg-tags]
@@ -943,7 +909,7 @@ stable physical-leaf order on every backend."}
                     ;; specialize to the concrete element type and prefer it.
                     (and direct (parametric-fallback-entry? (:entry direct) arg-tags))
                     (or (specialize!) direct)
-                    ;; Concrete/promoted match — use it directly.
+                    ;; Applicable match — use it directly.
                     direct direct
                     ;; No entry at all — try parametric specialization.
                     :else (specialize!))]

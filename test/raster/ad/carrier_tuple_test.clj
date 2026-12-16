@@ -46,9 +46,10 @@
 (deftm promoted-nested (All [T] [x :- T y :- Double] :- Double (hidden-narrow x)))
 (deftm promoted-nested (All [T] [x :- T y :- Float] :- Double (n/real-value x)))
 (deftm promoted-outer (All [T] [x :- T y :- Double] :- Double (promoted-nested x y)))
-(deftm promoted-carrier-body [x :- Double] :- Double (promoted-outer x (float 3.0)))
+(deftm promoted-carrier-body [x :- Double] :- Double (promoted-outer x (double (float 3.0))))
 (deftm promoted-safe (All [T] [x :- T y :- Double] :- T (n/+ x y)))
-(deftm promoted-safe-body [x :- Double] :- Double (promoted-safe x (float 3.0)))
+(deftm missing-conversion [x :- Double] :- Double (promoted-safe x (float 3.0)))
+(deftm promoted-safe-body [x :- Double] :- Double (promoted-safe x (double (float 3.0))))
 (deftm identity-template (All [T] [x :- T] :- T x))
 (deftm derived-identity [x :- Double] :- Double (identity-template x))
 (deftm identity-template-two (All [T] [x :- T] :- T x))
@@ -148,15 +149,16 @@
     (is (some #(= 'raster.numeric/* (:operation %)) (:call-declines coverage))
         "unknown-result propagation remains a refusal with full diagnostic evidence")))
 
-(deftest derived-body-sees-post-promotion-argument-facts
+(deftest derived-body-sees-explicitly-converted-arguments
   (binding [*ns* (the-ns 'raster.ad.carrier-tuple-test)]
-    ;; Publish the Double implementations before presenting a Float caller.
+    ;; Publish the Double implementations before checking the converted caller.
     ;; The safe Float nested overload must not certify the actual Double path.
     (doseq [op '[promoted-outer promoted-safe]]
       (dispatch/register-parametric-call-tags! op '[raster.ad.forward.Dual double]))
     (let [selection (inf/registered-call-signature 'promoted-outer '[raster.ad.forward.Dual float])
           before @hidden-executions]
-      (is (= '[nil double] (:promotion-casts selection)))
+      (is (nil? selection))
+      (is (false? (:admissible? (reverse/forward-coverage #'missing-conversion))))
       (is (false? (:admissible? (reverse/forward-coverage #'promoted-carrier-body))))
       (is (= before @hidden-executions)))
     (is (:admissible? (reverse/forward-coverage #'promoted-safe-body)))

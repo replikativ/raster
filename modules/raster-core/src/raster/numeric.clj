@@ -18,6 +18,8 @@
                             infinite?
                             aget aset alength aclone])
   (:require [raster.core :refer [deftm]]
+            [raster.compiler.core.types :as types]
+            [raster.compiler.core.inference :as inference]
             [raster.compiler.core.dispatch :refer [set-reducible!]]
             [raster.arrays :refer [aget aset alength aclone]]
             [raster.types.promote :as promote]))
@@ -35,8 +37,6 @@
 (deftm + "Add two numbers. Dispatches on argument types with promotion fallback."
   [x :- Long, y :- Long] :- Long (clojure.core/+ x y))
 (deftm + [x :- Double, y :- Double] :- Double (clojure.core/+ x y))
-(deftm + [x :- Long, y :- Double] :- Double (clojure.core/+ x y))
-(deftm + [x :- Double, y :- Long] :- Double (clojure.core/+ x y))
 (deftm + [x :- Float, y :- Float] :- Float (float (clojure.core/+ x y)))
 (deftm + [x :- Integer, y :- Integer] :- Integer (unchecked-add-int x y))
 (deftm + [x :- Number, y :- Number] :- Number
@@ -57,8 +57,6 @@
 (deftm - [x :- Float] :- Float (float (clojure.core/- x)))
 (deftm - [x :- Long, y :- Long] :- Long (clojure.core/- x y))
 (deftm - [x :- Double, y :- Double] :- Double (clojure.core/- x y))
-(deftm - [x :- Long, y :- Double] :- Double (clojure.core/- x y))
-(deftm - [x :- Double, y :- Long] :- Double (clojure.core/- x y))
 (deftm - [x :- Float, y :- Float] :- Float (float (clojure.core/- x y)))
 (deftm - [x :- Integer] :- Integer (unchecked-negate-int x))
 (deftm - [x :- Integer, y :- Integer] :- Integer (unchecked-subtract-int x y))
@@ -77,8 +75,6 @@
 (deftm * "Multiply two numbers. Dispatches on argument types with promotion fallback."
   [x :- Long, y :- Long] :- Long (clojure.core/* x y))
 (deftm * [x :- Double, y :- Double] :- Double (clojure.core/* x y))
-(deftm * [x :- Long, y :- Double] :- Double (clojure.core/* x y))
-(deftm * [x :- Double, y :- Long] :- Double (clojure.core/* x y))
 (deftm * [x :- Float, y :- Float] :- Float (float (clojure.core/* x y)))
 (deftm * [x :- Integer, y :- Integer] :- Integer (unchecked-multiply-int x y))
 (deftm * [x :- Number, y :- Number] :- Number
@@ -96,8 +92,6 @@
 (deftm / "Divide two numbers. Integer pairs use floating division. Use quot for a truncated integer result."
   [x :- Long, y :- Long] :- Double (clojure.core// (double x) (double y)))
 (deftm / [x :- Double, y :- Double] :- Double (clojure.core// x y))
-(deftm / [x :- Long, y :- Double] :- Double (clojure.core// x y))
-(deftm / [x :- Double, y :- Long] :- Double (clojure.core// x y))
 (deftm / [x :- Float, y :- Float] :- Float (float (clojure.core// x y)))
 (deftm / [x :- Integer, y :- Integer] :- Double (clojure.core// (double x) (double y)))
 (deftm / [x :- Number, y :- Number] :- Number
@@ -168,6 +162,29 @@
                          (.getSimpleName (class x)) " and "
                          (.getSimpleName (class y)))
                     {:types [(class x) (class y)]}))))
+
+;; Publish ordinary library methods for primitive mixed arithmetic. Choose
+;; the common domain once from the built-in rules. Both call paths then
+;; see the same conversions and invoke the same homogeneous method.
+(defmacro ^:private def-mixed-arithmetic [domains & ops]
+  (let [tags (into {} (map (fn [[tag cls]] [cls tag]) types/primitive-info))
+        annotation (fn [tag] (symbol (.getSimpleName ^Class (types/primitive-info tag))))]
+    (cons 'do
+          (for [a domains b domains :when (not= a b)
+                :let [cast (tags (promote/promote-type (types/primitive-info a)
+                                                       (types/primitive-info b)))
+                      arg (fn [tag x] (if (= tag cast) x (list cast x)))]
+                op ops
+                :let [sig (when cast (inference/registered-call-signature op [cast cast]))
+                      result (:return-tag sig)]]
+            (do
+              (when-not (and (= [cast cast] (:tags sig)) (types/primitive-info result))
+                (throw (ex-info "Missing primitive arithmetic signature"
+                                {:operation op :arguments [a b] :domain cast})))
+              (list 'deftm op ['x :- (annotation a) 'y :- (annotation b)] :- (annotation result)
+                    (list op (arg a 'x) (arg b 'y))))))))
+
+(def-mixed-arithmetic [int long float double] + - * /)
 
 ;; Mark +, *, - as reducible (variadic via fold)
 (set-reducible! #'+)

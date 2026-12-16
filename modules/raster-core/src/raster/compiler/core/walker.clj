@@ -1451,7 +1451,7 @@
         ;; B3 — call-arg half of contextual literal typing: a floating-literal arg
         ;; adopts the element dtype WHEN that yields a clean concrete overload
         ;; (arithmetic, e.g. (* 0.044715 x:float) → [Float Float]). A call whose
-        ;; narrowed args only PROMOTE — a concrete non-T param like eps:Double —
+        ;; narrowed args have no concrete match — a concrete non-T param like eps:Double —
         ;; keeps the true-typed literal (the un-narrowed fallback below). Self-
         ;; routing per call; the fallback retains the true-typed literal.
         narrowed-orig (when (and (= elem-dt :float)
@@ -1460,8 +1460,7 @@
         use-narrowed? (and narrowed-orig
                            (binding [*ns* source-ns]
                              (when-let [r (inf/try-resolve-call fn-sym narrowed-orig type-env extra-tags)]
-                               (and (not (:promotion-casts r))
-                                    (not (some #{'Object 'Number} (:tags r)))))))
+                               (not (some #{'Object 'Number} (:tags r))))))
         rewritten-args (if use-narrowed?
                          (mapv #(narrow-fp-literal-form % elem-dt) rewritten-args0)
                          rewritten-args0)
@@ -1471,10 +1470,11 @@
     ;; binary calls: (+ a b c) → (+ (+ a b) c). This matches the dispatch
     ;; function's runtime behavior and enables per-pair devirtualization.
     (if (and (> (count original-args) 2)
-             (not (binding [*ns* source-ns]
-                    (inf/try-resolve-call fn-sym original-args type-env extra-tags)))
              (when-let [v (ns-resolve source-ns fn-sym)]
-               (:raster.core/reducible (meta v))))
+               (let [m (meta v)
+                     table (some-> (:raster.core/dispatch-table m) deref)]
+                 (and (:raster.core/reducible m) (get table 2)
+                      (not (get table (count original-args)))))))
       ;; Desugar and re-walk the reduced form
       (let [reduced-form (reduce (fn [acc arg] (list fn-sym acc arg))
                                  (first original-args) (rest original-args))]
@@ -1483,79 +1483,69 @@
       (if-let [resolved (binding [*ns* source-ns]
                           (let [r (inf/try-resolve-call fn-sym original-args type-env extra-tags)]
                             ;; Don't devirtualize to Object-tagged methods — they are
-                            ;; untyped fallbacks that box everything. Number fallbacks
-                            ;; are accepted since resolve-method-entry already prefers
-                            ;; concrete matches and tries promotion first.
+                            ;; untyped fallbacks that box everything.
                             (when (and r (not (some #{'Object} (:tags r))))
                               r)))]
-        (let [{:keys [mangled-sym typed-impl typed-iface has-fn-params promotion-casts]} resolved]
-          (let [;; Apply promotion casts: wrap args that need type promotion
-              ;; e.g., when dispatch resolved float+double → double+double,
-              ;; wrap the float arg in (double ...)
-                rewritten-args (if promotion-casts
-                                 (mapv (fn [arg cast]
-                                         (if cast (compiler-cast cast arg) arg))
-                                       rewritten-args promotion-casts)
-                                 rewritten-args)
+        (let [{:keys [mangled-sym typed-iface has-fn-params]} resolved
               ;; Emit .invk when we have a typed-impl AND either:
               ;; (a) no (Fn ...) params, OR
               ;; (b) all (Fn ...) args are known typed fns in the walker env.
               ;; When a (Fn ...) arg is untyped (plain defn or opaque), the
               ;; typed-impl's body would ClassCastException on .invk, so we
               ;; fall back to the mangled defn which handles both via dispatch.
-                fn-args-safe?
-                (if-not has-fn-params
-                  true
-                  (let [tags (:tags resolved)]
-                    (every? identity
-                            (map (fn [tag arg]
-                                   (if (and (symbol? tag)
-                                            (.contains (str tag) "IFn__"))
-                             ;; (Fn ...) param — check tag OR fn-info for typed fn tag
-                                     (or (when-let [arg-tag (when (symbol? arg) (ctx-get-tag ctx arg))]
-                                           (.contains (str arg-tag) "IFn__"))
-                                         (when (symbol? arg)
-                                           (ctx-get-fn-info ctx arg)))
-                                     true))
-                                 tags (rest form)))))
-                impl-var-sym (when (and typed-iface fn-args-safe?)
-                               (let [s (symbol (namespace mangled-sym)
-                                               (str (name mangled-sym) "-impl"))]
-                                 (when (ns-resolve source-ns s) s)))
+              fn-args-safe?
+              (if-not has-fn-params
+                true
+                (let [tags (:tags resolved)]
+                  (every? identity
+                          (map (fn [tag arg]
+                                 (if (and (symbol? tag)
+                                          (.contains (str tag) "IFn__"))
+                           ;; (Fn ...) param — check tag OR fn-info for typed fn tag
+                                   (or (when-let [arg-tag (when (symbol? arg) (ctx-get-tag ctx arg))]
+                                         (.contains (str arg-tag) "IFn__"))
+                                       (when (symbol? arg)
+                                         (ctx-get-fn-info ctx arg)))
+                                   true))
+                               tags (rest form)))))
+              impl-var-sym (when (and typed-iface fn-args-safe?)
+                             (let [s (symbol (namespace mangled-sym)
+                                             (str (name mangled-sym) "-impl"))]
+                               (when (ns-resolve source-ns s) s)))
               ;; Qualify the original op for downstream passes
-                qualified-op (if-let [v (ns-resolve source-ns fn-sym)]
-                               (symbol (str (.name (.ns ^clojure.lang.Var v)))
-                                       (str (.sym ^clojure.lang.Var v)))
-                               fn-sym)]
-            (cond
+              qualified-op (if-let [v (ns-resolve source-ns fn-sym)]
+                             (symbol (str (.name (.ns ^clojure.lang.Var v)))
+                                     (str (.sym ^clojure.lang.Var v)))
+                             fn-sym)]
+          (cond
             ;; Best: compile-time safe — all (Fn ...) args are known typed
-              impl-var-sym
-              (let [stamped (stamp-type-meta impl-var-sym typed-iface)
-                    ret-tag (:return-tag resolved)
-                    stamped (if ret-tag
-                              (vary-meta stamped assoc :raster.type/ret-tag ret-tag)
-                              stamped)]
-                (with-meta
-                  (list* '.invk stamped rewritten-args)
-                  {:raster.op/original qualified-op}))
+            impl-var-sym
+            (let [stamped (stamp-type-meta impl-var-sym typed-iface)
+                  ret-tag (:return-tag resolved)
+                  stamped (if ret-tag
+                            (vary-meta stamped assoc :raster.type/ret-tag ret-tag)
+                            stamped)]
+              (with-meta
+                (list* '.invk stamped rewritten-args)
+                {:raster.op/original qualified-op}))
             ;; Middle: has (Fn ...) params but args are opaque (e.g. from Object field).
             ;; Use typed-target-fn which does runtime instanceof check → fast .invk path
             ;; when the arg IS a typed fn (which it almost always is at runtime).
-              (and has-fn-params
-                   (let [s (symbol (namespace mangled-sym)
-                                   (str (name mangled-sym) "-typed-fn"))]
-                     (ns-resolve source-ns s)))
-              (let [typed-fn-sym (symbol (namespace mangled-sym)
-                                         (str (name mangled-sym) "-typed-fn"))]
-                (with-meta (cons typed-fn-sym rewritten-args)
-                  {:raster.op/original qualified-op}))
+            (and has-fn-params
+                 (let [s (symbol (namespace mangled-sym)
+                                 (str (name mangled-sym) "-typed-fn"))]
+                   (ns-resolve source-ns s)))
+            (let [typed-fn-sym (symbol (namespace mangled-sym)
+                                       (str (name mangled-sym) "-typed-fn"))]
+              (with-meta (cons typed-fn-sym rewritten-args)
+                {:raster.op/original qualified-op}))
             ;; Fallback: plain defn (no typed path available)
-              :else
-              (do (when (warn-boxed-dispatch?)
-                    (boxed-dispatch-warning fn-sym form "resolved but no typed impl available"))
-                  (with-meta (cons mangled-sym rewritten-args)
-                    {:raster.op/original qualified-op})))))
-      ;; Devirtualization failed — qualify symbol
+            :else
+            (do (when (warn-boxed-dispatch?)
+                  (boxed-dispatch-warning fn-sym form "resolved but no typed impl available"))
+                (with-meta (cons mangled-sym rewritten-args)
+                  {:raster.op/original qualified-op}))))
+        ;; Devirtualization failed — qualify symbol
         (do (when (warn-boxed-dispatch?)
               (boxed-dispatch-warning fn-sym form
                                       (str "cannot resolve dispatch for arg types "

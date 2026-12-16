@@ -21,6 +21,7 @@
   (is (nil? (inf/infer-scalar-intrinsic-dtype 'clojure.core/bit-xor [:half :half] *ns*)))
   (is (= :float (inf/infer-scalar-intrinsic-dtype 'raster.numeric/+ [:half :float] *ns*)))
   (is (= :double (inf/infer-scalar-intrinsic-dtype 'raster.numeric/+ [:half :double] *ns*)))
+  (is (= :double (inf/infer-scalar-intrinsic-dtype 'raster.numeric/+ [:double :half] *ns*)))
   (is (nil? (inf/infer-scalar-intrinsic-dtype 'raster.numeric/+ [:half :long] *ns*)))
   (is (nil? (inf/infer-scalar-intrinsic-dtype 'raster.numeric/+ [:float nil] *ns*)))
   (is (= :double (inf/infer-scalar-intrinsic-dtype 'clojure.core/+ [:float :double] *ns*))))

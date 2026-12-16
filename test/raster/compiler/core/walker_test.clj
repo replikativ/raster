@@ -537,8 +537,9 @@
         walked (walker/walk-body (list 'raster.numeric// 1.0 source)
                                   {:source-ns *ns* :type-env {} :element-dtype :float})]
     (is (nil? (inf/infer-rewritten-tag rewritten source {})))
-    (is (= 'float (:raster.type/tag (meta walked)))
-        "characterize existing partial-resolution fallback without changing it")))
+    (is (nil? (:raster.type/tag (meta walked))))
+    (is (= 'raster.numeric// (first walked))
+        "unknown input could select different result types, so retain dispatch")))
 
 
 (deftest object-generic-return-is-dynamic-across-specific-overloads

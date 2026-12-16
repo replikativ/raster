@@ -36,14 +36,11 @@
     (is (= 'double (:return-tag signature)))
     (is (symbol? (:mangled-sym signature)))))
 
-(deftest registered-signature-retains-promotion-evidence
-  (let [op 'raster.compiler.core.call-signature-test/asymmetric
-        signature (inf/registered-call-signature op '[float double])]
-    (is (= '[double double] (:tags signature)))
-    (is (= '[double nil] (:promotion-casts signature)))
-    (is (= 'double (:return-tag signature)))
-    (is (= signature (inf/try-resolve-call op '[x y]
-                                         {'x {:tag 'float} 'y {:tag 'double}})))))
+(deftest missing-signature-stays-missing
+  (let [op 'raster.compiler.core.call-signature-test/asymmetric]
+    (is (nil? (inf/registered-call-signature op '[float double])))
+    (is (nil? (inf/try-resolve-call op '[x y]
+                                    {'x {:tag 'float} 'y {:tag 'double}})))))
 
 (deftest parametric-applicability-is-not-a-result-type
   (let [op 'raster.compiler.core.call-signature-test/signature-only]

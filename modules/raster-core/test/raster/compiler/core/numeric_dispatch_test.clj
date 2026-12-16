@@ -2,6 +2,7 @@
   (:require [clojure.test :refer [deftest is testing]]
             [raster.core :refer [deftm]]
             [raster.numeric :as n]
+            [raster.types.promote :as promote]
             [raster.compiler.core.dispatch :as dispatch]
             [raster.compiler.core.inference :as inf]))
 
@@ -44,10 +45,47 @@
 
 (deftest preserve-applicable-method
   (is (= 2 (policy (float 1) 2.0) (via-policy (float 1) 2.0)))
-  (doseq [tags '[[float long] [long float] [float int] [int float] [float double]]]
-    (let [sig (inf/registered-call-signature 'raster.numeric/+ tags)]
-      (is (= '[Number Number] (:tags sig)))
-      (is (nil? (:promotion-casts sig)))))
+  (is (= '[Number Number]
+         (:tags (inf/registered-call-signature
+                 'raster.compiler.core.numeric-dispatch-test/policy '[float double]))))
   (let [x (float 16777216) y 1 result (via-add x y)]
     (is (instance? Float result))
     (is (= x (n/+ x y) result))))
+
+(deftest mixed-arithmetic-agrees-with-promotion
+  (doseq [[op f] [['raster.numeric/+ n/+] ['raster.numeric/- n/-]
+                  ['raster.numeric/* n/*] ['raster.numeric// n//]]
+          :let [values {'int (int 16777217) 'long 16777219 'double 3.125 'float (float 1.5)}]
+          [left x] values [right y] values :when (not= left right)
+          :let [tags [left right]]]
+    (let [sig (inf/registered-call-signature op tags)
+          [a b] (promote/promote x y)
+          result (f x y)]
+      (is (= tags (:tags sig)))
+      (is (= (class (f a b)) (class result)))
+      (is (= (f a b) result)))))
+
+(deftm only-double [x :- Double y :- Double] :- Double (+ x y))
+(deftm missing-call [x :- Float y :- Double] (only-double x y))
+(deftm converted-call [x :- Float y :- Double] (only-double (double x) y))
+
+(deftm fold-or-three [x :- Long y :- Long] :- Long (+ x y))
+(deftm fold-or-three [x :- Double y :- Double z :- Double] :- Double (+ x y z))
+(dispatch/set-reducible! #'fold-or-three)
+(deftm missing-three [x :- Long] (fold-or-three x x x))
+
+(defn- miss [f & args]
+  (try (apply f args)
+       (catch clojure.lang.ExceptionInfo e
+         (select-keys (ex-data e) [:types :available-methods]))))
+
+(deftest conversion-is-explicit
+  (dotimes [_ 2]
+    (is (= {:types [Float Double] :available-methods '[[double double]]}
+           (miss only-double (float 1) 2.0)
+           (miss missing-call (float 1) 2.0)))
+    (is (= 3.0 (converted-call (float 1) 2.0)))
+    (is (= {:types [Long Long Long] :available-methods '[[double double double]]}
+           (miss fold-or-three 1 1 1)
+           (miss missing-three 1)))
+    (is (= 4 (fold-or-three 1 1 1 1)))))
