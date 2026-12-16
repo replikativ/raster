@@ -19,8 +19,9 @@
 (defn current?
   "A plan is reusable only under the original lookup, root and method set.
   In-place method registration can leave the generic Var unchanged."
-  [{:keys [registry sites region]}]
-  (and region (identical? registry @macros/typed-macros)
+  [{:keys [registry sites region owner]}]
+  (and region (or (nil? owner) (me/var-snapshot-current? owner))
+       (identical? registry @macros/typed-macros)
        (every? (fn [[_ snapshot]]
                  (and (me/var-snapshot-current? snapshot)
                       (identical? (:methods snapshot)
@@ -39,9 +40,14 @@
           registry @macros/typed-macros
           sites (volatile! {})
           next-id (volatile! (dec (count ids)))]
-      (letfn [(expr [form bindings]
+      (letfn [(bind-op [bindings op]
+                (let [id (vswap! next-id inc)]
+                  (vswap! bindings conj [id op])
+                  id))
+              (expr [form bindings]
                 (cond
                   (symbol? form) (env form)
+                  (resolved/scalar-literal? form) (bind-op bindings [:const form])
                   (and (seq? form) (symbol? (first form))
                        (not (contains? env (first form)))
                        (not (special-symbol? (first form))))
@@ -51,9 +57,7 @@
                       (vswap! sites assoc site entry)
                       (let [args (mapv #(expr % bindings) (rest form))]
                         (when (every? some? args)
-                          (let [id (vswap! next-id inc)]
-                            (vswap! bindings conj [id [:call site args]])
-                            id)))))))
+                          (bind-op bindings [:call site args])))))))
               (block [form]
                 (let [bindings (volatile! [])]
                   (if (and (seq? form) (= 'if (first form)) (= 4 (count form)))
@@ -67,6 +71,19 @@
           (let [region {:params ids :body b}]
             (resolved/validate! region)
             {:region region :sites @sites :registry registry}))))))
+
+(defn prepare-method
+  "Capture a previously selected backing deftm Var for reference execution.
+  The caller selects the overload. A changed owner requires fresh preparation."
+  [v]
+  (when (and (var? v) (bound? v))
+    (let [{:keys [metadata] :as owner} (me/emission-definition-snapshot v)
+          scope (:ns metadata)]
+      (when (and (:raster.core/deftm metadata)
+                 (= (ns-name scope) (:raster.core/deftm-source-ns metadata)))
+        (when-let [plan (prepare (:raster.core/deftm-params metadata)
+                                 (:raster.core/deftm-source-body metadata) scope)]
+          (assoc plan :owner owner))))))
 
 (defn interpret [plan args]
   (when-not (current? plan)

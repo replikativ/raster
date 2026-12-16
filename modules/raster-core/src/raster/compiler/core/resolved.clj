@@ -9,6 +9,11 @@
 
 (defn- slot? [x] (and (integer? x) (not (neg? x))))
 
+(defn scalar-literal?
+  "The self-evaluating scalar subset shared with the source frontend."
+  [x]
+  (or (nil? x) (boolean? x) (instance? Long x) (instance? Double x)))
+
 (defn validate!
   "Check every branch before executing any operation. No user predicates
   or callbacks are consulted. Return the sites required by this region."
@@ -28,10 +33,15 @@
                        (check (and (vector? pair) (= 2 (count pair))) :binding pair)
                        (let [[id op] pair]
                          (check (and (slot? id) (not (contains? s id))) :definition pair)
-                         (check (and (vector? op) (= 3 (count op)) (= :call (first op))
-                                     (keyword? (second op))) :operation op)
-                         (operands s (nth op 2))
-                         (vswap! sites conj (second op))
+                         (check (vector? op) :operation op)
+                         (case (first op)
+                           :const (check (and (= 2 (count op)) (scalar-literal? (second op)))
+                                         :literal op)
+                           :call (do (check (and (= 3 (count op)) (keyword? (second op)))
+                                            :operation op)
+                                     (operands s (nth op 2))
+                                     (vswap! sites conj (second op)))
+                           (check false :operation op))
                          (conj s id)))
                      scope bindings)
                     [kind arg yes no] exit]
@@ -60,8 +70,10 @@
   (check-sites region targets ifn?)
   (check (= (count params) (count arguments)) :arity arguments)
   (loop [env (zipmap params arguments) {:keys [bindings exit]} body]
-    (let [env (reduce (fn [e [id [_ site ids]]]
-                        (assoc e id (apply (get targets site) (mapv e ids))))
+    (let [env (reduce (fn [e [id [op arg ids]]]
+                        (assoc e id (case op
+                                      :const arg
+                                      :call (apply (get targets arg) (mapv e ids)))))
                       env bindings)
           [kind arg yes no] exit]
       (case kind
@@ -83,10 +95,12 @@
                  (if (reserved s) (recur (gensym "value__")) s))]
     (letfn [(emit [scope {:keys [bindings exit]}]
               (let [[env forms]
-                    (reduce (fn [[env forms] [id [_ site ids]]]
-                              (let [local (fresh)]
-                                [(assoc env id local)
-                                 (conj forms local (apply list (get targets site) (mapv env ids)))]))
+                    (reduce (fn [[env forms] [id [op arg ids]]]
+                              (let [local (fresh)
+                                    rhs (case op
+                                          :const arg
+                                          :call (apply list (get targets arg) (mapv env ids)))]
+                                [(assoc env id local) (conj forms local rhs)]))
                             [scope []] bindings)
                     [kind arg yes no] exit
                     tail (case kind

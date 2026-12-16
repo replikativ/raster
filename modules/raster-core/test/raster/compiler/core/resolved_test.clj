@@ -47,3 +47,13 @@
           (is (thrown? ArithmeticException (f)))
           (is (= [1 2] @trace)))
         (is (= 1 (f)))))))
+
+(deftest scalar-literal-boundary
+  (let [program (fn [x] {:params [] :body {:bindings [[0 [:const x]]] :exit [:return 0]}})]
+    (doseq [x [nil false true 0 Long/MAX_VALUE 1.25 -0.0]]
+      (let [p (program x)
+            compiled (eval (list 'fn [] (r/emit-body p {} [])))]
+        (is (java.util.Objects/equals x (r/interpret p {} [])))
+        (is (java.util.Objects/equals x (compiled)))))
+    (doseq [x ['(throw (Exception.)) 'x [1] :k (Object.)]]
+      (is (thrown? clojure.lang.ExceptionInfo (r/emit-body (program x) {} []))))))

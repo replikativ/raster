@@ -100,3 +100,16 @@
       (binding [inf/*tc-warn-on-error?* true] (walk '(n/* x x)))
       (binding [core/*warn-on-boxed-dispatch* true] (walk '(n/* x x)))
       (is (= 3 (count @calls))))))
+
+(core/deftm offset-product [x :- Double] :- Double
+  (n/+ 1.25 (n/* 2.0 x)))
+
+(deftest method-owner-and-literal-calls
+  (let [v (core/resolve-deftm-var #'offset-product)
+        expected (offset-product 4.0)
+        plan (source/prepare-method v)]
+    (is (= 9.25 expected (source/interpret plan [4.0])))
+    (with-redefs-fn {v identity}
+      #(is (thrown-with-msg? clojure.lang.ExceptionInfo #"dependencies changed"
+                             (source/interpret plan [4.0]))))
+    (is (nil? (source/prepare-method #'offset-product)))))
