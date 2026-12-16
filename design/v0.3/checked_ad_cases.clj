@@ -2,8 +2,9 @@
   (:require [clojure.test :refer [deftest is run-tests]]
             [raster.core :as r] [raster.numeric :as n]))
 (load-file "../../design/v0.3/checked_frontend.clj")
+(load-file "../../design/v0.3/checked_linear.clj")
 (load-file "../../design/v0.3/checked_ad.clj")
-(require '[checked-frontend :as b] '[checked-ad :as ad])
+(require '[checked-frontend :as b] '[checked-ad :as ad] '[checked-linear :as lin])
 
 (r/deftm iterate-x [x :- Double steps :- Long] :- Double
   (loop [i 0 a x] (if (< i steps) (recur (inc i) (n/+ (n/* a a) x)) a)))
@@ -118,6 +119,67 @@
                           #(decline (fn [] (ad/linearize p [1.0])))))))
   (let [p (plan #'missing)]
     (is (= :missing-rule (decline #(ad/linearize p [1.0]))))))
+
+(deftest one-program-many-primals
+  (let [p (plan #'product)
+        a (ad/linearize p [2.0 3.0])
+        b (ad/linearize p [7.0 11.0])]
+    (is (= (:program a) (:program b)))
+    (is (= 5.0 (ad/push a [1.0 1.0])))
+    (is (not (realized? (:transpose a))))
+    (is (= [3.0 2.0] (ad/pull a 1.0)))
+    (is (= [11.0 7.0] (lin/run @(:transpose a) (:saved b) [1.0])))
+    (is (= :residuals (decline #(lin/run @(:transpose a) {} [nil]))))
+    (is (= :residuals (decline #(lin/run @(:transpose a) {0 1.0 1 (float 2)} [1.0]))))))
+
+(deftest ordered-ports
+  (let [p {:inputs [[4 Float] [7 Double]] :outputs [[4 Float] [8 Double] [8 Double]
+                                                    [nil Double] [9 Double]]
+           :residuals {} :rows [[8 Double [[4 nil]]] [9 Double [[4 nil]]]]}
+        t (lin/transpose p)]
+    ;; The direct seed arrives first, then row 9, then the two seeds for row 8.
+    ;; Rounding the first addition in Float loses the unit.
+    (is (= [(float 0) nil] (lin/run t {} [(float 16777216) -16777216.0 nil nil 1.0])))
+    (is (= [(float 6) nil] (lin/run t {} [nil 2.0 4.0 100.0 nil])))
+    (is (= [nil nil] (lin/run t {} [nil nil nil 1.0 nil])))
+    (is (= Float (class (first (lin/run t {} [nil 1.0 nil nil nil])))))
+    (is (= (Float/floatToRawIntBits -0.0)
+           (Float/floatToRawIntBits (first (lin/run t {} [nil -0.0 nil nil nil])))))))
+
+(deftest invalid-linear-programs
+  (let [p {:inputs [[0 Double]] :outputs [[1 Double]] :residuals {}
+           :rows [[1 Double [[0 nil]]]]}]
+    (doseq [[path v reason] [[[:inputs] [[0 Double] [0 Float]] :definition]
+                             [[:rows 0 0] 0 :definition]
+                             [[:rows 0 2] [] :terms]
+                             [[:rows 0 2 0 0] 1 :source]
+                             [[:rows 0 2 0 1] [:read 0] :coefficient]
+                             [[:rows 0 2 0 1] [:invoke 0] :coefficient]
+                             [[:outputs 0] [1 Float] :output]
+                             [[:outputs 0] [nil Long] :output]]]
+      (is (= reason (decline #(lin/transpose (assoc-in p path v))))))))
+
+(deftest transpose-agrees-with-dense-columns
+  ;; Build small integer matrices by propagating basis columns independently
+  ;; of either linear evaluator. Include shared subexpressions and dead rows.
+  (let [rng (java.util.Random. 711)
+        pick #(.nextInt rng %)
+        seeds [2.0 -1.0 3.0 -2.0]
+        basis [[1 0 0] [0 1 0] [0 0 1]]]
+    (dotimes [_ 64]
+      (let [rows (mapv (fn [id]
+                         [id Double (mapv (fn [_] [(pick id) (double (- (pick 5) 2))])
+                                          (range (inc (pick 4))))])
+                       (range 3 (+ 3 (pick 10))))
+            matrix (reduce (fn [m [_ _ terms]]
+                             (conj m (reduce (partial mapv +)
+                                             (for [[i k] terms] (mapv #(* (long k) %) (m i))))))
+                           basis rows)
+            ids (mapv (fn [_] (pick (count matrix))) seeds)
+            ports (fn [ids] (mapv #(vector % Double) ids))
+            p {:inputs (ports (range 3)) :outputs (ports ids) :rows rows :residuals {}}
+            expected (apply mapv (fn [& col] (reduce + (map * seeds col))) (map matrix ids))]
+        (is (= expected (mapv #(or % 0.0) (lin/run (lin/transpose p) {} seeds))))))))
 
 (let [{:keys [fail error]} (run-tests 'checked-ad-cases)]
   (shutdown-agents)

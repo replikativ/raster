@@ -15,7 +15,8 @@ Companion: `design/v0.3/ledger_03.tsv` (one row per source namespace; the
 Revision 2 makes the checked frontend B2 and moves the former B2 science
 extraction to B3. The [B2 brief](package_B2_frontend.md) defines the
 experiment. The [evidence report](frontend-evidence.md) records measured
-coverage and open questions. B1 remains open. The B2 probe does not enable
+coverage and open questions. The [linear AD experiment](ad-residency.md)
+specifies transposition and residual demand before scheduling. B1 remains open. The B2 probe does not enable
 a second production frontend or waive any release gate.
 
 ## 1. Decision

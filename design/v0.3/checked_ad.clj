@@ -2,6 +2,7 @@
   "B2 executable oracle. Instrument the existing resolved interpreter. No new
   source parser, control-flow interpreter or production derivative registry."
   (:require [checked-frontend :as b]
+            [checked-linear :as lin]
             [raster.core :as r]
             [raster.compiler.core.method-entry :as me]
             [raster.compiler.core.resolved :as ir]
@@ -76,31 +77,17 @@
                            v))))))
         y (ir/interpret region targets inputs)
         _ (admit! (= result (class (primal y))) :result)
-        id (when (active? y) (:id y))]
-    (assoc (compact @nodes id) :value (primal y) :output id :parameters parameters
-           :active (mapv :id (filter active? inputs)))))
+        id (when (active? y) (:id y))
+        {:keys [rows saved]} (compact @nodes id)
+        program (lin/validate
+                 {:inputs (mapv (fn [{:keys [id]}] [id (parameters id)]) (filter active? inputs))
+                  :outputs [[id result]] :rows rows :residuals (update-vals saved class)})]
+    {:value (primal y) :saved saved :program program :transpose (delay (lin/transpose program))}))
 
-(defn- scale [saved k seed]
-  (cond (nil? k) seed
-        (vector? k) (* (saved (second k)) seed)
-        :else (* k seed)))
+(defn push [{:keys [program saved value]} direction]
+  (admit! (= (mapv second (:inputs program)) (mapv class direction)) :direction)
+  (or (first (lin/run program saved direction)) (project (class value) 0.0)))
 
-(defn push [{:keys [rows saved output active parameters value]} direction]
-  (admit! (= (mapv parameters active) (mapv class direction)) :direction)
-  (if (nil? output) (project (class value) 0.0)
-      (get (reduce (fn [ds [id c terms]]
-                     (assoc ds id (project c (reduce + (map (fn [[i k]] (scale saved k (ds i))) terms)))))
-                   (zipmap active direction) rows) output)))
-
-(defn pull [{:keys [rows saved output active parameters value]} seed]
+(defn pull [{:keys [transpose saved value]} seed]
   (admit! (or (nil? seed) (= (class value) (class seed))) :seed)
-  (let [carriers (into (zipmap active (mapv parameters active)) (map (juxt first second) rows))
-        back (fn [ds [id _ terms]]
-               (if-some [dy (ds id)]
-                 (reduce (fn [ds [i k]]
-                           (let [c (carriers i) dx (project c (scale saved k dy))]
-                             (assoc ds i (if-some [prev (ds i)] (project c (+ prev dx)) dx))))
-                         (dissoc ds id) terms)
-                 ds))
-        grads (reduce back (if (and output (some? seed)) {output seed} {}) (rseq rows))]
-    (mapv grads active)))
+  (lin/run @transpose saved [seed]))

@@ -46,6 +46,58 @@ use. The dynamic trace is a test oracle, unsuitable as a GPU loop lowering.
 Production AD should derive a structured loop once, describe its residuals
 per iteration and keep the original trip and exit semantics.
 
+## Linear program and transpose
+
+[checked_linear.clj](checked_linear.clj) gives push and pull one executable
+language. Linearization returns the primal value, the saved primal values,
+a program and a delayed transpose. A pull builds the transpose once per
+linearization. The same program can run with different saved values when
+the complete linear structure agrees. Two calls of the same method can
+take different branches or trip counts. Signature equality alone is
+insufficient for reuse.
+
+* Inputs define unique tangent IDs. Outputs select IDs, including repeated
+  selections, or explicitly have no contribution. Ports carry Float or
+  Double. The checked frontend still produces one scalar output.
+* A row defines a fresh ID with an ordered nonempty list of weighted uses
+  of earlier IDs. Each coefficient is identity, a floating literal or a
+  read of a typed primal residual. A residual ID never names a tangent.
+  The validator checks both namespaces independently.
+* Transposition starts with one seed per output occurrence in port order.
+  Visit rows backwards. Gather the pending contributions for this result
+  into one row, then append a weighted use of that row to each operand's
+  pending list in operand order. Finish at the original inputs. An unused
+  input receives an absent result. The original program and its transpose
+  share a residual signature. Neither determines a storage location.
+* Execution skips absent contributions and rounds each live contribution
+  and addition to the destination carrier. There is no implicit leading
+  positive zero. Reassociation, deduplication and zero elimination would
+  change observable results. Push materializes a typed zero at a passive
+  scalar result. Pull retains absence for unused inputs.
+
+The [Ansatz model](../../verified/linear_proofs.clj) checks two local laws
+over integers. For a row with tangent a·u + b·v and seed s, moving the row
+across the pairing adds a·s and b·s to **existing** input adjoints.
+For a repeated input, both contributions go to the same accumulator.
+These laws specify the algebraic step. They do not establish an IEEE
+identity, prove the traversal or verify a backend. The script compares
+2,430 small exact cases against the executable definitions. Run at the
+repository root with JDK 25.
+
+```sh
+clojure -Srepro -J-Xss16m -J-Xmx2g -J-XX:ActiveProcessorCount=4 \
+  -Sdeps '{:paths ["verified" "design/v0.3" "modules/raster-core/src"]
+           :deps {org.replikativ/ansatz {:mvn/version "0.2.686"}}}' \
+  -M verified/linear_proofs.clj
+```
+
+The next test for a structured lowering is to transpose a loop body once,
+retain simultaneous carries and replay its exact dynamic residual reads
+in reverse iteration order. Compare with this oracle on empty loops,
+coupled carries and nonlinear exits. Count control storage independently
+of saved values and keep execution order unless a numerical policy permits
+a different reduction.
+
 ## Storage and runtime contract proposed for the port
 
 1. AD supplies value IDs, dynamic instances, derivative consumers, numerical
@@ -131,8 +183,8 @@ raster_probe "$ref" design/v0.3/cuda_ad.clj
 
 Run the isolated experiment from modules/raster-core with
 `clojure -Srepro -J-Xmx2500m -J-Xss8m -M ../../design/v0.3/checked_ad_cases.clj`.
-The six cases passed 294 assertions on JDK 25 after the receiver and
-static-call changes. The experiment exercises the resolved interpreter,
+The ten cases passed 378 assertions on JDK 25, including 64 generated
+programs compared with independently propagated dense matrix columns. The experiment exercises the resolved interpreter,
 its emitted JVM implementation and ordinary Raster calls.
 
 The coupled recurrence starts with x = a and y = b, then advances both
