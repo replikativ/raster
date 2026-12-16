@@ -131,3 +131,58 @@ preview build. In one run the 65,536-element dot measured 0.944 ns/element
 for Raster versus 0.948 for Java. The last 64-element sample was 0.649
 versus 0.631 respectively. This uses primitive float arrays throughout.
 It does not measure value classes or establish an advantage for Valhalla.
+
+## Outlined training and live method replacement
+
+Run `raster_probe "$ref" design/v0.3/training-calls.clj` with the
+[Phase A environment](phase-a.md) in a fresh process. The experiment
+temporarily rebinds compiler functions. Neither trial is a production pass.
+The inherited Float64 training step differentiates a dense network and
+updates four parameter arrays. Each build passes the small nonzero-rate
+finite-difference check. Timing uses a zero rate for repeatability, 16
+inputs, equal hidden and output widths and one training example per call.
+The probe checks loss agreement and measures calling-thread allocations.
+Two warm samples per variant on JDK 25 give an indication of scale only.
+
+| Width | Trial | ns per step | bytes per step |
+|---|---|---:|---:|
+| 4 | Original | 2,685–3,082 | 8,208–8,232 |
+| 4 | Primitive helper captures for explicit conversions | 2,651–2,745 | 8,208 |
+| 4 | Primitive calls under stores | 2,046–2,093 | 4,032 |
+| 160 | Original | 342,428–384,069 | 1,669,656 |
+| 160 | Primitive helper captures for explicit conversions | 337,300–343,317 | 1,669,512 |
+| 160 | Primitive calls under stores | 150,612–151,199 | 302,664 |
+
+The helper trial removes 11 of 14 static valueOf sites in compute.
+Many execute once per step and small Long values are cached. Leave the
+helper ABI alone for now. The store trial removes 16 of 18 static
+Number.doubleValue sites. JFR samples show Double.valueOf inside the
+generated typed multiplication receiver. At width 160 the saving is
+within 48 bytes of two 24-byte boxes per updated parameter (28,480).
+The experiment includes all matching stores. It cannot attribute every
+allocation to a particular loop or establish a general throughput gain.
+
+### Admission for the next port
+
+The [live caller test](../../modules/raster-core/test/raster/compiler/backend/jvm/float_test.clj)
+keeps the same emitted methods across a Float leaf redefinition. Both
+the scalar caller and direct array store observe the new definition.
+A temporary implementation of the typed interface can return a boxed
+Double. The store uses Number.floatValue and writes 7.0f. Running the
+same test under the store trial throws ClassCastException because the
+primitive linker's MethodHandle.asType cannot narrow Double to float.
+This adversary changes the implementation Var directly. Ordinary same-signature
+deftm replacement works. The existing scalar primitive ABI already has
+the stricter fallback, so those two call contracts must remain distinct.
+
+Give the JVM emitter responsibility for a single immediate consumer's
+conversion. Start with resolved floating stores and exact primitive
+argument slots. Consume that demand once, leaving lexical initializers,
+Object operands and nested expressions in their own contexts. The runtime
+linker must preserve the original invk followed by Number conversion on
+every unproven root, including after relinking. Only an emitter-owned
+equivalent entry with matching carriers and no skipped input guards can
+replace that pair. A return annotation or a method named compute_prim
+is insufficient. Test nil, custom Number conversions, receiver changes
+during operands, invalid roots and repair, and aliased Object results before
+switching callers. No additional type inference belongs in this path.
