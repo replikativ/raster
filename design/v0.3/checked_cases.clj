@@ -26,6 +26,8 @@
 (r/deftm choose-array [flag :- Boolean xs :- (Array double) ys :- (Array double)] :- (Array double)
   (if flag xs ys))
 (r/deftm allocate [i :- Long] :- (Array double) (double-array i))
+(r/deftm float-result [x :- Double] :- Float x)
+(r/deftm log-result [x :- Float] :- Float (Math/log (double x)))
 (r/deftm float-sign [x :- Float] :- Float (Math/signum (float x)))
 (r/deftm int-abs [x :- Integer] :- Integer (Math/abs x))
 (r/deftm checked-int [x :- Long] :- Integer (int x))
@@ -209,6 +211,16 @@
     (doseq [f [reference jvm] other [nil (float-array 1) (object-array 1)]]
       (is (= :argument-class (failure #(f a other 0 3.0))))
       (is (= [1.0] (vec a))))))
+
+(deftest ieee-result-conversion
+  (let [{:keys [program reference jvm]} (plan #'float-result)]
+    (is (= [['double 'float]] (vec (keep :conversion (vals (:sites program))))))
+    (doseq [x [0.0 -0.0 16777217.0 16777219.0 Double/MIN_VALUE Double/MAX_VALUE
+               Double/NEGATIVE_INFINITY Double/POSITIVE_INFINITY Double/NaN]
+            run [reference jvm float-result]]
+      (is (java.util.Objects/equals (unchecked-float x) (run x)))))
+  (doseq [run (runners #'log-result)]
+    (is (java.util.Objects/equals Float/NEGATIVE_INFINITY (run (float 0.0))))))
 
 (deftest floating-narrowing-contracts
   ;; D2F in the current backend and checked RT.floatCast differ at infinity.

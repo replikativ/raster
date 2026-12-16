@@ -46,6 +46,7 @@
 (deftm count-input-factor [theta :- (Array double) cnt :- Long] :- Double
   (let [a (aget theta 0) k (aget theta 1)]
     (n/* 2.0 (response a k (double cnt)))))
+(deftm float-result [x :- Double] :- Float x)
 (deftm explicit-float [x :- Double] :- Float (float x))
 (deftm scalar-carry-region [x :- Double cnt :- Long] :- Double
   (par/reduce acc 1.0 i cnt (n/* acc x)))
@@ -323,14 +324,16 @@
         (is (= (count-input-factor (double-array [0.8 0.7]) cnt) value))
         (is (nil? inactive))
         (is (< (Math/abs (- (aget gradient 0) (/ (* 2.0 cnt) den))) 1e-12)))))
-  (let [p (prepared #'explicit-float)
-        f (#'reverse/compile-prepared-value+grad p)]
-    (doseq [x [0.1 -0.0 Double/MAX_VALUE Double/NaN]]
-      (let [[value gradient] (f x)]
-        (is (instance? Float value))
-        (is (= (Float/floatToRawIntBits (explicit-float x))
-               (Float/floatToRawIntBits value)))
-        (is (= 1.0 gradient))))))
+  (doseq [method [#'explicit-float #'float-result]
+          :let [f (#'reverse/compile-prepared-value+grad (prepared method))]
+          x [0.1 -0.0 16777217.0 Double/MAX_VALUE Double/NaN]]
+    (let [[value gradient] (f x)]
+      (is (instance? Float value))
+      (is (= (Float/floatToRawIntBits (unchecked-float x))
+             (Float/floatToRawIntBits (method x))
+             (Float/floatToRawIntBits value)))
+      (is (instance? Double gradient))
+      (is (= 1.0 gradient)))))
 
 (deftest producer-renewal-replaces-code-without-revalidating-old-artifacts
   (let [scope (create-ns (gensym "raster.ad.owned-renewal."))]

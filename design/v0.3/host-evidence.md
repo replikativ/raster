@@ -43,7 +43,7 @@ The checked-index migration below addresses the first. Reproduce with the
 [checked cases](checked_cases.clj) using the [B2 commands](package_B2_frontend.md).
 
 * Earlier JVM `deftm` implicit array indexing narrowed a long with L2I.
-  At 2^32, a read accesses element zero and a write changes it. Clojure
+  At 2^32, a read accessed element zero and a write changed it. Clojure
   and B2 throw ArithmeticException before the access. The behavior
   persisted after 10,000 warmup calls. Explicit `(int i)` throws on
   both paths, including the sampled `raster.arrays/aget`. The
@@ -56,7 +56,8 @@ The checked-index migration below addresses the first. Reproduce with the
 
 Before migration the checked cases passed 18 tests and 333 assertions. The existing JVM
 array-index region, owned active index and whole bytecode gradient suites
-passed 32 tests and 462 assertions. The compatibility cases then asserted both outcomes. For scalar Float probes, use the exact method and
+passed 32 tests and 462 assertions. The compatibility cases then asserted
+both outcomes. For scalar Float probes, use the exact method and
 verify its tags. The current `resolve-deftm-var` option `:dtype :float`
 looks for a `floats` array and can fall back to a scalar Double overload.
 
@@ -76,6 +77,40 @@ artifacts before comparing results. Allocation counts retain their separate
 raw JVM completion. Targeted index, allocation and reverse tests passed
 36 tests and 528 assertions on JDK 25. The standalone core passed 192
 tests and 1,612 assertions. Accelerator lowering remains unverified.
+
+### Declared Float results
+
+For a checked Double expression returning Float, B2 now selects an exact
+`TFloat, Double` method of `raster.types.promote/convert`. It emits the
+conversion as a guarded call on the returning path. The JVM method boundary
+and this method agree on IEEE narrowing, including halfway cases, signed
+zero, subnormal underflow and infinities. The previous Number fallback
+already used `.floatValue`. The new overload exposes the exact signature
+and takes precedence for Double arguments. It changes no promotion rule.
+
+The [checked cases](checked_cases.clj) include a Double expression returning
+Float and a Float log with a Double body. An isolated experiment removed
+outer `float` calls on compound results in a temporary copy of raster.math.
+Of 38 all-Float signatures, B2 selected 32. Four stopped at constants and
+two at static signatures. For the selected methods the interpreter, JVM
+bridge and ordinary typed call agreed on seven inputs each, including both
+infinities and NaN. This tested direct calls, with identical inputs for
+multi-argument methods. It did not verify inlining.
+
+Keep existing library casts until every inliner carries result completion
+into the caller. For example, widening the result of a Double-to-Float
+method back to Double must map 16777217.0 to 16777216.0. Copying just the
+body and a tag could return 16777217.0. An explicit checked host cast
+remains distinct. Automatic substitution of legacy Float bodies still
+requires resolving that difference.
+
+The [reverse test](../../test/raster/ad/whole_bytecode_gradient_test.clj)
+checks both explicit and declared rounding. The owned JVM pullback uses
+the continuous identity rule for this cast and projects the seed into
+the Double input space. This convention does not assert differentiability
+of the bit-level rounding operation. The isolated core passed 193 tests
+and 1,639 assertions, B2 passed 19 tests and 368 assertions, and the
+expanded owned gradient suite passed 19 tests and 365 assertions.
 
 ## Previous experiment · exact primitive host calls
 

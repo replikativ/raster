@@ -97,3 +97,15 @@
     (let [product (n/* x y)]
       (is (instance? Long product))
       (is (= (* (long x) (long y)) product)))))
+
+(deftm round-result [x :- Double] :- Float x)
+(deftm round-then-widen [x :- Double] :- Double (double (round-result x)))
+
+(deftest ieee-float-result
+  (let [token (promote/type-tag Float)]
+    (doseq [x [0.0 -0.0 16777217.0 16777219.0 Double/MIN_VALUE Double/MAX_VALUE
+               Double/NEGATIVE_INFINITY Double/POSITIVE_INFINITY Double/NaN]]
+      (let [expected (unchecked-float x)]
+        (is (java.util.Objects/equals expected (promote/convert token x)))
+        (is (java.util.Objects/equals expected (round-result x)))
+        (is (java.util.Objects/equals (double expected) (round-then-widen x)))))))

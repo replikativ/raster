@@ -80,6 +80,9 @@
 
 ;; Float conversions
 (deftm convert [t :- TFloat, x :- Float] :- Float x)
+;; IEEE narrowing for a declared Float result. Preserve the Number
+;; fallback's rounding while exposing an exact typed conversion to V1.
+(deftm convert [t :- TFloat, x :- Double] :- Float (clojure.lang.RT/uncheckedFloatCast x))
 (deftm convert [t :- TFloat, x :- Long] :- Float (float x))
 (deftm convert [t :- TFloat, x :- Integer] :- Float (float x))
 (deftm convert [t :- TFloat, x :- Number] :- Float (.floatValue ^Number x))
