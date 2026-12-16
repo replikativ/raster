@@ -1,0 +1,49 @@
+(ns raster.compiler.core.resolved-test
+  (:require [clojure.test :refer [deftest is]]
+            [raster.compiler.core.resolved :as r]))
+
+(def swap-until
+  {:params [0 1 2]
+   :body {:bindings [[3 [:call :more [0]]]]
+          :exit [:if 3
+                 {:bindings [[4 [:call :prev [0]]]] :exit [:recur [4 2 1]]}
+                 {:bindings [] :exit [:return 1]}]}})
+
+(deftest simultaneous-carries-and-tail-control
+  (let [compiled (eval (list 'fn '[n a b]
+                             (r/emit-body swap-until {:more 'clojure.core/pos? :prev 'clojure.core/dec}
+                                          '[n a b])))]
+    (doseq [n [0 1 2 10001]]
+      (let [args [n false nil] expected (if (even? n) false nil)]
+        (is (= expected (r/interpret swap-until {:more pos? :prev dec} args)))
+        (is (= expected (apply compiled args)))))))
+
+(deftest invalid-unselected-arms-decline-before-effects
+  (let [calls (atom 0)
+        targets {:more (fn [_] (swap! calls inc) true) :prev dec}]
+    (doseq [invalid [(assoc swap-until :params [0 1 1])
+                     (assoc-in swap-until [:body :exit 3 :exit] [:return 4])
+                     (assoc-in swap-until [:body :exit 2 :exit] [:recur [0]])
+                     (assoc-in swap-until [:body :bindings 0 0] 1)
+                     (assoc-in swap-until [:body :bindings 0 1 2] [3])
+                     (assoc-in swap-until [:body :exit 2 :bindings 0 1 1] :missing)
+                     (assoc-in swap-until [:body :exit 3 :exit] [:unknown])]]
+      (is (thrown? clojure.lang.ExceptionInfo (r/interpret invalid targets [0 nil false]))))
+    (is (zero? @calls))))
+
+(def ^:dynamic *callback* identity)
+
+(deftest ordered-calls-retain-unused-results-and-dynamic-bindings
+  (let [region {:params [0]
+                :body {:bindings [[1 [:call :callback [0]]] [2 [:call :callback [1]]]]
+                       :exit [:return 0]}}
+        emitted (eval (list 'fn '[x] (r/emit-body region
+                                      {:callback 'raster.compiler.core.resolved-test/*callback*}
+                                      '[x])))]
+    (doseq [f [#(r/interpret region {:callback #'*callback*} [1]) #(emitted 1)]]
+      (let [trace (atom [])]
+        (binding [*callback* (fn [x] (swap! trace conj x)
+                               (if (= x 2) (throw (ArithmeticException.)) (inc x)))]
+          (is (thrown? ArithmeticException (f)))
+          (is (= [1 2] @trace)))
+        (is (= 1 (f)))))))

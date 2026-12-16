@@ -1,0 +1,104 @@
+(ns raster.compiler.core.resolved
+  "Internal ordered regions. Slots are lexical IDs. A call site denotes an
+  already resolved operation, supplied separately by the host. The first
+  fragment has strict calls, tail branches and simultaneous loop carries.")
+
+(defn- check [ok reason form]
+  (when-not ok
+    (throw (ex-info "Invalid resolved region" {:reason reason :form form}))))
+
+(defn- slot? [x] (and (integer? x) (not (neg? x))))
+
+(defn validate!
+  "Check every branch before executing any operation. No user predicates
+  or callbacks are consulted. Return the sites required by this region."
+  [{:keys [params body] :as region}]
+  (check (and (= #{:params :body} (set (keys region)))
+              (vector? params) (every? slot? params)
+              (= (count params) (count (set params)))) :params region)
+  (let [sites (volatile! #{})]
+    (letfn [(operands [scope ids]
+              (check (and (vector? ids) (every? #(contains? scope %) ids)) :operand ids))
+            (block [scope {:keys [bindings exit] :as b}]
+              (check (and (map? b) (= #{:bindings :exit} (set (keys b)))
+                          (vector? bindings) (vector? exit)) :block b)
+              (let [scope
+                    (reduce
+                     (fn [s pair]
+                       (check (and (vector? pair) (= 2 (count pair))) :binding pair)
+                       (let [[id op] pair]
+                         (check (and (slot? id) (not (contains? s id))) :definition pair)
+                         (check (and (vector? op) (= 3 (count op)) (= :call (first op))
+                                     (keyword? (second op))) :operation op)
+                         (operands s (nth op 2))
+                         (vswap! sites conj (second op))
+                         (conj s id)))
+                     scope bindings)
+                    [kind arg yes no] exit]
+                (case kind
+                  :return (do (check (= 2 (count exit)) :exit exit)
+                              (operands scope [arg]))
+                  :if (do (check (= 4 (count exit)) :exit exit)
+                          (operands scope [arg])
+                          (block scope yes)
+                          (block scope no))
+                  :recur (do (operands scope arg)
+                             (check (and (= 2 (count exit)) (= (count params) (count arg)))
+                                    :carry exit))
+                  (check false :exit exit))))]
+      (block (set params) body)
+      @sites)))
+
+(defn- check-sites [region targets acceptable?]
+  (doseq [site (validate! region)]
+    (check (acceptable? (get targets site)) :missing-site site)))
+
+(defn interpret
+  "Reference execution. A supplied Var retains late dispatch on every call.
+  Tail transitions reuse the host stack. Exceptions propagate in program order."
+  [{:keys [params body] :as region} targets arguments]
+  (check-sites region targets ifn?)
+  (check (= (count params) (count arguments)) :arity arguments)
+  (loop [env (zipmap params arguments) {:keys [bindings exit]} body]
+    (let [env (reduce (fn [e [id [_ site ids]]]
+                        (assoc e id (apply (get targets site) (mapv e ids))))
+                      env bindings)
+          [kind arg yes no] exit]
+      (case kind
+        :return (env arg)
+        :if (recur env (if (env arg) yes no))
+        :recur (recur (zipmap params (mapv env arg)) body)))))
+
+(defn emit-body
+  "Lower to the existing CPU frontend. The compiler supplies trusted call
+  symbols and argument locals. The caller owns method and environment guards.
+  Returns data only. No expansion, method selection or eval occurs here."
+  [{:keys [params body] :as region} targets locals]
+  (check-sites region targets qualified-symbol?)
+  (check (and (= (count params) (count locals)) (every? simple-symbol? locals)
+              (= (count locals) (count (set locals)))) :locals locals)
+  (let [recursive? (volatile! false)
+        reserved (set locals)
+        fresh #(loop [s (gensym "value__")]
+                 (if (reserved s) (recur (gensym "value__")) s))]
+    (letfn [(emit [scope {:keys [bindings exit]}]
+              (let [[env forms]
+                    (reduce (fn [[env forms] [id [_ site ids]]]
+                              (let [local (fresh)]
+                                [(assoc env id local)
+                                 (conj forms local (apply list (get targets site) (mapv env ids)))]))
+                            [scope []] bindings)
+                    [kind arg yes no] exit
+                    tail (case kind
+                           :return (env arg)
+                           :if (list 'if (env arg) (emit env yes) (emit env no))
+                           :recur (do (vreset! recursive? true)
+                                      (apply list 'recur (mapv env arg))))]
+                (if (seq forms) (list 'let forms tail) tail)))]
+      ;; Bind the loop only for recursive regions. Keep the ordinary straight
+      ;; line path visible to Raster's typed walker.
+      (let [scope (zipmap params locals)
+            expr (emit scope body)]
+        (if @recursive?
+          (list 'loop (vec (mapcat #(vector % %) locals)) expr)
+          expr)))))
