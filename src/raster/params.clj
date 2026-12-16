@@ -36,7 +36,7 @@
             [raster.dl.optim :as optim]))
 
 ;; ----------------------------------------------------------------------
-(declare container-class-cache gen-container-class! value+grad-positional
+(declare gen-container-class! value+grad-positional
          alloc-zeros-like build-container)
 
 (def model-meta-for model/model-meta-for)
@@ -51,10 +51,8 @@
 ;; only the top-level train step uses a container.
 
 (defn- container-class-sym
-  "Name the container class by a hash of its leaf signature (syms + types), so
-  the same shape dedups, a DIFFERENT shape gets a DIFFERENT class, and
-  redefining a model with a changed spec is safe (no stale cached class — value
-  classes can't be redefined in place once loaded)."
+  "Hash the ordered ABI to choose a candidate name. Verify the full
+  signature and constructor identity before reusing that name."
   [fn-name arg leaves]
   (let [sig (mapv (juxt :sym :type) leaves)]
     (symbol (str (name fn-name) "__" (name arg) "__C"
@@ -355,7 +353,7 @@
          ;; container is a GPU-explodable SoA (per-field array kernel args).
          target-ns     (.ns ^clojure.lang.Var loss-var)
          cont-sym      (container-class-sym train-name w-arg leaves)
-         _             (gen-container-class! cont-sym leaves target-ns)
+         cinfo         (gen-container-class! cont-sym leaves target-ns)
          body          (gen-train-step-body-container flat-var original-args w-arg leaves optimizer)
          param-vec     (vec (concat
                              ['w-cont :- cont-sym]
@@ -382,7 +380,6 @@
          compiled      (apply pipeline/compile-aot train-var
                               (concat (when target-device [:target-device target-device])
                                       (when dtype [:dtype dtype])))
-         cinfo         (@container-class-cache cont-sym)
          mk            (fn [s tree] (build-container cinfo s tree))
          train-fn      (case optimizer
                          :adam (fn [w m v & rest-args]
@@ -409,31 +406,40 @@
 ;; REFERENCES, so it is built once and reused across training steps (the
 ;; optimizer mutates the arrays in place).
 
-(defonce ^:private container-class-cache (atom {}))
+(defonce ^:private container-definition-lock (Object.))
 
 (defn gen-container-class!
-  "Generate (once, cached by class-sym) a value-class container whose typed
-  fields are the canonical leaves of a tree arg. `leaves` are the treedef leaf
-  descriptors ({:sym :type ...}); `source-ns` is where the class + factory are
-  interned. Returns {:class-sym S :factory IFn :field-syms [...] :leaves ...}."
+  "Use the defining namespace's live factory as the cache. Only a matching
+  signature, class and constructor implementation can serve another request."
   [class-sym leaves source-ns]
-  (or (@container-class-cache class-sym)
-      (let [field-vec (vec (mapcat (fn [{:keys [sym type]}] [sym :- type]) leaves))
-            form (list 'raster.core/defvalue class-sym field-vec)]
-        (binding [*ns* source-ns] (eval form))
-        (let [factory @(ns-resolve source-ns (symbol (str "->" class-sym)))
-              info {:class-sym class-sym
-                    :factory factory
-                    :field-syms (mapv :sym leaves)
-                    :leaves (vec leaves)}]
-          (swap! container-class-cache assoc class-sym info)
-          info))))
+  (let [factory-sym (symbol (str "->" class-sym))
+        signature (mapv (juxt :sym :type) leaves)]
+    (locking container-definition-lock
+      (when-not (or (ns-resolve source-ns factory-sym) (ns-resolve source-ns class-sym))
+        (let [fields (vec (mapcat (fn [[sym type]] [sym :- type]) signature))]
+          (binding [*ns* source-ns]
+            (eval (list 'raster.core/defvalue class-sym fields)))
+          (alter-meta! (ns-resolve source-ns factory-sym) assoc ::signature signature)))
+      (let [v (ns-resolve source-ns factory-sym)
+            m (meta v)
+            {:keys [class implementation]} (:raster.core/value-constructor m)]
+        (when-not (and (var? v) (identical? source-ns (:ns m))
+                       (= signature (::signature m))
+                       (class? class) (identical? class (ns-resolve source-ns class-sym))
+                       (identical? implementation @v))
+          (throw (ex-info "Packed parameter class conflicts with the requested layout"
+                          {:reason :container-layout-conflict :class class-sym
+                           :expected signature :existing (::signature m)})))
+        {:class-sym class-sym :factory implementation
+         :field-syms (mapv :sym leaves) :leaves (vec leaves)}))))
 
 (defn build-container
   "Build a container instance from a runtime tree value, by flattening the
   value to its canonical leaves and calling the generated factory. Leaf order
   matches the value class' field order (both are the treedef canonical order)."
   [{:keys [factory]} spec value]
+  (pf/assert-tree-shape! spec value)
+  (pf/assert-no-identity-collisions! spec value)
   (apply factory (pf/flatten-value spec value)))
 
 (defn model-treedef

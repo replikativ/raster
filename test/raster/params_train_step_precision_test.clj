@@ -57,3 +57,27 @@
     (is (= 3.0 ((:train-fn step) w 100.0 0.125)))
     (is (= [4.875] (vec (:k/w w))))
     (is (= [2.125] (vec (:q/w w))))))
+
+(deftest packed-factory-is-owned-by-its-defining-namespace
+  (let [names (repeatedly 2 #(gensym "packed_test_"))
+        owners (mapv create-ns names)
+        leaves '[{:sym value :type (Array double)}]
+        make-factory (fn [owner] (:factory (params/gen-container-class! 'Box leaves owner)))]
+    (try
+      (doseq [owner owners] (binding [*ns* owner] (refer 'clojure.core)))
+      (let [[a b] (mapv make-factory owners)
+            x (double-array [1.0])]
+        (is (identical? a (make-factory (first owners))))
+        (is (not= (class (a x)) (class (b x))))
+        (is (thrown? clojure.lang.ExceptionInfo
+                     (params/gen-container-class! 'Box '[{:sym value :type (Array float)}] (first owners))))
+        (with-redefs-fn {(ns-resolve (first owners) '->Box) identity}
+          #(is (thrown? clojure.lang.ExceptionInfo (make-factory (first owners))))))
+      (finally (doseq [n names] (remove-ns n))))))
+
+(deftest invalid-packed-inputs-decline-before-construction
+  (let [spec '(HMap {:x (Param (Array double)) :y (Param (Array double))})
+        a (double-array [1.0]) b (double-array [2.0])
+        factory {:factory (fn [& _] (throw (AssertionError. "unexpected packing")))}]
+    (doseq [w [{:x a :y a} {:x a} {:x a :y b :extra nil}]]
+      (is (thrown? clojure.lang.ExceptionInfo (params/build-container factory spec w))))))
