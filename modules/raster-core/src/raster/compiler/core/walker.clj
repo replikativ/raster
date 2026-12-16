@@ -20,6 +20,7 @@
             [raster.compiler.core.types :as types]
             [raster.compiler.core.inference :as inf]
             [raster.compiler.ir.form :as form]
+            [raster.compiler.ir.contract :as contract]
             [raster.compiler.core.macroexpand :as mex]))
 
 ;; Signature-derived result typing lives in dispatch (with the parametric
@@ -1050,7 +1051,7 @@
         ;; Resolve names, then expand load lambdas BEFORE typing their consumers.
         ;; Substitution after typing retains stale tags when a decode widens precision.
         body (if (seq (:decode opts))
-               ((requiring-resolve 'raster.compiler.ir.contraction-facts/apply-load-transforms)
+               (contract/apply-load-transforms
                 (load-transform-source body body-ctx)
                 (into {} (map (fn [[operand expression]]
                                 [operand (load-transform-source expression

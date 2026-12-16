@@ -2,8 +2,7 @@
   (:require [clojure.test :refer [deftest testing is]]
             [raster.ad.jet :as jet]
             [raster.numeric :as n]
-            [raster.math :as math]
-            [raster.ad.forward :as ad]))
+            [raster.math :as math]))
 
 (defn- approx=
   "Approximate equality with tolerance."

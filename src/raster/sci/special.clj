@@ -13,7 +13,9 @@
   (:require [raster.core :refer [deftm]]
             [raster.arrays :refer [aget aset alength aclone]]
             [raster.math :as m]
-            [raster.numeric :as n :refer [+ - * /]]))
+            [raster.ad.forward :refer [->Dual]]
+            [raster.numeric :as n :refer [+ - * /]])
+  (:import [raster.ad.forward Dual]))
 
 ;; ================================================================
 ;; Constants
@@ -556,3 +558,131 @@
                      (/ 1.0 720.0))]
       (+ direct-sum integral (* 0.5 ns)
          b2-term b4-term b6-term))))
+
+;; Special functions (raster.sci.special) — concrete Double carriers
+;; (the primal calls the double-only special-function implementations)
+;; ================================================================
+
+;; erf: d/dx = 2/sqrt(pi) * exp(-x²)
+(deftm raster.sci.special/erf [x :- Dual] :- Dual
+  (let [xv (.v x)
+        scale (n/* 1.1283791670955126 (m/exp (n/- (n/* xv xv))))
+        px (.partials x)
+        len (alength px)
+        result (aclone px)]
+    (dotimes [i len]
+      (aset result i (n/* (aget px i) scale)))
+    (->Dual (raster.sci.special/erf xv) result)))
+
+;; erfc = 1 - erf: d/dx = -2/sqrt(pi) * exp(-x²)
+(deftm raster.sci.special/erfc [x :- Dual] :- Dual
+  (let [xv (.v x)
+        scale (n/* -1.1283791670955126 (m/exp (n/- (n/* xv xv))))
+        px (.partials x)
+        len (alength px)
+        result (aclone px)]
+    (dotimes [i len]
+      (aset result i (n/* (aget px i) scale)))
+    (->Dual (raster.sci.special/erfc xv) result)))
+
+;; erfinv: d/dy = sqrt(pi)/2 * exp(erfinv(y)²)
+(deftm raster.sci.special/erfinv [y :- Dual] :- Dual
+  (let [rv (raster.sci.special/erfinv (.v y))
+        scale (n/* 0.8862269254527579 (m/exp (n/* rv rv)))
+        py (.partials y)
+        len (alength py)
+        result (aclone py)]
+    (dotimes [i len]
+      (aset result i (n/* (aget py i) scale)))
+    (->Dual rv result)))
+
+;; lgamma: d/dx = digamma(x)
+(deftm raster.sci.special/lgamma [x :- Dual] :- Dual
+  (let [xv (.v x)
+        scale (raster.sci.special/digamma xv)
+        px (.partials x)
+        len (alength px)
+        result (aclone px)]
+    (dotimes [i len]
+      (aset result i (n/* (aget px i) scale)))
+    (->Dual (raster.sci.special/lgamma xv) result)))
+
+;; digamma: d/dx = trigamma(x)
+(deftm raster.sci.special/digamma [x :- Dual] :- Dual
+  (let [xv (.v x)
+        scale (raster.sci.special/trigamma xv)
+        px (.partials x)
+        len (alength px)
+        result (aclone px)]
+    (dotimes [i len]
+      (aset result i (n/* (aget px i) scale)))
+    (->Dual (raster.sci.special/digamma xv) result)))
+
+;; expit (sigmoid): d/dx = s(x)(1 - s(x))
+(deftm raster.sci.special/expit [x :- Dual] :- Dual
+  (let [sv (raster.sci.special/expit (.v x))
+        scale (n/* sv (n/- 1.0 sv))
+        px (.partials x)
+        len (alength px)
+        result (aclone px)]
+    (dotimes [i len]
+      (aset result i (n/* (aget px i) scale)))
+    (->Dual sv result)))
+
+;; logit: d/dx = 1/(x(1-x))
+(deftm raster.sci.special/logit [x :- Dual] :- Dual
+  (let [xv (.v x)
+        scale (n// 1.0 (n/* xv (n/- 1.0 xv)))
+        px (.partials x)
+        len (alength px)
+        result (aclone px)]
+    (dotimes [i len]
+      (aset result i (n/* (aget px i) scale)))
+    (->Dual (raster.sci.special/logit xv) result)))
+
+;; log1pexp (softplus): d/dx = expit(x)
+(deftm raster.sci.special/log1pexp [x :- Dual] :- Dual
+  (let [xv (.v x)
+        scale (raster.sci.special/expit xv)
+        px (.partials x)
+        len (alength px)
+        result (aclone px)]
+    (dotimes [i len]
+      (aset result i (n/* (aget px i) scale)))
+    (->Dual (raster.sci.special/log1pexp xv) result)))
+
+;; besselj0: d/dx J0(x) = -J1(x)
+(deftm raster.sci.special/besselj0 [x :- Dual] :- Dual
+  (let [xv (.v x)
+        scale (n/- (raster.sci.special/besselj1 xv))
+        px (.partials x)
+        len (alength px)
+        result (aclone px)]
+    (dotimes [i len]
+      (aset result i (n/* (aget px i) scale)))
+    (->Dual (raster.sci.special/besselj0 xv) result)))
+
+;; besselj1: d/dx J1(x) = J0(x) - J1(x)/x
+(deftm raster.sci.special/besselj1 [x :- Dual] :- Dual
+  (let [xv (.v x)
+        scale (n/- (raster.sci.special/besselj0 xv) (n// (raster.sci.special/besselj1 xv) xv))
+        px (.partials x)
+        len (alength px)
+        result (aclone px)]
+    (dotimes [i len]
+      (aset result i (n/* (aget px i) scale)))
+    (->Dual (raster.sci.special/besselj1 xv) result)))
+
+;; betainc: differentiable in x only (a, b parameters — same contract
+;; as the reverse template): d/dx I_x(a,b) = x^(a-1)(1-x)^(b-1)/B(a,b)
+(deftm raster.sci.special/betainc [a :- Double, b :- Double, x :- Dual] :- Dual
+  (let [xv (.v x)
+        scale (n// (n/* (n/pow xv (n/- a 1.0))
+                        (n/pow (n/- 1.0 xv) (n/- b 1.0)))
+                   (raster.sci.special/beta a b))
+        px (.partials x)
+        len (alength px)
+        result (aclone px)]
+    (dotimes [i len]
+      (aset result i (n/* (aget px i) scale)))
+    (->Dual (raster.sci.special/betainc a b xv) result)))

@@ -5,8 +5,7 @@
    have a flat form equal to it in exact arithmetic. Everything else (the GPU leaf, the CPU path,
    the device oracle) rests on that, so it is tested here directly rather than only via a kernel."
   (:require [clojure.test :refer [deftest is testing]]
-            [raster.compiler.ir.contract-stages :as cs]
-            [raster.compiler.ir.axis-map :as am]))
+            [raster.compiler.ir.contract-stages :as cs]))
 
 ;; q8_0-shaped: 2 stages, per-block scale on each operand
 (def ^:private q8-stages

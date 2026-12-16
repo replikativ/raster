@@ -14,9 +14,9 @@ test/raster/ad/bridge_regression_test.clj	34976
 test/raster/ad/compiled_value_grad_test.clj	39947
 test/raster/ad/composable_test.clj	23433
 test/raster/ad/conditional_test.clj	1725
-test/raster/ad/core_test.clj	21509
+modules/raster-core/test/raster/ad/core_test.clj	21509
 test/raster/ad/fixed_point_test.clj	28475
-test/raster/ad/jet_test.clj	22349
+modules/raster-core/test/raster/ad/jet_test.clj	22349
 test/raster/ad/laws_test.clj	18531
 test/raster/ad/lexical_dependency_test.clj	31972
 test/raster/ad/ordered_normalization_test.clj	32788
@@ -101,7 +101,7 @@ test/raster/compiler/core/inline_pure_lets_test.clj	145
 test/raster/compiler/core/intel_block_io_test.clj	23
 test/raster/compiler/core/layout_test.clj	2723
 test/raster/compiler/core/macroexpand_test.clj	103
-test/raster/compiler/core/numeric_constant_test.clj	67
+modules/raster-core/test/raster/compiler/core/numeric_constant_test.clj	67
 test/raster/compiler/core/op_descriptor_test.clj	42
 modules/raster-core/test/raster/compiler/core/params_flatten_test.clj	270
 modules/raster-core/test/raster/compiler/core/params_test.clj	29
@@ -128,7 +128,7 @@ test/raster/compiler/ir/attention_ad_test.clj	207
 test/raster/compiler/ir/attention_test.clj	213
 test/raster/compiler/ir/axis_map_test.clj	91
 test/raster/compiler/ir/buffer_view_test.clj	130
-test/raster/compiler/ir/contract_stages_test.clj	81
+modules/raster-core/test/raster/compiler/ir/contract_stages_test.clj	81
 test/raster/compiler/ir/contraction_closure_device_test.clj	146
 test/raster/compiler/ir/contraction_closure_test.clj	3113
 test/raster/compiler/ir/contraction_facts_test.clj	977
@@ -440,7 +440,7 @@ test/raster/linalg/qr_test.clj	78
 test/raster/linalg/sparse_csr_test.clj	1272
 test/raster/linalg/sparse_test.clj	808
 test/raster/linalg/svd_test.clj	896
-test/raster/math_test.clj	1019
+modules/raster-core/test/raster/math_test.clj	1019
 test/raster/nn_test.clj	75
 test/raster/numeric_test.clj	1095
 test/raster/ode/amr_cycle_contract_test.clj	14330
@@ -463,7 +463,7 @@ test/raster/ode/pde_test.clj	2759
 test/raster/ode/sde_test.clj	638
 test/raster/ode/sensitivity_test.clj	3286
 test/raster/ode/subcycle_primitives_test.clj	367
-test/raster/par_contract_test.clj	50
+modules/raster-core/test/raster/par_contract_test.clj	50
 test/raster/par_gather_test.clj	110
 test/raster/par_runtime_test.clj	99
 test/raster/par_scatter_test.clj	62
@@ -489,7 +489,7 @@ test/raster/quant/tile_test.clj	478
 test/raster/quant/train_device_test.clj	5533
 test/raster/quant/train_test.clj	7158
 test/raster/quant/x8_simd_test.clj	6293
-test/raster/random_test.clj	184
+modules/raster-core/test/raster/random_test.clj	184
 test/raster/render/shader_test.clj	111
 test/raster/runtime/artifact_provenance_test.clj	24
 test/raster/runtime/display_ownership_test.clj	118
@@ -527,4 +527,4 @@ test/raster/types/hierarchy_test.clj	572
 test/raster/types/int8_test.clj	442
 test/raster/types/number_types_test.clj	282
 test/raster/types/promote_test.clj	2242
-test/raster/types/traits_test.clj	923
+modules/raster-core/test/raster/types/traits_test.clj	923

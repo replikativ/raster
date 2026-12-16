@@ -20,7 +20,8 @@
    Extents may be numbers or symbols; index expressions fold to constants when everything is
    literal and stay symbolic otherwise."
   (:refer-clojure :exclude [shape])
-  (:require [raster.compiler.core.op-descriptor :as od]
+  (:require [raster.compiler.ir.contract :as contract]
+            [raster.compiler.core.op-descriptor :as od]
             [raster.compiler.ir.kernel-launch :as launch]))
 
 ;; ── construction ────────────────────────────────────────────────────────────────────
@@ -49,26 +50,14 @@
   (= (singleton-broadcast) amap))
 
 ;; ── queries ─────────────────────────────────────────────────────────────────────────
-(defn- mul
-  "Product that folds literals and stays symbolic otherwise."
-  [xs]
-  (let [xs (remove #(= 1 %) xs)]
-    (cond (empty? xs) 1
-          (every? number? xs) (reduce * xs)
-          (= 1 (count xs)) (first xs)
-          :else (let [nums (filter number? xs) syms (remove number? xs)
-                      k (reduce * 1 nums)]
-                  (if (= 1 k) (cons 'clojure.core/* syms)
-                      (cons 'clojure.core/* (cons k syms)))))))
-
-(defn group-extent [group] (mul (map second group)))
+(def group-extent contract/group-extent)
 
 (defn shape
   "Physical shape: one extent per group."
   [amap]
   (mapv group-extent (:groups amap)))
 
-(defn n-elements [amap] (mul (shape amap)))
+(defn n-elements [amap] (contract/extent-product (shape amap)))
 
 (defn axes
   "Flat list of iteration-axis symbols in map order (atomic order)."
@@ -78,46 +67,8 @@
 (defn rank [amap] (count (:groups amap)))
 
 ;; ── index generation (the single source of row-major decomposition) ──────────────────
-(defn- rowmajor
-  "Row-major flat index over `[[expr extent] …]` outer→inner: Σ_p expr_p × Π_{q>p} extent_q.
-   Folds literals; emits `clojure.core` index arithmetic (integer index math, per CLAUDE.md)."
-  [pairs]
-  (let [v (vec pairs)
-        n (count v)
-        terms (keep-indexed
-               (fn [p [e _]]
-                 (let [suf (mul (map second (subvec v (inc p) n)))]
-                   (cond (= 0 e) nil
-                         (= 1 suf) e
-                         :else (list 'clojure.core/* e suf))))
-               v)
-        ;; Flatten nested sums so that two maps with the same ATOMIC order produce a
-        ;; STRUCTURALLY identical index expression — that syntactic equality is what makes
-        ;; "a regroup is a pure reinterpretation, no data movement" checkable by `=`.
-        terms (mapcat (fn [t] (if (and (seq? t) (= 'clojure.core/+ (first t))) (rest t) [t]))
-                      (remove nil? terms))]
-    (case (count terms)
-      0 0
-      1 (first terms)
-      (cons 'clojure.core/+ terms))))
-
-(defn index-expr
-  "The operand's flat physical index as an S-expression of the iteration-axis symbols.
-   Row-major across groups; row-major within each group (so a merged group `[c h]` contributes
-   `c*H + h`). This is THE row-major decomposition — emitters call it instead of re-deriving."
-  [amap]
-  (rowmajor (for [g (:groups amap)]
-              [(rowmajor (for [[a e] g] [a e])) (group-extent g)])))
-
-(defn coordinate-exprs
-  "Return one row-major coordinate expression per physical axis-map group.
-
-  Unlike `index-expr`, this preserves physical rank for scheduled storage whose KernelParameter
-  is not flattened. A merged group still becomes one coordinate."
-  [amap]
-  (mapv (fn [group]
-          (rowmajor (for [[axis extent] group] [axis extent])))
-        (:groups amap)))
+(def index-expr contract/index-expr)
+(def coordinate-exprs contract/coordinate-exprs)
 
 ;; ── layout relations (what the gate and the rearrange-inserter ask) ──────────────────
 (defn canonical?

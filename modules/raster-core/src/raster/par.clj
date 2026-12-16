@@ -19,7 +19,10 @@
             [raster.core :refer [deftm broadcast reduce!]] ;; broadcast/reduce! are typed-macro stubs; scan defined locally
             [raster.arrays :refer [aget aset alength aclone]]
             [raster.numeric :as n]
-            [raster.compiler.ir.par :as ir.par]))
+            [raster.compiler.ir.par :as ir.par]
+            [raster.compiler.core.op-descriptor :as descriptor]
+            [raster.compiler.ir.contract :as contract]
+            [raster.compiler.ir.contract-stages :as stages]))
 
 ;; Splitmix64 constants — canonical definitions in ir.par, aliased here for macros
 (def SM-GAMMA ir.par/SM-GAMMA)
@@ -354,15 +357,13 @@
         ;; answer, not a slower one. See compiler/ir/contract_stages.clj; the GPU leaf that
         ;; actually schedules the levels is segop-opencl/generate-staged-contraction-kernel.
         _ (when (seq stages)
-            (let [legal ((requiring-resolve 'raster.compiler.ir.contract-stages/stages-legal?)
-                         stages contract-axes)]
+            (let [legal (stages/stages-legal? stages contract-axes)]
               (assert (:ok legal) (str "par/contract: illegal :stages (" (:reason legal) ")"))))
         body (if (seq decode)
-               ((requiring-resolve 'raster.compiler.ir.contraction-facts/apply-load-transforms)
-                body decode)
+               (contract/apply-load-transforms body decode)
                body)
         body (if (seq stages)
-               ((requiring-resolve 'raster.compiler.ir.contract-stages/flat-equivalent) stages body)
+               (stages/flat-equivalent stages body)
                body)
         ;; The result transform is the same region the typed kernels store through; an operand
         ;; read is the element at the coordinates its axis map names, in the free indices that
@@ -371,13 +372,10 @@
         (fn [value]
           (if epilogue
             (let [{:keys [acc expr operands]} epilogue
-                  index-expr (requiring-resolve 'raster.compiler.ir.axis-map/index-expr)
-                  rewrite (requiring-resolve
-                           'raster.compiler.core.op-descriptor/rewrite-aget-indices)
                   indices (into {} (clojure.core/map (fn [operand]
-                                                       [(:sym operand) (index-expr (:map operand))]))
+                                                       [(:sym operand) (contract/index-expr (:map operand))]))
                                 operands)]
-              `(let [~acc ~value] ~(rewrite expr indices)))
+              `(let [~acc ~value] ~(descriptor/rewrite-aget-indices expr indices)))
             value))
         free-syms   (mapv first free-axes)
         int-bounds  (mapv (fn [[_ b]] `(int ~b)) free-axes)
@@ -413,8 +411,7 @@
       ;; flatten-contract-axes collapses n≥2 axes into one flat index k-sym and substitutes
       ;; each original contract index in the body (one source of truth with the compiler path).
       (let [[k-sym k-bound sbody]
-            ((requiring-resolve 'raster.compiler.ir.contraction-facts/flatten-contract-axes)
-             contract-axes body)]
+            (contract/flatten-contract-axes contract-axes body)]
         `(let [~out-sym ~out ~F-sym ~F-expr]
            (dotimes [~f-sym ~F-sym]
              (let [~@decomp]

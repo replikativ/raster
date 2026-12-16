@@ -133,3 +133,10 @@
                                :scalars []
                                :dtype :double})
       (is (= expected (vec C))))))
+
+(deftest flattening-substitutes-only-free-axis-references
+  (let [out (double-array 1)]
+    (par/contract out [] [[b 2] [k 3]]
+                  (let [k (+ k 1)]
+                    (if (= 'b (symbol "b")) (+ (* 10.0 b) k) -100.0)))
+    (is (= [42.0] (vec out)))))

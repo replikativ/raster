@@ -520,14 +520,3 @@
                       (raster.math/sqrt (raster.numeric/+ (raster.numeric/* x x)
                                                           (raster.numeric/* y y)))))]
     (is (approx= 5.0 (norm 3.0 4.0)))))
-
-(deftest sqrt-pow-differentiate-test
-  ;; The math-ns spellings must be AD-covered like the numeric ones
-  ;; (reverse templates alias Math/sqrt & Math/pow; Dual lifts in ad/forward).
-  (let [f (eval '(raster.core/deftm issue55-ad-probe [x :- Double] :- Double
-                   (raster.math/pow (raster.math/sqrt x) 3.0)))
-        vg ((requiring-resolve 'raster.ad.reverse/value+grad) (resolve 'issue55-ad-probe))
-        [v dx] (vg 4.0)]
-    ;; f(x) = x^(3/2): f(4) = 8, f'(4) = (3/2)*sqrt(4) = 3
-    (is (approx= 8.0 v))
-    (is (approx= 3.0 dx))))

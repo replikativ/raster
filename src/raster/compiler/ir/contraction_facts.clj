@@ -21,7 +21,7 @@
    actual index. A declaration that fails verification does not fall back to derivation; it makes
    the whole extraction fail. Trusting a declared layout while having checked only its axis
    symbols is how a transpose rewrite risked a silent miscompile."
-  (:require [clojure.walk :as walk]
+  (:require [raster.compiler.ir.contract :as contract]
             [clojure.set :as set]
             [raster.compiler.core.util :as util]
             [raster.compiler.core.op-descriptor :as od]
@@ -50,35 +50,7 @@
                       {:reason :malformed-opts :opts (vec tail)})))
     (apply hash-map tail)))
 
-(defn flatten-contract-axes
-  "Normalize one or more contraction axes to the single reduced coordinate consumed by SegRed.
-   Returns `[index extent body]`, with original axis references replaced by row-major coordinate
-   decomposition. This is part of semantic fact construction, not an emitter-specific rewrite."
-  [contract-axes body]
-  (if (= 1 (count contract-axes))
-    (let [[[index extent]] contract-axes]
-      [index extent body])
-    (let [flat-index (gensym "contract_index__")
-          extents (mapv second contract-axes)
-          multiply (fn [values]
-                     (if (every? number? values)
-                       (reduce * values)
-                       (reduce (fn [left right]
-                                 (list 'clojure.core/* left right))
-                               values)))
-          flat-extent (multiply extents)
-          suffix (fn [position]
-                   (let [remaining (subvec extents (inc position))]
-                     (if (empty? remaining) 1 (multiply remaining))))
-          substitutions
-          (into {}
-                (map-indexed
-                 (fn [position [index _]]
-                   [index (list 'clojure.core/rem
-                                (list 'clojure.core/quot flat-index (suffix position))
-                                (nth extents position))])
-                 contract-axes))]
-      [flat-index flat-extent (walk/postwalk-replace substitutions body)])))
+(def flatten-contract-axes contract/flatten-contract-axes)
 
 (defn- canonical-reduction-facts
   [out free-axes contract-axes body opts dtype local-identities]
@@ -140,21 +112,7 @@
                        :sym sym :declared (am/index-expr declared) :actual idx})))
     declared))
 
-(defn apply-load-transforms
-  "Apply per-operand scalar load transforms to the core summand only.
-   The raw-load binder x is substituted capture-avoidingly; stage lifts and result
-   transforms are separate regions and must not receive these transformations."
-  [expression decodes]
-  (if (empty? decodes)
-    expression
-    (od/rewrite-aget-reads
-     ;; Decode declarations close over the surrounding scope, not locals in the summand.
-     ;; Freshen the summand first: its binders cannot capture decode captures, and a locally
-     ;; shadowed array must not acquire the outer array's load transform.
-     (util/alpha-convert expression)
-     (fn [read]
-       (when-let [decode (get decodes (od/aget-array-sym read))]
-         (util/subst-syms {'x read} decode))))))
+(def apply-load-transforms contract/apply-load-transforms)
 
 (defn surface-form
   "Spell contraction components in the temporary `raster.par/contract` target vocabulary."

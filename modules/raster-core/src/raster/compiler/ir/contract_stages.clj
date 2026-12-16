@@ -44,7 +44,7 @@
    scale is indexed by ITS map, not by pattern-matching — same rule as the epilogue seam)."
   (:require [raster.compiler.core.op-descriptor :as od]
             [raster.compiler.core.numeric-constant :as constant]
-            [raster.compiler.ir.axis-map :as am]
+            [raster.compiler.ir.contract :as contract]
             [raster.compiler.core.dtype :as dt]
             [clojure.set :as set]
             [clojure.walk :as walk]))
@@ -131,7 +131,7 @@
       {:ok false :reason :stage-extents-do-not-span-the-contract-axes
        :stage-extents (mapv :extent stages) :declared-extents (mapv second contract-axes)
        :spans (contract-extent stages)
-       :declared (am/group-extent (mapv vec contract-axes))}
+       :declared (contract/group-extent (mapv vec contract-axes))}
 
       (some? (:lift (peek stages)))
       {:ok false :reason :innermost-stage-has-a-lift :axis (:axis (peek stages))}
@@ -182,7 +182,7 @@
   "Total extent of the staged contract axis = product of the stage extents. Folds literals and
    stays symbolic otherwise (reuses the axis-map product so one rule covers both)."
   [stages]
-  (am/group-extent (mapv (fn [{:keys [axis extent]}] [axis extent]) stages)))
+  (contract/group-extent (mapv (fn [{:keys [axis extent]}] [axis extent]) stages)))
 
 (defn lift-operands
   "All operand specs across all stages, in outer→inner stage order. These become EXTRA kernel
@@ -195,7 +195,7 @@
   "Map of operand symbol → its flat index expression, taken from each operand's DECLARED axis-map.
    The emitter substitutes these into `(aget scale …)` rather than inferring strides."
   [stages]
-  (into {} (for [{:keys [sym map]} (lift-operands stages)] [sym (am/index-expr map)])))
+  (into {} (for [{:keys [sym map]} (lift-operands stages)] [sym (contract/index-expr map)])))
 
 (defn substitute-operand-indices
   "Rewrite `(aget s _)` → `(aget s <index from s's declared map>)` for every lift operand,
