@@ -558,46 +558,35 @@
   (let [result (dce/eliminate-dead-bindings form)]
     {:form (:form result) :stats (:stats result)}))
 
-(defn- undevirtualized-dispatch-call?
-  "True if sym is a generic dispatch call that should have been devirtualized.
-  Excludes par primitives (pmap, map!, reduce, etc.), Java system calls, and
-  other compiler IR forms."
+(defn- gpu-call-candidate?
+  "Historical conservative GPU guard. Includes ordinary host calls and
+   unresolved names. This is not evidence of generic dispatch."
   [sym]
   (and (op/undevirtualized-call? sym)
-       (symbol? sym)
-       (when-let [ns-str (namespace sym)]
-         ;; Only flag raster.* namespace calls (actual deftm dispatch)
-         (and (.startsWith ^String ns-str "raster.")
-              (not= ns-str "raster.par")
-              (not= ns-str "raster.ad.reverse")))))
-
-(defn- count-undevirtualized
-  "Count remaining undevirtualized dispatch calls in a form."
-  [form]
-  (cond
-    (and (seq? form) (= 'quote (first form))) 0
-    (value-completion/canonical-form? form)
-    (count-undevirtualized (:operand (value-completion/canonical-parts form)))
-    (seq? form)
-    (+ (if (undevirtualized-dispatch-call? (first form)) 1 0)
-       (reduce + 0 (map count-undevirtualized form)))
-    (vector? form) (reduce + 0 (map count-undevirtualized form))
-    :else 0))
+       (when-let [n (namespace sym)]
+         (and (.startsWith ^String n "raster.")
+              (not (contains? #{"raster.par" "raster.ad.reverse"} n))))))
 
 (defn- collect-undevirtualized
-  "Collect the surviving undevirtualized dispatch call FORMS in a form (for
-  diagnostics — the whole `(op arg…)` so the offending kernel/operands are
-  identifiable, not just the op name)."
+  "Collect candidates for the existing GPU rejection policy."
   [form]
   (cond
     (and (seq? form) (= 'quote (first form))) nil
     (value-completion/canonical-form? form)
     (collect-undevirtualized (:operand (value-completion/canonical-parts form)))
     (seq? form)
-    (concat (when (undevirtualized-dispatch-call? (first form)) [form])
+    (concat (when (gpu-call-candidate? (first form)) [form])
             (mapcat collect-undevirtualized form))
     (vector? form) (mapcat collect-undevirtualized form)
     :else nil))
+
+(defn- count-undevirtualized [form]
+  (count (collect-undevirtualized form)))
+
+(defn- dispatch-diagnostics [form opts]
+  (if (device/gpu-target? (:target-device opts))
+    (collect-undevirtualized form)
+    (:generic (inf/dispatch-forms form))))
 
 (def ^:dynamic *log-tag-census*
   "When true (or env RASTER_TAG_CENSUS is set), pass-fixpoint prints the
@@ -690,7 +679,7 @@
   under *log-tag-census* / RASTER_TAG_CENSUS)."
   [label form opts]
   (let [untagged (untagged-binding-pairs form)
-        undevirt (collect-undevirtualized form)
+        undevirt (dispatch-diagnostics form opts)
         non-exempt (remove census-exempt-binding? untagged)
         entry {:label label
                :untagged-bindings (count untagged)
@@ -766,11 +755,7 @@
           tagged (tag-binding-types (:form dce-result) (:param-env opts))
           ;; Resolve any remaining generic dispatch calls
           resolved (inline/resolve-generic-deftm-calls tagged (:param-env opts))
-          ;; Warn about surviving undevirtualized calls — on CPU these fall back to
-          ;; slow IFn.invoke (270ns dispatch vs 4ns .invk); on GPU they CANNOT lower
-          ;; to C and produce garbage. Name the ops so the type-inference gap is
-          ;; findable.
-          surviving (collect-undevirtualized resolved)
+          surviving (dispatch-diagnostics resolved opts)
           remaining (count surviving)
           op-freq (frequencies (map first surviving))
           examples (mapv (fn [f] (let [s (pr-str f)] (subs s 0 (min 200 (count s)))))
@@ -789,7 +774,7 @@
                            :target-device (:target-device opts)}))
           (binding [*out* *err*]
             (println (str "WARNING: " remaining " undevirtualized dispatch call(s) survive "
-                          "late-cleanup — CPU ~100x slowdown, GPU miscompile. "
+                          "late-cleanup. "
                           "Surviving ops: " (pr-str op-freq) " e.g. " (pr-str examples))))))
       {:form resolved
        :stats {:cse-aliases (:cse-aliases (:stats cse-result))

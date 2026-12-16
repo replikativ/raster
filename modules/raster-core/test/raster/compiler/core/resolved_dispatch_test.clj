@@ -81,3 +81,11 @@
     (is (identical? #'n/* (get-in body [:fn :var])))
     (is (identical? #'n/+ (get-in body [:args 0 :fn :var])))
     (is (= 'double (inf/checked-node-tag body)))))
+
+(deftest diagnostics-count-walked-calls-without-evaluating-them
+  (let [generic '(raster.compiler.core.resolved-dispatch-test/affine-cpu a x b)
+        typed '(.invk impl a x b)
+        literal (list 'quote [generic typed])
+        expr (list 'do literal '(raster.numeric/missing x) '(.invkExtra f x)
+                   (list 'clojure.core/identity generic) typed)]
+    (is (= {:generic [generic] :typed [typed]} (inf/dispatch-forms expr)))))

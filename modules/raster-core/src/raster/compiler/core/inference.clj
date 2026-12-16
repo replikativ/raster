@@ -23,6 +23,7 @@
             [raster.compiler.core.types :as types]
             [raster.compiler.core.typed-macros :as macros]
             [raster.compiler.core.util :as util]
+            [raster.compiler.core.value-completion :as completion]
             [raster.compiler.ir.form :as form]))
 
 (def ^:private tc-check-form-info-fn
@@ -656,6 +657,30 @@ stable physical-leaf order on every backend."}
   (when (symbol? sym)
     (when-let [v (ns-resolve source-ns sym)]
       (:raster.core/generic-function (meta v)))))
+
+(defn dispatch-forms
+  "Diagnostic scan of walked IR. Report typed calls and surviving calls to
+   actual generic Vars, including application namespaces. Never load a
+   namespace or dereference a Var. Unknown calls require separate backend
+   admission checks."
+  [expression]
+  (letfn [(children [x]
+            (cond
+              (and (seq? x) (= 'quote (first x))) nil
+              (completion/canonical-form? x) [(:operand (completion/canonical-parts x))]
+              :else (seq x)))]
+    (reduce (fn [out x]
+              (let [head (when (seq? x) (first x))]
+                (cond
+                  (= '.invk head) (update out :typed conj x)
+                  (and (qualified-symbol? head)
+                       (when-let [ns (find-ns (symbol (namespace head)))]
+                         (:raster.core/generic-function
+                          (meta (.findInternedVar ns (symbol (name head)))))))
+                  (update out :generic conj x)
+                  :else out)))
+            {:typed [] :generic []}
+            (tree-seq coll? children expression))))
 
 (defn- get-dispatch-table [sym]
   (when-let [v (resolve sym)]

@@ -27,7 +27,8 @@
   (:require [clojure.pprint]
             [clojure.walk]
             [clojure.string]
-            [raster.compiler.core.dispatch])
+            [raster.compiler.core.dispatch]
+            [raster.compiler.core.inference :as inf])
   (:import (java.lang.classfile ClassFile Instruction)
            (java.lang.management ManagementFactory)
            (javax.management ObjectName)))
@@ -691,23 +692,12 @@
     ;; Analyze a pipeline stage:
     (analyze-devirtualization some-form)"
   [form]
-  (let [devirt (atom 0) disp (atom 0) disp-ops (atom [])]
-    (clojure.walk/postwalk
-     (fn [f]
-       (when (and (seq? f) (symbol? (first f)))
-         (let [op (str (first f))]
-           (cond
-             (.startsWith op ".invk") (swap! devirt inc)
-             (or (.startsWith op "raster.numeric/")
-                 (.startsWith op "raster.math/"))
-             (do (swap! disp inc) (swap! disp-ops conj op)))))
-       f)
-     form)
-    (let [d @devirt s @disp total (+ d s)]
-      {:devirtualized d
-       :dispatched s
-       :dispatch-ops (vec (distinct @disp-ops))
-       :pct (if (pos? total) (* 100.0 (/ (double d) total)) 100.0)})))
+  (let [{:keys [typed generic]} (inf/dispatch-forms form)
+        d (count typed) s (count generic) total (+ d s)]
+    {:devirtualized d
+     :dispatched s
+     :dispatch-ops (vec (distinct (map (comp str first) generic)))
+     :pct (if (pos? total) (* 100.0 (/ (double d) total)) 100.0)}))
 
 (defn analyze-pipeline-devirtualization
   "Analyze devirtualization across all pipeline stages for a deftm var.

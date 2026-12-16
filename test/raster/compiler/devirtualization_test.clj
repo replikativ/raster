@@ -56,10 +56,21 @@
         (is (zero? dispatched)
             (str v " lost the declared type of raster.numeric/pi"))))))
 
-;; NOTE: analyze-devirtualization currently only detects un-devirtualized
-;; raster.numeric/raster.math ops, NOT un-devirtualized user-deftm calls (e.g.
-;; byte-dist inside local-join-bytes!, which still runs via runtime dispatch).
-;; Extending it to flag user-deftm dispatch is tracked follow-up work.
+(deftest dispatch-diagnostics-use-registered-generic-vars
+  (let [scope (create-ns (gensym "application.dispatch."))]
+    (try
+      (binding [*ns* scope]
+        (refer 'clojure.core)
+        (eval '(raster.core/deftm scale_m_user [x :- Double] :- Double x)))
+      (let [op (symbol (str (ns-name scope)) "scale_m_user")
+            call (list op 'x)
+            host '(raster.compiler.devirtualization-test/dispatch-counts x y)
+            expr (list 'do host (list 'quote call) '(.invk impl x) call)]
+        (is (= [call] (#'pipeline/dispatch-diagnostics expr {})))
+        (is (= {:dispatched 1 :devirtualized 1 :dispatch-ops [(str op)] :pct 50.0}
+               (inspect/analyze-devirtualization expr)))
+        (is (= [host] (#'pipeline/collect-undevirtualized expr))))
+      (finally (remove-ns (ns-name scope))))))
 
 (deftest numeric-op-over-core-arithmetic-devirtualizes
   ;; A raster.numeric op whose OPERAND is a clojure.core arithmetic result (the legal
