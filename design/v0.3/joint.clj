@@ -1,0 +1,173 @@
+(ns joint
+  "Closed FP64 array experiment. Slot IDs are topological indices. Array
+  shapes are concrete widths. No method lookup or user callbacks at execution."
+  (:refer-clojure :exclude [derive])
+  (:require [checked-frontend :as frontend] [checked-linear :as lin] [checked-ad :as ad]))
+
+;; A projection maps each position in a flattened domain to one group.
+;; The compact [stride groups length] form includes broadcast, rows and columns.
+(defn projection [stride groups length] {:stride stride :groups groups :length length})
+(defn indexed [groups indices] {:groups groups :length (count indices) :indices indices})
+(defn group-at [{:keys [stride groups indices]} i]
+  (if indices (indices i) (mod (quot i stride) groups)))
+
+(defn- extent! [n]
+  (ad/admit! (and (pos-int? n) (<= n Integer/MAX_VALUE)) :extent)
+  n)
+
+(defn- check-index! [{:keys [length groups indices stride] :as p}]
+  (extent! length)
+  (extent! groups)
+  (if (contains? p :indices)
+    (ad/admit! (and (= #{:indices :length :groups} (set (keys p)))
+                    (vector? indices) (= length (count indices))
+                    (every? #(and (nat-int? %) (< % groups)) indices)) :indices)
+    (do (ad/admit! (= #{:length :groups :stride} (set (keys p))) :projection)
+        (extent! stride))))
+
+(defn- infer [widths node]
+  (ad/admit! (and (vector? node) (= 3 (count node))) :node)
+  (let [[op xs attr] node]
+    (ad/admit! (and (vector? xs) (every? #(and (nat-int? %) (< % (count widths))) xs))
+               :scope)
+    (let [[a b] (mapv widths xs)]
+      (case op
+        :input (do (ad/admit! (empty? xs) :arity) (extent! attr))
+        (:add :multiply) (do (ad/admit! (and (= 2 (count xs)) (= a b) (nil? attr)) :binary) a)
+        :scan (do (ad/admit! (and (= 1 (count xs)) (#{:prefix :suffix} attr)) :scan) a)
+        (:gather :scatter)
+        (let [_ (check-index! attr)
+              [from to] ((if (= op :gather) identity reverse) [(:groups attr) (:length attr)])]
+          (ad/admit! (and (= 1 (count xs)) (= a from)) :projection-shape)
+          to)
+        (ad/admit! false :operation)))))
+
+(defn check [{:keys [nodes outs]}]
+  (ad/admit! (and (vector? nodes) (vector? outs) (seq outs)) :graph)
+  (let [widths (reduce #(conj %1 (infer %1 %2)) [] nodes)]
+    (ad/admit! (every? #(and (nat-int? %) (< % (count nodes))) outs) :outputs)
+    {:nodes nodes :outs outs :widths widths
+     :inputs (vec (keep-indexed #(when (= :input (first %2)) %1) nodes))}))
+
+(defn extend-graph [graph build]
+  (let [nodes (volatile! (:nodes graph))
+        emit (fn [op xs attr] (let [id (count @nodes)] (vswap! nodes conj [op xs attr]) id))
+        outs (build emit)]
+    (check {:nodes @nodes :outs outs})))
+
+(defn program [widths build]
+  (extend-graph {:nodes []} (fn [emit] (build emit (mapv #(emit :input [] %) widths)))))
+
+(defn lift-map
+  "Freeze one checked straight-line Double method at staging time. Re-stage
+  after edits. The resulting closed graph does not dispatch at invocation."
+  [prepared width]
+  (let [params (get-in prepared [:lowered :parameters])
+        _ (ad/admit! (and (seq params) (every? #{Double} params)) :map-domain)
+        {:keys [region ops sites result]} (ad/prepare-primal prepared (repeat (count params) 0.0))
+        {:keys [bindings exit]} (:body region)]
+    (ad/admit! (and (= Double result) (= :return (first exit))
+                    (every? #{:add :multiply} (vals ops))) :map-region)
+    ;; These exact binary Double entries dispatch only on classes.
+    (doseq [site (vals sites)] ((frontend/selection-check site) [0.0 0.0]))
+    (program (repeat (count params) width)
+             (fn [emit inputs]
+               (let [env (reduce (fn [env [id [kind site xs]]]
+                                   (ad/admit! (= :call kind) :map-binding)
+                                   (assoc env id (emit (ops site) (mapv env xs) nil)))
+                                 (zipmap (:params region) inputs) bindings)]
+                 [(env (second exit))])))))
+
+(defn matvec [emit rows cols a x]
+  (let [n (* rows cols)
+        tiled (emit :gather [x] (projection 1 cols n))
+        products (emit :multiply [a tiled] nil)]
+    (emit :scatter [products] (projection cols rows n))))
+
+(defn- adjoint [[op attr]]
+  (case op
+    :read [op attr]
+    :scan [:scan ({:prefix :suffix :suffix :prefix} attr)]
+    :gather [:scatter attr]
+    :scatter [:gather attr]))
+
+(defn- differential [{:keys [nodes widths outs inputs]} wrt]
+  (ad/admit! (and (vector? wrt) (seq wrt) (= wrt (vec (distinct wrt)))
+                  (every? (set inputs) wrt)) :active-inputs)
+  (let [ports #(mapv (fn [id] [id (widths id)]) %)
+        [_ rows]
+        (reduce-kv
+         (fn [[live rows] id [op xs attr]]
+           (let [edges (case op
+                         :input []
+                         (:add :multiply) (ad/edges op xs live #(vector :read %))
+                         (when (live (first xs)) [[(first xs) [op attr]]]))]
+             (if (seq edges)
+               [(conj live id) (conj rows [id (widths id) edges])]
+               [live rows])))
+         [(set wrt) []] nodes)]
+    (ad/admit! (every? (into (set wrt) (map first rows)) outs) :passive-output)
+    {:inputs (ports wrt) :outputs (ports outs) :rows (ad/live-rows rows outs)}))
+
+(defn derive
+  "Return ordinary equations for primal and seeded push or pull. Each seed
+  is a new input. Materialization stays undecided until scheduling."
+  [graph wrt mode]
+  (let [{:keys [nodes outs] :as g} (check graph)
+        d (differential g wrt)
+        {:keys [inputs rows outputs]} (case mode :push d :pull (lin/transpose-rows d adjoint))
+        joint
+        (extend-graph
+         g (fn [emit]
+             (let [seeds (into {} (map (fn [[id w]] [id (emit :input [] w)]) inputs))
+                   slots (reduce
+                          (fn [env [id _ terms]]
+                            (let [terms (mapv (fn [[src k]]
+                                                (let [x (env src) [op a] k]
+                                                  (case op
+                                                    nil x
+                                                    :read (emit :multiply [a x] nil)
+                                                    (emit op [x] a)))) terms)]
+                              (assoc env id (reduce #(emit :add [%1 %2] nil) terms))))
+                          seeds rows)]
+               (ad/admit! (every? #(some? (first %)) outputs) :unused-input)
+               (into outs (map #(slots (first %))) outputs))))
+        cut (count nodes)
+        derivative (subvec (:outs joint) (count outs))
+        reads (concat derivative (mapcat second (subvec (:nodes joint) cut)))]
+    {:joint joint :cut cut :primal g :derivative derivative
+     :residuals (vec (sort (set (filter #(< % cut) reads))))}))
+
+(defn split
+  "Expose just the primal values read across a delayed derivative boundary."
+  [{:keys [joint cut primal derivative residuals]}]
+  (let [{:keys [nodes widths]} joint
+        backward (program
+                  (mapv widths residuals)
+                  (fn [emit ids]
+                    (let [env (reduce (fn [e id]
+                                        (let [[op xs a] (nodes id)]
+                                          (assoc e id (emit op (mapv e xs) a))))
+                                      (zipmap residuals ids) (range cut (count nodes)))]
+                      (mapv env derivative))))]
+    [(check (update primal :outs into residuals)) backward]))
+
+(defn- evaluate [[op xs a] values]
+  (let [[x y] (mapv values xs)]
+    (case op
+      :add (mapv + x y)
+      :multiply (mapv * x y)
+      :gather (mapv #(x (group-at a %)) (range (:length a)))
+      :scatter (reduce-kv (fn [v i z] (update v (group-at a i) + z))
+                          (vec (repeat (:groups a) 0.0)) x)
+      :scan (let [order (if (= a :prefix) identity reverse)]
+              (vec (order (rest (reductions + 0.0 (order x)))))))))
+
+(defn run [graph args]
+  (let [{:keys [nodes outs widths inputs]} (check graph)
+        env (zipmap inputs args)]
+    (ad/admit! (and (= (count inputs) (count args))
+                    (every? #(and (vector? (env %)) (= (widths %) (count (env %)))
+                                  (every? double? (env %))) inputs)) :arguments)
+    (let [values (reduce-kv (fn [vs i node] (conj vs (or (env i) (evaluate node vs)))) [] nodes)]
+      (mapv values outs))))

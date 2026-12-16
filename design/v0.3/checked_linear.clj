@@ -31,11 +31,11 @@
       (check (and (carrier? c) (or (nil? id) (= c (env id)))) :output)))
   program)
 
-(defn transpose
+(defn transpose-rows
   "Reverse data dependencies. Give each output occurrence a separate seed.
   Preserve operand order within a row and reverse execution order across rows."
-  [program]
-  (let [{:keys [inputs rows outputs residuals]} (validate program)
+  [checked-program adjoint]
+  (let [{:keys [inputs rows outputs residuals]} checked-program
         seeds (mapv (fn [i [_ c]] [i c]) (range) outputs)
         pending (reduce-kv (fn [m i [id]]
                              (if (nil? id) m (update m id (fnil conj []) [i nil])))
@@ -47,12 +47,15 @@
               remaining (dissoc pending id)]
           (recur (next todo)
                  (if edges
-                   (reduce (fn [m [src k]] (update m src (fnil conj []) [dst k]))
+                   (reduce (fn [m [src k]] (update m src (fnil conj []) [dst (when k (adjoint k))]))
                            remaining terms)
                    remaining)
                  (if edges (conj out [dst c edges]) out)
                  (if terms results (conj results [dst c]))))
-        (validate {:inputs seeds :rows out :outputs results :residuals residuals})))))
+        {:inputs seeds :rows out :outputs results :residuals residuals}))))
+
+(defn transpose [program]
+  (validate (transpose-rows (validate program) identity)))
 
 (defn- project [c x] (if (= c Float) (unchecked-float x) (double x)))
 

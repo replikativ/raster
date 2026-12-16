@@ -233,13 +233,13 @@
                                         (assoc s :target (host-link classes s))
                                         (select-site tags s)))))))
 
-(defn- link [{:keys [args entry table owner subtypes guard]}]
+(defn selection-check [{:keys [args entry table owner subtypes guard]}]
   ;; Check runtime selection once for the first real argument tuple.
   ;; Exact boxed scalar classes make membership independent of value.
   (let [classes (:check-classes entry)
         target (or (:typed-target-fn entry) (:target-fn entry))
         linked (volatile! nil)]
-    (fn [& values]
+    (fn [values]
       (require! (and (me/var-snapshot-current? owner)
                      (identical? subtypes @dispatch/subtype-registry)
                      (not dispatch/*trace-dispatch*)) :stale nil)
@@ -257,9 +257,14 @@
                            (identical? target (or (:typed-target-fn selected) (:target-fn selected))))
                       :runtime-selection nil)
             (vreset! linked live))))
-      (if guard
-        (require! (me/source-entry-current? guard) :stale-callee nil)
-        (apply target values)))))
+      (when guard (require! (me/source-entry-current? guard) :stale-callee nil)))))
+
+(defn- link [{:keys [guard entry] :as site}]
+  (let [check (selection-check site)
+        target (or (:typed-target-fn entry) (:target-fn entry))]
+    (fn [& values]
+      (check values)
+      (when-not guard (apply target values)))))
 
 (defn- bind-token [{:keys [token conversion]} f]
   (if-not conversion f
