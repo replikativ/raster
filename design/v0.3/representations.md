@@ -179,3 +179,33 @@ JIT optimization already removes almost all temporary allocation here.
 Check stored values separately. An identity-free class alone does not
 establish flat storage, particularly for nullable arrays. Measure array
 layout separately before claiming flattening. These are diagnostics only.
+
+### Valhalla lworld 12e87d09246d · JDK 28
+
+Run `bash design/v0.3/value_matrix.sh` from the worktree root. The script
+runs the same probe in five fresh JVMs. The final run adds the VM-internal
+LooselyConsistentValue annotation via an isolated source overlay. This is
+a single-threaded layout experiment only. The JDK permits torn reads of
+these values under concurrent updates. No Raster runtime code opts in.
+
+| Pair of doubles | VM-reported flat | Temporary ns | Scan ns | Fill + scan ns | Fill + scan allocated bytes |
+|---|---|---:|---:|---:|---:|
+| JDK 25 fallback | unqueried | 0.93 | 1.17 | 6.59 | 32 |
+| JDK 28 fallback | unqueried | 0.95 | 1.24 | 5.86 | 24 |
+| JDK 28 preview | no | 0.96 | 1.34 | 7.52 | 32 |
+| Preview, null-restricted request | no | 0.92 | 1.13 | 6.47 | 32 |
+| Preview, null-restricted and loosely consistent | yes | 1.02 | 1.02 | 2.16 | <0.01 |
+
+Units are per pair. One JVM per variant with seven measured batches.
+The array is allocated before measurement. These numbers measure allocation
+during replacement and scan, never total live storage. Use within-run
+comparisons only. The ordinary nullable and restricted preview arrays both
+reported atomic updates. Only the experimental flat array reported non-atomic
+updates. All checksums matched.
+
+V1d must distinguish identity freedom, nullability, atomicity and actual
+layout. A future backend may consider non-atomic storage only with a
+race-freedom argument covering writers and readers, including publication.
+Retain ordinary storage semantics otherwise. A product representation in
+separate primitive arrays is a useful next comparison under the same
+ownership constraints.

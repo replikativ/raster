@@ -27,10 +27,19 @@
     (dotimes [_ 20] (assert (== (* size (dec size)) (double (f)))))
     (let [elapsed (- (System/nanoTime) start) bytes (- (allocated) before)]
       [(/ elapsed (* 20.0 size)) (/ bytes (* 20.0 size))])))
-(let [a (make-array Pair size)
+;; Keep unstable VM APIs out of the runtime and off the stock-JDK path.
+(let [a (if (Boolean/getBoolean "probe.restricted")
+          (eval '(jdk.internal.value.ValueClass/newNullRestrictedNonAtomicArray
+                  Pair (int size) (->Pair 0.0 0.0)))
+          (make-array Pair size))
       _ (fill a)
       probes [[:temporary #(ephemeral size)] [:scan #(scan a)] [:fill-scan #(scan (fill a))]]]
   (prn :runtime (str (Runtime/version)) :flags (str (.accessFlags Pair)))
+  (when (Boolean/getBoolean "probe.layout")
+    (prn :layout ((eval '(fn [a]
+                           {:flat (jdk.internal.value.ValueClass/isFlatArray a)
+                            :atomic (jdk.internal.value.ValueClass/isAtomicArray a)
+                            :restricted (jdk.internal.value.ValueClass/isNullRestrictedArray a)})) a)))
   (dotimes [_ 5] (doseq [[_ f] probes] (batch f)))
   (dotimes [_ 7] (doseq [[label f] probes] (prn label (batch f)))))
 (shutdown-agents)
