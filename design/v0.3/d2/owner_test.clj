@@ -1,6 +1,7 @@
 (ns d2.owner-test
   (:require [clojure.test :refer [deftest is run-tests]]
             [b0.resident :as ref]
+            [b0.region :as region]
             [d2.owner :as o])
   (:import [java.util Random]
            [java.util.concurrent CountDownLatch]))
@@ -70,6 +71,43 @@
   (let [t (o/reserve! o [] [[id span]])]
     (o/signal! o t :submit)
     (o/signal! o t :complete)))
+
+(deftest exclusive-region-projection
+  ;; Project only admitted kernels. D2 sees one exclusive destination
+  ;; reservation and the external input leases, never a self-conflicting
+  ;; read and write. The old-value proof stays a compiler obligation.
+  (doseq [cut (range 1 8)
+          events [[:reject] [:submit :complete] [:submit :publish]
+                  [:uncertain :failed] [:submit :uncertain :publish]]]
+    (let [owner (o/owner {:arena 8})
+          _ (fill! owner :arena [0 8])
+          [s root] (region/arena 8 8)
+          [s init] (region/reserve s root [] [{:write [0 8] :old []}])
+          [s] (region/signal s init :submit)
+          [s root] (region/signal s init :complete)
+          [s left right] (region/split s root cut)
+          [s lease] (region/borrow s left [0 cut])
+          input (o/retain! owner :arena [0 cut])
+          out [cut 8]
+          [s op] (region/reserve s right [lease] [{:write out :old [out]}])
+          task (o/reserve! owner [input] [[:arena out]])
+          s (region/release s lease)]
+      (is (o/release! owner input))
+      (compare-state (:memory s) owner)
+      (loop [state s [event & more] events]
+        (let [[next cap published] (region/signal state op event)
+              result (o/signal! owner task event)]
+          (is (some? result))
+          (compare-state (:memory next) owner)
+          (if more
+            (do (is (nil? cap))
+                (is (nil? (o/reserve! owner [] [[:arena [0 1]]])))
+                (recur next more))
+            (let [ready (if published (region/release next published) next)
+                  [joined all] (region/join ready left cap)]
+              (when published (is (o/release! owner (first result))))
+              (is (o/close! owner :arena))
+              (compare-state (:memory (region/close joined all)) owner))))))))
 
 (deftest sparse-large-address-space
   (let [n Long/MAX_VALUE o (o/owner {:x n})]
