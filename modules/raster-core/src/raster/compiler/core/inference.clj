@@ -293,12 +293,15 @@
   The result includes diagnostics. Consumers must reject errors before reading the AST."
   [fn-name params annotations body source-ns]
   (let [check-fn (tc-check-form-info source-ns)
+        ;; Check the same JVM parameter carriers as the typed implementation.
+        ;; Host overload resolution needs these before checking the body.
+        typed-params (types/build-prim-hinted-params params annotations)
         fn-params (vec (mapcat (fn [p ann]
                                  (let [tc-type (if ann
                                                  (raster-ann->tc-type ann)
                                                  'clojure.core.typed/Any)]
                                    [p :- tc-type]))
-                               params annotations))
+                               typed-params annotations))
         body-expr (if (= 1 (count body)) (first body) (cons 'do body))
         wrapped (list 'clojure.core.typed/fn fn-params body-expr)]
     ;; Resolve referred operations in the defining namespace.
