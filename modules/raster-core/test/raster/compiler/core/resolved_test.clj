@@ -57,3 +57,27 @@
         (is (java.util.Objects/equals x (compiled)))))
     (doseq [x ['(throw (Exception.)) 'x [1] :k (Object.)]]
       (is (thrown? clojure.lang.ExceptionInfo (r/emit-body (program x) {} []))))))
+
+(deftest scoped-loop-initialization-and-captures
+  (let [region {:params [0]
+                :body {:bindings [[1 [:call :init [0]]]]
+                       :exit [:loop [2] [1]
+                              {:bindings [[3 [:call :more [2]]]]
+                               :exit [:if 3
+                                      {:bindings [[4 [:call :prev [2]]]] :exit [:recur [4]]}
+                                      {:bindings [] :exit [:return 0]}]}]}}
+        targets {:init #'*callback* :more pos? :prev dec}
+        emitted (eval (list 'fn '[n]
+                            (r/emit-body region {:init 'raster.compiler.core.resolved-test/*callback*
+                                                 :more 'clojure.core/pos? :prev 'clojure.core/dec}
+                                         '[n])))
+        calls (atom 0)]
+    (binding [*callback* (fn [n] (swap! calls inc) n)]
+      (doseq [invalid [(assoc-in region [:body :exit 1] [0])
+                       (assoc-in region [:body :exit 2] [2])
+                       (assoc-in region [:body :exit 2] [])
+                       (assoc-in region [:body :exit 3 :exit 2 :exit] [:recur []])]]
+        (is (thrown? clojure.lang.ExceptionInfo (r/interpret invalid targets [8]))))
+      (is (zero? @calls))
+      (is (= 8 (r/interpret region targets [8]) (emitted 8)))
+      (is (= 2 @calls)))))

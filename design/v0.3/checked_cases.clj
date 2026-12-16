@@ -31,6 +31,18 @@
 (r/deftm identity-double [x :- Double] :- Double x)
 (r/deftm counted [x :- Long] :- Long
   (loop [i 0 acc x] (if (< i x) (recur (inc i) (n/+ acc x)) acc)))
+(r/deftm rotate [x :- Long y :- Long limit :- Long] :- Long
+  (loop [i 0 a x b y]
+    (if (< i limit) (recur (inc i) b a) a)))
+(r/deftm nested [x :- Long limit :- Long] :- Long
+  (loop [i x j (inc i)]
+    (if (< i limit)
+      (recur (inc i) i)
+      (loop [k x acc j]
+        (if (< k i) (recur (inc k) (inc acc)) acc)))))
+(r/deftm unused-carry [x :- Long limit :- Long] :- Long
+  (loop [i 0 a x]
+    (if (< i limit) (recur (inc i) (inc a)) x)))
 (r/deftm discard [x :- Long] :- Long (do (n/+ x 1) x))
 (r/deftm captured [x :- Double] :- Double ((fn [y] (n/+ y x)) x))
 (r/deftm wide [x :- Double] :- Double
@@ -55,6 +67,9 @@
                       [#'hyp [[-2.0 4.0] [0.0 -0.0]]]
                       [#'cube [[2.5] [-0.0] [Double/NaN]]]
                       [#'shadow [[-1.0] [3.0]]]
+                      [#'rotate [[3 7 0] [3 7 1] [3 7 2] [3 7 10001]]]
+                      [#'nested [[3 0] [0 4] [-1 1]]]
+                      [#'counted [[0] [-2] [3] [1000]]]
                       [#'long-sum [[3 5] [0 -7]]]
                       [#'choose [[true 4.0] [false 4.0]]]
                       [#'wide [[2.0]]]]]
@@ -107,7 +122,7 @@
 (deftest boundaries
   (doseq [v [#'converted]]
     (is (= :return-carrier (:declined (plan v))) (str v)))
-  (doseq [v [#'counted #'captured]]
+  (doseq [v [#'captured]]
     (is (:declined (plan v)) (str v)))
   (let [v (backing #'identity-double) p (b/prepare v)]
     (doseq [run [(:reference p) (:jvm p)]]
@@ -116,6 +131,35 @@
       (is (= :stale-source (with-redefs-fn {v identity} #(failure (fn [] (run 1.0))))))))
   (let [p (plan #'shadow)]
     (is (= :stale (with-redefs [n/+ (fn [& _] -1.0)] (failure #((:jvm p) 1.0)))))))
+
+(deftest checked-loop-boundaries
+  (let [v (backing #'rotate)
+        ast (b/checked v)
+        program (b/import-region ast)
+        loop-path [:methods 0 :body :ret]
+        recur-path (into loop-path [:body :ret :then])
+        slots (get-in program [:region :body :exit 1])]
+    (is (= :recur-target
+           (failure #(b/import-region (assoc-in ast (conj recur-path :loop-id)
+                                                (get-in ast [:methods 0 :loop-id]))))))
+    (is (= :non-tail-loop
+           (failure #(b/import-region (assoc-in ast [:methods 0 :body :statements]
+                                                [(get-in ast loop-path)])))))
+    (is (= :loop-carrier
+           (failure #(b/verify-abi (assoc-in program [:tags (first slots)] 'double) (meta v)))))
+    (is (= :recur-carrier
+           (failure #(b/verify-abi
+                      (assoc-in program [:region :body :exit 3 :exit 2 :exit 1 0]
+                                (get-in program [:region :body :exit 3 :exit 1]))
+                      (meta v)))))))
+
+(deftest strict-loop
+  (let [{:keys [jvm reference]} (plan #'unused-carry)]
+    (is (fn? jvm))
+    (when jvm
+      (doseq [run [jvm reference unused-carry]]
+        (is (= Long/MAX_VALUE (run Long/MAX_VALUE 0)))
+        (is (thrown? ArithmeticException (run (dec Long/MAX_VALUE) 2)))))))
 
 (deftest nested-overflow
   (let [p (plan #'stepped)]

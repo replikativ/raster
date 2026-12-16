@@ -1,7 +1,9 @@
 (ns raster.compiler.core.resolved
   "Internal ordered regions. Slots are lexical IDs. A call site denotes an
   already resolved operation, supplied separately by the host. The first
-  fragment has strict calls, tail branches and simultaneous loop carries.")
+  fragment has strict calls, tail branches and simultaneous loop carries.
+  [:loop slots initial-ids body] binds fresh slots from the surrounding
+  scope. A recur targets the nearest enclosing loop or the region entry.")
 
 (defn- check [ok reason form]
   (when-not ok
@@ -24,7 +26,7 @@
   (let [sites (volatile! #{})]
     (letfn [(operands [scope ids]
               (check (and (vector? ids) (every? #(contains? scope %) ids)) :operand ids))
-            (block [scope {:keys [bindings exit] :as b}]
+            (block [scope arity {:keys [bindings exit] :as b}]
               (check (and (map? b) (= #{:bindings :exit} (set (keys b)))
                           (vector? bindings) (vector? exit)) :block b)
               (let [scope
@@ -50,13 +52,20 @@
                               (operands scope [arg]))
                   :if (do (check (= 4 (count exit)) :exit exit)
                           (operands scope [arg])
-                          (block scope yes)
-                          (block scope no))
+                          (block scope arity yes)
+                          (block scope arity no))
+                  :loop (let [[_ slots inits body] exit]
+                          (check (and (= 4 (count exit)) (vector? slots)
+                                      (every? slot? slots) (= (count slots) (count (set slots)))
+                                      (not-any? scope slots)) :loop-params exit)
+                          (operands scope inits)
+                          (check (= (count slots) (count inits)) :loop-init exit)
+                          (block (into scope slots) (count slots) body))
                   :recur (do (operands scope arg)
-                             (check (and (= 2 (count exit)) (= (count params) (count arg)))
+                             (check (and (= 2 (count exit)) (= arity (count arg)))
                                     :carry exit))
                   (check false :exit exit))))]
-      (block (set params) body)
+      (block (set params) (count params) body)
       @sites)))
 
 (defn- check-sites [region targets acceptable?]
@@ -69,7 +78,8 @@
   [{:keys [params body] :as region} targets arguments]
   (check-sites region targets ifn?)
   (check (= (count params) (count arguments)) :arity arguments)
-  (loop [env (zipmap params arguments) {:keys [bindings exit]} body]
+  (loop [outer {} slots params header body
+         env (zipmap params arguments) {:keys [bindings exit]} body]
     (let [env (reduce (fn [e [id [op arg ids]]]
                         (assoc e id (case op
                                       :const arg
@@ -78,8 +88,10 @@
           [kind arg yes no] exit]
       (case kind
         :return (env arg)
-        :if (recur env (if (env arg) yes no))
-        :recur (recur (zipmap params (mapv env arg)) body)))))
+        :if (recur outer slots header env (if (env arg) yes no))
+        :loop (let [[_ ids inits body] exit]
+                (recur env ids body (into env (zipmap ids (mapv env inits))) body))
+        :recur (recur outer slots header (into outer (zipmap slots (mapv env arg))) header)))))
 
 (defn- emit* [{:keys [params body]} targets locals]
   (check (and (= (count params) (count locals)) (every? simple-symbol? locals)
@@ -88,7 +100,7 @@
         reserved (set locals)
         fresh #(loop [s (gensym "value__")]
                  (if (reserved s) (recur (gensym "value__")) s))]
-    (letfn [(emit [scope {:keys [bindings exit]}]
+    (letfn [(emit [scope recursive? {:keys [bindings exit]}]
               (let [[env forms]
                     (reduce (fn [[env forms] [id [op arg ids]]]
                               (let [local (fresh)
@@ -100,14 +112,18 @@
                     [kind arg yes no] exit
                     tail (case kind
                            :return (env arg)
-                           :if (list 'if (env arg) (emit env yes) (emit env no))
-                           :recur (do (vreset! recursive? true)
+                           :if (list 'if (env arg) (emit env recursive? yes) (emit env recursive? no))
+                           :loop (let [[_ slots inits body] exit
+                                       names (mapv (fn [_] (fresh)) slots)]
+                                   (list 'loop (vec (mapcat vector names (mapv env inits)))
+                                         (emit (into env (zipmap slots names)) nil body)))
+                           :recur (do (when recursive? (vreset! recursive? true))
                                       (apply list 'recur (mapv env arg))))]
                 (if (seq forms) (list 'let forms tail) tail)))]
       ;; Bind the loop only for recursive regions. Keep the ordinary straight
       ;; line path visible to Raster's typed walker.
       (let [scope (zipmap params locals)
-            expr (emit scope body)]
+            expr (emit scope recursive? body)]
         (if @recursive?
           (list 'loop (vec (mapcat #(vector % %) locals)) expr)
           expr)))))

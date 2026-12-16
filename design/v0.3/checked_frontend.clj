@@ -51,7 +51,7 @@
 (defn import-region [ast]
   (require! (and (= :fn (:op ast)) (= 1 (count (:methods ast)))
                  (not (:variadic? ast))) :method ast)
-  (let [{:keys [params body]} (first (:methods ast))
+  (let [{:keys [params body loop-id]} (first (:methods ast))
         tags (volatile! [])
         sites (volatile! {})]
     (letfn [(id! [node]
@@ -62,21 +62,35 @@
               (require! (and (= :binding (:op b)) (instance? clojure.lang.Atom (:atom b))
                              (not (contains? env (:atom b)))) :binder b)
               (assoc env (:atom b) id))
-            (expr [env out n tail?]
+            (expr [env out n target-id]
               (case (:op n)
                 :local (or (get env (:atom n)) (require! false :unbound n))
                 :const (let [v (:val n) id (id! n)]
                          (require! (and (contains? n :val) (ir/scalar-literal? v)) :literal n)
                          (vswap! out conj [id [:const v]])
                          id)
-                :do (do (doseq [s (:statements n)] (expr env out s false))
-                        (expr env out (:ret n) tail?))
-                :let (let [scope (reduce (fn [e b] (bind e b (expr e out (:init b) false)))
+                :do (do (doseq [s (:statements n)] (expr env out s nil))
+                        (expr env out (:ret n) target-id))
+                :let (let [scope (reduce (fn [e b] (bind e b (expr e out (:init b) nil)))
                                          env (:bindings n))]
-                       (expr scope out (:body n) tail?))
-                :if (do (require! tail? :non-tail-branch n)
-                        [:if (expr env out (:test n) false)
-                         (block env (:then n)) (block env (:else n))])
+                       (expr scope out (:body n) target-id))
+                :if (do (require! target-id :non-tail-branch n)
+                        [:if (expr env out (:test n) nil)
+                         (block env (:then n) target-id) (block env (:else n) target-id)])
+                :loop
+                (do (require! target-id :non-tail-loop n)
+                    (require! (and (:loop-id n) (not= target-id (:loop-id n))) :loop-target n)
+                    ;; Initializers see earlier initial values. Only the body
+                    ;; sees the fresh carry slots, which change on backedges.
+                    (let [bs (:bindings n)
+                          init-env (reduce (fn [e b] (bind e b (expr e out (:init b) nil))) env bs)
+                          slots (mapv id! bs)
+                          scope (reduce (fn [e [b i]] (bind e b i)) env (map vector bs slots))]
+                      [:loop slots (mapv #(get init-env (:atom %)) bs)
+                       (block scope (:body n) (:loop-id n))]))
+                :recur
+                (do (require! (and target-id (= target-id (:loop-id n))) :recur-target n)
+                    [:recur (mapv #(expr env out % nil) (:exprs n))])
                 (:invoke :static-call)
                 (let [f (:fn n) v (:var f)
                       target (if (= :static-call (:op n))
@@ -84,18 +98,18 @@
                                (do (require! (and (= :var (:op f)) (var? v) (not (:dynamic (meta v))))
                                              :callee f)
                                    {:var v}))]
-                  (let [ids (mapv #(expr env out % false) (:args n))
+                  (let [ids (mapv #(expr env out % nil) (:args n))
                         id (id! n) site (keyword (str "site-" id))]
                     (vswap! sites assoc site (assoc target :arguments ids :result id
                                               :origin (select-keys (:env n) [:line :column])))
                     (vswap! out conj [id [:call site ids]])
                     id))
                 (require! false :unsupported n)))
-            (block [env node]
-              (let [out (volatile! []) result (expr env out node true)]
+            (block [env node target]
+              (let [out (volatile! []) result (expr env out node target)]
                 {:bindings @out :exit (if (vector? result) result [:return result])}))]
       (let [env (reduce (fn [e p] (bind e p (id! p))) {} params)
-            region {:params (mapv #(get env (:atom %)) params) :body (block env body)}]
+            region {:params (mapv #(get env (:atom %)) params) :body (block env body loop-id)}]
         (require! (= (set (keys @sites)) (ir/validate! region)) :sites ast)
         {:region region :tags @tags :sites @sites}))))
 
@@ -117,7 +131,7 @@
     (require! (and (= params (mapv tags (:params region))) (<= (count params) 20)
                    (every? some? (::core/deftm-annotations m))
                    (every? '#{double long boolean} (conj (vec params) ret))) :signature nil)
-    (letfn [(adapt [{:keys [bindings exit] :as block}]
+    (letfn [(adapt [expected {:keys [bindings exit] :as block}]
               (doseq [[id [op v]] bindings :when (= :const op)]
                 (require! (and (some? v) (= (class v) (types/primitive-info (tags id))))
                           :constant-carrier nil))
@@ -133,9 +147,16 @@
                       {:bindings (conj bindings [result [:call site [id]]])
                        :exit [:return result]}))
                   :if (do (require! (= 'boolean (tags id)) :condition-carrier nil)
-                          (assoc block :exit [:if id (adapt yes) (adapt no)]))
+                          (assoc block :exit [:if id (adapt expected yes) (adapt expected no)]))
+                  :loop (let [[_ slots inits body] exit
+                              types (mapv tags slots)]
+                          (require! (and (every? '#{long double boolean} types)
+                                         (= types (mapv tags inits))) :loop-carrier nil)
+                          (assoc block :exit [:loop slots inits (adapt types body)]))
+                  :recur (do (require! (= expected (mapv tags id)) :recur-carrier nil)
+                             block)
                   (require! false :exit nil))))]
-      (let [adapted (update region :body adapt)]
+      (let [adapted (update region :body (partial adapt params))]
         (require! (= (set (keys @calls)) (ir/validate! adapted)) :sites nil)
         (assoc program :region adapted :tags @carriers :sites @calls
                :parameters (mapv types/primitive-info params)

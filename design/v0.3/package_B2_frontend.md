@@ -24,6 +24,22 @@ typing, argument or return conversions, and stale dependencies. The
 prototype has no automatic fallback. Check failures before execution.
 A guard failure during execution terminates the invocation.
 
+**Scoped tail loops.** The B2 resolved unit owns the semantics of
+`[:loop slots initial-ids body]`. Initializers run in order once, with each
+earlier value available to later initializers. The body captures the outer
+scope. A backedge evaluates all operands in order before replacing the
+nearest target's slots simultaneously. The importer checks analyzer target
+identity and requires exact checker carriers at entry and on every backedge.
+A loop whose result feeds another operation declines with `:non-tail-loop`.
+
+On stock JDK 25 the isolated suite passed 190 tests (1,549 assertions) and
+the checked experiment passed 11 tests (164 assertions). Ordinary Raster,
+the interpreter and JVM lowering agreed on counted loops, 10,001 swaps,
+nested captures and overflow in an unused carry. Invalid target and carrier
+evidence declined. This extends the experiment only. The production walker
+still owns legacy loop execution until the switch and retirement gates below.
+No speedup or AD coverage is claimed.
+
 **Reproduce.** Use stock JDK 25 and the environment in [Phase A](phase-a.md#running-the-probes).
 Run these separately from the repository root. The two root probes
 require the Phase A shell function and classpath including bench and test.
