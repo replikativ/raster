@@ -196,6 +196,10 @@ A future Klara frontend may enter at V1b with equivalent checked evidence.
 
 ### 5.2 Executor (rewritten, §5.3)
 
+The [resident memory contract](resident-model.md) separates content versions,
+recording ownership and allocation retirement. Its executable oracle is the
+first differential gate for D.
+
 Input: a validated LinkPlan and a device. State: one owner per distinct owned allocation ID, checked node views and leases on imported
 caller buffers; one bound step per LinkInstance in plan order; logical events mapped to driver
 handles.

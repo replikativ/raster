@@ -29,6 +29,25 @@
   (let [actual (vec (cu/buffer->array buffer))]
     (ensure! (= (mapv float expected) actual) {:phase phase})))
 
+(defn- expect-busy! [graph]
+  ;; Even a physically finished launch still owns the replay slot until
+  ;; the event is retired. Clean up a surprise success before reporting it.
+  (let [second-token (try (cu/submit-graph! graph)
+                          (catch clojure.lang.ExceptionInfo e
+                            (when-not (= :submission-still-owned (:reason (ex-data e)))
+                              (throw e))))]
+    (when second-token
+      (cu/release-event! second-token)
+      (throw (ex-info "Replayed an owned submission" {})))))
+
+(defn- checked-replay! [graph]
+  (let [token (cu/submit-graph! graph)]
+    (try
+      (expect-busy! graph)
+      (cu/await-event! token)
+      (expect-busy! graph)
+      (finally (cu/release-event! token)))))
+
 (defn exercise! [f b n [x tape y seed dx]]
   (holding [forward (bind-call f [x tape y] n) cu/destroy-prepared!]
     (holding [backward (bind-call b [seed tape dx] n) cu/destroy-prepared!]
@@ -42,7 +61,7 @@
               (cu/array->buffer! x (float-array n 99.0))
               (doseq [s [0.5 -2.0]]
                 (cu/array->buffer! seed (float-array n s))
-                (cu/replay-graph! vjp)
+                (checked-replay! vjp)
                 (check! dx (map #(* 2 % s) xs) :vjp))
               (check! y (map #(* % %) xs) :primal))))))))
 
@@ -88,7 +107,7 @@
           (let [xs (range offset (+ offset n))]
             (cu/array->buffer! x (float-array xs))
             (cu/array->buffer! seed (float-array n s))
-            (cu/replay-graph! both)
+            (checked-replay! both)
             (check! y (map #(* % %) xs) :joint-primal)
             (check! dx (map #(* 2 % s) xs) :joint-gradient)))))))
 

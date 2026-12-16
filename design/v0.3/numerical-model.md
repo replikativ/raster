@@ -136,6 +136,9 @@ whose previous contents are dead. Explicit mutation must honor aliases.
 
 ## 4. Memory and locality
 
+See the [versioned resident model](resident-model.md) for grouped access,
+publication, failure and device replay checks.
+
 One owner retires each physical allocation generation. Imports retain a
 provider lease. Views name the physical identity, offset, byte span, dtype,
 shape and strides. Check alignment, bounds and arithmetic overflow before
