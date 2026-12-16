@@ -26,8 +26,7 @@
   The wrapper kind on each leaf — `(Param T)` vs `(Frozen T)` — is preserved in
   treedef metadata so AD and the optimizer can dispatch at runtime."
   (:refer-clojure :exclude [compile])
-  (:require [clojure.string :as str]
-            [raster.core]            ; deftm machinery: ensure-walked-body!, jit-walk-with-tc
+  (:require [raster.core]            ; deftm machinery: ensure-walked-body!, jit-walk-with-tc
             [raster.ad.reverse]      ; AD: resolve-deftm-var, grad-expr, value+grad
             [raster.arrays]
             [raster.compiler.core.params :as params]
@@ -260,19 +259,6 @@
 ;; Trainable-leaf extraction (for AD / optimizer interop)
 ;; ----------------------------------------------------------------------
 
-(defn- path-key
-  "Keep :layers.0.Wq for ordinary paths. Escape delimiters inside keyword
-  components so nested fields and qualified keys have distinct optimizer state."
-  [path]
-  (let [escape (fn [s] (-> s (str/replace "%" "%25") (str/replace "." "%2E")
-                           (str/replace "/" "%2F")))
-        component (fn [p]
-                    (if (keyword? p)
-                      (str (when-let [ns (namespace p)] (str (escape ns) "%3A"))
-                           (escape (name p)))
-                      (str p)))]
-    (keyword (str/join "." (map component path)))))
-
 (defn leaves-by-kind
   "Return a flat map of {path-key -> leaf-value} for leaves matching `kind`.
   spec is the tree type spec; value is a runtime tree.
@@ -283,7 +269,7 @@
     (into {}
           (keep (fn [[d v]]
                   (when (= kind (:kind d))
-                    [(path-key (:path d)) v])))
+                    [(params/path-key (:path d)) v])))
           (map vector descs vals))))
 
 (defn trainable-leaves
@@ -300,7 +286,7 @@
         vals  (pf/flatten-value spec original-value)
         new-vals (mapv (fn [d v]
                          (if (= kind (:kind d))
-                           (get updated-flat (path-key (:path d)) v)
+                           (get updated-flat (params/path-key (:path d)) v)
                            v))
                        descs vals)]
     (pf/unflatten-value spec new-vals)))

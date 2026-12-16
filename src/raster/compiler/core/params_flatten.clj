@@ -736,24 +736,6 @@
      form)
     @acc))
 
-(defn- allocate-slots
-  "Assign one symbol to each distinct [root path]. Reserve source names and
-  JVM field spellings. A readable path is only a preferred display name."
-  [paths reserved]
-  (first
-   (reduce (fn [[slots used :as state] [root path :as id]]
-             (if (contains? slots id)
-               state
-               (let [preferred (path->sym root path)
-                     sym (loop [s preferred i (count slots)]
-                           (if (or (contains? used (munge (str s)))
-                                   (not (re-matches #"[a-zA-Z_][a-zA-Z_0-9-]*" (str s))))
-                             (recur (symbol (str "tree_slot__" i)) (inc i))
-                             s))]
-                 [(assoc slots id sym) (conj used (munge (str sym)))])))
-           [{} (into #{} (map (comp munge str)) reserved)]
-           paths)))
-
 (defn- env-paths [env]
   (for [[_ {:keys [root path spec flat-view]}] env
         :when (and root (not flat-view))
@@ -769,7 +751,7 @@
   the *full* canonical order including unreferenced leaves."
   [body init-env]
   (let [slots (or (::slots init-env)
-                  (allocate-slots (env-paths init-env) (collect-symbols body)))
+                  (params/allocate-slots (env-paths init-env) (collect-symbols body) path->sym))
         _ (when (::deferred init-env)
             (when-let [collision (some (collect-symbols body) (vals slots))]
               (throw (ex-info "Deferred tree slot conflicts with source binding"
@@ -1226,9 +1208,9 @@
                               (map vector params annotations)))
          tree-arg-syms (filterv #(contains? init-env %) params)
          leaves (update-vals init-env #(flatten-spec (:spec %)))
-         slots (allocate-slots (for [root tree-arg-syms leaf (leaves root)]
+         slots (params/allocate-slots (for [root tree-arg-syms leaf (leaves root)]
                                  [root (:path leaf)])
-                               (into (or reserved #{}) params))
+                               (into (or reserved #{}) params) path->sym)
          canonical-leaves
          (into {} (for [root tree-arg-syms]
                     [root (mapv #(assoc % :sym (slots [root (:path %)])) (leaves root))]))

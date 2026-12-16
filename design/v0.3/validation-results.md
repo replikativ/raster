@@ -75,7 +75,7 @@ including `blas` as in [Phase A](phase-a.md#running-the-probes).
 clojure -J-Xss8m -J-Xmx2g -M design/v0.3/tree_probe.clj
 clojure -J-Xmx4g -J-Xss8m -J--enable-native-access=ALL-UNNAMED \
   -J--add-modules=jdk.incubator.vector -J-Draster.openblas.path="$blas" \
-  -Sdeps '{:paths ["src" "test"]}' -M design/v0.3/validation_probe.clj
+  -Sdeps '{:paths ["src" "modules/raster-core/src" "test"]}' -M design/v0.3/validation_probe.clj
 ```
 
 The first command reproduced the named-field error with ordinary result 0.0

@@ -84,7 +84,7 @@ and classloader identities. Treat shape and value assumptions as guards.
 
 Guard validation and use need a common linearization point or an immutable
 snapshot. Otherwise keep late dispatch. A cache hit cannot justify refreshing
-old evidence. [Var snapshots](../../src/raster/compiler/core/method_entry.clj)
+old evidence. [Var snapshots](../../modules/raster-core/src/raster/compiler/core/method_entry.clj)
 cover one part of this. The model's revision sum assumes an unchanging registry
 identity, monotonic counters, no wrap and complete invalidation. Use exact
 dependency records in production until these conditions are demonstrated.
@@ -168,7 +168,7 @@ rejects new work and drains or refuses while live. Reopen uses fresh identity.
 Run on JDK 25 from the project root.
 
 ```sh
-clojure -J-Xmx2g -Sdeps '{:paths ["src" "verified"]}' -M -m b0.check
+clojure -J-Xmx2g -Sdeps '{:paths ["src" "modules/raster-core/src" "verified"]}' -M -m b0.check
 clojure -J-Xss16m -J-Xmx1g -Sdeps '{:deps {org.replikativ/ansatz {:mvn/version "0.2.686"}}}' -M verified/b0_proofs.clj
 ```
 

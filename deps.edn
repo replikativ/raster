@@ -1,4 +1,4 @@
-{:paths ["src"]
+{:paths ["src" "modules/raster-core/src"]
  ;; Use the official Apache endpoint after repeated repo1.maven.org HTTP 429s in CI.
  ;; The repository id and artifact coordinates are unchanged; Clojars remains a default repo.
  :mvn/repos {"central" {:url "https://repo.maven.apache.org/maven2/"}}
@@ -9,7 +9,7 @@
         org.replikativ/pattern {:mvn/version "1.0.452"}
         org.replikativ/beichte {:mvn/version "0.2.7"}}
  :aliases
- {:test {:extra-paths ["test"]
+ {:test {:extra-paths ["test" "modules/raster-core/test"]
          :extra-deps {io.github.cognitect-labs/test-runner
                       {:git/tag "v0.5.1" :git/sha "dfb30dd"}
                       ;; Pure-JVM WebAssembly runtime — validates + executes the
@@ -27,9 +27,9 @@
          ;; :exec-args, so the same exclusion goes there as {:excludes [:perf]}.
          ;; ^:statistical tests train models for minutes and check them against
          ;; exact posteriors; run them with -M:test:statistical.
-         :main-opts ["-m" "cognitect.test-runner" "-e" ":perf" "-e" ":statistical"]
+         :main-opts ["-m" "cognitect.test-runner" "-d" "test" "-d" "modules/raster-core/test" "-e" ":perf" "-e" ":statistical"]
          :exec-fn cognitect.test-runner.api/test
-         :exec-args {:excludes [:perf :statistical]}}
+         :exec-args {:dirs ["test" "modules/raster-core/test"] :excludes [:perf :statistical]}}
   :statistical {:main-opts ["-m" "cognitect.test-runner" "-i" ":statistical"]}
   :ci-timed {:main-opts ["-m" "raster.ci.timed-runner" "-e" ":perf" "-e" ":statistical"]}
   ;; Combine with :test for the normal compiler JVM options; explicitly opt in to timing.

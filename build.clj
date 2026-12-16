@@ -36,8 +36,10 @@
         (when (and (seq? form) (= 'ns (first form)) (symbol? (second form)))
           (second form))))))
 
+(def source-dirs ["src" "modules/raster-core/src"])
+
 (defn- packaged-source-namespaces []
-  (->> (file-seq (io/file "src"))
+  (->> (mapcat #(file-seq (io/file %)) source-dirs)
        (filter #(and (.isFile %) (re-find #"\.clj[cs]?$" (.getName %))))
        (keep source-namespace)
        distinct
@@ -71,7 +73,7 @@
                 :version version
                 :basis basis
                 :src-dirs ["src"]})
-  (b/copy-dir {:src-dirs ["src"]
+  (b/copy-dir {:src-dirs source-dirs
                :target-dir class-dir})
   (write-compiler-build-manifest!)
   (b/jar {:class-dir class-dir

@@ -152,8 +152,8 @@ export PATH="$JAVA_HOME/bin:$PATH"
 export LD_LIBRARY_PATH="$HOME/opt/raster-ref/blas/usr/lib/x86_64-linux-gnu${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export MNIST_DIR=.internal/mnist OPENBLAS_NUM_THREADS=1
 blas="$HOME/opt/raster-ref/blas/usr/lib/x86_64-linux-gnu/openblas-pthread/libopenblas.so.0"
-ref='{:paths ["src" "test" "bench" "examples"]}'
-candidate='{:paths ["src" "test" "bench" "examples"] :deps {org.replikativ/beichte {:mvn/version "0.2.12"}}}'
+ref='{:paths ["src" "modules/raster-core/src" "test" "bench" "examples"]}'
+candidate='{:paths ["src" "modules/raster-core/src" "test" "bench" "examples"] :deps {org.replikativ/beichte {:mvn/version "0.2.12"}}}'
 raster_probe() {
   local config="$1"
   shift

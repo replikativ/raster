@@ -365,7 +365,7 @@ Run in a fresh JDK 25 process with CUDA headers in CUDA_HOME/include and NVRTC o
 
 ```sh
 clojure -J--enable-native-access=ALL-UNNAMED -J--add-modules=jdk.incubator.vector -J-Xss8m \
-  -Sdeps '{:paths ["src" "test" "bench"]}' -M -m raster.cuda-handoff
+  -Sdeps '{:paths ["src" "modules/raster-core/src" "test" "bench"]}' -M -m raster.cuda-handoff
 ```
 
 On the RTX 3080 Ti the low-level path passes and reports zero child leases. The public
