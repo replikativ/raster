@@ -6,7 +6,10 @@ include the rest of Raster. The root jar still packages both source trees.
 
 **0.3 migration**  For Integer pairs and Long pairs, `n//` now returns Double.
 Use `n/quot` for truncating integer division. Zero and signed overflow throw
-for integer quotients. See the [Julia porting guide](../../design/v0.3/julia-compatibility.md).
+for integer quotients. A typed call that relied on the compiler to invent
+an argument conversion now needs an explicit conversion or an applicable
+method. See the [Julia porting guide](../../design/v0.3/julia-compatibility.md).
+
 ```clojure
 (require '[raster.core :refer [deftm]] '[raster.numeric :as n])
 

@@ -36,8 +36,11 @@
     (instance? Integer x) [:i32 x]
     :else (throw (ex-info "Unexpected carrier" {:value x}))))
 
+(deftm only64 [x :- Double y :- Double] :- Double (+ x y))
+
 (def ordinary
-  {:route route :ambiguous crossed :add n/+ :overflow n/+
+  {:missing only64 :converted #(only64 (double %1) %2)
+   :route route :ambiguous crossed :add n/+ :overflow n/+
    :promote #(first (p/promote %1 %2))
    :widen #(p/convert (p/type-tag Double) %)
    :narrow #(p/convert (p/type-tag Long) %)
@@ -54,6 +57,8 @@
              params (if (= op :point) '[x :- Point]
                         (vec (mapcat #(vector %1 :- (tags %2)) '[x y] types)))
              body (case op
+                    :missing '(only64 x y)
+                    :converted '(only64 (double x) y)
                     :route '(route x y)
                     :ambiguous '(crossed x y)
                     (:add :overflow) '(n/+ x y)
@@ -82,6 +87,11 @@
 (defn run-case [[op types xs expected :as row]]
   (let [run (fn [f]
               (try (encode (apply f (inputs op types xs)))
+                   (catch clojure.lang.ExceptionInfo e
+                     (if (and (= :missing op)
+                              (= [Float Double] (:types (ex-data e)))
+                              (= '[[double double]] (:available-methods (ex-data e))))
+                       :method-error (throw e)))
                    (catch ArithmeticException e
                      (if (= :overflow op) :arithmetic (throw e)))))
         a (run (ordinary op))
@@ -93,11 +103,11 @@
 
 (with-open [r (io/reader (first *command-line-args*))]
   (let [rows (mapv edn/read-string (line-seq r))]
-    (when-not (= 80 (count rows) (count (set (map pop rows))))
+    (when-not (= 82 (count rows) (count (set (map pop rows))))
       (throw (ex-info "Incomplete or duplicate fixtures" {})))
     (doseq [cases [rows (reverse rows)]]
       (let [summary (frequencies (map run-case cases))]
         (prn :summary summary)
-        (when-not (= {:pass 75 :documented 5} summary)
+        (when-not (= {:pass 77 :documented 5} summary)
           (throw (ex-info "Portability regression" summary)))))))
 (shutdown-agents)

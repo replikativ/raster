@@ -68,7 +68,8 @@ the compiled call. A Long to Double conversion is available. A generic
 Number fallback is insufficient evidence for Double to Long, so B2
 declines that case. This experiment does not change all deftm returns.
 
-The audit of 286 retained methods checked all 81 math methods and 187 of
+The initial audit of 286 retained methods preceded the mixed arithmetic
+changes. It checked all 81 math methods and 187 of
 205 numeric methods. Of those 187, 22 still lack matching inferred and
 declared result tags. Inspect the conversion semantics before extending
 coverage. A type mismatch alone cannot authorize a cast.
@@ -101,7 +102,8 @@ The [oracle](port_oracle.jl) and [probe](port_probe.clj) exercise these boundari
   dispatch, addition and the first component of promotion. Reverse pairs
   cover the other component. Four more additions cross the Float32 integer
   precision boundary.
-* Conversions include integral, fractional and out-of-range inputs. Signed
+* Conversions include integral, fractional and out-of-range inputs.
+  A missing method and an explicitly converted call test dispatch failure. Signed
   addition crosses the maximum of each integer width.
 * A Point uses defvalue field access and a squared norm. The stock fallback
   uses deftype with lookup and value semantics. The preview backend can use
@@ -120,42 +122,75 @@ in Raster. Changes on either side require revisiting these expectations.
 
 ### Dispatch before conversion
 
-For a Float32 and an Int64, the applicable Number method of n/+ promotes
-the pair to Float32. Selecting the first overload reachable via independent
-casts previously gave Float64 inside a typed caller. Adding one to 16777216
-then produced 16777217 instead of 16777216. The compiler now honors
-applicable methods before searching for conversions. A user-defined
-Number method may do anything, including ignoring promotion entirely.
-
-The legacy compiler still searches for implicit casts when no applicable
-method exists. The corpus makes no equivalence claim for that case. Before
-expanding that behavior, specify whether the generic explicitly admits
-conversion and require ordinary calls and specialized calls to agree on
-failure as well as success. The current corpus also leaves aliasing,
-user-defined promotion rules and changes to definitions after compilation
-outside its coverage.
-
-### Open counterexample for missing methods
-
-Reproduce in the core REPL after requiring deftm and raster.numeric.
+The compiler selects methods on the supplied argument tuple. The same
+JVM widening and logical membership rules apply at runtime. Existing
+parametric specialization and contextual literal typing are separate
+steps. A missing overload no longer triggers a compiler search for casts.
 
 ```clojure
 (deftm only [x :- Double y :- Double] :- Double (+ x y))
 (deftm wrap [x :- Float y :- Double] (only x y))
-(only (float 1) 2.0) ; throws, no matching method
-(wrap (float 1) 2.0) ; returns 3.0
+(deftm converted [x :- Float y :- Double] (only (double x) y))
+
+(only (float 1) 2.0)      ;; no matching method
+(wrap (float 1) 2.0)      ;; same failure
+(converted (float 1) 2.0) ;; 3.0
 ```
 
-The equivalent Julia method `only64(x::Float64,y::Float64) = x + y`
-rejects the mixed tuple. The discrepancy is outside the 80 passing or
-explicitly classified rows. The typed caller gets a synthetic conversion
-from try-promote-tags. The walker emits casts, and forward AD coverage
-uses the resulting tuple to check nested carrier methods. In particular,
-the promoted-safe example in carrier_tuple_test.clj relies on this behavior.
+Before this change, wrap silently succeeded. A similar error arose when
+the compiler substituted a binary fold after a declared three-argument
+method rejected the tuple. A reducible generic now folds only when the
+requested arity is absent and a binary method family exists.
 
-Proposed policy for the next iteration is to make the default missing
-method fail consistently. Move intentional promotions into explicit
-method bodies or a single conversion policy shared by dispatch,
-specialization and AD. A method taking Float64 alone cannot establish
-that its caller intends to coerce other numbers. Preserve the AD tests
-for correct carrier tracking with explicitly converted arguments.
+The same rule applies during forward AD. Check nested methods against
+the actual argument tuple after source conversions. A Float operand
+cannot stand in for a required Double. The carrier tests check both a
+safe differentiated path and one that would lose a derivative.
+
+### Mixed arithmetic in the library
+
+Adding one to Float32(16777216) must round to Float32(16777216). Searching
+independently for casts to available overloads previously gave Float64
+and 16777217. A Number method can implement arbitrary semantics, so the
+compiler cannot assume it always promotes. Keeping the generic fallback
+alone also left runtime dispatch inside compiled normalization kernels.
+
+Raster therefore defines concrete mixed methods for built-in primitive
+arithmetic in raster.numeric. A private declaration macro covers the 12
+ordered mixed pairs of int, long, float and double for four binary operations.
+It generates 48 methods, replacing eight handwritten ones. The promotion rule
+chooses the input domain. The homogeneous method declares the result, which
+can differ from that domain for integer division. Missing evidence fails
+at declaration time. The resulting bodies explicitly convert their operands
+and call the homogeneous method. Dispatch, checking, inlining and AD can
+therefore inspect ordinary code.
+
+The cost is additional registrations and a deliberate restriction on later
+changes. A concrete method takes precedence over subsequent changes to
+fallback promotion rules. Custom types retain the extensible fallback.
+Measure registration cost before extending this finite set to more types.
+
+This corpus leaves aliasing, redefinition after compilation and user-defined
+promotion rules outside its coverage.
+
+## Dynamic dispatch cost
+
+From the root, run the [dispatch probe](dispatch_cost.clj) in a fresh process.
+
+```sh
+clojure -Srepro -J--add-modules=jdk.incubator.vector -J-Xss8m -M design/v0.3/dispatch_cost.clj
+```
+
+The probe passes the multiplication generic as a function and repeats
+the same Long pair before and after loading raster.sym.core. The latter
+adds abstract methods, which currently cause the dispatcher to filter the
+whole arity table and compare applicable tuples. This measures residual
+dynamic calls, including ordinary JVM boxing. It does not measure a
+devirtualized multiply or establish how often a kernel retains dispatch.
+
+Stack samples during the CPU JIT/AOT differential suite reached this
+selection path inside compiled helpers. Investigate where argument evidence
+was lost before optimizing dispatch itself. A possible secondary optimization
+is to index unique exact class tuples at registration. Test ambiguous and
+shape-dependent methods, subtype registration, redefinition and replacement
+of a JIT target before trusting such an index.

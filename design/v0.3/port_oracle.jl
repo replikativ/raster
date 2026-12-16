@@ -65,3 +65,7 @@ for I in (Int32, Int64), (A,B) in ((I,Float32),(Float32,I))
     x, y = A == I ? (1,16777216) : (16777216,1)
     emit("add", (A,B), (x,y), ()->A(x)+B(y))
 end
+
+only64(x::Float64, y::Float64) = x+y
+emit("missing", (Float32,Float64), (1,2), ()->only64(Float32(1),2.0))
+emit("converted", (Float32,Float64), (1,2), ()->only64(Float64(Float32(1)),2.0))
