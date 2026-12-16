@@ -266,7 +266,7 @@ redefinition. Retain one public language. A global checker-off flag is unsafe.
 
 ### Numerical evidence
 
-The 0.2.12 override passed the following checks. All runs still emitted the DP5
+The ordinary numerical suite passed on the pin and the 0.2.12 override. Both emitted the DP5
 surviving-dispatch warning for `make-cache` and `->DP5` and training emitted
 object-typed helper diagnostics. Log those as performance risks. A warning alone
 does not measure the cost.
@@ -278,6 +278,15 @@ does not measure the cost.
 | MNIST MLP | First-example f64 loss 2.0643782910 and all parameters matched an unfused update within 1e-9 absolute error for weights. |
 | MNIST LeNet | First-example f64 loss 4.6064113475 and the same full parameter comparison passed. |
 | Bessel J1 | `(raster.ad.forward/derivative raster.sci.special/besselj1 0.0)` returned NaN. The symmetric difference at ±1e-6 was 0.5000000000759437. The reverse template has the same expression by inspection. Test both modes and signed zero independently before moving the rule. |
+
+In a 25-second JDK Flight Recorder profile during the late part of LeNet compilation
+on 0.2.7, 1,860 of 2,124 main-thread execution samples had a clojure.tools.analyzer
+frame. 959 had a beichte.analyze frame. The sets overlap. Stacks were truncated
+at depth 64. This localizes a period of intense source analysis, not a fraction
+of whole-compilation time or proof that every visit was redundant. For the next
+comparison count requests and distinct expression, environment and definition
+identities per pass. Separate a fresh analysis from repeated queries about the
+same evidence. Never memoize an open expression solely by its printed form.
 
 Keep the release threshold open until fresh quiet-host measurements, Valhalla parity
 and downstream checks are available. The CUDA pair checks real device transport,
