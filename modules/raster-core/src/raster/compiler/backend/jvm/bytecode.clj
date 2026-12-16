@@ -4608,8 +4608,11 @@
         (.goto_ code loop-label)
         :diverge)
       (let [vals (mapv (fn [arg loop-var]
-                         (let [t (emit-form code arg locals (dissoc ctx :object-result?))
-                               target (:type loop-var)]
+                         ;; Only the selected loop slot supplies a conversion.
+                         ;; All operands still see the previous iteration's locals.
+                         (let [target (:type loop-var)
+                               carrier (case target :float Float/TYPE :double Double/TYPE nil)
+                               t (emit-input code arg locals (dissoc ctx :object-result?) carrier)]
                            (when (not= t target)
                              (emit-coerce code t target))
                            {:type target :input-type t :operand arg

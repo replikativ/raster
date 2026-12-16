@@ -129,3 +129,10 @@
               (is (= (float 6) (invoke)))))
           (check (float 6))))
       (finally (remove-ns (ns-name scope))))))
+
+(deftest direct-float-recurrences-use-the-selected-slot
+  (doseq [v [#'reduce-sum #'dot]]
+    (let [{:keys [dynamic opcodes]} (inspect v)]
+      (is (seq dynamic))
+      (is (every? #{"(FF)F"} dynamic))
+      (is (not-any? opcodes ["F2D" "D2F"])))))
