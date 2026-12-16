@@ -34,11 +34,26 @@
         (conj ordered entry))
       (conj ordered entry))))
 
+(defn- exact-positions [methods]
+  ;; A unique exact tuple dominates all other direct matches under the
+  ;; subtype order. Shape predicates require values and can distinguish
+  ;; identical class tuples. Keep such tables on the full selector.
+  (when-not (some :has-compound-tags methods)
+    (reduce-kv (fn [slots i {:keys [check-classes]}]
+                 (assoc slots check-classes (when-not (contains? slots check-classes) i)))
+               {} methods)))
+
+(defn exact-method [methods classes]
+  ;; Keep positions only. The JIT can replace an implementation in place
+  ;; in a newer table snapshot without changing signature order.
+  (when-some [i (get (::exact (meta methods)) classes)]
+    (nth methods i)))
+
 (defn index-methods [entries]
   (let [methods (reduce insert-method [] entries)]
     ;; Preserve the fast loop for tables without logical interfaces.
     (if (some #(some types/abstract-dispatch? (:check-classes %)) methods)
-      (vary-meta methods assoc ::logical true)
+      (vary-meta methods assoc ::logical true ::exact (exact-positions methods))
       methods)))
 
 (defn logical? [methods] (::logical (meta methods)))

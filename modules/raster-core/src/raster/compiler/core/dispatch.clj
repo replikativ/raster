@@ -261,9 +261,16 @@
 (defn- dispatch-arity
   [fn-name methods a0 a1 a2 a3 args n dispatch-table dispatch-var]
   (loop [ms (if (app/logical? methods)
-              (let [xs (case n 1 [a0] 2 [a0 a1] 3 [a0 a1 a2] (vec args))
-                    m (app/select (filterv #(entry-matches? % xs) methods) (mapv class xs))]
-                (when m (list m)))
+              (let [classes (case n
+                              1 [(class a0)]
+                              2 [(class a0) (class a1)]
+                              3 [(class a0) (class a1) (class a2)]
+                              (mapv class args))]
+                (if-let [exact (app/exact-method methods classes)]
+                  (list exact)
+                  (let [xs (case n 1 [a0] 2 [a0 a1] 3 [a0 a1 a2] (vec args))]
+                    (when-let [m (app/select (filterv #(entry-matches? % xs) methods) classes)]
+                      (list m)))))
               (seq methods))]
     (if-not ms
       ;; No concrete match — try parametric specialization before throwing
