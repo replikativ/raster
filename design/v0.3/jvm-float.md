@@ -452,3 +452,64 @@ Object parameters for dimensions and cotangents. With matching losses at
 width 160, the existing immediate-consumer optimization allocated 302,640
 versus 1,669,632 bytes per call in the control. This compares call conversion
 policies independently of the outlining experiment.
+
+## Helper captures and the dense backward pass
+
+I repeated the capture experiment after lifting the shared JVM producer
+analysis. The control and trial both kept immediate floating conversions
+enabled. In the trial only, closure extraction asked the producer analysis
+for an exact matching primitive for inline locals and their lexical aliases.
+Calls and extracted reductions retained their existing result descriptors.
+
+* Nine normalized extents and one other dimension had explicit Long
+  conversions. The seed cotangent had an explicit Double conversion.
+  These accounted for eleven of the 21 Object parameters across 13 helpers.
+* The ten remaining parameters came from live invocation results, aliases
+  of those results and reduction exits. An Object parameter on a static
+  sibling call does not establish dynamic dispatch at that call.
+* Static valueOf instructions in compute fell from 14 to 3. At width 160,
+  calling-thread allocation fell from 302,640 to 302,472 bytes per step.
+  Timing ranges overlapped. Both variants passed the finite-difference SGD
+  check and produced identical losses. The capture trial stays out of the
+  compiler. It also requires addressing reference observations and changes
+  in arithmetic dispatch inside extracted helpers.
+
+The trial exposed a separate correctness problem. In a helper containing
+`(if x 1 (if x 2 3))`, zero returned 1 as an Object and 3 as an Int, Long,
+Float or Double. The JVM emitter had implemented numeric truth by comparison
+with zero. Clojure considers every number truthy. The shared predicate
+emitter for `if` and `not` evaluates the operand, consumes numeric values
+at their original width, branches on boolean values and checks references
+for nil or Boolean.FALSE. The trial and control both returned 1 on recheck.
+The [regressions](../../modules/raster-core/test/raster/compiler/backend/jvm/comparison_test.clj)
+also cover negative zero, NaN, false, nil and throwing predicates.
+
+### Reproducing allocation attribution
+
+Run [training-calls.clj](training-calls.clj) with the Phase A BLAS setup,
+JDK 25 and the test classpath. Set the system property only for the profile
+run. The normal experiment still compares immediate conversion policies.
+
+```sh
+mkdir -p target
+clojure -Sdeps '{:paths ["src" "modules/raster-core/src" "test" "bench" "examples"]}' \
+  "-J-Draster.openblas.path=$blas" -J-Xss8m -J--add-modules=jdk.incubator.vector -J--enable-native-access=ALL-UNNAMED \
+  -J-XX:+UnlockDiagnosticVMOptions -J-XX:+DebugNonSafepoints \
+  -J-Draster.probe.jfr=target/training.jfr -M design/v0.3/training-calls.clj
+jfr print --events jdk.ObjectAllocationSample --stack-depth 15 target/training.jfr
+```
+
+With production capture policy, 3,474 of 5,218 main-thread samples were
+Double allocations under the dense input-gradient reduction, 1,739 were
+double arrays and five were Long allocations. These are sample counts.
+Use the thread counter for bytes per step. The recording includes warmup
+iterations and data setup. The first event can carry a large prior weight.
+
+The statics class contains a typed three-array sibling for
+`dense-backward-dx-into!`, yet compute calls the current source Var's
+Object-returning implementation under a receiver guard. The sampled stack
+passes through that Clojure implementation and the typed addition receiver.
+Compare the two implementations under matched inputs before considering
+a change. A guarded alternative must preserve receiver selection before
+operands, source Var replacement, original exceptions, output buffer
+identity and alias behavior. Account separately for gradient array storage.

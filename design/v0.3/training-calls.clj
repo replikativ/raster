@@ -45,7 +45,7 @@
        :bytes (quot (- (.getThreadAllocatedBytes bean tid) bytes) reps)
        :loss (run)})))
 
-(try
+(defn compare-steps []
   (let [steps {:base (checked :base control)
                :consumer (checked :consumer compile-step)}]
     (doseq [[width reps] [[4 50000] [160 1000]]]
@@ -54,5 +54,21 @@
                         (prn width label result)
                         (:loss result)))]
         (when-not (apply = results)
-          (throw (ex-info "Loss mismatch" {:width width}))))))
+          (throw (ex-info "Loss mismatch" {:width width})))))))
+
+(defn profile-step [file]
+  (let [step (checked :step compile-step)]
+    (prn :warm (measure step 160 2000))
+    (with-open [recording (jdk.jfr.Recording.)]
+      (-> (.enable recording "jdk.ObjectAllocationSample")
+          (.withStackTrace) (.with "throttle" "2000/s"))
+      (.start recording)
+      (prn :hot (measure step 160 12000))
+      (.stop recording)
+      (.dump recording (.toPath (java.io.File. file))))))
+
+(try
+  (if-let [file (System/getProperty "raster.probe.jfr")]
+    (profile-step file)
+    (compare-steps))
   (finally (shutdown-agents)))
