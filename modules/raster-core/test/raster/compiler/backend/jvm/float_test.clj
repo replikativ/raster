@@ -35,13 +35,8 @@
     {:method (:method c)
      :run (fn [args] (.invoke ^java.lang.reflect.Method (:method c) nil (object-array args)))
      :opcodes (frequencies (map #(str (.opcode ^Instruction %)) instructions))
-     :float-unboxes (count (for [[call cast unbox] (partition 3 1 instructions)
-                                :when (and (= "invk" (method-name call))
-                                           (= "CHECKCAST" (str (.opcode ^Instruction cast)))
-                                           (= "floatValue" (method-name unbox)))]
-                            call))
      :typed-calls (mapv #(.stringValue (.type ^InvokeInstruction %))
-                        (filter #(= "invk" (method-name %)) instructions))}))
+                        (filter #(#{"invk" "invoke"} (method-name %)) instructions))}))
 
 (defn inspect [v]
   (inspect-body v (r/ensure-walked-body! v)))
@@ -96,7 +91,7 @@
                       (is (= expected (scalar [(float 3)])))
                       (is (= expected (store [xs (float 3)])))
                       (is (= expected (aget xs 0))))]
-          (is (some #{"(F)Ljava/lang/Object;"} (:typed-calls emitted)))
+          (is (some #{"(Lraster/fn/IFn__float;F)F"} (:typed-calls emitted)))
           (check (float 9))
           (eval '(raster.core/deftm leaf [x :- Float] :- Float (raster.numeric/+ x x)))
           (check (float 6))
@@ -155,8 +150,7 @@
 
 (deftest direct-float-recurrences-use-the-selected-slot
   (doseq [v [#'reduce-sum #'dot]]
-    (let [{:keys [typed-calls opcodes float-unboxes]} (inspect v)]
+    (let [{:keys [typed-calls opcodes]} (inspect v)]
       (is (seq typed-calls))
-      (is (every? #{"(FF)Ljava/lang/Object;"} typed-calls))
-      (is (= (count typed-calls) float-unboxes))
+      (is (every? #{"(Lraster/fn/IFn__float_float;FF)F"} typed-calls))
       (is (not-any? opcodes ["F2D" "D2F"])))))

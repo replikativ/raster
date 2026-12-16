@@ -625,3 +625,24 @@ one experimental guarded substitution. Both use production nested dispatch.
 Use commit 50dc09c5 to reproduce the earlier three-way comparison and
 the historical consumer toggle. The default training probe now measures
 only the production path. No sibling promotion follows from these tests.
+
+### Keeping receiver order without the training allocation regression
+
+On JDK 25 the ordered direct interface call followed by an explicit unbox
+passed the correctness tests but allocated 1,671,024 bytes per training
+step at width 160. The previous late-bound route used 302,640. This ruled
+out removing immediate consumer evidence on the strength of dot alone.
+
+The current emitter carries the immediate input carrier one edge. For a
+direct Object-returning global typed call consumed as float or double, it
+loads a constant unbound interface handle composed with Number.floatValue or
+Number.doubleValue via filterReturnValue. The receiver remains the first
+runtime argument. No Var or receiver is captured in the constant, there
+is no mutable call site, and an intervening let or conditional keeps the
+original result contract. The observed method still returns Object.
+
+The two production measurements were 304,104 and 304,080 bytes per step.
+The isolated sibling experiment used 242,160 in both runs. Loss was
+5.075173815233827 throughout. Both paths matched source in the nested
+replacement, invalid receiver and restoration cases. Timings depend on
+the shared host. The allocation measurements cover the calling thread.

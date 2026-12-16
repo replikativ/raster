@@ -933,7 +933,7 @@
   (:form (materialize/materialize-pass form nil)))
 
 ;; Forward declarations for mutual recursion
-(declare emit-form emit-object-value emit-boxed-ifn-call)
+(declare emit-form emit-input emit-object-value emit-boxed-ifn-call)
 
 (defn- emit-result-form [code expression locals ctx]
   (if (:object-result? ctx)
@@ -2329,7 +2329,7 @@
     ;; the value across the store (Clojure semantics: aset returns val).
     (let [void? (:void-context ctx)]
       (case arr-tag
-        doubles (let [t (emit-form code val locals ctx)]
+        doubles (let [t (emit-input code val locals ctx Double/TYPE)]
                   (when (not= t :double) (emit-coerce code t :double))
                   (if void?
                     (do (.dastore code) :void)
@@ -2337,7 +2337,7 @@
                       (swap! (:next-slot ctx) + 2)
                       (.dstore code tmp) (.dload code tmp)
                       (.dastore code) (.dload code tmp) :double)))
-        floats  (let [t (emit-form code val locals ctx)]
+        floats  (let [t (emit-input code val locals ctx Float/TYPE)]
                   (when (not= t :float) (emit-coerce code t :float))
                   (if void?
                     (do (.fastore code) :void)
@@ -2838,7 +2838,7 @@
   [code expression ^Class carrier locals ctx]
   (if (= Object carrier)
     (emit-object-value code expression locals ctx)
-    (emit-form code expression locals ctx)))
+    (emit-input code expression locals ctx carrier)))
 
 (defn- emit-java-static-call
   "Emit bytecode for Java static method calls (e.g. Math/sin, System/arraycopy).
@@ -3727,14 +3727,14 @@
                 (contains? #{:double :float :long :int :bool}
                            (:type (get locals arg))))))))
 
-(def ^{:private true :arglists '([code args locals ctx])
+(def ^{:private true :arglists '([code args locals ctx consumer])
        :doc "Emit bytecode for (. obj method args...) — instance method or field access.
   Handles two paths:
   - typed interface call with the selected receiver on the stack
   - Regular path: invokeinterface/invokevirtual with optional instanceof guard"}
   emit-dot-handler
   (fn emit-dot-handler
-  [code args locals ctx]
+  [code args locals ctx consumer]
   (let [[obj member & margs] args
         object-call-result? (or (:object-call-result? ctx) (:preserve-source-call-results? ctx))
         ctx (dissoc ctx :object-call-result?)
@@ -3759,7 +3759,7 @@
                        :else :guarded-local-typed-interface)
             operands (vec method-args)
             plan (invocation/plan iface (count operands) mode (:raster.type/ret-tag (meta obj))
-                                  object-call-result?)]
+                                  object-call-result? consumer)]
         (retain-invocation-context! (:method plan) obj operands mode (:return-carrier plan) locals ctx)
         (invocation/emit!
          code plan
@@ -4344,7 +4344,8 @@
                          ;; Only the selected loop slot supplies a conversion.
                          ;; All operands still see the previous iteration's locals.
                          (let [target (:type loop-var)
-                               t (emit-form code arg locals (dissoc ctx :object-result?))]
+                               carrier (case target :float Float/TYPE :double Double/TYPE nil)
+                               t (emit-input code arg locals (dissoc ctx :object-result?) carrier)]
                            (when (not= t target)
                              (emit-coerce code t target))
                            {:type target :input-type t :operand arg
@@ -4850,17 +4851,22 @@
       (primitive? t) (do (emit-box-to-ref code t) :ref)
       :else t)))
 
-(defn- emit-form
+(defn- emit-form [code form locals ctx]
+  (emit-input code form locals ctx nil))
+
+(defn- emit-input
   "Emit bytecode for a macroexpanded, walked Clojure form.
   code:   CodeBuilder
   form:   the Clojure form (after macroexpand-all)
+  consumer: immediate JVM input carrier, never inherited by child expressions.
+  Only a direct invocation can absorb the caller's pending conversion.
   locals: {symbol -> {:slot int, :type (:ref :double :long :int)}}
   ctx:    {:class-desc ClassDesc, :element-type symbol,
            :sibling-methods {name-str -> {:method-name str, :method-type MethodTypeDesc}},
            :next-slot (atom int), :loop-label Label, :loop-vars [...],
            :source-ns Namespace (for symbol resolution)}
   Returns :ref :double :long :int :void"
-  [code form locals ctx]
+  [code form locals ctx consumer]
   ;; Coerce lazy seqs to proper lists — SIMD codegen may produce lazy seqs
   ;; from map/for that need to be materialized for pattern matching
   (let [form (if (and (seq? form) (not (list? form)))
@@ -4920,7 +4926,7 @@
           (if (and (symbol? head) head-name
                    (.startsWith head-name ".") (not= head-name "."))
             (let [member-sym (symbol (subs head-name 1))]
-              (emit-dot-handler code (cons (first args) (cons member-sym (rest args))) locals ctx))
+              (emit-dot-handler code (cons (first args) (cons member-sym (rest args))) locals ctx consumer))
 
             (case (when (symbol? head) head)
 
@@ -4971,7 +4977,7 @@
 
           ;; . (dot) — instance method or field access
               .
-              (emit-dot-handler code args locals ctx)
+              (emit-dot-handler code args locals ctx consumer)
 
               try
               (emit-try code args locals ctx)
