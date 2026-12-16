@@ -43,3 +43,26 @@
                       ['[long int] -10 (int 2)]
                       ['[int long] (int 2) -10]]]
     (check-both '[x y] tags '(clojure.core/< x y) [x y] (< x y))))
+
+(deftest truthiness-is-independent-of-the-carrier
+  (doseq [[tag values] [['int [(int 0) (int -1)]]
+                        ['long [0 1]]
+                        ['float [(float 0) (float -0.0) Float/NaN]]
+                        ['double [0.0 -0.0 Double/NaN]]
+                        ['boolean [true false]]
+                        ['Object [nil false true 0 0.0 ""]]]
+          [form expected] [['(if x true false) boolean] ['(clojure.core/not x) not]]]
+    (let [{:keys [method]} (bc/compile-deftm-method!
+                            "raster.compiled.Truth" "run" '[x] [tag] 'Object [form] *ns*)]
+      (doseq [value values]
+        (is (= (expected value) (.invoke method nil (object-array [value]))) (pr-str [tag value form]))))))
+
+(deftest numeric-predicates-still-evaluate
+  (doseq [form '[(if (clojure.core/aget xs 0) 1 2)
+                 (clojure.core/not (clojure.core/aget xs 0))]]
+    (let [{:keys [method]} (bc/compile-deftm-method!
+                            "raster.compiled.CheckedPredicate" "run" '[xs] '[doubles] 'Object [form] *ns*)]
+      (is (thrown? IndexOutOfBoundsException
+                   (try (.invoke method nil (object-array [(double-array 0)]))
+                        (catch java.lang.reflect.InvocationTargetException e
+                          (throw (.getCause e)))))))))

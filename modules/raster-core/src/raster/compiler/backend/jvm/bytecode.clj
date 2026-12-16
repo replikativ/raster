@@ -1714,6 +1714,24 @@
       :float (if unordered-low? (.fcmpl code) (.fcmpg code))
       :double (if unordered-low? (.dcmpl code) (.dcmpg code)))))
 
+(defn- emit-branch-if-false!
+  "Consume an evaluated Clojure predicate. Only nil and false are falsy.
+   Numeric zero is truthy even when an int and a boolean share a JVM slot kind."
+  [code t target]
+  (case t
+    :bool (.ifeq code target)
+    :ref (let [non-null (.newLabel code)]
+           (.dup code)
+           (.ifnonnull code non-null)
+           (.pop code)
+           (.goto_ code target)
+           (.labelBinding code non-null)
+           (.getstatic code (ClassDesc/ofDescriptor "Ljava/lang/Boolean;")
+                       "FALSE" (ClassDesc/ofDescriptor "Ljava/lang/Boolean;"))
+           (.if_acmpeq code target))
+    (:int :float) (.pop code)
+    (:long :double) (.pop2 code)))
+
 (defn- emit-predicate-intrinsic
   "Emit bytecode for type predicates, boolean logic, coercions, and
    sign/parity predicates."
@@ -1785,29 +1803,12 @@
     (let [t (emit-form code (first args) locals ctx)
           false-label (.newLabel code)
           end-label   (.newLabel code)]
-      (case t
-        (:int :bool)  (.ifeq code false-label)
-        :ref  (let [not-null (.newLabel code)]
-                (.dup code)
-                (.ifnonnull code not-null)
-                (.pop code)
-                (.goto_ code false-label)
-                (.labelBinding code not-null)
-                (.getstatic code (ClassDesc/ofDescriptor "Ljava/lang/Boolean;")
-                            "FALSE" (ClassDesc/ofDescriptor "Ljava/lang/Boolean;"))
-                (.if_acmpeq code false-label)
-                ;; truthy → not = false
-                (.ldc code (int 0)) (.goto_ code end-label)
-                (.labelBinding code false-label) (.ldc code (int 1))
-                (.labelBinding code end-label)
-                (do))  ;; prevent falling through
-        :double (do (.ldc code 0.0) (.dcmpl code) (.ifeq code false-label))
-        :float  (do (.ldc code (float 0.0)) (.fcmpl code) (.ifeq code false-label))
-        :long   (do (.ldc code (long 0)) (.lcmp code) (.ifeq code false-label)))
-      (when (#{:int :bool :double :float :long} t)
-        (.ldc code (int 0)) (.goto_ code end-label)
-        (.labelBinding code false-label) (.ldc code (int 1))
-        (.labelBinding code end-label))
+      (emit-branch-if-false! code t false-label)
+      (.ldc code (int 0))
+      (.goto_ code end-label)
+      (.labelBinding code false-label)
+      (.ldc code (int 1))
+      (.labelBinding code end-label)
       :bool)
 
     ;; ---- Numeric coercions ----
@@ -3731,23 +3732,7 @@
         pred-type (when-not branch-folded?
                     (emit-form code pred locals (dissoc ctx :void-context :object-result?)))]
     (when-not branch-folded?
-      (case pred-type
-        (:int :bool) (.ifeq code else-label)
-      ;; Clojure truthiness: null and Boolean.FALSE are falsy, everything else truthy
-        :ref    (let [not-null-label (.newLabel code)]
-                  (.dup code)
-                  (.ifnonnull code not-null-label)
-                ;; null → pop and jump to else
-                  (.pop code)
-                  (.goto_ code else-label)
-                  (.labelBinding code not-null-label)
-                ;; Check for Boolean.FALSE
-                  (.getstatic code (ClassDesc/ofDescriptor "Ljava/lang/Boolean;")
-                              "FALSE" (ClassDesc/ofDescriptor "Ljava/lang/Boolean;"))
-                  (.if_acmpeq code else-label))
-        :double (do (.ldc code 0.0) (.dcmpl code) (.ifeq code else-label))
-        :float  (do (.ldc code (float 0.0)) (.fcmpl code) (.ifeq code else-label))
-        :long   (do (.ldc code (long 0)) (.lcmp code) (.ifeq code else-label))))
+      (emit-branch-if-false! code pred-type else-label))
     (let [then-type (emit-result-form code then locals ctx)]
       (cond
         (diverge? then-type)
@@ -3770,10 +3755,7 @@
         ;; Normal case: both branches produce values.
         ;; Predict else type to avoid unnecessary boxing.
         ;; When both branches return the same primitive type, keeping
-        ;; them unboxed is critical: (and (> j 0) expr) expands to
-        ;; (let [t (> j 0)] (if t expr t)) — both branches are :int.
-        ;; Boxing int 0 to Integer(0) breaks Clojure truthiness
-        ;; (Integer(0) is truthy, but int 0 with ifeq is correctly falsy).
+        ;; them unboxed also preserves the distinction between :bool and :int.
         :else
         (let [else-type-pred (cond
                                (:object-result? ctx) :ref
