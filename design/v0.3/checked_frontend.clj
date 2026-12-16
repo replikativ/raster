@@ -35,6 +35,12 @@
                      (not= "TCError" (some-> r :ret :t class .getSimpleName))) :checker nil)
       (:checked-ast r))))
 
+(def ^:private boundary-classes
+  (merge types/primitive-info types/primitive-array-info))
+
+(def ^:private jvm-classes
+  (set (map types/tag->java-class (keys boundary-classes))))
+
 (defn- static-target [n]
   ;; The JVM analyzer writes the selected parameter classes onto the
   ;; immediate arguments. They describe the call ABI, not inferred types.
@@ -45,7 +51,7 @@
     ;; Require the operand's original carrier as well as the parameter
     ;; class. A checked cast in the tree is a separate executable call.
     (require! (and (= params (mapv :o-tag (:args n)))
-                   (every? #(and (.isPrimitive ^Class %) (not= Void/TYPE %)) (conj params ret)))
+                   (every? jvm-classes (conj params ret)))
               :static-signature n)
     (let [^java.lang.reflect.Method m
           (try (.getMethod ^Class c (name (:method n)) (into-array Class params))
@@ -145,13 +151,13 @@
         calls (volatile! sites)]
     (require! (and (= params (mapv tags (:params region))) (<= (count params) 20)
                    (every? some? (::core/deftm-annotations m))
-                   (every? types/primitive-info (conj (vec params) ret))) :signature nil)
+                   (every? boundary-classes (conj (vec params) ret))) :signature nil)
     (letfn [(adapt [expected join {:keys [bindings exit] :as block}]
               (doseq [[id [op v]] bindings]
                 (case op
                   :const (require! (and (some? v) (= (class v) (types/primitive-info (tags id))))
                                    :constant-carrier nil)
-                  :block (do (require! (types/primitive-info (tags id)) :join-carrier nil)
+                  :block (do (require! (boundary-classes (tags id)) :join-carrier nil)
                              (adapt nil (tags id) v))
                   :call nil))
               (let [[op id yes no] exit]
@@ -161,7 +167,9 @@
                     join (do (require! (= join (tags id)) :join-carrier nil) block)
                     (= ret (tags id)) block
                     :else
-                    (let [result (count @carriers)
+                    (let [_ (require! (and (types/primitive-info ret) (types/primitive-info (tags id)))
+                                      :return-carrier nil)
+                          result (count @carriers)
                           site (keyword (str "convert-" result))]
                       (vswap! calls assoc site (conversion-site (tags id) ret id result))
                       (vswap! carriers conj ret)
@@ -171,7 +179,7 @@
                           (assoc block :exit [:if id (adapt expected join yes) (adapt expected join no)]))
                   :loop (let [[_ slots inits body] exit
                               types (mapv tags slots)]
-                          (require! (and (every? types/primitive-info types)
+                          (require! (and (every? boundary-classes types)
                                          (= types (mapv tags inits))) :loop-carrier nil)
                           (assoc block :exit [:loop slots inits (adapt types join body)]))
                   :recur (do (require! (= expected (mapv tags id)) :recur-carrier nil)
@@ -180,8 +188,8 @@
       (let [adapted (update region :body (partial adapt params nil))]
         (require! (= (set (keys @calls)) (ir/validate! adapted)) :sites nil)
         (assoc program :region adapted :tags @carriers :sites @calls
-               :parameters (mapv types/primitive-info params)
-               :result (types/primitive-info ret))))))
+               :parameters (mapv boundary-classes params)
+               :result (boundary-classes ret))))))
 
 (defn- select-site [tags {:keys [var arguments result] :as site}]
   (let [m (meta var) table (::core/dispatch-table m) owner (::core/dispatch-owner m)
@@ -200,19 +208,30 @@
       (assoc site :entry entry :methods methods :table table :args args
              :owner (me/var-snapshot var) :subtypes @dispatch/subtype-registry))))
 
-(defn- host-link [tags {:keys [arguments result] :as site}]
+(defn- host-carriers [tags sites]
+  ;; An expanded call can introduce untagged JVM temporaries. Its validated
+  ;; primitive return descriptor is evidence for JVM edges only. Never copy
+  ;; a consumer's parameter class into a slot or change the logical tags.
+  (reduce (fn [classes {:keys [^java.lang.reflect.Method method result]}]
+            (if (and method (nil? (tags result)) (.isPrimitive (.getReturnType method)))
+              (assoc classes result (.getReturnType method))
+              classes))
+          (mapv types/tag->java-class tags) (vals sites)))
+
+(defn- host-link [classes {:keys [arguments result] :as site}]
   (let [^java.lang.reflect.Method m (:method site)
         signature (conj (vec (.getParameterTypes m)) (.getReturnType m))]
-    (require! (= signature (mapv (comp types/tag->java-class tags) (conj arguments result)))
+    (require! (= signature (mapv classes (conj arguments result)))
               :host-carrier nil)
     (let [handle (.unreflect (java.lang.invoke.MethodHandles/publicLookup) m)]
       (fn [& xs] (.invokeWithArguments handle ^objects (object-array xs))))))
 
-(defn specialize [{:keys [tags] :as program}]
-  (update program :sites
-          #(update-vals % (fn [s] (if (:method s)
-                                    (assoc s :target (host-link tags s))
-                                    (select-site tags s))))))
+(defn specialize [{:keys [tags sites] :as program}]
+  (let [classes (host-carriers tags sites)]
+    (assoc program :sites
+           (update-vals sites (fn [s] (if (:method s)
+                                        (assoc s :target (host-link classes s))
+                                        (select-site tags s)))))))
 
 (defn- link [{:keys [var args methods entry table owner subtypes]}]
   ;; Check runtime selection once for the first real argument tuple.

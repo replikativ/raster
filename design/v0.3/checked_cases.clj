@@ -4,12 +4,28 @@
             [raster.compiler.core.applicability :as app]
             [raster.compiler.core.dispatch :as dispatch]
             [raster.compiler.core.method-entry :as me]
+            [raster.compiler.core.types :as types]
             [raster.numeric :as n]
+            [raster.math :as math]
             [raster.compiler.core.inference :as inf]))
 
 (load-file "../../design/v0.3/checked_frontend.clj")
 (require '[checked-frontend :as b])
 
+(r/deftm read-at [xs :- (Array double) i :- Long] :- Double
+  (aget xs i))
+(r/deftm explicit-index [xs :- (Array double) i :- Long] :- Double
+  (aget xs (int i)))
+(r/deftm write-read [xs :- (Array double) ys :- (Array double) i :- Long v :- Double] :- Double
+  (do (aset xs i v) (aget ys i)))
+(r/deftm written [xs :- (Array double) i :- Long v :- Double] :- (Array double)
+  (do (aset xs i v) xs))
+(r/deftm copied [xs :- (Array double) i :- Long] :- (Array double)
+  (java.util.Arrays/copyOf xs (int i)))
+(r/deftm size-of [xs :- (Array double)] :- Long (long (alength xs)))
+(r/deftm choose-array [flag :- Boolean xs :- (Array double) ys :- (Array double)] :- (Array double)
+  (if flag xs ys))
+(r/deftm allocate [i :- Long] :- (Array double) (double-array i))
 (r/deftm float-sign [x :- Float] :- Float (Math/signum (float x)))
 (r/deftm int-abs [x :- Integer] :- Integer (Math/abs x))
 (r/deftm checked-int [x :- Long] :- Integer (int x))
@@ -85,6 +101,7 @@
                       [#'magnitude [[Long/MIN_VALUE] [-3] [0]]]
                       [#'converted-root [[-1] [0] [9007199254740993]]]
                       [#'stepped [[-3] [1]]]
+                      [#'float-root [[(float -0.0)] [(float 2)] [(float -1)]]]
                       [#'float-sign [[(float -0.0)] [(float 2)] [Float/NaN] [Float/NEGATIVE_INFINITY]]]
                       [#'int-abs [[(int -7)] [Integer/MIN_VALUE]]]
                       [#'checked-int [[(long Integer/MIN_VALUE)] [(long Integer/MAX_VALUE)]]]
@@ -141,8 +158,89 @@
   (let [{:keys [declined host]} (plan #'implicit-int)]
     (is (= :static-signature declined))
     (is (= ["long"] (:operands host)))
-    (is (= ["int"] (:parameters host))))
-  (is (= :host-carrier (:declined (plan #'float-root)))))
+    (is (= ["int"] (:parameters host)))))
+
+(defn runners [v]
+  (let [{:keys [jvm reference declined]} (plan v)]
+    (is (fn? jvm) (str v " " declined))
+    (if jvm [v reference jvm] [v])))
+
+(deftest array-identity-and-order
+  (doseq [f (runners #'write-read)]
+    (let [a (double-array [1.0]) b (double-array [2.0])]
+      (is (= 2.0 (f a b 0 3.0)))
+      (is (= 3.0 (aget a 0)))
+      (is (= 4.0 (f a a 0 4.0)))
+      (is (thrown? ArrayIndexOutOfBoundsException (f a (double-array 0) 0 5.0)))
+      (is (= 5.0 (aget a 0)))))
+  (doseq [f (runners #'written)]
+    (let [a (double-array 1)]
+      (is (identical? a (f a 0 3.0)))
+      (is (= 3.0 (aget a 0)))))
+  (doseq [f (runners #'copied)]
+    (let [a (double-array [4.0]) b (f a 1)]
+      (is (not (identical? a b)))
+      (is (= [4.0] (vec b)))
+      (aset ^doubles b 0 5.0)
+      (is (= 4.0 (aget a 0)))))
+  (doseq [f (runners #'choose-array)]
+    (let [a (double-array 0) b (double-array 0)]
+      (is (identical? a (f true a b)))
+      (is (identical? b (f false a b))))))
+
+(deftest array-evidence
+  (doseq [f (runners #'size-of)]
+    (is (= 0 (f (double-array 0))))
+    (is (= 2 (f (double-array 2)))))
+  (doseq [f (runners #'read-at)]
+    (is (thrown? ArrayIndexOutOfBoundsException (f (double-array 1) -1))))
+  (let [{:keys [program jvm]} (plan #'read-at)
+        cast (first (filter #(= "intCast" (some-> % :method .getName)) (vals (:sites program))))]
+    (is (some? cast))
+    (is (nil? (get-in program [:tags (:result cast)])))
+    (is (= :host-carrier (failure #(b/specialize (assoc-in program [:tags (:result cast)] 'long)))))
+    (is (= :argument-class (failure #(jvm (float-array 1) 0))))
+    (is (= :argument-class (failure #(jvm nil 0)))))
+  (is (= :static-signature (:declined (plan #'allocate)))))
+
+(deftest array-guards-precede-effects
+  (let [{:keys [jvm reference]} (plan #'write-read)
+        a (double-array [1.0])]
+    (doseq [f [reference jvm] other [nil (float-array 1) (object-array 1)]]
+      (is (= :argument-class (failure #(f a other 0 3.0))))
+      (is (= [1.0] (vec a))))))
+
+(deftest floating-narrowing-contracts
+  ;; D2F in the current backend and checked RT.floatCast differ at infinity.
+  (doseq [[v x legacy] [[#'math/log (float 0.0) Float/NEGATIVE_INFINITY]
+                        [#'math/sqrt Float/POSITIVE_INFINITY Float/POSITIVE_INFINITY]]]
+    (let [{:keys [ns name]} (meta v)
+          method (ns-resolve ns (types/mangle name '[float]))
+          {:keys [reference jvm]} (b/prepare method)]
+      (is (= '[float] (::r/deftm-tags (meta method))))
+      (is (= legacy (method x)))
+      (doseq [f [reference jvm]]
+        (is (thrown? IllegalArgumentException (f x)))))))
+
+(deftest index-narrowing-contracts
+  ;; Legacy Raster explicitly tests raw JVM narrowing in both primal and AD.
+  ;; B2 executes Clojure's checked expansion. This difference blocks rollout.
+  (let [read-plan (plan #'read-at)
+        write-plan (plan #'written)
+        wrap 4294967296
+        a (double-array [1.0])]
+    (is (= 1.0 (read-at a wrap)))
+    (written a wrap 2.0)
+    (is (= [2.0] (vec a)))
+    (doseq [f [(:jvm read-plan) (:reference read-plan)
+               (fn [^doubles arr ^long i] (aget arr i))]]
+      (is (thrown? ArithmeticException (f a wrap))))
+    (doseq [f [(:jvm write-plan) (:reference write-plan)
+               (fn [^doubles arr ^long i x] (aset arr i (double x)))]]
+      (is (thrown? ArithmeticException (f a wrap 3.0)))
+      (is (= [2.0] (vec a))))
+    (doseq [f (runners #'explicit-index)]
+      (is (thrown? ArithmeticException (f a wrap))))))
 
 (deftest host-validation
   (let [ast (b/checked (backing #'sine))

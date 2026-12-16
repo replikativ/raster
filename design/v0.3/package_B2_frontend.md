@@ -39,7 +39,12 @@ and loops, including arguments to calls and to `recur`. Every returning arm
 must agree with the checked result carrier. Missing or mismatched evidence
 declines with `:join-carrier`. Method return conversions stay at method exits.
 
-**Evidence on stock JDK 25.** The isolated suite passed 191 tests (1,561
+**Primitive arrays.** The [host audit](host-evidence.md) covers exact array
+references, aliasing and ordered mutation. It records two outstanding
+conversion differences that block production substitution. Its selection
+counts supersede the earlier control flow snapshot below.
+
+**Control flow snapshot on stock JDK 25.** The isolated suite passed 191 tests (1,561
 assertions) and the experiment passed 12 tests (204 assertions). Cases
 include 10,001 swaps, nested captures, strict discarded carries, untaken
 overflow, and comparisons with ordinary Raster and the IR interpreter.

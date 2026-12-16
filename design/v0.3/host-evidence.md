@@ -4,7 +4,70 @@
 [inline experiment](inline-evidence.md). No dependency change is required
 for these measurements. All Raster probes here use TypedClojure 1.4.0.
 
-## Exact primitive host calls in B2
+## Primitive arrays and JVM intermediates
+
+This B2 experiment runs on stock JDK 25 outside the jar. The primitive
+array class identifies an exact, non-null argument at entry. It supplies
+neither a length nor a storage identity. Slots can alias. The interpreter
+and JVM bridge pass references unchanged and evaluate calls in source
+order, including unused writes. They grant no purity, movement, buffer
+reuse, AD or device permissions. A wrong array class or null argument
+declines before execution. The experiment has no retry after effects.
+
+An expanded `aget` may contain an untagged call to `RT.intCast`. Its
+validated return descriptor guarantees an int on normal completion.
+Only the JVM linker consumes this physical fact. The logical slot remains
+untagged. This rule never invents a source type, overrides a checked
+carrier, or supplies a dispatch, join, carry or method return tag.
+It applies unchanged to nested scalar calls. The descriptor on a consuming
+parameter alone cannot justify any conversion.
+
+Keep Object parameters, nullable method boundaries and object arrays
+outside this fragment. For example, `(double-array i)` can select an
+Object parameter for a long operand. The descriptor omits the source's
+boxing step. `aclone` can report a generic array tag even when its JVM
+result is a primitive array. Neither licenses silently changing the tag.
+A later reference adapter needs explicit boxing, null, alias and escape
+semantics, including whether a returned reference can be null.
+
+### Selection and compatibility are different gates
+
+Against 2774d234 on the same 66 clean trees out of 98, imports rose from
+25 to 30 and selections from 14 to 19. No previous selection was lost.
+The five additions were long-array `oftype`, double-array `aget`, int-array
+`alength`, and Float `log` and `sqrt`. Nineteen methods still stop at static
+signatures. These counts measure eligibility for the experiment only.
+
+Two observations block automatic substitution. Reproduce with the
+[checked cases](checked_cases.clj) using the [B2 commands](package_B2_frontend.md).
+
+* Current JVM `deftm` implicit array indexing narrows a long with L2I.
+  At 2^32, a read accesses element zero and a write changes it. Clojure
+  and B2 throw ArithmeticException before the access. The behavior
+  persisted after 10,000 warmup calls. Explicit `(int i)` throws on
+  both paths, including the sampled `raster.arrays/aget`. The
+  [outlined index](../../test/raster/compiler/backend/jvm/array_index_region_test.clj)
+  and [reverse AD](../../test/raster/ad/owned_active_index_test.clj)
+  intentionally match the raw narrowing of the current primal.
+* Current JVM `float` emission uses D2F. Float log of zero returns negative
+  infinity and sqrt of positive infinity returns positive infinity.
+  Clojure's RT.floatCast and B2 throw IllegalArgumentException in both cases.
+
+The checked cases passed 18 tests and 333 assertions. The existing JVM
+array-index region, owned active index and whole bytecode gradient suites
+passed 32 tests and 462 assertions. The compatibility cases explicitly
+assert both outcomes. For scalar Float probes, use the exact method and
+verify its tags. The current `resolve-deftm-var` option `:dtype :float`
+looks for a `floats` array and can fall back to a scalar Double overload.
+
+For migration, specify the source conversion operation at V1 before
+choosing storage. A checked cast, truncating cast and IEEE rounding can
+have the same input and result carriers. Require the same operation and
+exception order in the primal, outlined operands and AD. A backend may
+elide a check with proof for the actual value range. No production
+conversion policy has changed.
+
+## Previous experiment · exact primitive host calls
 
 The [coverage audit](checked_coverage.clj) reports the first refusal per
 method. For static calls, `:refused-host` records the original operand
