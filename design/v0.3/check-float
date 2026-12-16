@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Run with JAVA_HOME and PATH pointing at the same JDK.
+set -euo pipefail
+cd "$(dirname "$0")/../../modules/raster-core"
+mkdir -p target
+classes=$(mktemp -d target/float-oracle.XXXXXX)
+trap 'rm -rf -- "$classes"' EXIT
+javac -d "$classes" ../../design/v0.3/FloatOracle.java
+clojure -Srepro -J-Xmx2g -J-Xss8m -Sdeps "{:paths [\"src\" \"test\" \"$classes\"]}" \
+  -M ../../design/v0.3/float_oracle.clj

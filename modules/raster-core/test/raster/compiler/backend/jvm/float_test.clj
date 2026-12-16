@@ -30,7 +30,8 @@
                            :when (.isPresent (.code method))
                            ins (.elementList (.get (.code method)))
                            :when (instance? Instruction ins)] ins)]
-    {:run (fn [args] (.invoke ^java.lang.reflect.Method (:method c) nil (object-array args)))
+    {:method (:method c)
+     :run (fn [args] (.invoke ^java.lang.reflect.Method (:method c) nil (object-array args)))
      :opcodes (frequencies (map #(str (.opcode ^Instruction %)) instructions))
      :dynamic (mapv #(.stringValue (.type ^InvokeDynamicInstruction %))
                     (filter #(instance? InvokeDynamicInstruction %) instructions))}))
