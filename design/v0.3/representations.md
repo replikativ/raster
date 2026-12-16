@@ -162,3 +162,20 @@ and route independently. Test identical values from distinct loaders,
 failed validations, reentrant callbacks and thread handoff. Measure repeated
 work on both training and halo simulation. Remove the superseded derivation
 when all consumers use the same checked producer.
+
+### Structured value diagnostic
+
+Run [value_probe.clj](value_probe.clj) from modules/raster-core with
+`clojure -Srepro -J--enable-preview -M ../../design/v0.3/value_probe.clj`
+under each JDK. Check the actual emitted Pair class flags. Each batch
+verifies 20 checksums over 65,536 pairs. Five warmup rounds precede seven
+measurement rounds. The workloads construct a temporary pair and read it
+immediately, scan an existing Pair array, and refill then scan that array.
+
+A stock JDK 25.0.5.1 run with other builds active gave median 1.37, 3.83
+and 14.17 ns per pair respectively. Thread allocation was below 0.01 bytes
+per pair for the first two and 32.00 for refill plus scan. Thus ordinary
+JIT optimization already removes almost all temporary allocation here.
+Check stored values separately. An identity-free class alone does not
+establish flat storage, particularly for nullable arrays. Measure array
+layout separately before claiming flattening. These are diagnostics only.
