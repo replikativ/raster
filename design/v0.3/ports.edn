@@ -1,6 +1,6 @@
 ;; Live extraction inventory. A listed unit has a destination, not release approval.
 ;; The source of truth for the old tree remains ledger_03.tsv.
-{:module raster-core
+[{:module raster-core :layer "core" :requires #{}
  :units
  [{:owner :b1/dispatch
    :sources [raster.compiler.core.applicability raster.compiler.core.dispatch
@@ -49,3 +49,11 @@
   raster.compiler.core.inference "Separate checker evidence, call selection and legacy inference."
   raster.compiler.core.walker "Retire source reconstruction as V1 takes over."
   raster.compiler.backend.jvm.bytecode "Separate JVM representation, instruction selection and class emission."}}
+
+ {:module raster-compiler :layer "compiler" :requires #{raster-core}
+  :units [{:owner :c1/pipeline
+           :sources [raster.compiler.pass]
+           :tests [raster.compiler.pass-test]}
+          {:owner :c1/ordered-region
+           :sources [raster.compiler.dataflow raster.compiler.storage]
+           :tests [raster.compiler.storage-test]}]}]

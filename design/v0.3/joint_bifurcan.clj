@@ -1,6 +1,6 @@
 (ns joint-bifurcan
   "Optional graph-index comparison. The dependency is isolated to this probe."
-  (:require [joint-passes :as passes])
+  (:require [raster.compiler.dataflow :as flow])
   (:import [io.lacuna.bifurcan DirectedGraph IGraph]))
 
 (defn- index [nodes live]
@@ -33,7 +33,7 @@
                       (map (fn [i] [:multiply [(dec i) (if (odd? i) (dec i) 0)] nil]))
                       (range 1 n))
           live (set (range n))
-          dense #(passes/occurrences nodes live)
+          dense #(flow/occurrences (mapv second nodes) live)
           graph #(index nodes live)
           ^IGraph g (graph)]
       (assert (= (dense) (mapv #(ports g %) (range n))))

@@ -12,6 +12,7 @@
         {:keys [plan stages]} (passes/inspect g)
         failure (passes/inspect g {:parallel? true})]
     (is (= plan (jp/plan g)))
+    (is (= :graph (get-in (passes/inspect {}) [:failure :declined])))
     (is (= (passes/pipeline) (mapv #(dissoc % :facts) stages)))
     (is (= [[3 0] [3 1]] (get-in plan [:users 2])))
     (is (= [:input :input :shared :visible] (:decisions plan)))
@@ -29,14 +30,28 @@
 (deftest typed-map-boundary
   (let [g (offset-square)
         joint (:joint (j/derive g [0] :pull))
-        {:keys [graph stats]} (bridge/optimize joint)
+        events (atom [])
+        {:keys [graph stats] :as result} (bridge/optimize joint #(swap! events conj %))
         xs [[1.0e20 1.0 2.0 -0.0] [-1.0e20 -1.0 0.25 -0.0] [0.5 0.25 -0.5 1.0]]
         wrong (assoc-in g [:nodes 2 0] :multiply)]
+    (is (= [:export :propose :verify] (mapv :pass @events)))
+    (is (= [:program :proposal] (:invalidates (last @events))))
+    (is (= #{:before :after :stats :graph} (set (keys result))))
     (is (pos? (:vertical stats)))
     (is (= (j/run joint xs) (j/run graph xs)))
     (cases/devices (jp/plan graph) [xs] 1 [(j/run joint xs)])
     (is (= :changed-arithmetic (cases/decline #(bridge/verify-maps g (bridge/export-maps wrong)))))
+    (is (= :changed-arithmetic
+           (cases/decline #(bridge/verify-maps g (bridge/export-maps (assoc-in g [:nodes 2 1] [1 0]))))))
     (is (= :soac-domain (cases/decline #(bridge/export-maps (ex/irregular)))))))
+
+(deftest reject-reassociation
+  (let [left (j/program [1 1 1] (fn [e [a b c]] [(e :add [(e :add [a b] nil) c] nil)]))
+        right (j/program [1 1 1] (fn [e [a b c]] [(e :add [a (e :add [b c] nil)] nil)]))
+        xs [[1.0e20] [-1.0e20] [1.0]]]
+    (is (not= (j/run left xs) (j/run right xs)))
+    (is (= :changed-arithmetic
+           (cases/decline #(bridge/verify-maps left (bridge/export-maps right)))))))
 
 (deftest mixed-ad
   (let [g (ex/least-squares 3 2)

@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 args=(-Srepro -J--enable-native-access=ALL-UNNAMED -J--add-modules=jdk.incubator.vector
       -J-Xss8m -J-Xmx3500m -J-XX:ActiveProcessorCount=4)
-paths=':paths ["src" "modules/raster-core/src" "design/v0.3"]'
+paths=':paths ["src" "modules/raster-core/src" "modules/raster-compiler/src" "design/v0.3"]'
 case "${1:-test}" in
   repl)
     exec clojure "${args[@]}" -Sdeps "{$paths :deps {nrepl/nrepl {:mvn/version \"1.3.1\"}}}" -M \

@@ -47,20 +47,65 @@ invocation remain explicit operations around the seven passes.
 | allocate | Reusable private slots, overlap check, scratch and feedback capacities |
 | bind | Physical input planes, offsets and logical input/output extents |
 
-Each descriptor declares its source and destination, required facts,
-options and exactly the facts it adds. The runner supplies only the named
-inputs, rejects a missing or overwritten fact, and annotates declines with
-the pass. The ordinary path takes no trace snapshots. Inspection observes
-the same pass results. The optional observer receives data and has no
-return channel for edits.
+### C1 extraction and rewrite boundaries
 
-A graph rewrite starts again with nodes and ordered outputs. This
-conservatively invalidates all derived facts. Emission recomputes the plan
-and compares it with the proposal. This detects stale or altered facts.
-It does not independently prove the planner. Future incremental caching
-should key each pass on its declared inputs, options, implementation
-revision and applicable source/target guards. No cross-edit cache is
-implemented here.
+The standalone [pass runner](../../modules/raster-compiler/src/raster/compiler/pass.clj)
+checks dialect arrows, unique pass names, availability of reads and ownership of
+results once at pipeline construction. A pass receives just its reads and options.
+Every returned fact conservatively depends on all reads. Replacing a fact requires
+an explicit read and write. The runner removes all transitive dependents, even for
+equal replacements. Newly produced evidence travels with the replacement.
+Unrelated facts such as device limits survive. An invalidated read fails during
+pipeline construction. Successful deltas are visible to an optional observer.
+An observer that throws interrupts the caller. No results are cached across runs.
+
+The [Pattern bridge](joint_soac.clj) uses the same runner. Export produces a
+TypedSOAC program. Fusion produces a proposal. Verification imports the proposal
+and compares ordered arithmetic before replacing the graph. The runner kills the
+old program and proposal. Explicit before/after snapshots remain for inspection.
+The bridge owns the semantic check. A dialect name alone establishes sequencing
+only. Inspect the rewrite from the REPL with
+
+```clojure
+(require '[joint-soac :as bridge] '[joint-pass-cases :as examples])
+(bridge/optimize (examples/offset-square)
+                 #(prn (select-keys % [:pass :from :to :invalidates])))
+```
+
+The [dataflow analysis](../../modules/raster-compiler/src/raster/compiler/dataflow.clj)
+uses an ordered operand projection of a checked pure region. It knows no operation
+names. A backward pass moves inline reads to the final consumer and holds returned
+values through the epilogue. The [scratch allocator](../../modules/raster-compiler/src/raster/compiler/storage.clj)
+sweeps inclusive intervals with two private ordered indexes. Each expired slot
+becomes available by capacity and slot ID. A separate forward check reserves
+the destination and follows reads through inline operands to their current
+physical owners. This catches stale reads even if the interval analysis was
+wrong. The checker assumes a validated placement, disjoint external planes and
+sequential execution. It cannot authorize in-place updates, views or asynchronous
+reuse. Emission still re-plans from source and compares the proposal.
+
+[check-storage.clj](check-storage.clj) compares exact slot choices and times the
+old exhaustive search against the sweep. In one JDK 25 run with 2,048 definitions
+and cyclic widths 1–32, median planning time for the allocation step fell from
+36.5 to 2.1 ms with last reads 1,024 definitions later and from 3.0 to 2.6 ms
+at distance two. This measures no generated code. See the script for reproduction.
+
+### Disposition of inherited passes
+
+| Existing implementation under src/raster/compiler | What to retain or change |
+| --- | --- |
+| pipeline, dialects | Retain checked sequencing and observable failures. Separate grammar checks from dependency tracking. Keep backend imports outside the runner. |
+| passes/scalar/dce, cse | Preserve effects, mutation targets and lexical binding identity. Pure reachability covers only closed equations. Ordered value numbering currently verifies map proposals only. |
+| passes/scalar/buffer_fuse, write/read fusion | Require version, alias and completion evidence before destructive reuse. See [resource counterexamples](resource-semantics.md). |
+| passes/parallel/typed_soac_fusion, fusion_placement | Keep Pattern for local transformations. Separate checks of legality from prices for duplication, locality and recomputation. |
+| passes/parallel/scheduled_equation_graph | Derive consumer indexes from the same ordered ports. Keep operand multiplicity through adjoint generation. |
+| passes/parallel/segred_body, contraction_schedule | Carry axis order, tails, synchronization, layouts and tile constraints into V3–V4. Require a numerical policy for new reduction trees. Hardware-specific instructions belong in lowering. |
+
+C1 remains open. The next extraction is the TypedSOAC grammar and its semantic
+validators, starting with closed maps and ordered reductions. Replace the
+experimental graph adapter as each operation gains an interpreter, AD rules and
+backend coverage. Keep the inherited optimizer available as a differential
+reference. The standalone compiler has no production jar entry yet.
 
 ## Inspect or change one decision
 

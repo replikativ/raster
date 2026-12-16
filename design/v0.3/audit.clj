@@ -6,9 +6,9 @@
   (filter #(re-find #"\.cljc?$" (.getName %)) (file-seq (io/file dir))))
 
 (def ports (edn/read-string (slurp "design/v0.3/ports.edn")))
-(def core-files (sources "modules/raster-core/src"))
-(def core-tests (sources "modules/raster-core/test"))
-(def planned (mapcat :sources (:units ports)))
+(defn module-files [module dir] (sources (str "modules/" module "/" dir)))
+(defn planned [port] (mapcat :sources (:units port)))
+(def inventory (into {} (map (juxt :module (comp set planned))) ports))
 
 (defn check-set! [kind expected actual]
   (when-not (= expected actual)
@@ -22,7 +22,7 @@
                      [(symbol n) module]))]
     (assert (= (count entries) (count m)))
     ;; Only explicit inventory entries override the historical destinations.
-    (into m (map #(vector % "core") planned))))
+    (into m (for [port ports n (planned port)] [n (:layer port)]))))
 
 (defn declared [file]
   (with-open [r (java.io.PushbackReader. (io/reader file))]
@@ -39,38 +39,41 @@
                       (throw (ex-info "Unknown namespace or prefix" {:ns n :spec spec})))
                     target)))]))))
 
-(check-set! :modules #{'raster-core}
+(assert (= {'raster-core #{} 'raster-compiler #{'raster-core}}
+            (into {} (map (juxt :module :requires)) ports)))
+(check-set! :modules (set (keys inventory))
             (set (for [dir (.listFiles (io/file "modules"))
                        :when (.isDirectory (io/file dir "src"))]
                    (symbol (.getName dir)))))
 
-(let [files (concat core-files (sources "src"))
+(let [files (concat (mapcat #(module-files % "src") (keys inventory)) (sources "src"))
       declarations (into {} (map (juxt identity declared)) files)
       graph (into {} (vals declarations))
-      extracted (set (map (comp first declarations) core-files))
-      leaks (for [n extracted, d (graph n) :when (not (extracted d))] [n d])
       edges (for [[n deps] graph, d deps :when (not= (ledger n) (ledger d))] [n d])]
-  (let [units (:units ports)
-        tests (set (map (comp first declared) core-tests))
-        oversized (into {} (for [f core-files :let [n (count (str/split-lines (slurp f)))]
-                                 :when (> n 1500)] [(first (declarations f)) n]))]
-    (when-not (and (= 'raster-core (:module ports))
-                   (apply distinct? (map :owner units))
-                   (every? #(and (qualified-keyword? (:owner %)) (seq (:sources %)) (seq (:tests %))) units)
-                   (apply distinct? planned))
-      (throw (ex-info "Each port unit needs a unique owner, sources and tests" {})))
-    (when-not (= (count tests) (count core-tests))
-      (throw (ex-info "Duplicate module test namespace" {})))
-    (check-set! :sources (set planned) extracted)
-    (check-set! :tests (set (mapcat :tests units)) tests)
-    (check-set! :pending-splits (set (keys (:pending-splits ports))) (set (keys oversized)))
-    (prn :extracted-units (count units) :pending-splits oversized))
+  (doseq [{:keys [module requires units pending-splits] :as port} ports]
+    (let [files (module-files module "src")
+          tests-files (module-files module "test")
+          extracted (set (map (comp first declarations) files))
+          allowed (apply set/union extracted (map inventory requires))
+          leaks (for [n extracted d (graph n) :when (not (allowed d))] [n d])
+          tests (set (map (comp first declared) tests-files))
+          oversized (into {} (for [f files :let [n (count (str/split-lines (slurp f)))]
+                                   :when (> n 1500)] [(first (declarations f)) n]))]
+      (when-not (and (seq units)
+                     (apply distinct? (map :owner units))
+                     (every? #(and (qualified-keyword? (:owner %)) (seq (:sources %)) (seq (:tests %))) units)
+                     (apply distinct? (planned port)))
+        (throw (ex-info "Each port unit needs a unique owner, sources and tests" {})))
+      (when-not (= (count tests) (count tests-files))
+        (throw (ex-info "Duplicate module test namespace" {})))
+      (check-set! :sources (inventory module) extracted)
+      (check-set! :tests (set (mapcat :tests units)) tests)
+      (check-set! :pending-splits (set (keys pending-splits)) (set (keys oversized)))
+      (when (seq leaks)
+        (throw (ex-info "Illegal module dependency" {:module module :edges (vec leaks)})))
+      (prn module :extracted-units (count units) :pending-splits oversized)))
   (assert (= (count files) (count graph)))
   (check-set! :repository (set (keys ledger)) (set (keys graph)))
-  ;; The ledger includes future moves. Check the actual source boundary too.
-  (when (seq leaks)
-    (throw (ex-info "Standalone core requires external Raster namespaces" {:edges (vec leaks)})))
-  (println "Standalone core:" (count extracted) "namespaces, no external Raster requires")
   (prn (frequencies (vals ledger)))
   (doseq [[[from to] pairs] (sort-by key (group-by #(mapv ledger %) edges))]
     (println from "->" to (count pairs) "edges from" (count (set (map first pairs))) "namespaces"))

@@ -2,5 +2,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 clojure -Srepro -M design/v0.3/audit.clj
-cd modules/raster-core
-clojure -Srepro -J-Xss8m -M:test
+for module in raster-compiler raster-core; do
+  (cd "modules/$module" && clojure -Srepro -J-Xss8m -M:test)
+done

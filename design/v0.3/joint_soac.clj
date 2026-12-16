@@ -2,6 +2,7 @@
   "A checked boundary to the inherited Pattern TypedSOAC map optimizer.
   Closed primitive equations only. Run after differentiation."
   (:require [joint :as j] [checked-ad :as ad]
+            [raster.compiler.pass :as pass]
             [raster.compiler.ir.abstract-value :as av]
             [raster.compiler.ir.soac-dialect :as soac]
             [raster.compiler.passes.parallel.typed-soac-fusion :as fusion]))
@@ -90,7 +91,22 @@
     (ad/admit! (= (number (j/check original)) (number imported)) :changed-arithmetic)
     imported))
 
-(defn optimize [g]
-  (let [before (export-maps g)
-        [after stats] (fusion/fusion-fixpoint before)]
-    {:before before :after after :stats stats :graph (verify-maps g after)}))
+(def ^:private optimizer
+  (pass/pipeline
+   :equations [:graph]
+   [{:pass :export :from :equations :to :typed-soac
+     :reads [:graph] :options [] :provides [:program]
+     :run (fn [{:keys [graph]} _] {:program (export-maps graph)})}
+    {:pass :propose :from :typed-soac :to :candidate
+     :reads [:program] :options [] :provides [:proposal]
+     :run (fn [{:keys [program]} _] {:proposal (fusion/fusion-fixpoint program)})}
+    {:pass :verify :from :candidate :to :equations
+     :reads [:graph :program :proposal] :options [] :replaces [:graph]
+     :provides [:graph :before :after :stats]
+     :run (fn [{:keys [graph program proposal]} _]
+            (let [[after stats] proposal]
+              {:before program :after after :stats stats :graph (verify-maps graph after)}))}]))
+
+(defn optimize
+  ([g] (optimize g nil))
+  ([g observe] (pass/run optimizer {:graph g} {} observe)))

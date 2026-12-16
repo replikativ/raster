@@ -32,9 +32,11 @@ there touched reverse AD, axis maps, contraction facts, the compiler pipeline,
 parameter handling and science overloads. Those callers still need disposition
 when their packages are lifted.
 
-The live inventory records physical extraction. CI checks JVM namespace
+The live inventory records physical extraction per module. The
+[first compiler units](compiler-passes.md#c1-extraction-and-rewrite-boundaries)
+are exercised by the joint AD experiment. CI checks JVM namespace
 membership, direct Raster requires, outstanding source files over 1,500 lines
-and the isolated core suite. A pending split remains open under R8. Inventory
+and isolated core and compiler suites. A pending split remains open under R8. Inventory
 membership alone says nothing about semantic coverage, dynamic dependencies,
 performance or release readiness. Review changes inside existing files against
 the same steps even if the inventory stays unchanged.

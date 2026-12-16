@@ -1,26 +1,14 @@
 (ns joint-passes
   "Pure passes over immutable equations. Inspection and normal compilation
   run the same pass functions. No runtime, emitter or process-wide registry."
-  (:require [joint :as j] [checked-ad :as ad]))
-
-(defn- reachable [nodes outs]
-  (reduce (fn [live i] (if (live i) (into live (second (nodes i))) live))
-          (set outs) (reverse (range (count nodes)))))
-
-(defn occurrences
-  "Retain operand positions in execution order. A repeated argument counts
-  twice even though its producer and consumer IDs are the same."
-  [nodes live]
-  (reduce-kv
-   (fn [users id [_ args]]
-     (if (live id)
-       (reduce-kv (fn [u k arg] (update u arg conj [id k])) users args)
-       users))
-   (vec (repeat (count nodes) [])) nodes))
+  (:require [raster.compiler.pass :as pass]
+            [raster.compiler.dataflow :as flow]
+            [raster.compiler.storage :as scratch]
+            [joint :as j] [checked-ad :as ad]))
 
 (defn- uses [{:keys [nodes outs]} _]
-  (let [live (reachable nodes outs)]
-    {:live live :users (occurrences nodes live)}))
+  (let [operands (mapv second nodes)]
+    (assoc (flow/index operands outs) :operands operands)))
 
 (defn- fusion [{:keys [nodes outs live users]} {:keys [fuse?] :or {fuse? true}}]
   (let [results (set outs)
@@ -52,38 +40,11 @@
     {:feedback feedback :factored? factored? :parallel? parallel?
      :work-items (if parallel? groups 1) :material material}))
 
-(defn- lifetimes [{:keys [nodes widths outs live fused material parallel?]} _]
-  (let [;; A fused equation reads its leaves when its consumer executes.
-        last-use (reduce (fn [ends i]
-                           (if (live i)
-                             (let [at (if (fused i) (ends i) i)]
-                               (reduce #(update %1 %2 (fnil max 0) at) ends (second (nodes i))))
-                             ends))
-                         (zipmap outs (repeat (count nodes))) (reverse (range (count nodes))))]
-    ;; Group-parallel output goes directly to a disjoint output plane.
-    {:intervals (if parallel? [] (mapv #(vector % (last-use %) (widths %)) material))}))
+(defn- lifetimes [{:keys [operands widths outs material parallel?]} _]
+  {:intervals (if parallel? [] (flow/intervals operands outs widths material))})
 
-(defn- allocate [intervals reuse?]
-  (reduce
-   (fn [{:keys [slots buffers]} [i end size]]
-     (let [choices (when reuse?
-                     (keep-indexed (fn [k [until capacity]]
-                                     (when (and (< until i) (<= size capacity)) [capacity k]))
-                                   buffers))
-           slot (or (second (first (sort choices))) (count buffers))
-           capacity (get-in buffers [slot 1] size)]
-       {:slots (assoc slots i slot) :buffers (assoc buffers slot [end capacity])}))
-   {:slots {} :buffers []} intervals))
-
-(defn verify-storage! [{:keys [slots buffers intervals]}]
-  (reduce (fn [until [i end width]]
-            (let [slot (slots i)]
-              (ad/admit! (and (nat-int? slot) (< slot (count buffers))
-                              (< (get until slot -1) i)
-                              (<= width (second (buffers slot)))) :storage)
-              (assoc until slot end)))
-          {} intervals)
-  true)
+(defn verify-storage! [{:keys [operands outs widths material parallel?] :as p}]
+  (scratch/verify! operands outs widths (if parallel? [] material) p))
 
 (defn- layout [{:keys [inputs widths]} streams]
   ;; [nil width] skips an unrelated plane of a borrowed allocation.
@@ -98,7 +59,7 @@
      :streams streams :sizes (mapv #(reduce + (map second %)) streams)}))
 
 (defn- storage [{:keys [intervals widths feedback] :as p} {:keys [reuse?] :or {reuse? true}}]
-  (let [{:keys [buffers] :as a} (allocate intervals reuse?)]
+  (let [{:keys [buffers] :as a} (scratch/allocate intervals reuse?)]
     (verify-storage! (merge p a))
     (assoc a :reuse? reuse? :scratch (reduce + (map second buffers))
            :state (reduce + (map widths (keys feedback))))))
@@ -113,39 +74,25 @@
 (def ^:private stages
   [(stage :check :equations :typed [:nodes :outs] [] [:inputs :widths]
           (fn [g _] (select-keys (j/check g) [:inputs :widths])))
-   (stage :uses :typed :indexed [:nodes :outs] [] [:live :users] uses)
+   (stage :uses :typed :indexed [:nodes :outs] [] [:operands :live :users] uses)
    (stage :fusion :indexed :placed [:nodes :outs :live :users] [:fuse?]
           [:fuse? :decisions :fused] fusion)
    (stage :schedule :placed :scheduled [:nodes :inputs :outs :widths :live :fused]
           [:feedback :factored? :parallel?]
           [:feedback :factored? :parallel? :work-items :material] schedule)
-   (stage :lifetimes :scheduled :intervals [:nodes :widths :outs :live :fused :material :parallel?]
+   (stage :lifetimes :scheduled :intervals [:operands :widths :outs :material :parallel?]
           [] [:intervals] lifetimes)
-   (stage :allocate :intervals :storage [:intervals :widths :feedback] [:reuse?]
+   (stage :allocate :intervals :storage [:intervals :widths :feedback :operands :outs :material :parallel?] [:reuse?]
           [:slots :buffers :reuse? :scratch :state] storage)
    (stage :bind :storage :invocation [:inputs :widths :outs] [:streams]
           [:locations :streams :sizes :in-size :out-size] bindings)])
 
-(defn pipeline [] (mapv #(dissoc % :run) stages))
+(def ^:private planner (pass/pipeline :equations [:nodes :outs] stages))
 
-(defn run
-  "An optional observer receives immutable stage results. Its return value
-  has no authority to change the pipeline. Only source equations enter."
-  [g opts observe]
-  (loop [p (select-keys g [:nodes :outs]) dialect :equations todo stages]
-    (if-let [{:keys [pass from to reads options provides] f :run :as stage} (first todo)]
-      (let [facts (try
-                    (ad/admit! (= from dialect) :dialect)
-                    (ad/admit! (every? #(contains? p %) reads) :missing-fact)
-                    (let [out (f (select-keys p reads) (select-keys opts options))]
-                      (ad/admit! (and (= (set provides) (set (keys out)))
-                                      (not-any? #(contains? p %) provides)) :pass-contract)
-                      out)
-                    (catch clojure.lang.ExceptionInfo e
-                      (throw (ex-info (.getMessage e) (assoc (ex-data e) :pass pass :from from) e))))]
-        (when observe (observe (assoc (dissoc stage :run) :facts facts)))
-        (recur (merge p facts) to (next todo)))
-      p)))
+(defn pipeline [] (pass/describe planner))
+
+(defn run [g opts observe]
+  (pass/run planner {:nodes (:nodes g) :outs (:outs g)} opts observe))
 
 (defn inspect
   "Preserve the successful prefix and the failing pass for a declined plan."
