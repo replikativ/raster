@@ -174,6 +174,13 @@ partially executed program following invalidation. AD and parallel lowering
 must declare which refinements they consume and which evidence they
 preserve or invalidate. Pattern may express transformations over these
 values. Pattern matches confer no authority to change semantics.
+For inline expansion, V1a may retain the checked invocation as provenance.
+Only the expansion defines executable evaluation order. Never pair arguments
+by position across this boundary. V1b requires lexical links valid in scope
+and an explicit correspondence for any checked fact transferred to emitted
+code. Missing correspondence leaves that operation opaque or declined.
+See the [inline experiment](inline-evidence.md).
+
 A future Klara frontend may enter at V1b with equivalent checked evidence.
 
 ### 5.2 Executor (rewritten, §5.3)

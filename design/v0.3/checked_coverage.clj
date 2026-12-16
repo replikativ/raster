@@ -19,23 +19,80 @@
 (defn children [node]
   (mapcat (fn [k] (let [x (get node k)] (if (vector? x) x [x]))) (:children node)))
 
+(def evidence? (= "inline" (first *command-line-args*)))
+(def evidence :typed.clj.checker.check/checked-invoke)
+
+(defn checked [v]
+  (if-not evidence?
+    (b/checked v)
+    ;; Request evidence only in this single-threaded diagnostic process.
+    (let [provider @#'inf/tc-check-form-info]
+      (with-redefs-fn
+        {#'inf/tc-check-form-info
+         (fn [scope]
+           (let [check (provider scope)]
+             (fn [form opts]
+               (check form (assoc-in opts [:check-config :typed.clj.checker.check/retain-checked-invoke] true)))))}
+        #(b/checked v)))))
+
+(defn token [node]
+  (or (:typed.clj.checker.check/checked-binding node) (:atom node)))
+
+(defn scoped-uses [scope node]
+  (let [n (or (evidence node) node)]
+    (case (:op n)
+      :local (if (and (token n) (contains? scope (token n))) 1 0)
+      :fn-method (scoped-uses (into scope (keep token (:params n))) (:body n))
+      (:let :loop)
+      (loop [env scope total 0 [b & more] (:bindings n)]
+        (if b
+          (recur (conj env (token b)) (+ total (scoped-uses env (:init b))) more)
+          (+ total (scoped-uses env (:body n)))))
+      (reduce + 0 (map #(scoped-uses scope %) (children n))))))
+
+(defn source-stats [ast hosts]
+  (let [nodes (tree-seq map? #(children (or (evidence %) %)) ast)
+        calls (keep evidence nodes)
+        bindings (filter #(= :binding (:op %)) nodes)
+        atoms (set (keep :atom bindings))
+        tokens (frequencies (keep token bindings))
+        names (set (keep :name bindings))
+        locals (filter #(= :local (:op %)) nodes)
+        args (mapcat :args calls)]
+    (doseq [c calls a (:args c) :when (nil? (inf/checked-node-tag a))]
+      (prn :missing (some-> c :fn :var symbol) (:op a)
+           (some-> a :typed.cljc.checker.utils/expr-type :t class .getSimpleName)))
+    {:scoped (scoped-uses #{} ast)
+     :hosts-with-source (count (filter evidence hosts))
+     :locals (count locals) :matched-atoms (count (filter #(atoms (:atom %)) locals))
+     :matched-tokens (count (filter #(= 1 (tokens (token %))) locals))
+     :matched-names (count (filter #(names (:name %)) locals))
+     :source-calls (count calls)
+     :source-vars (count (filter #(= :var (get-in % [:fn :op])) calls))
+     :source-args (count args)
+     :source-tags (count (filter inf/checked-node-tag args))
+     :source-complete (count (filter #(and (= :var (get-in % [:fn :op]))
+                                           (inf/checked-node-tag %)
+                                           (every? inf/checked-node-tag (:args %))) calls))}))
+
 (defn audit [v]
   (let [observations (volatile! {})]
     (try
-      (let [ast (b/checked v)
+      (let [ast (checked v)
             nodes (filter map? (tree-seq map? children ast))
             calls (filter #(= :invoke (:op %)) nodes)
             hosts (filter #(#{:instance-call :static-call} (:op %)) nodes)
             binds (filter #(and (= :binding (:op %)) (#{:let :loop} (:local %))) nodes)]
         (vreset! observations
-                 {:checked 1 :bindings (count binds)
-                  :binding-tags (count (filter inf/checked-node-tag binds))
-                  :hosts (count hosts)
-                  :host-tags (count (filter inf/checked-node-tag hosts))
-                  :host-args (count (mapcat :args hosts))
-                  :host-arg-tags (count (filter inf/checked-node-tag (mapcat :args hosts)))
-                  :calls (count calls) :var-callees (count (filter #(= :var (get-in % [:fn :op])) calls))
-                  :unanalyzed (count (filter #(= :unanalyzed (get-in % [:fn :op])) calls))})
+                 (merge (when evidence? (source-stats ast hosts))
+                        {:checked 1 :bindings (count binds)
+                         :binding-tags (count (filter inf/checked-node-tag binds))
+                         :hosts (count hosts)
+                         :host-tags (count (filter inf/checked-node-tag hosts))
+                         :host-args (count (mapcat :args hosts))
+                         :host-arg-tags (count (filter inf/checked-node-tag (mapcat :args hosts)))
+                         :calls (count calls) :var-callees (count (filter #(= :var (get-in % [:fn :op])) calls))
+                         :unanalyzed (count (filter #(= :unanalyzed (get-in % [:fn :op])) calls))}))
         (let [program (b/import-region ast)]
           (vswap! observations assoc :imported 1)
           (b/specialize (b/verify-abi program (meta v)))
