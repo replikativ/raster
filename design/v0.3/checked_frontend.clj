@@ -9,11 +9,19 @@
             [raster.compiler.core.resolved :as ir]
             [raster.compiler.core.types :as types]))
 
+(defn- host-evidence [node]
+  (let [type-name #(when (class? %) (.getTypeName ^Class %))]
+    {:class (type-name (:class node)) :method (:method node)
+     :operands (mapv (comp type-name :o-tag) (:args node))
+     :parameters (mapv (comp type-name :tag) (:args node))
+     :return (type-name (:o-tag node))}))
+
 (defn- require! [ok reason node]
   (when-not ok
     (throw (ex-info "Outside checked frontend fragment"
-                    {:declined reason :op (:op node)
-                     :origin (select-keys (:env node) [:line :column])}))))
+                    (cond-> {:declined reason :op (:op node)
+                             :origin (select-keys (:env node) [:line :column])}
+                      (= :static-call (:op node)) (assoc :host (host-evidence node)))))))
 
 (defn checked [v]
   (let [m (meta v)]
@@ -37,7 +45,7 @@
     ;; Require the operand's original carrier as well as the parameter
     ;; class. A checked cast in the tree is a separate executable call.
     (require! (and (= params (mapv :o-tag (:args n)))
-                   (every? #{Double/TYPE Long/TYPE Boolean/TYPE} (conj params ret)))
+                   (every? #(and (.isPrimitive ^Class %) (not= Void/TYPE %)) (conj params ret)))
               :static-signature n)
     (let [^java.lang.reflect.Method m
           (try (.getMethod ^Class c (name (:method n)) (into-array Class params))
@@ -137,13 +145,13 @@
         calls (volatile! sites)]
     (require! (and (= params (mapv tags (:params region))) (<= (count params) 20)
                    (every? some? (::core/deftm-annotations m))
-                   (every? '#{double long boolean} (conj (vec params) ret))) :signature nil)
+                   (every? types/primitive-info (conj (vec params) ret))) :signature nil)
     (letfn [(adapt [expected join {:keys [bindings exit] :as block}]
               (doseq [[id [op v]] bindings]
                 (case op
                   :const (require! (and (some? v) (= (class v) (types/primitive-info (tags id))))
                                    :constant-carrier nil)
-                  :block (do (require! ('#{long double boolean} (tags id)) :join-carrier nil)
+                  :block (do (require! (types/primitive-info (tags id)) :join-carrier nil)
                              (adapt nil (tags id) v))
                   :call nil))
               (let [[op id yes no] exit]
@@ -163,7 +171,7 @@
                           (assoc block :exit [:if id (adapt expected join yes) (adapt expected join no)]))
                   :loop (let [[_ slots inits body] exit
                               types (mapv tags slots)]
-                          (require! (and (every? '#{long double boolean} types)
+                          (require! (and (every? types/primitive-info types)
                                          (= types (mapv tags inits))) :loop-carrier nil)
                           (assoc block :exit [:loop slots inits (adapt types join body)]))
                   :recur (do (require! (= expected (mapv tags id)) :recur-carrier nil)
@@ -194,8 +202,9 @@
 
 (defn- host-link [tags {:keys [arguments result] :as site}]
   (let [^java.lang.reflect.Method m (:method site)
-        signature (mapv #(symbol (.getName ^Class %)) (conj (vec (.getParameterTypes m)) (.getReturnType m)))]
-    (require! (= signature (mapv tags (conj arguments result))) :host-carrier nil)
+        signature (conj (vec (.getParameterTypes m)) (.getReturnType m))]
+    (require! (= signature (mapv (comp types/tag->java-class tags) (conj arguments result)))
+              :host-carrier nil)
     (let [handle (.unreflect (java.lang.invoke.MethodHandles/publicLookup) m)]
       (fn [& xs] (.invokeWithArguments handle ^objects (object-array xs))))))
 

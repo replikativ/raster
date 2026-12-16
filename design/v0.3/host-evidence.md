@@ -4,7 +4,46 @@
 [inline experiment](inline-evidence.md). No dependency change is required
 for these measurements. All Raster probes here use TypedClojure 1.4.0.
 
-## Current result · typed JVM parameters
+## Exact primitive host calls in B2
+
+The [coverage audit](checked_coverage.clj) reports the first refusal per
+method. For static calls, `:refused-host` records the original operand
+classes, selected parameter classes, declaring class, method and return.
+These fields describe the executable analyzer tree. A missing operand
+class remains missing. Run the coverage and checked cases commands in
+[the B2 brief](package_B2_frontend.md).
+
+In TypedClojure 1.4.0, `typed.clj.analyzer.passes.validate/validate-call`
+writes parameter classes onto the arguments' `:tag` and the result class
+onto the call's `:o-tag`. Clojure 1.12.0's `Compiler$MethodExpr.emitTypedArgs`
+can also insert conversions, including checked or unchecked long-to-int
+narrowing. A method handle alone cannot reconstruct that distinction.
+An explicit `(int x)` on a long can import as an ordered cast call.
+An implicit narrowing at `Integer/reverse` declines even when the analyzer
+has selected the correct descriptor.
+
+At c02f66d1, 36 of the 98 sampled methods first stopped at
+`:static-signature`. Classifying the failing descriptor in order gave
+14 with an array parameter or return, 10 more with Object, three with
+primitive mismatches (two float-to-double and one int-to-long), and nine
+with exact primitive signatures outside the previous scalar subset.
+These counts measure first barriers. Removing one can expose another.
+
+The experiment admits exact non-void primitive descriptors using the core
+carrier maps. It independently verifies every input and result slot at link
+time. This leaves dispatch, inference and implicit conversion policy intact.
+On the same 66 clean trees, imports rose from 20 to 25 and selections from
+12 to 14, retaining all previously selected methods. Float signum and
+to-float gained selection. Float sqrt and log still lack matching checked
+evidence for an inner host call. 29 methods still stop at static signatures.
+These are structural results, without a performance measurement.
+
+The isolated checked cases passed 13 tests and 235 assertions on stock
+JDK 25. They include signed zero, NaN, integer overflow, float rounding,
+and refusals for implicit narrowing and missing nested evidence. The ten
+descriptor fixtures below also passed. No production caller was switched.
+
+## Earlier result · typed JVM parameters
 
 The shared checker adapter now uses the same primitive parameter hints
 as the typed implementation. The checker still receives the original

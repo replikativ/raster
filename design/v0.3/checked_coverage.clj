@@ -109,8 +109,9 @@
           (b/specialize (b/verify-abi program (meta v)))
           (assoc @observations :status :selected :selected 1)))
       (catch clojure.lang.ExceptionInfo ex
-        (let [{:keys [declined op]} (ex-data ex)]
+        (let [{:keys [declined op host]} (ex-data ex)]
           (when-not declined (throw ex))
+          (when host (prn :refused-host (symbol v) declined host))
           (assoc @observations :status [declined op]))))))
 
 (doseq [n corpus]

@@ -10,6 +10,12 @@
 (load-file "../../design/v0.3/checked_frontend.clj")
 (require '[checked-frontend :as b])
 
+(r/deftm float-sign [x :- Float] :- Float (Math/signum (float x)))
+(r/deftm int-abs [x :- Integer] :- Integer (Math/abs x))
+(r/deftm checked-int [x :- Long] :- Integer (int x))
+(r/deftm int-float [x :- Integer] :- Float (float x))
+(r/deftm implicit-int [x :- Long] :- Integer (Integer/reverse x))
+(r/deftm float-root [x :- Float] :- Float (float (Math/sqrt (double x))))
 (r/deftm sine [x :- Double] :- Double (StrictMath/sin x))
 (r/deftm hyp [x :- Double y :- Double] :- Double (StrictMath/hypot y x))
 (r/deftm overloaded [x :- Double] :- Double (StrictMath/abs x))
@@ -79,6 +85,10 @@
                       [#'magnitude [[Long/MIN_VALUE] [-3] [0]]]
                       [#'converted-root [[-1] [0] [9007199254740993]]]
                       [#'stepped [[-3] [1]]]
+                      [#'float-sign [[(float -0.0)] [(float 2)] [Float/NaN] [Float/NEGATIVE_INFINITY]]]
+                      [#'int-abs [[(int -7)] [Integer/MIN_VALUE]]]
+                      [#'checked-int [[(long Integer/MIN_VALUE)] [(long Integer/MAX_VALUE)]]]
+                      [#'int-float [[(int 16777217)] [Integer/MAX_VALUE]]]
                       [#'sine [[-0.0] [1.0] [Double/NaN] [Double/POSITIVE_INFINITY]]]
                       [#'hyp [[-2.0 4.0] [0.0 -0.0]]]
                       [#'cube [[2.5] [-0.0] [Double/NaN]]]
@@ -122,6 +132,17 @@
           (let [program (b/import-region (:checked-ast r))]
             (is (= ids (:arguments (first (vals (:sites program))))))
             (is (= answer ((b/emit-jvm (b/specialize program)) 1.0 2.0)))))))))
+
+(deftest host-conversion-boundaries
+  (let [{:keys [reference jvm]} (plan #'checked-int)]
+    (doseq [f [checked-int reference jvm]]
+      (is (thrown? ArithmeticException (f (inc (long Integer/MAX_VALUE)))))))
+  ;; Analyzer-selected parameters cannot supply missing operand evidence.
+  (let [{:keys [declined host]} (plan #'implicit-int)]
+    (is (= :static-signature declined))
+    (is (= ["long"] (:operands host)))
+    (is (= ["int"] (:parameters host))))
+  (is (= :host-carrier (:declined (plan #'float-root)))))
 
 (deftest host-validation
   (let [ast (b/checked (backing #'sine))
