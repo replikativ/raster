@@ -66,3 +66,23 @@
                    (try (.invoke method nil (object-array [(double-array 0)]))
                         (catch java.lang.reflect.InvocationTargetException e
                           (throw (.getCause e)))))))))
+
+(deftest generated-loop-control-is-independent-of-caller-bindings
+  ;; Deliberately shadow all three operations. Only the supplied body
+  ;; should see the user's +, including in the offset variant.
+  (doseq [[form expected]
+          [['(raster.par/map! out i 2 clojure.core/double (+ i 7)) [7.0 6.0 0.0]]
+           ['(raster.par/map! out i 2 :offset 1 clojure.core/double (+ i 7)) [0.0 7.0 6.0]]
+           ['(clojure.core/dotimes [i 2]
+               (clojure.core/aset out i (clojure.core/double (+ i 7)))) [7.0 6.0 0.0]]
+           ['(clojure.core/aset out 0
+               (raster.par/reduce acc 0.0 i 2 (clojure.core/+ acc (clojure.core/double (+ i 7)))))
+            [13.0 0.0 0.0]]]]
+    (let [{:keys [method]} (bc/compile-deftm-method!
+                            "raster.compiled.LoopControl" "run" '[out < int +]
+                            '[doubles clojure.lang.IFn clojure.lang.IFn clojure.lang.IFn]
+                            'doubles [form 'out] *ns*)
+          out (double-array 3)
+          unexpected (fn [& _] (throw (AssertionError. "captured generated loop control")))]
+      (is (identical? out (.invoke method nil (object-array [out unexpected unexpected #(- %2 %1)]))))
+      (is (= expected (vec out)) (pr-str form)))))

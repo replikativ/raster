@@ -116,6 +116,9 @@
                             (list 'clojure.core/aset out-sym idx-sym aset-expr)))
                 out-sym))))
 
+;; Loop control belongs to the lowering. Emit resolved core operations
+;; even when the caller shadows int, < or +. Keep supplied body and cast
+;; expressions in the caller's scope.
 (defn expand-par-map!
   "Expand a (raster.par/map! out idx bound cast body) form to an int-counted
   loop* S-expression. Uses loop* directly instead of Clojure's dotimes because
@@ -134,12 +137,12 @@
           aset-expr (if cast-fn
                       (list cast-fn body-expr)
                       body-expr)]
-      (list 'let* [n-sym (list 'int bound-expr)
-                   base-sym (list 'int base-expr)]
-            (list 'loop* [i-sym '(int 0)]
-                  (list 'if (list '< i-sym n-sym)
+      (list 'let* [n-sym (list 'clojure.core/int bound-expr)
+                   base-sym (list 'clojure.core/int base-expr)]
+            (list 'loop* [i-sym '(clojure.core/int 0)]
+                  (list 'if (list 'clojure.core/< i-sym n-sym)
                         (list 'do
-                              (list 'clojure.core/aset out-sym (list '+ base-sym i-sym) aset-expr)
+                              (list 'clojure.core/aset out-sym (list 'clojure.core/+ base-sym i-sym) aset-expr)
                               (list 'recur (list 'clojure.core/unchecked-inc-int i-sym)))
                         out-sym))))
     ;; Standard variant
@@ -148,9 +151,9 @@
           aset-expr (if cast-fn
                       (list cast-fn body-expr)
                       body-expr)]
-      (list 'let* [n-sym (list 'int bound-expr)]
-            (list 'loop* [i-sym '(int 0)]
-                  (list 'if (list '< i-sym n-sym)
+      (list 'let* [n-sym (list 'clojure.core/int bound-expr)]
+            (list 'loop* [i-sym '(clojure.core/int 0)]
+                  (list 'if (list 'clojure.core/< i-sym n-sym)
                         (list 'do
                               (list 'clojure.core/aset out-sym i-sym aset-expr)
                               (list 'recur (list 'clojure.core/unchecked-inc-int i-sym)))
@@ -164,9 +167,9 @@
         n-sym (gensym "n__")
         aset-expr1 (if cast-fn (list cast-fn body1) body1)
         aset-expr2 (if cast-fn (list cast-fn body2) body2)]
-    (list 'let* [n-sym (list 'int bound-expr)]
-          (list 'loop* [i-sym '(int 0)]
-                (list 'if (list '< i-sym n-sym)
+    (list 'let* [n-sym (list 'clojure.core/int bound-expr)]
+          (list 'loop* [i-sym '(clojure.core/int 0)]
+                (list 'if (list 'clojure.core/< i-sym n-sym)
                       (list 'do
                             (list 'clojure.core/aset out1-sym i-sym aset-expr1)
                             (list 'clojure.core/aset out2-sym i-sym aset-expr2)
@@ -190,12 +193,12 @@
         wi-sym (gensym "wi__")
         vr-sym (gensym "vr__")
         vi-sym (gensym "vi__")]
-    (list 'let* [n-sym (list 'int half-expr)
-                 base-sym (list 'int base-expr)]
-          (list 'loop* [i-sym '(int 0)]
-                (list 'if (list '< i-sym n-sym)
-                      (list 'let* [lo-sym (list '+ base-sym i-sym)
-                                   hi-sym (list '+ lo-sym n-sym)
+    (list 'let* [n-sym (list 'clojure.core/int half-expr)
+                 base-sym (list 'clojure.core/int base-expr)]
+          (list 'loop* [i-sym '(clojure.core/int 0)]
+                (list 'if (list 'clojure.core/< i-sym n-sym)
+                      (list 'let* [lo-sym (list 'clojure.core/+ base-sym i-sym)
+                                   hi-sym (list 'clojure.core/+ lo-sym n-sym)
                                    ur-sym (list 'clojure.core/aget re lo-sym)
                                    ui-sym (list 'clojure.core/aget im lo-sym)
                                    rhi-sym (list 'clojure.core/aget re hi-sym)
@@ -223,10 +226,10 @@
          recur-node (retain-node :recur
                                 (list 'recur (list 'clojure.core/unchecked-inc-int i-sym) body-expr))
          loop-node (retain-node :loop
-                               (list 'loop* [i-sym '(int 0) acc-sym init-expr]
+                               (list 'loop* [i-sym '(clojure.core/int 0) acc-sym init-expr]
                                      (retain-node :exit
-                                                  (list 'if (list '< i-sym n-sym) recur-node acc-sym))))]
-     (retain-node :bound-scope (list 'let* [n-sym (list 'int bound-expr)] loop-node)))))
+                                                  (list 'if (list 'clojure.core/< i-sym n-sym) recur-node acc-sym))))]
+     (retain-node :bound-scope (list 'let* [n-sym (list 'clojure.core/int bound-expr)] loop-node)))))
 
 (defn expand-par-scan
   "Expand a (raster.par/scan out acc init idx bound cast body) form to a

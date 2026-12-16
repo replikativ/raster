@@ -988,7 +988,7 @@
     (par/par-map-void-form? form)
     (let [[_ idx-sym bound-expr body-expr] form]
       (pre-expand-par-forms
-       (list 'dotimes [idx-sym bound-expr] body-expr)))
+       (list 'clojure.core/dotimes [idx-sym bound-expr] body-expr)))
 
     (par/par-reduce-form? form)
     (expand-owned-reduction form)
@@ -1002,9 +1002,9 @@
     (let [[_ [i-sym bound-expr] & body] form
           n-sym (gensym "n__")]
       (pre-expand-par-forms
-       (list 'let* [n-sym (list 'int bound-expr)]
-             (list 'loop* [i-sym '(int 0)]
-                   (list 'if (list '< i-sym n-sym)
+       (list 'let* [n-sym (list 'clojure.core/int bound-expr)]
+             (list 'loop* [i-sym '(clojure.core/int 0)]
+                   (list 'if (list 'clojure.core/< i-sym n-sym)
                          (apply list 'do (concat body
                                                  [(list 'recur (list 'clojure.core/unchecked-inc-int i-sym))]))
                          nil)))))
