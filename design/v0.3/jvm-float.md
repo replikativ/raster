@@ -602,3 +602,26 @@ evaluating the right operand of the first addition. Source and ordered
 execution return [6 7]. The invokedynamic sibling returns [7 7] because
 it selects the new addition target after evaluating the multiplication.
 The next call after restoration returns [6 8] on all three paths.
+
+### Receiver order in the production JVM emitter
+
+A typed call evaluates its receiver once. A failing interface cast precedes
+all argument effects. Null passes the cast, evaluates arguments in order,
+and fails at invocation. A replacement during evaluation is visible to the
+next receiver read, including a nested call, and cannot retarget the call
+already in progress. There is no retry after an operand or callee throws.
+
+The invocation planner consumes the resolved interface method and the
+emitter's existing result contract. Object results use the actual invk
+descriptor. Stores, loop slots and argument conversions use the same
+Number conversion as any other Object producer. Legacy primitive return
+contracts use an unbound interface handle with the JVM return adapter,
+passing the selected receiver explicitly. This retains the distinction
+between JVM unboxing and calling Number.floatValue on an arbitrary Number.
+Previously generated callers can still use the runtime bootstrap.
+
+The guarded sibling probe now compares the production source call with
+one experimental guarded substitution. Both use production nested dispatch.
+Use commit 50dc09c5 to reproduce the earlier three-way comparison and
+the historical consumer toggle. The default training probe now measures
+only the production path. No sibling promotion follows from these tests.

@@ -4,7 +4,7 @@
             [raster.numeric :as n]
             [raster.compiler.backend.jvm.bytecode :as bc])
   (:import [java.lang.classfile ClassFile Instruction]
-           [java.lang.classfile.instruction InvokeDynamicInstruction]))
+           [java.lang.classfile.instruction InvokeInstruction]))
 
 (r/deftm affine [a :- Float x :- Float b :- Float] :- Float
   (n/+ (n/* a x) b))
@@ -28,12 +28,20 @@
         instructions (for [method (.methods (.parse (ClassFile/of) ^bytes (:bytes c)))
                            :when (.isPresent (.code method))
                            ins (.elementList (.get (.code method)))
-                           :when (instance? Instruction ins)] ins)]
+                           :when (instance? Instruction ins)] ins)
+        method-name (fn [ins]
+                      (when (instance? InvokeInstruction ins)
+                        (.stringValue (.name ^InvokeInstruction ins))))]
     {:method (:method c)
      :run (fn [args] (.invoke ^java.lang.reflect.Method (:method c) nil (object-array args)))
      :opcodes (frequencies (map #(str (.opcode ^Instruction %)) instructions))
-     :dynamic (mapv #(.stringValue (.type ^InvokeDynamicInstruction %))
-                    (filter #(instance? InvokeDynamicInstruction %) instructions))}))
+     :float-unboxes (count (for [[call cast unbox] (partition 3 1 instructions)
+                                :when (and (= "invk" (method-name call))
+                                           (= "CHECKCAST" (str (.opcode ^Instruction cast)))
+                                           (= "floatValue" (method-name unbox)))]
+                            call))
+     :typed-calls (mapv #(.stringValue (.type ^InvokeInstruction %))
+                        (filter #(= "invk" (method-name %)) instructions))}))
 
 (defn inspect [v]
   (inspect-body v (r/ensure-walked-body! v)))
@@ -88,8 +96,7 @@
                       (is (= expected (scalar [(float 3)])))
                       (is (= expected (store [xs (float 3)])))
                       (is (= expected (aget xs 0))))]
-          (is (some #{"(F)F"} (:dynamic emitted)))
-          (is (not-any? #{"(F)Ljava/lang/Object;"} (:dynamic emitted)))
+          (is (some #{"(F)Ljava/lang/Object;"} (:typed-calls emitted)))
           (check (float 9))
           (eval '(raster.core/deftm leaf [x :- Float] :- Float (raster.numeric/+ x x)))
           (check (float 6))
@@ -107,18 +114,34 @@
             (with-redefs-fn {impl (returns custom)}
               #(is (= Integer/MIN_VALUE (Float/floatToRawIntBits (invoke)))))
             (is (= 1 @conversions))
-            ;; The inner result conversion replaces the receiver before
-            ;; the outer call. Both calls have the same typed signature.
+            ;; The inner conversion can replace the root, but the outer
+            ;; receiver was already selected before evaluating the operand.
             (let [nested (:run (compile-store (list (first call) (second call) call)))
                   switch (proxy [Number] []
                            (floatValue []
                              (alter-var-root impl (constantly (returns (double 13))))
                              (float 4)))]
               (with-redefs-fn {impl (returns switch)}
-                #(is (= (float 13) (nested [xs (float 3)])))))
+                #(do (is (= (float 4) (nested [xs (float 3)])))
+                     (is (= (float 13) (nested [xs (float 3)]))))))
+            ;; A bad receiver cast happens before the argument write. Null
+            ;; passes the cast, evaluates the operand, then fails on invocation.
+            (let [write-arg (:run (compile-store
+                                   (list (first call) (second call)
+                                         '(clojure.core/aset xs 0 x))))]
+              (doseq [[root error expected] [[(Object.) ClassCastException 11]
+                                             [nil NullPointerException 3]]]
+                (aset xs 0 (float 11))
+                (with-redefs-fn {impl root}
+                  #(is (= error
+                          (try (write-arg [xs (float 3)]) nil
+                               (catch java.lang.reflect.InvocationTargetException e
+                                 (class (.getCause e)))))))
+                (is (= (float expected) (aget xs 0)))))
             (doseq [[root failure] [[(returns nil) NullPointerException]
                                     [(returns :invalid) ClassCastException]
-                                    [(Object.) clojure.lang.ExceptionInfo]]]
+                                    [(Object.) ClassCastException]
+                                    [nil NullPointerException]]]
               (aset xs 0 (float 11))
               (with-redefs-fn {impl root}
                 #(is (= failure
@@ -132,7 +155,8 @@
 
 (deftest direct-float-recurrences-use-the-selected-slot
   (doseq [v [#'reduce-sum #'dot]]
-    (let [{:keys [dynamic opcodes]} (inspect v)]
-      (is (seq dynamic))
-      (is (every? #{"(FF)F"} dynamic))
+    (let [{:keys [typed-calls opcodes float-unboxes]} (inspect v)]
+      (is (seq typed-calls))
+      (is (every? #{"(FF)Ljava/lang/Object;"} typed-calls))
+      (is (= (count typed-calls) float-unboxes))
       (is (not-any? opcodes ["F2D" "D2F"])))))

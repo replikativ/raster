@@ -28,10 +28,10 @@
           (check v expected (run xs))))
       (prn :passed (symbol v) (count cases)))))
 
-(let [{:keys [method run dynamic]} (f/inspect #'f/dot)
+(let [{:keys [method run typed-calls]} (f/inspect #'f/dot)
       reference (.getMethod FloatOracle "dot" (.getParameterTypes method))
       handles (mapv #(.unreflect (MethodHandles/publicLookup) %) [reference method])]
-  (prn :dot dynamic)
+  (prn :dot typed-calls)
   (doseq [n [0 1 7 63 513 4096]]
     (dotimes [_ 16]
       (let [xs (float-array (repeatedly n fp)) ys (float-array (repeatedly n fp))

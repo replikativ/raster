@@ -6,6 +6,7 @@
   special forms + function calls.  Same approach as partial-cps/ioc.clj.
   This generalizes to arbitrary Clojure code in deftm bodies."
   (:require [raster.compiler.backend.jvm.carrier :as carrier :refer [class-type->stack]]
+            [raster.compiler.backend.jvm.invocation :as invocation]
             [raster.compiler.ir.par :as par]
             [raster.compiler.ir.form :as form-ir]
             [raster.compiler.passes.parallel.materialize :as materialize]
@@ -21,7 +22,7 @@
   (:import (java.lang.classfile ClassFile ClassFile$ClassHierarchyResolverOption ClassFile$Option)
            (java.lang.classfile.attribute SourceFileAttribute)
            (java.lang.constant ClassDesc MethodTypeDesc
-                               DynamicCallSiteDesc DirectMethodHandleDesc$Kind
+                               DirectMethodHandleDesc$Kind
                                MethodHandleDesc ConstantDesc
                                DynamicConstantDesc ConstantDescs)))
 
@@ -118,11 +119,7 @@
   [s] (and s (.contains (str s) "IFn__")))
 
 ;; ================================================================
-;; invokedynamic bootstrap (MutableCallSite dispatch)
-;; ================================================================
-
-(def ^:private string-cd  (ClassDesc/ofDescriptor "Ljava/lang/String;"))
-(def ^:private mhlookup-cd (ClassDesc/ofDescriptor "Ljava/lang/invoke/MethodHandles$Lookup;"))
+(def ^:private string-cd (ClassDesc/ofDescriptor "Ljava/lang/String;"))
 
 ;; A Var as a dynamic constant: resolved once per call site by RT.var(ns, name)
 ;; (ConstantBootstraps.invoke), instead of interning the namespace and symbol
@@ -142,85 +139,9 @@
         (DynamicConstantDesc/ofNamed ConstantDescs/BSM_INVOKE "_"
                                      (ClassDesc/ofDescriptor "Lclojure/lang/Var;")
                                      (into-array ConstantDesc [rt-var-handle ns-name sym-name]))))
-(def ^:private methodtype-cd (ClassDesc/ofDescriptor "Ljava/lang/invoke/MethodType;"))
-(def ^:private callsite-cd (ClassDesc/ofDescriptor "Ljava/lang/invoke/CallSite;"))
-(def ^:private bootstrap-cd (ClassDesc/of "raster.runtime.Bootstrap"))
 
-;; Bootstrap method type: (Lookup, String, MethodType, String, String) -> CallSite
-(def ^:private bsm-mt
-  (MethodTypeDesc/of callsite-cd
-                     (into-array ClassDesc [mhlookup-cd string-cd methodtype-cd string-cd string-cd])))
-
-;; DirectMethodHandleDesc pointing to Bootstrap.bsm
-(def ^:private bsm-handle
-  (MethodHandleDesc/ofMethod
-   DirectMethodHandleDesc$Kind/STATIC
-   bootstrap-cd
-   "bsm"
-   bsm-mt))
-
-(defonce ^:private bootstrap-class-loaded? (atom false))
-
-(defn- ensure-bootstrap-class!
-  "Generate and load the raster.runtime.Bootstrap class if not already loaded.
-  Contains a static bsm method that delegates to callsites/bootstrap."
-  []
-  (when-not @bootstrap-class-loaded?
-    (require 'raster.runtime.callsites)
-    (let [bytes (.build (clojure-classfile)
-                        bootstrap-cd
-                        (reify java.util.function.Consumer
-                          (accept [_ cb]
-                            (.withSuperclass cb obj-cd)
-                      ;; public static bsm(Lookup, String, MethodType, String, String) -> CallSite
-                            (.withMethodBody cb "bsm" bsm-mt
-                                             (int 0x0009) ;; ACC_PUBLIC | ACC_STATIC
-                                             (reify java.util.function.Consumer
-                                               (accept [_ code]
-                            ;; Get the Clojure bootstrap fn:
-                            ;; RT.var("raster.runtime.callsites", "bootstrap").getRawRoot()
-                                                 (.ldc code "raster.runtime.callsites")
-                                                 (.ldc code "bootstrap")
-                                                 (.invokestatic code rt-cd "var"
-                                                                (MethodTypeDesc/of var-cd (into-array ClassDesc [string-cd string-cd])))
-                                                 (.invokevirtual code var-cd "getRawRoot"
-                                                                 (MethodTypeDesc/of obj-cd no-cd))
-                                                 (.checkcast code ifn-cd)
-                            ;; Push all 5 args: lookup, name, type, nsName, varName
-                                                 (.aload code 0)
-                                                 (.aload code 1)
-                                                 (.aload code 2)
-                                                 (.aload code 3)
-                                                 (.aload code 4)
-                            ;; IFn.invoke(Object, Object, Object, Object, Object) -> Object
-                                                 (.invokeinterface code ifn-cd "invoke"
-                                                                   (MethodTypeDesc/of obj-cd
-                                                                                      (into-array ClassDesc [obj-cd obj-cd obj-cd obj-cd obj-cd])))
-                                                 (.checkcast code callsite-cd)
-                                                 (.areturn code)))))))
-          loader (compilation-loader)]
-      (.defineClass loader "raster.runtime.Bootstrap" bytes nil)
-      (reset! bootstrap-class-loaded? true))))
-
-;; ================================================================
-;; Helpers
-;; ================================================================
-
-(defn- class-desc-of
-  "Create a ClassDesc from a Class object."
-  ^ClassDesc [^Class c]
-  (cond
-    (.isPrimitive c)
-    (ClassDesc/ofDescriptor
-     (str ({Double/TYPE "D" Long/TYPE "J" Integer/TYPE "I"
-            Float/TYPE "F" Void/TYPE "V" Boolean/TYPE "Z"
-            Byte/TYPE "B" Short/TYPE "S" Character/TYPE "C"} c)))
-    (.isArray c)
-    (ClassDesc/ofDescriptor
-     (str "[" (.descriptorString (class-desc-of (.getComponentType c)))))
-    :else
-    (ClassDesc/ofDescriptor
-     (str "L" (.replace (.getName c) "." "/") ";"))))
+(defn- class-desc-of ^ClassDesc [^Class c]
+  (ClassDesc/ofDescriptor (.descriptorString c)))
 
 (declare infer-arg-stack-type-structural)
 
@@ -1042,7 +963,7 @@
   (:form (materialize/materialize-pass form nil)))
 
 ;; Forward declarations for mutual recursion
-(declare emit-form emit-input emit-object-value emit-boxed-ifn-call)
+(declare emit-form emit-object-value emit-boxed-ifn-call)
 
 (defn- emit-result-form [code expression locals ctx]
   (if (:object-result? ctx)
@@ -2438,7 +2359,7 @@
     ;; the value across the store (Clojure semantics: aset returns val).
     (let [void? (:void-context ctx)]
       (case arr-tag
-        doubles (let [t (emit-input code val locals ctx Double/TYPE)]
+        doubles (let [t (emit-form code val locals ctx)]
                   (when (not= t :double) (emit-coerce code t :double))
                   (if void?
                     (do (.dastore code) :void)
@@ -2446,7 +2367,7 @@
                       (swap! (:next-slot ctx) + 2)
                       (.dstore code tmp) (.dload code tmp)
                       (.dastore code) (.dload code tmp) :double)))
-        floats  (let [t (emit-input code val locals ctx Float/TYPE)]
+        floats  (let [t (emit-form code val locals ctx)]
                   (when (not= t :float) (emit-coerce code t :float))
                   (if void?
                     (do (.fastore code) :void)
@@ -2947,7 +2868,7 @@
   [code expression ^Class carrier locals ctx]
   (if (= Object carrier)
     (emit-object-value code expression locals ctx)
-    (emit-input code expression locals ctx carrier)))
+    (emit-form code expression locals ctx)))
 
 (defn- emit-java-static-call
   "Emit bytecode for Java static method calls (e.g. Math/sin, System/arraycopy).
@@ -3840,11 +3761,11 @@
 (def ^{:private true :arglists '([code args locals ctx])
        :doc "Emit bytecode for (. obj method args...) — instance method or field access.
   Handles two paths:
-  - invokedynamic path: .invk on a namespace-qualified -impl var with IFn__ interface
+  - typed interface call with the selected receiver on the stack
   - Regular path: invokeinterface/invokevirtual with optional instanceof guard"}
   emit-dot-handler
   (fn emit-dot-handler
-  [code args locals ctx consumer]
+  [code args locals ctx]
   (let [[obj member & margs] args
         object-call-result? (or (:object-call-result? ctx) (:preserve-source-call-results? ctx))
         ctx (dissoc ctx :object-call-result?)
@@ -3854,141 +3775,38 @@
         meth-str (str meth-name)
         ;; Lookup may load/link Classes, but must not execute their initializers.
         member-loader (.getClassLoader (class emit-dot-handler))]
-    ;; invokedynamic path: .invk on a namespace-qualified -impl var
-    ;; with an IFn__ interface tag. Emits invokedynamic instead of
-    ;; RT.var().getRawRoot() + invokeinterface, giving C2 a
-    ;; MutableCallSite target it can inline as a constant.
-    (if (and (= meth-str "invk")
-             (symbol? obj)
-             ;; Check for typed interface via metadata (set by walker's stamp-type-meta)
-             ;; or via the locals map hint (for function parameters).
-             ;; This is the single source of truth — no -impl suffix pattern matching.
-             (let [tag (or (:raster.type/tag (meta obj))
-                           (:tag (meta obj))
-                           (when-let [li (get locals obj)] (:hint li)))]
-               (and tag (typed-interface? tag))))
-      (let [src-ns (or (:source-ns ctx) *ns*)
-            tag (or (:raster.type/tag (meta obj)) (:tag (meta obj))
-                    (:hint (get locals obj)))
-            cls (or (try (Class/forName (str tag)) (catch Exception _ nil))
-                    (when-let [r (ns-resolve src-ns (symbol (str tag)))]
-                      (when (class? r) r)))
-            _ (when-not cls
-                (throw (ex-info (str "Cannot resolve IFn__ interface: " tag)
-                                {:obj obj :tag tag})))
-            method (first (filter #(and (= (.getName ^java.lang.reflect.Method %) "invk")
-                                        (= (.getParameterCount ^java.lang.reflect.Method %) (count method-args)))
-                                  (.getMethods cls)))
-            _ (when-not method
-                (throw (ex-info (str "Cannot resolve invk method on " tag " with " (count method-args) " args")
-                                {:obj obj :tag tag :arity (count method-args)})))
-            param-types (.getParameterTypes method)
-            ^Class ret-class (.getReturnType method)
-            ;; Primitive return type from walker (for invokedynamic zero-boxing).
-            ;; Only used for the var-reference path; local path keeps Object return.
-            ret-tag-meta (:raster.type/ret-tag (meta obj))
-            ^Class prim-ret-class (when-not object-call-result?
-                                   (case ret-tag-meta
-                                    (double Double)   Double/TYPE
-                                    (long Long)       Long/TYPE
-                                    (int Integer)     Integer/TYPE
-                                    (float Float)     Float/TYPE
-                                    ;; Comparison/boolean ops: bind compute_prim's
-                                    ;; primitive boolean return (zero-boxing) instead
-                                    ;; of falling back to the boxed invk → Object path.
-                                    (boolean Boolean) Boolean/TYPE
-                                    (void Void)       Void/TYPE
-                                    nil))
-            is-var? (and (namespace obj) (not (get locals obj)))
-            ;; Fuse only an immediate Object -> Number conversion. The
-            ;; original invocation still returns Object for retained evidence.
-            conversion (when (and is-var? object-call-result? (= Object ret-class)
-                                  (or (= consumer Double/TYPE) (= consumer Float/TYPE)))
-                         consumer)
-            _ (retain-invocation-context!
-               method obj (vec method-args)
-               (cond is-var? :global-typed-indy
-                     (:verified (get locals obj)) :local-typed-interface
-                     :else :guarded-local-typed-interface)
-               (if is-var? (or prim-ret-class ret-class) ret-class) locals ctx)]
-        (if is-var?
-          ;; Var reference (e.g. raster.numeric/_plus__m_double_double-impl)
-          ;; → emit args first, then invokedynamic (static-like, no receiver).
-          ;; Uses primitive return type when available → bootstrap targets compute_prim
-          ;; for zero-boxing cross-function calls.
-          (let [^Class indy-ret-class (or conversion prim-ret-class ret-class)]
-            (doseq [[arg ^Class pt] (map vector method-args param-types)]
-              (let [t (emit-argument-value code arg pt locals ctx)
-                    target (class-type->stack pt)]
-                (if (not= t target)
-                  (emit-coerce code t target)
-                  (when (and (= t :ref) (not (.equals pt Object)))
-                    (.checkcast code (class-desc-of pt))))))
-            (ensure-bootstrap-class!)
-            (let [call-mt (MethodTypeDesc/of (class-desc-of indy-ret-class)
-                                             (into-array ClassDesc (mapv class-desc-of param-types)))
-                  indy-desc (DynamicCallSiteDesc/of
-                             bsm-handle
-                             (if conversion "invokeNumber" "invoke")
-                             call-mt
-                             (into-array ConstantDesc
-                                         [(str (namespace obj))
-                                          (str (name obj))]))]
-              (.invokedynamic code indy-desc)))
-          ;; Local symbol with IFn__ tag.
-          ;; If the local was checkcast at method entry (:verified in locals),
-          ;; emit direct invokeinterface — no instanceof guard needed.
-          ;; Otherwise emit instanceof guard with boxed IFn.invoke fallback.
-          (let [local-info (get locals obj)
-                verified? (:verified local-info)
-                iface-cd  (class-desc-of cls)
-                call-mt   (MethodTypeDesc/of (class-desc-of ret-class)
-                                             (into-array ClassDesc (mapv class-desc-of param-types)))
-                ret-st    (class-type->stack ret-class)]
-            (if verified?
-              ;; === VERIFIED: direct invokeinterface, no guard ===
-              ;; The method signature guarantees f is IFn__. C2 devirtualizes
-              ;; via type profiling — zero instanceof overhead.
-              (do (emit-form code obj locals ctx)
-                  (doseq [[arg ^Class pt] (map vector method-args param-types)]
-                    (let [t (emit-argument-value code arg pt locals ctx)
-                          target (class-type->stack pt)]
-                      (if (not= t target)
-                        (emit-coerce code t target)
-                        (when (and (= t :ref) (not (.equals pt Object)))
-                          (.checkcast code (class-desc-of pt))))))
-                  (.invokeinterface code iface-cd "invk" call-mt))
-              ;; === UNVERIFIED: instanceof guard with boxed fallback ===
-              (let [fast-label (.newLabel code)
-                    end-label  (.newLabel code)]
-                (emit-form code obj locals ctx)
-                (.dup code)
-                (.instanceOf code iface-cd)
-                (.ifne code fast-label)
-                ;; SLOW PATH: plain IFn.invoke with boxing
-                (doseq [arg method-args]
-                  (emit-object-value code arg locals ctx))
-                (let [n-args (count method-args)
-                      invoke-mt (MethodTypeDesc/of obj-cd (into-array ClassDesc (repeat n-args obj-cd)))]
-                  (.invokeinterface code ifn-cd "invoke" invoke-mt))
-                (cond
-                  (= ret-st :void) (.pop code)
-                  (primitive? ret-st) (emit-unbox-to-prim code ret-st))
-                (.goto_ code end-label)
-                ;; FAST PATH: typed .invk with primitives
-                (.labelBinding code fast-label)
-                (.checkcast code iface-cd)
-                (doseq [[arg ^Class pt] (map vector method-args param-types)]
-                  (let [t (emit-argument-value code arg pt locals ctx)
-                        target (class-type->stack pt)]
-                    (if (not= t target)
-                      (emit-coerce code t target)
-                      (when (and (= t :ref) (not (.equals pt Object)))
-                        (.checkcast code (class-desc-of pt))))))
-                (.invokeinterface code iface-cd "invk" call-mt)
-                (.labelBinding code end-label)))))
-        ;; Report the physical result of the entire dynamic instruction.
-        (class-type->stack (if is-var? (or conversion prim-ret-class ret-class) ret-class)))
+    (if (and (= meth-str "invk") (symbol? obj)
+             (typed-interface? (or (:raster.type/tag (meta obj)) (:tag (meta obj))
+                                   (:hint (get locals obj)))))
+      (let [tag (or (:raster.type/tag (meta obj)) (:tag (meta obj)) (:hint (get locals obj)))
+            iface (or (try (Class/forName (str tag) false member-loader)
+                           (catch ClassNotFoundException _ nil))
+                      (let [r (ns-resolve (or (:source-ns ctx) *ns*) (symbol (str tag)))]
+                        (when (class? r) r))
+                      (throw (ex-info "Cannot resolve typed receiver" {:obj obj :tag tag})))
+            global? (and (qualified-symbol? obj) (not (contains? locals obj)))
+            mode (cond global? :global-typed-interface
+                       (:verified (get locals obj)) :local-typed-interface
+                       :else :guarded-local-typed-interface)
+            operands (vec method-args)
+            plan (invocation/plan iface (count operands) mode (:raster.type/ret-tag (meta obj))
+                                  object-call-result?)]
+        (retain-invocation-context! (:method plan) obj operands mode (:return-carrier plan) locals ctx)
+        (invocation/emit!
+         code plan
+         #(if global?
+            (do (emit-var-constant! code (namespace obj) (name obj))
+                (.invokevirtual code var-cd "getRawRoot" (MethodTypeDesc/of obj-cd no-cd)))
+            (emit-form code obj locals ctx))
+         (fn [i ^Class pt]
+           (let [t (emit-argument-value code (operands i) pt locals ctx)
+                 target (class-type->stack pt)]
+             (if (not= t target)
+               (emit-coerce code t target)
+               (when (and (= t :ref) (not= pt Object))
+                 (.checkcast code (class-desc-of pt))))))
+         #(emit-boxed-ifn-call code operands locals ctx)
+         #(emit-unbox-to-prim code %)))
       ;; Regular . path — var deref + invokeinterface/invokevirtual
       (let [obj-type (emit-form code obj locals ctx)
             obj-meta-tag (or (:raster.type/tag (meta obj)) (:tag (meta obj)))
@@ -4557,8 +4375,7 @@
                          ;; Only the selected loop slot supplies a conversion.
                          ;; All operands still see the previous iteration's locals.
                          (let [target (:type loop-var)
-                               carrier (case target :float Float/TYPE :double Double/TYPE nil)
-                               t (emit-input code arg locals (dissoc ctx :object-result?) carrier)]
+                               t (emit-form code arg locals (dissoc ctx :object-result?))]
                            (when (not= t target)
                              (emit-coerce code t target))
                            {:type target :input-type t :operand arg
@@ -5064,22 +4881,17 @@
       (primitive? t) (do (emit-box-to-ref code t) :ref)
       :else t)))
 
-(defn- emit-form [code form locals ctx]
-  (emit-input code form locals ctx nil))
-
-(defn- emit-input
+(defn- emit-form
   "Emit bytecode for a macroexpanded, walked Clojure form.
   code:   CodeBuilder
   form:   the Clojure form (after macroexpand-all)
-  consumer: immediate JVM input carrier, never inherited by child expressions.
-  Only a direct invocation can absorb the caller's pending conversion.
   locals: {symbol -> {:slot int, :type (:ref :double :long :int)}}
   ctx:    {:class-desc ClassDesc, :element-type symbol,
            :sibling-methods {name-str -> {:method-name str, :method-type MethodTypeDesc}},
            :next-slot (atom int), :loop-label Label, :loop-vars [...],
            :source-ns Namespace (for symbol resolution)}
   Returns :ref :double :long :int :void"
-  [code form locals ctx consumer]
+  [code form locals ctx]
   ;; Coerce lazy seqs to proper lists — SIMD codegen may produce lazy seqs
   ;; from map/for that need to be materialized for pattern matching
   (let [form (if (and (seq? form) (not (list? form)))
@@ -5139,7 +4951,7 @@
           (if (and (symbol? head) head-name
                    (.startsWith head-name ".") (not= head-name "."))
             (let [member-sym (symbol (subs head-name 1))]
-              (emit-dot-handler code (cons (first args) (cons member-sym (rest args))) locals ctx consumer))
+              (emit-dot-handler code (cons (first args) (cons member-sym (rest args))) locals ctx))
 
             (case (when (symbol? head) head)
 
@@ -5190,7 +5002,7 @@
 
           ;; . (dot) — instance method or field access
               .
-              (emit-dot-handler code args locals ctx consumer)
+              (emit-dot-handler code args locals ctx)
 
               try
               (emit-try code args locals ctx)
@@ -5755,7 +5567,7 @@
                                                        (do (.aconst_null code) (.areturn code)))))))))
                     ;; Emit typed deftm methods as same-class siblings
                           (doseq [{:keys [method-name method-type params tags param-infos
-                                          return-info walked-body source-ns source-var]} deftm-method-specs]
+                                          return-info walked-body source-ns]} deftm-method-specs]
                             (.withMethodBody cb method-name method-type
                                              (int 0x0009)  ;; PUBLIC + STATIC
                                              (reify java.util.function.Consumer
@@ -5789,7 +5601,6 @@
                                                                                                           (not (typed-interface? tag))))})))
                                                                {} (map vector params param-infos tags))
                                                        ctx {:class-desc class-desc
-                                                            :source-var source-var
                                                             :literal-owner literal-owner
                                                             :object-result? (= :ref (:stack-type return-info))
                                                             :next-slot  next-slot
@@ -6090,21 +5901,6 @@
 ;; compile-typed-impl! — replace deftm deftype with bytecode-compiled impl
 ;; ================================================================
 
-(defn- class-desc-of-class
-  "Create a ClassDesc from a Class object, handling primitives and arrays."
-  [^Class c]
-  (cond
-    (= c Double/TYPE) D-cd
-    (= c Long/TYPE) J-cd
-    (= c Integer/TYPE) I-cd
-    (= c Float/TYPE) F-cd
-    (= c Boolean/TYPE) (ClassDesc/ofDescriptor "Z")
-    (= c Byte/TYPE) (ClassDesc/ofDescriptor "B")
-    (= c Short/TYPE) (ClassDesc/ofDescriptor "S")
-    (= c Character/TYPE) (ClassDesc/ofDescriptor "C")
-    (= c Void/TYPE) V-cd
-    (.isArray c) (ClassDesc/ofDescriptor (str "[" (.descriptorString (class-desc-of-class (.getComponentType c)))))
-    :else (ClassDesc/ofDescriptor (str "L" (.replace (.getName c) "." "/") ";"))))
 
 ;; ================================================================
 ;; Body splitting for large methods
@@ -6304,18 +6100,18 @@
         iface-invk (first (filter #(= "invk" (.getName %))
                                   (.getDeclaredMethods iface-class)))
         iface-param-types (.getParameterTypes iface-invk)
-        param-cds (mapv class-desc-of-class iface-param-types)
-        ret-cd (class-desc-of-class (.getReturnType iface-invk))
+        param-cds (mapv class-desc-of iface-param-types)
+        ret-cd (class-desc-of (.getReturnType iface-invk))
         compute-params (.getParameterTypes compute-method)
-        compute-param-cds (mapv class-desc-of-class compute-params)
-        compute-ret-cd (class-desc-of-class (.getReturnType compute-method))
+        compute-param-cds (mapv class-desc-of compute-params)
+        compute-ret-cd (class-desc-of (.getReturnType compute-method))
         cf (ClassFile/of)
         wrapper-name (str class-name "$TI")
         wdot (.lastIndexOf ^String wrapper-name (int \.))
         wrapper-cd (ClassDesc/of (subs wrapper-name 0 wdot)
                                  (subs wrapper-name (inc wdot)))
-        iface-cd (class-desc-of-class iface-class)
-        statics-cd (class-desc-of-class statics-class)
+        iface-cd (class-desc-of iface-class)
+        statics-cd (class-desc-of statics-class)
         invk-mt (MethodTypeDesc/of ret-cd (into-array ClassDesc param-cds))
         compute-mt (MethodTypeDesc/of compute-ret-cd
                                       (into-array ClassDesc compute-param-cds))
@@ -6459,8 +6255,8 @@
                                                      (.invokeinterface code ifn-cd "invoke"
                                                                        (MethodTypeDesc/of obj-cd (into-array ClassDesc (repeat (count param-cds) obj-cd))))
                                                      (.areturn code))))))
-                      ;; compute_prim: same params but primitive return (zero-boxing invokedynamic).
-                      ;; No instanceof guard — only reached via invokedynamic from JIT'd code
+                      ;; Compatibility entry for previously emitted invokedynamic callers.
+                      ;; New callers invoke the selected receiver's interface.
                       ;; where the walker guarantees typed arguments.
                             (let [crd (.descriptorString ^ClassDesc compute-ret-cd)]
                               (when (#{"D" "J" "F" "I" "Z" "B" "S" "C"} crd)

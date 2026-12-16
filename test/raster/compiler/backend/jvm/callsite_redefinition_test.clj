@@ -7,7 +7,7 @@
   (let [source (core/resolve-deftm-var (ns-resolve scope name))]
     (ns-resolve scope (symbol (str (:name (meta source)) "-impl")))))
 
-(deftest emitted-typed-call-selects-new-root-after-number-conversion-without-manual-invalidation
+(deftest emitted-typed-call-captures-receiver-before-number-conversion
   (let [scope (create-ns (gensym "raster.callsite-redefinition."))]
     (try
       (binding [*ns* scope]
@@ -42,7 +42,8 @@
                                    (long 0))
                                  (intValue [] (int 0)) (doubleValue [] (double 0))
                                  (floatValue [] (float 0)))]
-                  (is (= 2 (@caller argument)))
+                  (is (= 1 (@caller argument)))
+                  (is (= 2 (@caller (long 0))))
                   (is (= 1 @conversions)))))
             (finally (alter-var-root old (constantly original))))))
       (finally (remove-ns (ns-name scope))))))

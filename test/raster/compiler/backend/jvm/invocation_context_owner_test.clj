@@ -56,7 +56,7 @@
     (is (not (identical? (first calls) (second calls))))
     (is (every? some? records))
     (doseq [record records]
-      (is (= :global-typed-indy (:invocation-mode record)))
+      (is (= :global-typed-interface (:invocation-mode record)))
       (is (= Double/TYPE (:return-carrier record)))
       (is (= [Double/TYPE] (vec (.getParameterTypes ^java.lang.reflect.Method (:method record)))))
       (is (= [:double] (mapv :type (vals (get-in record [:inputs 0 :ports]))))))

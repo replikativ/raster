@@ -1,6 +1,6 @@
 (ns training-calls
   "Isolated experiment. Run in a fresh process, never in a shared REPL.
-   The control disables immediate consumer evidence for this fixture."
+   The default run checks the production lowering at two widths."
   (:require [clojure.test :as test]
             [raster.compiler.pipeline-quality-test :as fixture]
             [raster.compiler.pipeline :as pipeline]
@@ -13,12 +13,6 @@
 
 (defn compile-step []
   (pipeline/compile-aot #'fixture/test-train-step :simd? false))
-
-(defn control []
-  (let [emit @#'bc/emit-input]
-    (with-redefs-fn {#'bc/emit-input (fn [code expr locals ctx _]
-                                     (emit code expr locals ctx nil))}
-      compile-step)))
 
 (defn checked [label build]
   (let [step (build)
@@ -47,16 +41,10 @@
        :bytes (quot (- (.getThreadAllocatedBytes bean tid) bytes) reps)
        :loss (run)})))
 
-(defn compare-steps []
-  (let [steps {:base (checked :base control)
-               :consumer (checked :consumer compile-step)}]
+(defn measure-steps []
+  (let [step (checked :production compile-step)]
     (doseq [[width reps] [[4 50000] [160 1000]]]
-      (let [results (for [label [:base :consumer :consumer :base]]
-                      (let [result (measure (steps label) width reps)]
-                        (prn width label result)
-                        (:loss result)))]
-        (when-not (apply = results)
-          (throw (ex-info "Loss mismatch" {:width width})))))))
+      (prn width :production (measure step width reps)))))
 
 (defn profile-step [file]
   (let [step (checked :step compile-step)]
@@ -150,5 +138,5 @@
     (= ["--guarded-sibling"] (vec *command-line-args*)) (load-file "design/v0.3/guarded-sibling.clj")
     (= ["--dense-sibling"] (vec *command-line-args*)) (compare-sibling)
     (System/getProperty "raster.probe.jfr") (profile-step (System/getProperty "raster.probe.jfr"))
-    :else (compare-steps))
+    :else (measure-steps))
   (finally (shutdown-agents)))

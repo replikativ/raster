@@ -32,28 +32,7 @@
                    (entry/source-entry-current? lineage))
           (assoc sibling :root (:source-root lineage)))))))
 
-(defn capture-receiver [original selected]
-  ;; Resolve and cast at the original receiver position, then reuse the
-  ;; emitter's verified interface path for arguments and Object return.
-  (fn [^CodeBuilder code [obj member & operands :as args] locals ctx consumer]
-    (let [tag (or (:raster.type/tag (meta obj)) (:tag (meta obj)))]
-      (if (and (contains? @selected (:source-var ctx))
-               (qualified-symbol? obj) (not (contains? locals obj))
-               (= 'invk member) (#'bc/typed-interface? tag))
-        (let [slot (#'bc/alloc-slot! ctx :ref)
-              sym (with-meta (gensym "receiver__") {:tag tag})
-              cd (java.lang.constant.ClassDesc/of (str tag))]
-          (#'bc/emit-var-constant! code (namespace obj) (name obj))
-          (.invokevirtual code @#'bc/var-cd "getRawRoot"
-                          (java.lang.constant.MethodTypeDesc/of @#'bc/obj-cd @#'bc/no-cd))
-          (.checkcast code cd)
-          (.astore code slot)
-          (original code (list* sym member operands)
-                    (assoc locals sym {:slot slot :type :ref :hint tag :verified true})
-                    ctx consumer))
-        (original code args locals ctx consumer)))))
-
-(defn guarded-build [ordered? build]
+(defn guarded-build [build]
   (let [selected (atom #{})
         original @#'bc/emit-concrete-source-call!
         emit (fn [^CodeBuilder code call receiver slots ctx]
@@ -79,16 +58,15 @@
                    (.labelBinding code done))
                  (original code call receiver slots ctx)))]
     (let [result (with-redefs-fn
-                   (cond-> {#'bc/emit-concrete-source-call! emit}
-                     ordered? (assoc #'bc/emit-dot-handler (capture-receiver @#'bc/emit-dot-handler selected)))
+                   {#'bc/emit-concrete-source-call! emit}
                    build)]
       (assert (seq @selected) "No source-call guard emitted")
       result)))
 
-(defn wrapped-call [head ordered?]
+(defn wrapped-call [head]
   (let [expression (list head '(argument) 'weights 'out)
         artifact (binding [entry/*emission-inputs* (atom {:static [] :values []})]
-                   (guarded-build ordered?
+                   (guarded-build
                      #(bc/compile-deftm-method!
                        "raster.compiled.Guarded" "run" '[argument weights out]
                        '[Object Object Object] 'Object [expression] *ns*)))
@@ -102,8 +80,7 @@
         source (resolve head)
         live (fn [argument weights out]
                (let [f @source] (f (argument) weights out)))
-        direct (wrapped-call head false)
-        ordered (wrapped-call head true)
+        direct (wrapped-call head)
         add (resolve 'raster.numeric/_plus__m_double_double-impl)
         mul (resolve 'raster.numeric/_star__m_double_double-impl)
         constant (fn [v] (reify raster.fn.IFn__double_double (invk [_ _ _] v)))
@@ -118,12 +95,12 @@
                      #(try (f (constantly (double-array [2])) (double-array [3 4]) out)
                            (vec out)
                            (catch Exception e (class e))))))]
-    (doseq [f [live direct ordered]] (f (constantly (double-array [2])) (double-array [3 4]) (double-array 2)))
+    (doseq [f [live direct]] (f (constantly (double-array [2])) (double-array [3 4]) (double-array 2)))
     (doseq [mode [:stable :change :invalid :stable]]
-      (let [[reference indy captured :as results] (mapv #(nested % mode) [live direct ordered])]
+      (let [[reference captured :as results] (mapv #(nested % mode) [live direct])]
         (prn mode results)
         (assert (= reference captured))))
-    (doseq [f [direct ordered]]
+    (doseq [f [direct]]
       (doseq [c cases]
         (assert (= (outcome @source c) (outcome (fn [a b d] (f (constantly a) b d)) c))))
       (let [calls (atom 0) replacement (fn [& _] :replaced)
@@ -138,10 +115,9 @@
 
 (defn probe []
   (let [base (checked :base compile-step)
-        fast (checked :guarded #(guarded-build false compile-step))
-        ordered (checked :ordered #(guarded-build true compile-step))]
+        fast (checked :guarded #(guarded-build compile-step))]
     (doseq [width [4 160]]
-      (let [steps [[:base base] [:guarded fast] [:ordered ordered]]
+      (let [steps [[:base base] [:guarded fast]]
             losses (for [[label f] (concat steps (reverse steps))]
                      (let [r (measure f width (if (= width 4) 20000 2000))]
                        (prn width label r)
