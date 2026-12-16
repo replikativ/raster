@@ -152,22 +152,28 @@
                       (mapv env derivative))))]
     [(check (update primal :outs into residuals)) backward]))
 
-(defn- evaluate [[op xs a] values]
+(defn- evaluate [{:keys [plus times zero]} [op xs a] values]
   (let [[x y] (mapv values xs)]
     (case op
-      :add (mapv + x y)
-      :multiply (mapv * x y)
+      :add (mapv plus x y)
+      :multiply (mapv times x y)
       :gather (mapv #(x (group-at a %)) (range (:length a)))
-      :scatter (reduce-kv (fn [v i z] (update v (group-at a i) + z))
-                          (vec (repeat (:groups a) 0.0)) x)
+      :scatter (reduce-kv (fn [v i z] (update v (group-at a i) plus z))
+                          (vec (repeat (:groups a) zero)) x)
       :scan (let [order (if (= a :prefix) identity reverse)]
-              (vec (order (rest (reductions + 0.0 (order x)))))))))
+              (vec (order (rest (reductions plus zero (order x)))))))))
 
-(defn run [graph args]
+(defn interpret
+  "Reference interpretation under a supplied scalar algebra. The native
+  lowering stays FP64 and never receives functions from this interpreter."
+  [graph args {:keys [element?] :as algebra}]
   (let [{:keys [nodes outs widths inputs]} (check graph)
         env (zipmap inputs args)]
     (ad/admit! (and (= (count inputs) (count args))
                     (every? #(and (vector? (env %)) (= (widths %) (count (env %)))
-                                  (every? double? (env %))) inputs)) :arguments)
-    (let [values (reduce-kv (fn [vs i node] (conj vs (or (env i) (evaluate node vs)))) [] nodes)]
+                                  (every? element? (env %))) inputs)) :arguments)
+    (let [values (reduce-kv (fn [vs i node] (conj vs (or (env i) (evaluate algebra node vs)))) [] nodes)]
       (mapv values outs))))
+
+(defn run [graph args]
+  (interpret graph args {:element? double? :plus + :times * :zero 0.0}))

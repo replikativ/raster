@@ -52,9 +52,12 @@
                         [(abi/slot 'out :output :double :role :result)
                          (abi/slot 'steps :scalar :int)
                          (abi/slot 'n :scalar :int :role :bound)])} arena)
-      (f name)
+      (f (fn launch [inputs out steps n]
+           (let [bound (* n (:work-items plan))]
+             (ad/admit! (<= 1 bound Integer/MAX_VALUE) :launch)
+             (ocl/invoke-registered-kernel name inputs out [steps] (int bound)))))
       (finally (ocl/close-kernel-arena! arena)))))
 
 (defn gpu! [{:keys [plan n steps data out] :as batch}]
   (validate! batch)
-  (with-kernel plan #(ocl/invoke-registered-kernel % [data] out [steps] n)))
+  (with-kernel plan #(% [data] out steps n)))

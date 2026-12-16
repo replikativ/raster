@@ -10,10 +10,13 @@ case "${1:-test}" in
       -e '(require (quote nrepl.server))
           (let [s (nrepl.server/start-server :bind "127.0.0.1" :port 0)]
             (println "Local joint AD nREPL port" (:port s)) (flush) @(promise))' ;;
-  test) code='(require (quote joint-cases))
-              (let [r ((resolve (quote clojure.test/run-tests)) (quote joint-cases))]
+  graph)
+    exec clojure "${args[@]}" -Sdeps "{$paths :deps {io.lacuna/bifurcan {:mvn/version \"0.2.0\"}}}" -M \
+      -e '(require (quote joint-bifurcan)) (joint-bifurcan/measure)' ;;
+  test) code='(require (quote joint-pass-cases))
+              (let [r ((resolve (quote clojure.test/run-tests)) (quote joint-cases) (quote joint-pass-cases))]
                 (when (pos? (+ (:fail r) (:error r))) (System/exit 1)))' ;;
   probe) code='(require (quote joint-probe)) ((resolve (quote joint-probe/measure)))' ;;
-  *) echo "usage: $0 [test|probe|repl]" >&2; exit 2 ;;
+  *) echo "usage: $0 [test|probe|graph|repl]" >&2; exit 2 ;;
 esac
 exec clojure "${args[@]}" -Sdeps "{$paths}" -M -e "(try $code (finally (shutdown-agents)))"

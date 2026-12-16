@@ -143,6 +143,8 @@ heuristic inference is migration debt, never precedent for a new pass.
 
 ## 5. Compiler and GPU model
 
+See [inspectable compiler passes](compiler-passes.md) for the staged planning experiment, its relation to these values and the REPL workflow.
+
 ### 5.1 Values
 
 | # | Value | 0.2 namespace | Produced by | Consumed by | Module |

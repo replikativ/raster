@@ -5,6 +5,9 @@ This is a B2 experiment outside the published classpath. It tests the
 It uses the [existing scalar AD experiment](ad-residency.md) and root
 runtime. It does not enable automatic selection in a user program.
 
+See [inspectable compiler passes](compiler-passes.md) for the subsequent
+pass split, mixed AD checks, TypedSOAC bridge and group-parallel schedule.
+
 ## One path through the six phases
 
 1. [Equation construction](joint.clj) imports the exact Double add and

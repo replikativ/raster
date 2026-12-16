@@ -37,7 +37,7 @@
           (runner/with-kernel forward
             (fn [kernel]
               (perform! [:input] [:saved]
-                        #(ocl/invoke-registered-kernel kernel [input] saved [1] n))))
+                        #(kernel [input] saved 1 n))))
           ;; A new upload must be refused while the old values are borrowed.
           (doseq [id [:saved :input]]
             (ad/admit! (nil? (memory/reserve! owner [] [(span id)])) :lease-violation))
@@ -47,7 +47,7 @@
                     (mapv (fn [xs]
                             (perform! [] [:seed] #(ocl/array->buffer! seed xs))
                             (perform! [:input :saved :seed] [:grad]
-                                      #(ocl/invoke-registered-kernel kernel [input saved seed] grad [1] n))
+                                      #(kernel [input saved seed] grad 1 n))
                             (let [result (download :grad backward)]
                               (drop! :grad)
                               (drop! :seed)
