@@ -1,27 +1,36 @@
 (ns raster.compiler.backend.jvm.valhalla
-  "Valhalla value class bytecode generation (JDK 27+).
+  "Valhalla preview value class bytecode generation.
 
   Generates JVM value classes with:
-  - Zero-allocation stack semantics
-  - Array flattening
+  - Identity-free instances eligible for scalar replacement
+  - Array helpers (actual layout depends on the VM)
   - ILookup for keyword field access
-  - toString, makeArray, arrayGet, arraySet, arrayLength statics")
+  - toString, makeArray, arrayGet, arraySet, arrayLength statics"
+  (:require [raster.compiler.core.method-entry]))
 
 ;; ================================================================
 ;; JDK detection
 ;; ================================================================
 
 (def valhalla-available?
-  "True if JDK supports Valhalla value classes (JDK 27+ with --enable-preview).
-  The ClassFile API alone (JDK 24+) is not sufficient — value classes require
-  the Valhalla extensions (no ACC_IDENTITY flag) which are only in JDK 27+."
+  "Can this VM actually load a preview value class? A version check alone
+  misses both stock JDKs and Valhalla launched without --enable-preview."
   (try
+    (.getMethod Class "isValue" (make-array Class 0))
     (Class/forName "java.lang.classfile.ClassFile")
-    ;; ClassFile API exists; now check if value classes are actually supported
-    ;; by verifying JDK version >= 27 (Valhalla preview)
-    (let [version (.feature (Runtime/version))]
-      (>= version 27))
-    (catch ClassNotFoundException _ false)))
+    (eval
+     '(let [name "raster.probe.Value"
+            bytes (.build (java.lang.classfile.ClassFile/of)
+                          (java.lang.constant.ClassDesc/of name)
+                          (reify java.util.function.Consumer
+                            (accept [_ cb]
+                              (.withFlags cb (int 0x0011))
+                              (.withVersion cb (java.lang.classfile.ClassFile/latestMajorVersion)
+                                            java.lang.classfile.ClassFile/PREVIEW_MINOR_VERSION))))]
+        (.isValue (.defineClass (clojure.lang.DynamicClassLoader.) name bytes nil))))
+    (catch NoSuchMethodException _ false)
+    (catch ClassNotFoundException _ false)
+    (catch UnsupportedClassVersionError _ false)))
 
 ;; ================================================================
 ;; Bytecode generation (only defined when Valhalla is available)
@@ -122,8 +131,8 @@
                     (accept [_ cb]
                  ;; Class flags: PUBLIC + FINAL (no ACC_IDENTITY = value class)
                       (.withFlags cb (int 0x0011))
-                 ;; Version 71.65535 (JDK 27 preview)
-                      (.withVersion cb 71 65535)
+                      (.withVersion cb (ClassFile/latestMajorVersion)
+                                    ClassFile/PREVIEW_MINOR_VERSION)
                  ;; Interfaces: user-specified + ILookup
                       (let [all-ifaces (into (vec interfaces) [ilookup-desc])]
                         (.withInterfaceSymbols cb (into-array ClassDesc all-ifaces)))
@@ -324,8 +333,8 @@
 
 (when-not valhalla-available?
   (defn load-value-class!
-    "Stub for non-Valhalla JDKs. Value class generation requires JDK 27+."
+    "Stub for VMs without preview value class support."
     [class-name field-specs & {:keys [interfaces] :or {interfaces []}}]
     (throw (UnsupportedOperationException.
-            (str "load-value-class! requires Valhalla JDK 27+ (current: JDK "
+            (str "load-value-class! requires a Valhalla JDK with --enable-preview (current: JDK "
                  (.feature (Runtime/version)) ")")))))

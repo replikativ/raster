@@ -1,5 +1,6 @@
 (ns raster.core-test
   (:require [clojure.test :refer [deftest testing is]]
+            [raster.compiler.backend.jvm.valhalla :as valhalla]
             [raster.core :refer [deftm ftm defvalue methods-of print-methods]]))
 
 ;; ================================================================
@@ -130,13 +131,6 @@
 (deftm describe [^Point2D p] (str "(" (:x p) "," (:y p) ")"))
 (deftm describe [^String s] s)
 
-(def ^:private valhalla?
-  "True if JDK supports Valhalla value classes (JDK 27+ with --enable-preview)."
-  (try
-    (Class/forName "java.lang.classfile.ClassFile")
-    (>= (.feature (Runtime/version)) 27)
-    (catch ClassNotFoundException _ false)))
-
 (deftest defvalue-test
   (testing "creates record"
     (let [p (->Point2D 1.0 2.0)]
@@ -145,11 +139,11 @@
   (testing "dispatch on value type"
     (is (= "(1.0,2.0)" (describe (->Point2D 1.0 2.0))))
     (is (= "hi" (describe "hi"))))
-  (when valhalla?
+  (when valhalla/valhalla-available?
     (testing "value class: no ACC_IDENTITY (identity-free)"
       (let [flags (.accessFlags (class (->Point2D 0.0 0.0)))
             ;; Resolve AccessFlag/IDENTITY at runtime to avoid compile error on JDK < 27
-            identity-flag (eval '(java.lang.reflect.AccessFlag/IDENTITY))]
+            identity-flag (eval 'java.lang.reflect.AccessFlag/IDENTITY)]
         (is (not (.contains flags identity-flag))
             "Value class should not have ACC_IDENTITY")
         (is (.contains flags (java.lang.reflect.AccessFlag/FINAL))
