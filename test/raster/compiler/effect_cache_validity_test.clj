@@ -18,14 +18,22 @@
 (defn- mutate! []
   (load-file (.getPath (io/resource "raster/compiler/fixtures/effect_cache_mutating.source"))))
 
+;; An unregistered global Var read contributes :io, even when the enclosing
+;; mutation is known. Check mutation alone with no global state dependency.
+(deftest mutation-without-a-global-read
+  (let [expr '(clojure.core/swap! (clojure.core/atom 0) clojure.core/inc)]
+    (is (= :mutation (:effect (beichte/analyze-full expr))))
+    (is (= :mutation (:effect (effects/descriptor expr))))
+    (is (not (effects/removable-expr? expr)))))
+
 (deftest ordinary-helper-redefinition-invalidates-purity
   (with-definitions
     (fn [_]
       (let [expression '(raster.compiler.fixtures.effect-cache-definition/child 1)]
         (is (effects/removable-expr? expression))
         (mutate!)
-        (is (= :mutation (:effect (beichte/analyze-full expression))))
-        (is (= :mutation (:effect (effects/descriptor expression))))
+        (is (= :io (:effect (beichte/analyze-full expression))))
+        (is (= :io (:effect (effects/descriptor expression))))
         (is (not (effects/removable-expr? expression)))))))
 
 (deftest transitive-helper-redefinition-does-not-reuse-parent-purity
@@ -37,7 +45,8 @@
         (is (effects/removable-expr? expression))
         (mutate!)
         (is (identical? root @parent))
-        (is (= :mutation (:effect (effects/descriptor expression))))))))
+        (is (not (effects/removable-expr? expression)))
+        (is (= :io (:effect (effects/descriptor expression))))))))
 
 (deftest var-effect-analysis-is-fresh-as-well
   (with-definitions
@@ -47,8 +56,8 @@
         (is (= :pure (effects/analyze-var-effect child)))
         (is (= :pure (effects/analyze-var-effect parent)))
         (mutate!)
-        (is (= :mutation (effects/analyze-var-effect child)))
-        (is (= :mutation (effects/analyze-var-effect parent)))))))
+        (is (= :io (effects/analyze-var-effect child)))
+        (is (= :io (effects/analyze-var-effect parent)))))))
 
 (deftest missing-helper-publication-does-not-retain-an-old-refusal
   (let [fixture-ns 'raster.compiler.fixtures.effect-cache-definition

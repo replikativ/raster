@@ -293,12 +293,13 @@ any analyzer environment. Keep Beichte as the effect authority.
 
 ## Beichte analyzer refresh experiment
 
-The Raster integration stays on Beichte 0.2.7. Compare it in separate
+The original baseline pinned Beichte 0.2.7. Compare it in separate
 JVMs with the 0.2.12 release and the local Beichte change at `a66bda7`.
 Use the Phase A environment and a checkout of that change in ../beichte.
 
 ```sh
-raster_probe "$ref" design/v0.3/effect-cost.clj --pipeline
+baseline='{:paths ["src" "modules/raster-core/src" "test" "bench" "examples"] :deps {org.replikativ/beichte {:mvn/version "0.2.7"}}}'
+raster_probe "$baseline" design/v0.3/effect-cost.clj --pipeline
 raster_probe "$candidate" design/v0.3/effect-cost.clj --pipeline
 local_beichte='{:paths ["src" "modules/raster-core/src" "test" "bench" "examples"] :deps {org.replikativ/beichte {:local/root "../beichte"}}}'
 raster_probe "$local_beichte" design/v0.3/effect-cost.clj --pipeline
@@ -333,10 +334,25 @@ allocation savings and overlapping timings. Namespace validation still
 scans loaded namespaces at every refresh. Re-evaluate the contract if
 tools.analyzer.jvm changes its namespace representation or refresh policy.
 No cross-query reuse or atomicity across concurrent namespace edits is
-assumed. The Beichte release and a separate Raster dependency upgrade
-remain pending.
+assumed.
 
 Validation with the local Beichte source passed 70 Raster tests with
 332 assertions across effects, DCE, CSE, local constructors, normal
 returns and huge helper outlining. The native cases used Clang 22 via
 `RASTER_CC`. The Beichte suite passed 30 tests with 287 assertions.
+
+### Release integration
+
+Beichte 0.2.13 (squash dde68f3) is now the Raster 0.3 dependency. The
+published analyzer source matched the reviewed version byte for byte.
+The earlier Phase A references to the 0.2.7 pin describe historical runs.
+Use the explicit baseline override above to reproduce those results.
+
+The release also includes Beichte changes since 0.2.7. An unregistered
+global Var read contributes :io. The cache tests keep the original global
+mutation and check both its level and rejection by dead code elimination.
+An independent inline atom update still requires :mutation. A fresh JVM
+running raster.inspection retained both the original DP5 factory class and
+its namespace mapping after inspection and AOT compilation, then ran the
+lazy solver. The effect cache and scalar pass tests passed 73 tests with
+346 assertions including the native cases.
