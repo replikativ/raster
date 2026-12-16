@@ -80,6 +80,12 @@
     (try
       (let [ast (checked v)
             nodes (filter map? (tree-seq map? children ast))
+            by-atom (group-by :atom (filter #(= :binding (:op %)) nodes))
+            operand (fn [n]
+                      (or (inf/checked-node-tag n)
+                          (and (= :local (:op n)) (:atom n)
+                               (let [bs (by-atom (:atom n))]
+                                 (and (= 1 (count bs)) (inf/checked-node-tag (first bs)))))))
             calls (filter #(= :invoke (:op %)) nodes)
             hosts (filter #(#{:instance-call :static-call} (:op %)) nodes)
             binds (filter #(and (= :binding (:op %)) (#{:let :loop} (:local %))) nodes)]
@@ -88,6 +94,11 @@
                         {:checked 1 :bindings (count binds)
                          :binding-tags (count (filter inf/checked-node-tag binds))
                          :hosts (count hosts)
+                         :validated (count (filter :validated? hosts))
+                         :operand-evidence (count (filter operand (mapcat :args hosts)))
+                         :exact-static (count (filter #(and (= :static-call (:op %))
+                                                            (try (#'b/static-target %)
+                                                                 (catch clojure.lang.ExceptionInfo _ nil))) hosts))
                          :host-tags (count (filter inf/checked-node-tag hosts))
                          :host-args (count (mapcat :args hosts))
                          :host-arg-tags (count (filter inf/checked-node-tag (mapcat :args hosts)))

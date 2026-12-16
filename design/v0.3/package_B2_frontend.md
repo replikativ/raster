@@ -10,6 +10,9 @@ namespaces, and a test-only JVM consumer. Reuse the checker adapter and
 dispatch selector. Add no production source matcher, user flag, secondary
 type solver, backend or entry point. Keep experiments outside the jar.
 
+See the [executable host audit](host-evidence.md) for the follow-up importer,
+Math checker findings and isolated comparison.
+
 **Deliverables.** [Audit and retirement map](frontend-evidence.md), one
 checked-tree importer, one guarded specializer and a differential JVM
 experiment. Require explicit refusals for unsupported nodes, partial

@@ -7,6 +7,9 @@
 (load-file "../../design/v0.3/checked_frontend.clj")
 (require '[checked-frontend :as b])
 
+(r/deftm sine [x :- Double] :- Double (StrictMath/sin x))
+(r/deftm hyp [x :- Double y :- Double] :- Double (StrictMath/hypot y x))
+(r/deftm overloaded [x :- Double] :- Double (StrictMath/abs x))
 (r/deftm cube [x :- Double] :- Double
   (let [y (n/* x x) z (n/* y x)] z))
 (r/deftm shadow [x :- Double] :- Double
@@ -32,7 +35,9 @@
   (try (f) nil (catch clojure.lang.ExceptionInfo e (:declined (ex-data e)))))
 
 (deftest differential
-  (doseq [[v inputs] [[#'cube [[2.5] [-0.0] [Double/NaN]]]
+  (doseq [[v inputs] [[#'sine [[-0.0] [1.0] [Double/NaN] [Double/POSITIVE_INFINITY]]]
+                      [#'hyp [[-2.0 4.0] [0.0 -0.0]]]
+                      [#'cube [[2.5] [-0.0] [Double/NaN]]]
                       [#'shadow [[-1.0] [3.0]]]
                       [#'long-sum [[3 5] [0 -7]]]
                       [#'choose [[true 4.0] [false 4.0]]]
@@ -44,6 +49,35 @@
           (let [a (apply jvm args) b (apply reference args) c (apply v args)]
             (is (java.util.Objects/equals c a))
             (is (java.util.Objects/equals c b))))))))
+
+(defn reshuffle [x y] (throw (AssertionError. "invoked original Var")))
+(alter-meta! #'reshuffle assoc :inline (fn [x y] (list 'StrictMath/atan2 y x)))
+(defn repeat-first [x y] (throw (AssertionError. "invoked original Var")))
+(alter-meta! #'repeat-first assoc :inline (fn [x _] (list 'StrictMath/atan2 x x)))
+
+(deftest expansion-order
+  (binding [*ns* (the-ns 'checked-cases)]
+    (require 'clojure.core.typed)
+    (eval '(clojure.core.typed/ann reshuffle [Double Double :-> Double]))
+    (eval '(clojure.core.typed/ann repeat-first [Double Double :-> Double]))
+    (doseq [[body ids answer] [['(reshuffle x y) [1 0] (StrictMath/atan2 2.0 1.0)]
+                               ['(repeat-first x y) [0 0] (StrictMath/atan2 1.0 1.0)]]]
+      (let [r (inf/check-method-form 'test '[x y] '[Double Double] [body] *ns*)]
+        (is (empty? (:type-errors r)))
+        (is (nil? (:ex r)))
+        (is (some? (:checked-ast r)))
+        (when (:checked-ast r)
+          (let [program (b/import-region (:checked-ast r))]
+            (is (= ids (:arguments (first (vals (:sites program))))))
+            (is (= answer ((b/emit-jvm (b/specialize program)) 1.0 2.0)))))))))
+
+(deftest host-validation
+  (let [ast (b/checked (backing #'sine))
+        path [:methods 0 :body :ret]]
+    (is (= :descriptor (failure #(b/import-region (assoc-in ast (conj path :validated?) false)))))
+    (is (= :static-signature (failure #(b/import-region (assoc-in ast (into path [:args 0 :tag]) Long/TYPE)))))
+    (is (= :static-signature (failure #(b/import-region (assoc-in ast (conj path :method) 'abs)))))
+    (is (contains? #{:checker :static-signature} (:declined (plan #'overloaded))))))
 
 (deftest boundaries
   (doseq [v [#'constant #'converted #'mixed]]

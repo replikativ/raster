@@ -26,6 +26,26 @@
                      (not= "TCError" (some-> r :ret :t class .getSimpleName))) :checker nil)
       (:checked-ast r))))
 
+(defn- static-target [n]
+  ;; The JVM analyzer writes the selected parameter classes onto the
+  ;; immediate arguments. They describe the call ABI, not inferred types.
+  (let [c (:class n) params (mapv :tag (:args n)) ret (:o-tag n)]
+    (require! (and (:validated? n) (class? c) (symbol? (:method n))
+                   (every? class? params) (class? ret)) :descriptor n)
+    (let [matches (filter #(and (= (name (:method n)) (.getName ^java.lang.reflect.Method %))
+                                (= (count params) (.getParameterCount ^java.lang.reflect.Method %))
+                                (java.lang.reflect.Modifier/isStatic (.getModifiers ^java.lang.reflect.Method %)))
+                          (.getMethods ^Class c))
+          ^java.lang.reflect.Method m (first matches)]
+      ;; An independent compilation of the backing method may resolve an
+      ;; overload differently. Require a unique candidate even with validation.
+      (require! (and m (not (next matches)) (= c (.getDeclaringClass m))
+                     (= params (vec (.getParameterTypes m))) (= ret (.getReturnType m))
+                     (not (.isVarArgs m)) (not (.isBridge m))
+                     (every? #{Double/TYPE Long/TYPE Boolean/TYPE} (conj params ret)))
+                :static-signature n)
+      m)))
+
 (defn import-region [ast]
   (require! (and (= :fn (:op ast)) (= 1 (count (:methods ast)))
                  (not (:variadic? ast))) :method ast)
@@ -55,14 +75,17 @@
                 :if (do (require! tail? :non-tail-branch n)
                         [:if (expr env out (:test n) false)
                          (block env (:then n)) (block env (:else n))])
-                :invoke
-                (let [f (:fn n) v (:var f)]
-                  (require! (and (= :var (:op f)) (var? v) (not (:dynamic (meta v))))
-                            :callee f)
+                (:invoke :static-call)
+                (let [f (:fn n) v (:var f)
+                      target (if (= :static-call (:op n))
+                               {:method (static-target n)}
+                               (do (require! (and (= :var (:op f)) (var? v) (not (:dynamic (meta v))))
+                                             :callee f)
+                                   {:var v}))]
                   (let [ids (mapv #(expr env out % false) (:args n))
                         id (id! n) site (keyword (str "site-" id))]
-                    (vswap! sites assoc site {:var v :arguments ids :result id
-                                              :origin (select-keys (:env n) [:line :column])})
+                    (vswap! sites assoc site (assoc target :arguments ids :result id
+                                              :origin (select-keys (:env n) [:line :column])))
                     (vswap! out conj [id [:call site ids]])
                     id))
                 (require! false :unsupported n)))
@@ -110,8 +133,18 @@
       (assoc site :entry entry :methods methods :table table :args args
              :owner (me/var-snapshot var) :subtypes @dispatch/subtype-registry))))
 
+(defn- host-link [tags {:keys [arguments result] :as site}]
+  (let [^java.lang.reflect.Method m (:method site)
+        signature (mapv #(symbol (.getName ^Class %)) (conj (vec (.getParameterTypes m)) (.getReturnType m)))]
+    (require! (= signature (mapv tags (conj arguments result))) :host-carrier nil)
+    (let [handle (.unreflect (java.lang.invoke.MethodHandles/publicLookup) m)]
+      (fn [& xs] (.invokeWithArguments handle ^objects (object-array xs))))))
+
 (defn specialize [{:keys [tags] :as program}]
-  (update program :sites #(update-vals % (partial select-site tags))))
+  (update program :sites
+          #(update-vals % (fn [s] (if (:method s)
+                                    (assoc s :target (host-link tags s))
+                                    (select-site tags s))))))
 
 (defn- link [{:keys [var args methods entry table owner subtypes]}]
   ;; Check runtime selection once for the first real argument tuple.
@@ -145,7 +178,7 @@
         body (#'ir/emit* region targets locals)
         factory (binding [*ns* (the-ns 'checked-frontend)]
                   (eval (list 'fn [(mapv targets ids)] (list 'fn locals body))))]
-    (factory (mapv #(link (sites %)) ids))))
+    (factory (mapv #(or (:target (sites %)) (link (sites %))) ids))))
 
 (defn- lineage [v]
   (let [m (meta v)
@@ -163,7 +196,7 @@
           program (verify-abi (import-region (checked v)) (meta v))
           selected (specialize program)
           compiled (emit-jvm selected)
-          targets (update-vals (:sites program) :var)
+          targets (update-vals (:sites selected) #(or (:target %) (:var %)))
           wrap (fn [f]
                  (fn [& xs]
                    (require! (me/source-entry-current? owner) :stale-source nil)

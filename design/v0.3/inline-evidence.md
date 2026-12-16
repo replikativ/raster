@@ -5,6 +5,9 @@ uses the released dependency. This experiment overlays one source file from
 local TypedClojure commit `f46f4a80ed74f0f289468f7c75fa21f63ecc7441`.
 Its parent copy of that file matched the 1.4.0 jar byte for byte.
 
+Follow-up [executable host audit](host-evidence.md) supersedes the proposed
+next experiment below. It imports a subset without retaining the source tree.
+
 ## What the checker knows
 
 The JVM checker already checks the invocation before emitting its arguments
