@@ -9,13 +9,13 @@ evidence consumed by larger plans. Cluster planning stays optional.
 
 The [standalone CPU module](../../modules/raster-core/README.md) runs with
 Clojure and the TypedClojure checker as its only direct runtime dependencies.
-On stock JDK 25 the isolated suite passes 174 tests with 1,211 assertions.
+On stock JDK 25 the isolated suite passes 181 tests with 1,286 assertions.
 The root build includes both source trees in one jar. No separate artifact
 has been published.
 
-The targeted root run passed 318 tests with 2,148 assertions, overlapping
+The targeted frontend root run passed 330 tests with 2,095 assertions, overlapping
 the module suite. The [audit](audit.clj) checks direct Raster requires for
-the 43 extracted namespaces separately from the proposed ledger. The
+the 47 extracted namespaces separately from the proposed ledger. The
 remaining ledger edge from complex numbers to geometric algebra is outside
 the extracted module. Dynamic resolution still needs independent review.
 
@@ -25,17 +25,21 @@ DP5 still reports unresolved dispatch for `->DP5` and `make-cache`. Some
 generated training helpers still have Object parameters. These correctness
 checks provide no timing or GPU guarantee.
 
-The module has 28,918 source lines and 2,475 test lines. G5 remains open.
+The module has 29,061 source lines and 2,574 test lines. G5 remains open.
 We moved the structured frontend and shared contraction operations into
 core early so structured calls and sequential parallel forms work without
 the rest of the compiler. Revisit the budget after splitting the large
 namespaces and auditing optional hooks. Scientific Dual overloads now
 register when their owning scientific namespace loads.
 
-The resolved interpreter and emitter cover explicit regions only. The
-existing walker still handles ordinary source. Remaining work includes
-definition guards for emitted code, ownership of TypedClojure annotations,
-optional pass isolation, Valhalla verification and controlled timing.
+The [shared frontend](binding-query.md) recognizes binding-free ordinary
+source and avoids requesting unnecessary binding tags in the JIT and AOT.
+The reference interpreter checks the selected source definition and direct
+calls. The existing walker remains responsible for lowering. Typed macro
+expansion and dispatch error reporting now live in separate namespaces.
+Remaining work includes broader source coverage, definition guards for
+emitted code, ownership of TypedClojure annotations, optional pass isolation,
+the larger walker and bytecode splits, Valhalla verification and controlled timing.
 The following scope and gates remain design targets.
 
 ## Target module page

@@ -33,12 +33,15 @@ are still being separated.
   Host records may supply fields, but the adapter does not promise nominal
   record reconstruction. Runtime wrappers reject shared array identities
   within a tree.
-* [Resolved regions](src/raster/compiler/core/resolved.clj) are an internal
-  input for compiler experiments. The reference evaluator supports strict
-  calls, tail branches and simultaneous loop carries. The emitter produces
-  forms for the existing frontend. The [dispatch test](test/raster/compiler/core/resolved_dispatch_test.clj)
-  illustrates the explicit bridge. Ordinary user functions still follow
-  the existing source walker. No new user annotation or switch is required.
+* The [shared frontend](src/raster/compiler/core/frontend.clj) resolves
+  simple source expressions to [ordered regions](src/raster/compiler/core/resolved.clj)
+  before the required source walk. When there are no local bindings, the
+  lazy JIT and AOT can omit the checker query for their tags. This is
+  automatic. See [scope and startup measurements](../../design/v0.3/binding-query.md).
+* The [reference interpreter](src/raster/compiler/core/source_region.clj)
+  can run a supported method against guarded definitions. The lower-level
+  region language also supports simultaneous loop carries. Source loops
+  still use the regular frontend.
 * The [B1 design](../../design/v0.3/representations.md) describes further
   work including definition guards and memory planning. The region emitter
   requires trusted compiler-owned symbols and a matching definition

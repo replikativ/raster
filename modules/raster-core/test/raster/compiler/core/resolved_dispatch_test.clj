@@ -113,3 +113,15 @@
       #(is (thrown-with-msg? clojure.lang.ExceptionInfo #"dependencies changed"
                              (source/interpret plan [4.0]))))
     (is (nil? (source/prepare-method #'offset-product)))))
+
+(deftest optional-query-preserves-walked-forms-and-metadata
+  (let [forms '[(n/+ (n/* x y) x) (if (clojure.core/< x y) (n/+ x y) y)
+                (n/* x x) (clojure.core/- y x) (clojure.core/+ 1 x)]
+        capture (fn [body] (mapv #(vector % (meta %)) (tree-seq coll? seq body)))]
+    (doseq [[tag ann] [['double 'Double] ['long 'Long] ['float 'Float]]
+            form forms]
+      (is (source/current? (source/prepare '[x y] [form] here)))
+      (let [walk #(capture (core/jit-walk-with-tc [form] '[x y] [tag tag] [ann ann] here))
+            ordinary (walk)
+            checked (with-redefs [source/prepare (constantly nil)] (walk))]
+        (is (= ordinary checked) (str tag " " form))))))
