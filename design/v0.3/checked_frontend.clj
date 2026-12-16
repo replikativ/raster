@@ -187,7 +187,7 @@
       ;; target on a table change. Never retry already executed calls.
       (let [live (get @table (count args))]
         (when-not (and @linked (identical? @linked live))
-          (let [selected (first (filter #(#'dispatch/entry-matches? % values) live))]
+          (let [selected (dispatch/matching-entry live values)]
             (require! (and (= args (:tags selected))
                            (identical? target (or (:typed-target-fn selected) (:target-fn selected))))
                       :runtime-selection nil)

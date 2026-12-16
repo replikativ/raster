@@ -10,6 +10,10 @@ namespaces, and a test-only JVM consumer. Reuse the checker adapter and
 dispatch selector. Add no production source matcher, user flag, secondary
 type solver, backend or entry point. Keep experiments outside the jar.
 
+The [porting process](porting.md) applies to each production dependency.
+The guard consumes B1 dispatch selection through `matching-entry`. The
+checked importer and linker remain outside the jar.
+
 See the [executable host audit](host-evidence.md) for the follow-up importer,
 Math checker findings and isolated comparison.
 

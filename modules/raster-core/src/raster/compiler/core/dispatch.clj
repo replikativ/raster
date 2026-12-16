@@ -258,6 +258,19 @@
   [entry]
   (or (nil? entry) (every? #(= 'Object %) (:tags entry))))
 
+(defn- select-logical [methods classes values]
+  (app/select (filterv #(entry-matches? % values) methods) classes))
+
+(defn matching-entry
+  "Select a registered entry from one indexed arity snapshot without
+  invoking a target or specializing a template. Used to guard linked calls."
+  [methods values]
+  (if (app/logical? methods)
+    (let [classes (mapv class values)]
+      (or (app/exact-method methods classes)
+          (select-logical methods classes values)))
+    (first (filter #(entry-matches? % values) methods))))
+
 (defn- dispatch-arity
   [fn-name methods a0 a1 a2 a3 args n dispatch-table dispatch-var]
   (loop [ms (if (app/logical? methods)
@@ -269,7 +282,7 @@
                 (if-let [exact (app/exact-method methods classes)]
                   (list exact)
                   (let [xs (case n 1 [a0] 2 [a0 a1] 3 [a0 a1 a2] (vec args))]
-                    (when-let [m (app/select (filterv #(entry-matches? % xs) methods) classes)]
+                    (when-let [m (select-logical methods classes xs)]
                       (list m)))))
               (seq methods))]
     (if-not ms

@@ -1,6 +1,9 @@
 (ns checked-cases
   (:require [clojure.test :refer [deftest is run-tests]]
             [raster.core :as r]
+            [raster.compiler.core.applicability :as app]
+            [raster.compiler.core.dispatch :as dispatch]
+            [raster.compiler.core.method-entry :as me]
             [raster.numeric :as n]
             [raster.compiler.core.inference :as inf]))
 
@@ -124,6 +127,23 @@
     (is (:jvm p))
     (doseq [f [(:reference p) (:jvm p) discard]]
       (is (thrown? ArithmeticException (f Long/MAX_VALUE))))))
+
+(r/defabstract Logical)
+
+(deftest guard-obeys-runtime-priority
+  (let [registry (atom {Long #{Logical}})
+        broad (binding [*ns* (the-ns 'checked-cases)]
+                (dispatch/make-method-entry '[Logical Logical] (constantly :broad)))
+        exact (dispatch/make-method-entry '[long long] +)
+        table (atom {2 (app/index-methods [broad exact])})
+        dynamic (dispatch/make-dispatch-fn 'probe table false)
+        linked (#'b/link {:args (:tags exact) :entry exact :table table
+                          :owner (me/var-snapshot #'n/+) :subtypes @registry})]
+    (with-redefs [app/subtype-registry registry dispatch/subtype-registry registry]
+      (is (= 3 (dynamic 1 2) (linked 1 2)))
+      (swap! table assoc-in [2 1 :target-fn] -)
+      (is (= -1 (dynamic 1 2)))
+      (is (= :runtime-selection (failure #(linked 1 2)))))))
 
 (deftest lexical-evidence
   (let [ast (b/checked (backing #'shadow))]

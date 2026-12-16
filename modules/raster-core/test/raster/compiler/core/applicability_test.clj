@@ -19,9 +19,12 @@
     (with-redefs [app/subtype-registry (atom {Long #{Logical}})]
       (is (identical? concrete (app/exact-method methods [Long])))
       (is (identical? concrete (app/select methods [Long])))
+      (is (identical? concrete (dispatch/matching-entry methods [1])))
+      (is (nil? (dispatch/matching-entry methods ["s"])))
       (is (= :long (f 1)))
       (is (thrown? clojure.lang.ExceptionInfo (f "s")))
       (swap! app/subtype-registry assoc String #{Logical})
+      (is (identical? logical (dispatch/matching-entry methods ["s"])))
       (is (= :logical (f "s")))
       ;; Simulate replacement of the target without reordering methods.
       (swap! table assoc-in [1 1 :typed-target-fn] (constantly :updated))
