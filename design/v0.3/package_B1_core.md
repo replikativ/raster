@@ -4,6 +4,10 @@ Implements spec §3 (module table, row 1), rules R1, R7, R8, gates G1 (rows 1–
 Reference code at `676ac1f2`. Proposed scope after A2. Worktree for this package: `~/Development/raster-b1-core`
 (create from `v0.3`; remove when the PR merges or is abandoned).
 
+Before extraction, agree on [B0](numerical-model.md), especially closed tree
+encoding, definition invalidation and observable effects. Keep cluster planning
+optional. B1 supplies local semantics and evidence consumed by larger plans.
+
 ## Module page
 
 `raster-core` is typed multiple dispatch with a lazy JIT: `deftm`, `ftm`, `defvalue`,

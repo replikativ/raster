@@ -1,6 +1,9 @@
 # Raster 0.3 — modular rebuild by extraction (spec v1, 2026-12-01)
 
-Read the [Phase A findings and proposed revisions](phase-a.md) alongside this draft.
+Read the [Phase A findings](phase-a.md) and the proposed B0 contracts for the
+[numerical model](numerical-model.md) and [cluster compilation](cluster.md).
+B0 keeps cluster planning in scope from the start. The archive decisions below
+concern old implementations and timing of extraction.
 
 Status: draft for review; supersedes v0 of this file. Basis: `origin/main` @ 55006365f
 (2026-11-04). §2 numbers are measured (static analysis plus two JVM probes on standard JDK);
@@ -211,7 +214,8 @@ assert on emitted source text are not ported; a test of an unported module is no
 Model small observable contracts before implementing high-risk changes. Keep Ansatz in a
 separate source root. The [pilot](../../verified/launch.clj) proves two fixed-width arithmetic
 properties and compares the model to the existing JVM evaluator. See [Phase A](phase-a.md)
-for proposed ownership and replay models and the limits of this evidence.
+for proposed ownership and replay models. [B0](numerical-model.md#8-evidence-and-limits)
+adds executable traces and four arithmetic lemmas with explicit assumptions.
 
 ## 8. Phases and packages
 
@@ -219,6 +223,7 @@ for proposed ownership and replay models and the limits of this evidence.
 |---|---|---|---|
 | A | A1 Baseline | G1 harness and G2 numbers on a pinned 0.2 commit. Archive at cut-over (§10) | Fable / — |
 | A | A2 Ledger review | every `REVIEW*` row and every **[confirm]** resolved | Fable / — |
+| B | B0 Numerical model | Review value, specialization, memory and whole-cluster contracts before extraction | — |
 | B | B1 `raster-core` | audited core set ported; G1 core rows, G4; released as 0.3.0-alpha | Sol / Opus |
 | B | B2 `raster-sci` | ported on core | Sol / Opus |
 | C | C1 `raster-compiler` IR + passes | V2–V4 with validators, R2 test | Opus / Sol |
@@ -230,7 +235,7 @@ for proposed ownership and replay models and the limits of this evidence.
 | D | D4 Decoder cut-over | `pretrained-rstr` on `Compiled`; remaining declines listed | Fable / both |
 | D | D5 `raster-dl` | ported; GPU rows of G1 | Sol / Opus |
 | E | E1 Adaptation | measurement-driven KernelDispatch selection | — |
-| E | E2 Multi-device | LinkPlans across devices; re-propose distributed/AMR from the archive | — |
+| E | E2 Multi-device | Project a checked cluster schedule onto local LinkPlans. Recover distributed and AMR fixtures as needed | — |
 
 Order and risk:
 - A and B are cheap and independent of every open question about the GPU. B1 ships something
@@ -391,9 +396,10 @@ on a stream. This is neither a native CUDA Graph measurement nor a public G1 pas
    of a validated plan if host submission time warrants it.
 4. **Adoption.** Use one real decoder block and a forked cache before scaling to Gemma.
    Check logits and untouched sibling state against CPU. Verify training with the pinned
-   finetune source and CPU gradients once that checkout is available. Distributed simulation
-   can later compose device-local plans through explicit transfers and completion events.
-   Leave transport, storage and cluster scheduling outside the compiler.
+   finetune source and CPU gradients once that checkout is available. Compile global placement, communication,
+   storage lifetimes and scheduling within an allocated cluster. Keep live transport,
+   allocation and resource provisioning with runtime providers. Exercise local plans
+   as projections of those contracts before adopting multi-host execution.
 
 For every migrated example record the old route to retire. Remove it after its last
 caller moves. A decline is useful evidence. A second production path would invalidate

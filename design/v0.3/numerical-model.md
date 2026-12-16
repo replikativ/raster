@@ -1,0 +1,191 @@
+# B0 · Raster numerical programming model
+
+Design proposal, before extraction. These are obligations on the rebuild. The
+[Phase A measurements](phase-a.md) describe the implementation we have.
+A small Clojure application should be able to run a scalar function without
+loading a cluster planner. The same semantics must survive compilation of a
+training step over a [whole cluster](cluster.md).
+
+## 1. Values and boundaries
+
+A program evaluates expressions in lexical scope, a definition environment
+and a store. Its observable result includes the returned value or failure,
+ordered visible effects, aliases promised by the API and any outstanding work.
+A future CEK interpreter can step argument evaluation, calls, branches and
+loops, then enter a compiled region at a call boundary with the same environment
+and continuation. Represent bindings by identity and retain source locations.
+Keep host objects opaque unless an adapter supplies a checked representation.
+A Klara frontend could supply the same information. Neither frontend has to
+implement the other's checker or embed a device runtime.
+
+* Scalars have a specified domain, representation and conversion policy.
+  Arrays have element type, rank and extents. Layout, storage and placement
+  are additional facts about a realization. A rank-zero tensor, a scalar and
+  an empty vector are distinct.
+* Structured values have a logical schema. A fixed calling convention also
+  needs an ordered tree of paths and leaf representations, a checked encoder
+  and a decoder preserving all observations allowed at that boundary.
+* A generic function has a definition identity and a set of methods. A
+  function passed as data retains its captured environment. Unknown captures
+  preclude specializing on their contents.
+
+### Structured inputs are a useful first boundary
+
+Raster's [current adapter](../../src/raster/compiler/core/params_flatten.clj)
+flattens before TypedClojure checks the kernel. It sorts HMap keys by string
+and walks HVec indices in order. Raster treats its shorthand as closed.
+TypedClojure's HMap parser defaults to open. The concurrent Ansatz CljCore
+Malli adapter (c82f18f4) also defaults to open and separates optional presence
+from a nullable value. Keep the source dialect on input.
+
+For example, a parameter with this explicit Raster signature
+
+```clojure
+(HMap :mandatory {:z (Frozen A) :a (HVec [(Param A) B])} :complete? true)
+```
+
+has paths `[:a 0]`, `[:a 1]`, `[:z]`. For `{:a [w nil] :z w}`, shape
+checking succeeds. Leaf checking must still decide whether B admits nil.
+The two references to w share storage. Param and Frozen describe optimizer
+roles. Neither proves exclusive ownership, immutability or that the primal
+is dead in a pullback. Before updating w, resolve tied parameters explicitly
+or decline that update.
+
+Use full typed path components and fresh binding IDs. The current
+`path->sym` drops keyword namespaces, so `:q/w` and `:k/w` can yield the
+same spelling. Both produced `w__w` under root `w` in a REPL probe.
+A second probe passed `(->P 3)` for `(defrecord P [a])` through
+`assert-tree-shape!` with `(HMap {:a A})`. Applying `flatten-value` and
+`unflatten-value` returned a PersistentArrayMap. These observations concern
+the helpers. Require both end-to-end cases in B1. Generated display names
+cannot serve as identities.
+For open rows retain extras in a residual value or require an exact-shape
+guard with ordinary fallback. Preserve field presence, record identity and
+metadata wherever observable. Reject unsupported representations before
+execution. The existing closed tree adapter rejects extras and optional
+specs. A proof of field presence alone cannot authorize flattening.
+
+## 2. Calls and specialization
+
+Evaluate arguments once in source order. Resolve using the generic's
+selection rules, including ambiguity and missing-method behavior. Cache the
+resolved call with argument representations, conversions, result contract,
+selected method, lookup dependencies and any facts used by lowering.
+A new more specific method can invalidate a hit even when the old body is
+unchanged. Include relevant negative lookups, capture assumptions, method
+table, definitions, laws and target capabilities. Separate dynamic bindings
+and classloader identities. Treat shape and value assumptions as guards.
+
+* Late calls resolve at the original call point.
+* Guarded calls check the historical dependencies against a coherent current
+  observation. On a miss, resolve again with the already evaluated arguments.
+* Pinned calls require an explicit snapshot contract. Keep code and resources
+  live through completion. Never silently pin an ordinary REPL call.
+
+Guard validation and use need a common linearization point or an immutable
+snapshot. Otherwise keep late dispatch. A cache hit cannot justify refreshing
+old evidence. [Var snapshots](../../src/raster/compiler/core/method_entry.clj)
+cover one part of this. The model's revision sum assumes an unchanging registry
+identity, monotonic counters, no wrap and complete invalidation. Use exact
+dependency records in production until these conditions are demonstrated.
+
+## 3. Effects and control
+
+Functional values are the default. Track reads and writes by region, allocation,
+escape, failure, divergence, external interaction, submission and suspension.
+Unknown effects remain ordered. A pure operation may throw or diverge.
+Dropping it requires totality and no observable identity or resource change.
+Folding also needs closed inputs and matching numerical behavior. Preserve
+strict unused bindings, branch-local failures, all recur operands, zero trips,
+induction domain and exit. Preserve observable allocation failure and cleanup
+order. Confine private mutation to fresh storage or a proved exclusive interval
+whose previous contents are dead. Explicit mutation must honor aliases.
+
+## 4. Memory and locality
+
+One owner retires each physical allocation generation. Imports retain a
+provider lease. Views name the physical identity, offset, byte span, dtype,
+shape and strides. Check alignment, bounds and arithmetic overflow before
+access. A conservative span may include holes. Never use distinct logical
+paths as disjointness evidence. Empty spans touch no bytes but a submitted
+handle may still require a lease.
+
+Reserve every access before submission. Readers and borrowed outputs exclude
+overlapping writes. Writers exclude overlapping accesses. A retained view or
+pending operation prevents retirement. Reuse requires last use including
+pullbacks, transfers and other branches. Forked decoder prefixes may share
+reads. Append privately or copy before writing a shared region. Pinning,
+registration, coherence and locality belong to explicit storage plans with
+capacity limits and matching teardown. Count staging and transient peaks.
+
+## 5. Numerical policy
+
+Default to the selected source operation's behavior. Record input, accumulator
+and result precision, rounding, conversions, integer overflow and division
+behavior, signed zero, NaN handling, subnormals and permitted contraction.
+Checked addition, wrapping addition and Clojure promotion are distinct.
+Any reassociation, mixed precision, approximate intrinsic or different
+reduction tree needs explicit permission. Specify whether reproducibility
+means fixed order, bitwise equality on a declared target set or a stated
+error bound with a comparison procedure. Tolerance in a test grants no
+rewrite permission. Preserve random stream identity and draw order unless
+the program specifies independent indexed streams.
+
+## 6. Transformations
+
+| Boundary | Result | Required evidence |
+|---|---|---|
+| Source to resolved calls | Scoped operands, control and dynamic exits | Evaluation order, lookup and conversion |
+| Specialization and simplification | Guarded residual program | Assumptions, laws, effect and failure preservation |
+| Differentiation | Primal, saved state, pullback | Activity, derivative domain, accumulation policy, original versions or saved copies |
+| Scheduling | Local and distributed tasks, views and dependencies | Coverage, communication, resource bounds, numerical order |
+| Lowering and binding | Artifacts, then live executable | Target support, ABI, guards, acquired leases |
+
+These are information boundaries. Use a single resolver and reuse its facts
+across lazy compilation and AOT. Recompute invalidated facts after a rewrite.
+At the REPL a proposed pass supplies version, accepted inputs, required facts,
+transformation, invalidations and validator. Expose before/after forms and
+decline reasons. Keep target emitters separate from mathematical laws.
+An untrusted rewrite needs independent validation or stays experimental.
+Unknown operations retain ordinary execution where the boundary is safe.
+Otherwise decline the enclosing transformation. Hardware measurements rank
+legal schedules and can trigger replanning at a safe boundary.
+
+## 7. Execution
+
+A synchronous call resumes the caller exactly once with a value or failure.
+No hidden suspension inside a synchronous region. Leave callbacks, FRP
+bookkeeping and cancellation with the host runtime unless their semantics
+are supplied. An asynchronous call returns a ticket. Submission, access
+completion and successful publication are separate. Definite rejection
+releases reservations. Unknown acceptance retains them and forbids blind
+retry. Cancellation of interest cannot release a device's references.
+Failed work can become quiescent without producing a valid result. Close
+rejects new work and drains or refuses while live. Reopen uses fresh identity.
+
+## 8. Evidence and limits
+
+Run on JDK 25 from the project root.
+
+```sh
+clojure -J-Xmx2g -Sdeps '{:paths ["src" "verified"]}' -M -m b0.check
+clojure -J-Xss16m -J-Xmx1g -Sdeps '{:deps {org.replikativ/ansatz {:mvn/version "0.2.686"}}}' -M verified/b0_proofs.clj
+```
+
+* [Model](../../verified/b0/model.clj) and [checks](../../verified/b0/check.clj)
+  exercise a single owned generation at a time, delivery, and a toy exact/default
+  dispatch. Compare 225 pairs of dense spans with Raster, check nine access
+  combinations per pair, and probe tree conversion, Var rebinding and routes.
+  The transition traces are specification examples. They do not exercise a
+  driver, concurrent dispatch or actual network delivery.
+* [Ansatz](../../verified/b0_proofs.clj) checks four arithmetic properties.
+  A reader keeps the hold count positive, releasing one of two or more leases
+  leaves a hold, ordered spans separate, and equal stamps imply equal monotone
+  revisions. This assumes accurate accounting. It leaves transition invariants,
+  completeness of dependency capture and implementation refinement open.
+* Before retiring a path, compare ordinary, optimized and declined cases on
+  independent consumers. Measure cold load, first specialization, warm time,
+  allocations, transfers, peak live bytes and retained results separately.
+  Include a Foerster recurrence and a structured predictor or decoder. Check
+  gradients against independent oracles. Keep the [Phase A gates](phase-a.md)
+  and add the [cluster tests](cluster.md) as their consumers move.
