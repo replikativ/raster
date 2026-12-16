@@ -769,38 +769,15 @@ stable physical-leaf order on every backend."}
                {:entry entry :casts casts})))))
      methods)))
 
-(defn- abstract-tag?
-  "True when a dispatch tag is abstract (Number, Object) — i.e. a fallback
-  that any concrete type would match. Promotion should be tried before
-  accepting these."
-  [tag]
-  (contains? #{'Object 'Number} tag))
-
-(defn- concrete-match?
-  "True when a method entry's tags are all concrete (no abstract fallbacks).
-  A concrete match is preferred over promotion."
-  [entry]
-  (not (some abstract-tag? (:tags entry))))
-
 (defn- resolve-method-entry
-  "Resolve a method entry from dispatch table.
-  Preference order: concrete exact > promoted > abstract exact (Number/Object).
-  Returns {:entry method-entry} for exact match,
-  {:entry method-entry, :casts [cast-tag-or-nil ...]} for promoted match,
-  or nil."
+  "Honor an applicable runtime method, including Number and Object methods.
+  Its body owns any promotion and can implement arbitrary user semantics.
+  Keep the compiler's implicit conversion search for absent methods only."
   [dispatch-table arg-tags]
-  (let [arity (count arg-tags)]
-    (when-let [methods (get dispatch-table arity)]
-      ;; First try exact match (no promotion needed)
-      (let [exact (resolve-method-entry-exact methods arg-tags)]
-        (if (and exact (concrete-match? exact))
-          ;; Good exact match with concrete types — no promotion needed
-          {:entry exact}
-          ;; Either no exact match, or only abstract fallback matched.
-          ;; Try type promotion (Julia-style) before accepting the fallback.
-          (or (try-promote-tags methods arg-tags)
-              ;; Promotion failed — accept the abstract fallback if it exists
-              (when exact {:entry exact})))))))
+  (when-let [methods (get dispatch-table (count arg-tags))]
+    (if-let [entry (resolve-method-entry-exact methods arg-tags)]
+      {:entry entry}
+      (try-promote-tags methods arg-tags))))
 
 (defn- parametric-template-registered?
   "True when a parametric (All [T]) template is registered for `fn-sym` (bare or

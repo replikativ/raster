@@ -37,7 +37,7 @@
     (is (symbol? (:mangled-sym signature)))))
 
 (deftest registered-signature-retains-promotion-evidence
-  (let [op 'raster.numeric/+
+  (let [op 'raster.compiler.core.call-signature-test/asymmetric
         signature (inf/registered-call-signature op '[float double])]
     (is (= '[double double] (:tags signature)))
     (is (= '[double nil] (:promotion-casts signature)))

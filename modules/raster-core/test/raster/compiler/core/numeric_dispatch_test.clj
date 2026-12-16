@@ -36,3 +36,18 @@
   (is (thrown? ArithmeticException (n/quot Long/MIN_VALUE -1)))
   (is (thrown? ArithmeticException (n/quot Integer/MIN_VALUE (int -1))))
   (is (= 9007199254740993 (n/quot 9007199254740993 1))))
+
+(deftm policy [x :- Double y :- Double] :- Long 1)
+(deftm policy [x :- Number y :- Number] :- Long 2)
+(deftm via-policy [x :- Float y :- Double] (policy x y))
+(deftm via-add [x :- Float y :- Long] (n/+ x y))
+
+(deftest preserve-applicable-method
+  (is (= 2 (policy (float 1) 2.0) (via-policy (float 1) 2.0)))
+  (doseq [tags '[[float long] [long float] [float int] [int float] [float double]]]
+    (let [sig (inf/registered-call-signature 'raster.numeric/+ tags)]
+      (is (= '[Number Number] (:tags sig)))
+      (is (nil? (:promotion-casts sig)))))
+  (let [x (float 16777216) y 1 result (via-add x y)]
+    (is (instance? Float result))
+    (is (= x (n/+ x y) result))))
