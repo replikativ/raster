@@ -1,10 +1,12 @@
 # Raster 0.3 — modular rebuild by extraction (spec v1, 2026-12-01)
 
+Read the [Phase A findings and proposed revisions](phase-a.md) alongside this draft.
+
 Status: draft for review; supersedes v0 of this file. Basis: `origin/main` @ 55006365f
 (2026-11-04). §2 numbers are measured (static analysis plus two JVM probes on standard JDK);
 everything marked **[confirm]** is inferred and must be checked before an agent relies on it.
 Companion: `design/v0.3/ledger_03.tsv` (one row per source namespace; the
-`disposition` column is a mechanical first pass, not a decision).
+`module` column records the original partition and `note` includes the review).
 
 ## 1. Decision
 
@@ -40,10 +42,10 @@ Runtime load probes (standard JDK, fresh JVM, counting `raster.*` in `loaded-lib
 | JVM `compile-aot` of a dot product | 234 | additionally loads `gpu.ocl-runtime`, `gpu.ze-runtime`, `gpu.cuda-driver-probe`, `raster.dl.loss` |
 
 Conclusions:
-- The Julia-style CPU surface is already a closed set of 40 namespaces. `raster-core` and
-  `raster-sci` can be cut with no compiler surgery.
-- Reverse AD and `compile-aot` are not separable from the GPU compiler today. A JVM AOT compile
-  loads GPU driver bindings.
+- The sampled CPU workloads loaded 40 namespaces. The [core audit](core-audit.md)
+  found further dependencies on paths outside this sample.
+- A JVM AOT workload can load GPU driver bindings. Separate requiring pipeline from
+  compiling a specific function when measuring this.
 
 Static structure:
 - Typed door and compatibility door share files; no namespace belongs to the old door only.
@@ -134,13 +136,14 @@ phase as part of the port.
 | V8 | LinkPlan | `ir.link-plan` | `invocation-link` | executor | gpu |
 | V9 | Compiled, Prepared | `gpu.compiled` | `compile`, `lower` | user | gpu |
 
-V1–V8 are pure. The CPU pipeline is V1 → V2 → V3 → V4 → {JVM SIMD, CPU-C}; the GPU pipeline
-continues V4 → V5 → … → V9. The split point between `raster-compiler` and `raster-gpu` is V4/V5.
-See §10 item 2 for the V5 consumer audit.
+These are responsibilities. V7 arises during V3 promotion, and the graph in V6
+precedes emission. Keep immutable templates distinct from V8 bindings to live storage.
+V4/V5 is a proposed module boundary. The [dependency audit](gpu-audit.md) identifies
+imports that must first be separated. Current reverse AD mostly runs on V1 forms.
 
 ### 5.2 Executor (rewritten, §5.3)
 
-Input: a validated LinkPlan and a device. State: one allocation per owned LinkNode plus imported
+Input: a validated LinkPlan and a device. State: one owner per distinct owned allocation ID, checked node views and leases on imported
 caller buffers; one bound step per LinkInstance in plan order; logical events mapped to driver
 handles.
 
@@ -167,7 +170,7 @@ target, and the executor holds no global session state.
 
 ### 5.4 Workload-named code
 
-Each of the 35 `FOLD-GENERIC` ledger rows (11k lines) is ported as exactly one of: a schedule
+Each of the 36 `workload-named` ledger rows (11k lines) is ported as exactly one of: a schedule
 entry keyed by a structural pattern and named for the structure; a registered intrinsic; or not
 ported. `raster-state` keeps paged-KV append as an intrinsic because `pretrained-rstr` depends on it.
 
@@ -180,7 +183,7 @@ G1 **Numerical.**
 | Workload | Module under test | Oracle |
 |---|---|---|
 | DP5 Lorenz, lazy JIT | core + sci | reference trajectory |
-| Lotka-Volterra Dual4 sensitivity | core + sci | finite differences |
+| Lotka-Volterra four-partial Dual sensitivity | core + sci | finite differences |
 | DP5 Lorenz, `compile-aot` | compiler | lazy JIT result |
 | MLP and LeNet train step, `compile-aot` | compiler + dl | uncompiled `deftm` |
 | MLP train step via `Compiled` | gpu + dl | JVM result |
@@ -205,12 +208,10 @@ assert on emitted source text are not ported; a test of an unported module is no
 
 ## 7. Formal model (Ansatz)
 
-Not on the critical path. Candidates, in order, each a small pure function with a silent failure
-mode: index and bounds algebra (`ir.index-algebra`); LaunchSpec → LaunchGeometry arithmetic;
-LinkPlan alias-freedom and effect ordering; fusion legality predicates. The first is attempted
-only after `raster-gpu`'s IR layer is ported, as a proof about the ported validator, kept in a
-separate `verified/` source root. **[confirm]** feasibility against Ansatz's current surface
-before committing to any of it.
+Model small observable contracts before implementing high-risk changes. Keep Ansatz in a
+separate source root. The [pilot](../../verified/launch.clj) proves two fixed-width arithmetic
+properties and compares the model to the existing JVM evaluator. See [Phase A](phase-a.md)
+for proposed ownership and replay models and the limits of this evidence.
 
 ## 8. Phases and packages
 
@@ -218,13 +219,13 @@ before committing to any of it.
 |---|---|---|---|
 | A | A1 Baseline | G1 harness and G2 numbers on a pinned 0.2 commit. Archive at cut-over (§10) | Fable / — |
 | A | A2 Ledger review | every `REVIEW*` row and every **[confirm]** resolved | Fable / — |
-| B | B1 `raster-core` | 40-namespace set ported; G1 core rows, G4; released as 0.3.0-alpha | Sol / Opus |
+| B | B1 `raster-core` | audited core set ported; G1 core rows, G4; released as 0.3.0-alpha | Sol / Opus |
 | B | B2 `raster-sci` | ported on core | Sol / Opus |
 | C | C1 `raster-compiler` IR + passes | V2–V4 with validators, R2 test | Opus / Sol |
 | C | C2 JVM/CPU AOT entry | `compile-aot` without gpu on the classpath | Opus / Sol |
 | C | C3 Reverse AD | ported onto C1; R7 | Opus / Sol |
 | D | D1 `raster-gpu` IR + emit | V5–V8, C-family emitters | Sol / Opus |
-| D | D2 Executor | §5.2 written fresh against one driver (OpenCL), then ze and cuda | Sol / Opus |
+| D | D2 Executor | §5.2 written fresh against one driver (CUDA here), then a second device API | Sol / Opus |
 | D | D3 `raster-state` | snapshot/restore and paged-KV on the executor | Sol / Opus |
 | D | D4 Decoder cut-over | `pretrained-rstr` on `Compiled`; remaining declines listed | Fable / both |
 | D | D5 `raster-dl` | ported; GPU rows of G1 | Sol / Opus |
@@ -294,11 +295,10 @@ Module assignment for all 430 source namespaces: `design/v0.3/ledger_03.tsv`.
 Resolved:
 1. `passes.parallel.materialize` (131 lines) is called once from `bytecode.clj:1084`. It moves
    into core with the bytecode backend.
-2. KernelBody has four consumers outside gpu paths: `ir.index-expression`, `ir.matrix-stage`,
-   `ir.scheduled-kernel-body`, `core.intel-block-io`. All are GPU-scheduling code and move to gpu.
-   The V4/V5 split point stands.
-3. `raster.dl.loss` is loaded by any `compile-aot` because `ad/templates.clj` registers templates
-   that name it. Under R7 these registrations move to `raster-dl`.
+2. The initial KernelBody inventory missed nine direct compiler pass consumers
+   and transitive CPU dependencies. See the updated [GPU audit](gpu-audit.md).
+3. Move DL template registrations to DL. Also remove the delayed dependency on DL loss
+   in scalar effects and the direct reverse AD require of DL NN. See [AD audit](ad-audit.md).
 4. Three of four `ir → gpu runtime` edges were docstring mentions. The real one
    (`distributed-plan → gpu.measurement`) is archived with distributed.
 5. AMR and multilevel code (`ode/amr_*`, `ode/multilevel*`, `ir/amr_*`) has no user outside its own
@@ -335,9 +335,9 @@ Baseline (G2):
 ## 11. Open items
 
 1. Baseline JVM: decided (February Valhalla build, plus stock JDK 25 as a second row).
-2. Review the default-assigned core leaves and the gpu rows without a note in the ledger.
+2. A2 classified the original core references and annotated the GPU rows. Review proposed moves before B1.
 3. Decide `raster-ad` versus AD inside `raster-compiler` at package C3.
-4. Ansatz feasibility (§7).
+4. Choose the first ownership or replay model after the arithmetic pilot (§7).
 
 ## 12. Proposed revision for the CUDA host (2026-12-15)
 

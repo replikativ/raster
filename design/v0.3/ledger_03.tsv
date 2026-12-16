@@ -99,7 +99,7 @@ compiler	raster.compiler.passes.scalar.soa-lower	491	6	995	340
 compiler	raster.compiler.ir.core	461	1	381	0	
 compiler	raster.compiler.passes.parallel.typed-soac-projection	461	8	11985	275	
 compiler	raster.compiler.ir.segop	443	33	15387	241	
-compiler	raster.ad.jet	435	3	2134	0	reverse AD (may become raster-ad)
+compiler	raster.ad.jet	435	3	2134	0	Proposed core with forward AD. Keep binary signatures.
 compiler	raster.compiler.backend.cpu.quant	421	5	1625	10	
 compiler	raster.compiler.backend.cpu.csimd	408	1	952	166	
 compiler	raster.compiler.core.layout	404	29	10128	0	
@@ -164,7 +164,7 @@ compiler	raster.compiler.passes.parallel.device	92	5	738	0
 compiler	raster.compiler.passes.scalar.rewalk	87	1	57	23	
 compiler	raster.ad.accumulation	86	3	0	88	reverse AD (may become raster-ad)
 compiler	raster.compiler.backend.jvm.source-owner	85	2	1090	85	
-compiler	raster.compiler.passes.parallel.descriptors	85	3	325	0	
+compiler	raster.compiler.passes.parallel.descriptors	85	3	325	0	Proposed core with ir.par. Required in bytecode split analysis.
 compiler	raster.compiler.ir.structured-control-schedule	84	5	2363	0	
 compiler	raster.compiler.passes.scalar.validate-types	83	1	0	0	
 compiler	raster.compiler.core.numeric-constant	76	25	824	116	
@@ -205,28 +205,28 @@ core	raster.arrays	249				in CPU probe set
 core	raster.compiler.core.value-completion	248	12	6540	296	in CPU probe set
 core	raster.runtime.native-call	221				in CPU probe set
 core	raster.compiler.backend.jvm.split	205	1	325	0	in CPU probe set
-core	raster.types.complex	204				
+core	raster.types.complex	204				Core. Extract the shared Clifford type from ga before loading Complex.
 core	raster.compiler.core.typed-dispatch	197	2	0	13	in CPU probe set
 core	raster.compiler.core.dtype	196	127	7835	17	in CPU probe set
-core	raster.noise	182				
-core	raster.tree	159				
+core	raster.noise	182				Proposed archive with Valley example. Confirm external use before removal.
+core	raster.tree	159				Proposed compiler. Requires parameter flattening and supports GSDM scan.
 core	raster.compiler.core.macroexpand	150	4	104	37	in CPU probe set
 core	raster.types.promote	149				in CPU probe set
 core	raster.runtime.callsites	140				in CPU probe set
 core	raster.compiler.passes.parallel.materialize	131	4	798	16	in CPU probe set
-core	raster.types.float16	126				
+core	raster.types.float16	126				Core. Fix class lookup and verify rounding and promotion.
 core	raster.types.algebraic-types	108				in CPU probe set
-core	raster.random	106				
-core	raster.types.int8	106				
-core	raster.knn	92				
-core	raster.types.traits	83				
+core	raster.random	106				Core RNG operations. Preserve deterministic sequences.
+core	raster.types.int8	106				Core. Keep widening checks separate from pipeline tests.
+core	raster.knn	92				Proposed sci with spatial NN-descent.
+core	raster.types.traits	83				Core dispatch traits.
 core	raster.compiler.core.source-arithmetic	76	2	94	76	in CPU probe set
-core	raster.types.number-types	63				
-core	raster.par.runtime	59				
+core	raster.types.number-types	63				Core hierarchy. Verify Float16 registration in either load order.
+core	raster.par.runtime	59				Core JVM semantics of parallel forms.
 core	raster.compiler.support.mangled	50	6	0	16	in CPU probe set
 core	raster.compiler.core.callee-identity	42	2	0	42	in CPU probe set
-core	raster.tausworthe	35				
-core	raster.support	11				
+core	raster.tausworthe	35				Proposed sci with spatial RNG consumers.
+core	raster.support	11				Core import macro. Audit generated namespace dependencies.
 dl	raster.dl.nn	2718				
 dl	raster.dl.attention	2311				
 dl	raster.dl.gsdm	1512				
@@ -251,139 +251,139 @@ dl	raster.quant.pack	81
 dl	raster.quant.core	75				
 gpu	raster.gpu.ze-runtime	3178	7	7553	3707	driver: port behind §5.2 driver interface
 gpu	raster.gpu.core	3098	15	35908	3157	executor: REWRITE per §5.2/5.3; port plan-facing parts only
-gpu	raster.compiler.ir.kernel-body	2747	35	23619	1075	
-gpu	raster.compiler.backend.gpu.c-emit	2388	13	3575	523	
+gpu	raster.compiler.ir.kernel-body	2747	35	23619	1075	D1 split body values from type, control and memory checks. Keep a single validator entry.
+gpu	raster.compiler.backend.gpu.c-emit	2388	13	3575	523	C2 split shared C expressions used by CPU aot/codegen/csimd from GPU dialects.
 gpu	raster.gpu.compiled	2282	6	20374	3066	executor: REWRITE per §5.2/5.3; port plan-facing parts only
-gpu	raster.compiler.ir.invocation-link	2046	5	11346	2308	
+gpu	raster.compiler.ir.invocation-link	2046	5	11346	2308	D1 split argument realization, LinkPlan construction and retention certificates. Audit staged realization separately.
 gpu	raster.gpu.ocl-runtime	2036	5	7629	2126	driver: port behind §5.2 driver interface
 gpu	raster.gpu.link	1996	8	23514	3113	executor: REWRITE per §5.2/5.3; port plan-facing parts only
-gpu	raster.compiler.ir.link-plan	1909	21	22967	1696	
-gpu	raster.compiler.passes.parallel.contract-route	1871	1	9158	1547	
-gpu	raster.compiler.backend.gpu.kernel-body-opencl	1816	10	6339	1552	
+gpu	raster.compiler.ir.link-plan	1909	21	22967	1696	D1 split storage and effect checks from instance composition and memory reports. One validated plan for D2.
+gpu	raster.compiler.passes.parallel.contract-route	1871	1	9158	1547	D1 retire OpenCL marker routing after contraction and quantized parity. Keep verified schedule alternatives.
+gpu	raster.compiler.backend.gpu.kernel-body-opencl	1816	10	6339	1552	D1 split shared C-family body emission from Intel matrix spelling. Preserve dialect checks.
 gpu	raster.compiler.passes.parallel.segmented-weighted-reduction-body	1781	1	848	562	workload-named: schedule entry, intrinsic, or drop (§5.4)
-gpu	raster.compiler.passes.parallel.typed-soac-resident	1678	5	3369	1854	
-gpu	raster.compiler.backend.gpu.segop-opencl	1452	3	23182	2259	
-gpu	raster.compiler.backend.gpu.opencl-pass	1303	3	9724	1357	
-gpu	raster.compiler.passes.parallel.scheduled-equation-graph	1062	15	14638	1335	
-gpu	raster.compiler.core.hardware	1051	25	21831	173	
-gpu	raster.compiler.ir.emitted-parallel-program-call	1041	6	8693	1271	
-gpu	raster.compiler.ir.invocation-plan	940	8	5156	668	
-gpu	raster.compiler.equation-first	837	4	25387	1137	
-gpu	raster.compiler.passes.parallel.contraction-schedule	832	8	8842	695	
+gpu	raster.compiler.passes.parallel.typed-soac-resident	1678	5	3369	1854	D1 separate singleton buffer realization from semantic analysis. Preserve rank-zero values and host reads.
+gpu	raster.compiler.backend.gpu.segop-opencl	1452	3	23182	2259	D1 keep typed body and graph lowering. Audit remaining direct source emission before retiring legacy paths.
+gpu	raster.compiler.backend.gpu.opencl-pass	1303	3	9724	1357	D1 move parameter typing to frontend. Retire runtime markers with descriptor callers.
+gpu	raster.compiler.passes.parallel.scheduled-equation-graph	1062	15	14638	1335	D1 separate canonical graph derivation used by IR validators from scheduling choices.
+gpu	raster.compiler.core.hardware	1051	25	21831	173	C1 extract pure descriptor and limits for CPU and GPU. D2 supplies observations.
+gpu	raster.compiler.ir.emitted-parallel-program-call	1041	6	8693	1271	D1 keep checked ABI and host scalar binding. D2 owns callback execution.
+gpu	raster.compiler.ir.invocation-plan	940	8	5156	668	C1 keep public argument and source-order semantics with promotion. D1 consumes the retained plan.
+gpu	raster.compiler.equation-first	837	4	25387	1137	D1 keep typed entry. Extract shared frontend from pipeline and parameter derivation from opencl-pass.
+gpu	raster.compiler.passes.parallel.contraction-schedule	832	8	8842	695	D1 schedule from checked facts and a descriptor without target syntax.
 gpu	raster.compiler.passes.parallel.indexed-weighted-reduction-body	721	3	1225	915	workload-named: schedule entry, intrinsic, or drop (§5.4)
 gpu	raster.compiler.ir.attention	700	6	3124	171	workload-named: schedule entry, intrinsic, or drop (§5.4)
-gpu	raster.compiler.ir.link-composition	648	3	1607	383	
-gpu	raster.compiler.passes.parallel.register-tiled-body	624	4	2206	422	
-gpu	raster.compiler.ir.kernel-launch	613	60	37787	358	
+gpu	raster.compiler.ir.link-composition	648	3	1607	383	D1 compose checked plans and external bindings. Retire descriptor handling after D4.
+gpu	raster.compiler.passes.parallel.register-tiled-body	624	4	2206	422	D1 keep as a dense contraction schedule with explicit numerical permission.
+gpu	raster.compiler.ir.kernel-launch	613	60	37787	358	C1 share symbolic extent algebra with AD and axis-map. D1 owns device geometry validation.
 gpu	raster.gpu.parallel-program	609	2	9229	973	executor: REWRITE per §5.2/5.3; port plan-facing parts only
-gpu	raster.runtime.hardware	604				
-gpu	raster.compiler.ir.contraction-facts	603	22	13448	413	
+gpu	raster.runtime.hardware	604				C2 isolate CPU discovery. D2 pass detected GPU capabilities as data without process-wide compiler probes.
+gpu	raster.compiler.ir.contraction-facts	603	22	13448	413	B1 isolate par and walker helpers. C1 retain checked contraction facts for SOAC and SIMD.
 gpu	raster.compiler.passes.parallel.product-consumer-body	597	1	57	825	workload-named: schedule entry, intrinsic, or drop (§5.4)
-gpu	raster.compiler.ir.scheduled-kernel-body	596	21	16431	732	
-gpu	raster.compiler.ir.invocation-materialization	593	4	5561	421	
+gpu	raster.compiler.ir.scheduled-kernel-body	596	21	16431	732	D1 keep operation refinement, numerical evidence and emitted ABI projection checks.
+gpu	raster.compiler.ir.invocation-materialization	593	4	5561	421	D1 specialize a retained invocation against public arguments before binding storage.
 gpu	raster.compiler.backend.gpu.gemm	565	2	7317	3185	workload-named: schedule entry, intrinsic, or drop (§5.4)
-gpu	raster.compiler.ir.kernel-graph	551	30	16963	268	
+gpu	raster.compiler.ir.kernel-graph	551	30	16963	268	D1 preserve pre-emission dependencies, uses and temporaries through emission. Split CPU-visible shape facts.
 gpu	raster.compiler.ir.segmented-weighted-reduction	535	24	5335	158	workload-named: schedule entry, intrinsic, or drop (§5.4)
 gpu	raster.compiler.passes.parallel.matrix-body-plan	535	4	209	96	workload-named: schedule entry, intrinsic, or drop (§5.4)
 gpu	raster.compiler.passes.parallel.mixed-matrix-schedule	533	4	4322	557	workload-named: schedule entry, intrinsic, or drop (§5.4)
 gpu	raster.compiler.backend.gpu.attention	532	1	1894	319	workload-named: schedule entry, intrinsic, or drop (§5.4)
-gpu	raster.compiler.ir.kernel-call	501	9	14887	287	
-gpu	raster.compiler.ir.kernel-dispatch	495	19	13136	262	
-gpu	raster.compiler.backend.gpu.kernel-body-c-dialect	480	11	1122	252	
+gpu	raster.compiler.ir.kernel-call	501	9	14887	287	D1 bind artifact arguments and symbolic launch to checked geometry before native preparation.
+gpu	raster.compiler.ir.kernel-dispatch	495	19	13136	262	D1 retain ABI and applicability checks. Preserve equation-level numerical consent before selection.
+gpu	raster.compiler.backend.gpu.kernel-body-c-dialect	480	11	1122	252	D1 keep target spelling separate from scheduling and capability discovery.
 gpu	raster.gpu.cuda-runtime	476	1	850	594	driver: port behind §5.2 driver interface
 gpu	raster.compiler.passes.parallel.product-consumer-region	456	2	466	582	workload-named: schedule entry, intrinsic, or drop (§5.4)
 gpu	raster.gpu.resource-cleanup	455	14	13438	561	driver: port behind §5.2 driver interface
 gpu	raster.gpu.dispatch-tuning	452	2	7588	276	measurement/tuning: port in phase E unless executor needs it
-gpu	raster.compiler.ir.resident-plan	437	3	4211	119	
+gpu	raster.compiler.ir.resident-plan	437	3	4211	119	D4 retire descriptor conversion after the final descriptor client migrates. Compare roles and aliases.
 gpu	raster.compiler.passes.parallel.mixed-matrix-body	418	2	982	440	workload-named: schedule entry, intrinsic, or drop (§5.4)
 gpu	raster.gpu.schedule	410	4	385	160	measurement/tuning: port in phase E unless executor needs it
 gpu	raster.gpu.dispatch-benchmark	388	0	2034	88	measurement/tuning: port in phase E unless executor needs it
-gpu	raster.compiler.ir.emitted-parallel-program	378	9	14778	516	
-gpu	raster.compiler.passes.parallel.contraction-body	378	2	0	307	
-gpu	raster.compiler.backend.gpu.parallel-program-c-family	369	4	9597	472	
-gpu	raster.compiler.ir.kernel-abi	366	27	19351	75	
-gpu	raster.compiler.ir.index-expression	365	22	1334	18	
-gpu	raster.compiler.ir.kernel-graph-call	364	7	13418	321	
+gpu	raster.compiler.ir.emitted-parallel-program	378	9	14778	516	D1 retain typed program correspondence. Remove dependency on scheduling passes for verification.
+gpu	raster.compiler.passes.parallel.contraction-body	378	2	0	307	D1 keep ordered portable contraction as reference for alternative schedules.
+gpu	raster.compiler.backend.gpu.parallel-program-c-family	369	4	9597	472	D1 retain one target-parametric program emitter. Absorb OpenCL wrapper checks.
+gpu	raster.compiler.ir.kernel-abi	366	27	19351	75	D1 preserve slot order, physical dtype and alias contracts for kernel calls and graph interfaces.
+gpu	raster.compiler.ir.index-expression	365	22	1334	18	C1 split shared replay and extent logic from D1 KernelBody generation. Required by reverse AD.
+gpu	raster.compiler.ir.kernel-graph-call	364	7	13418	321	D1 bind graph buffers and scalar values. D2 owns live graph resources.
 gpu	raster.compiler.passes.parallel.product-reduction-body	364	1	646	542	workload-named: schedule entry, intrinsic, or drop (§5.4)
 gpu	raster.gpu.program-tuning	357	1	3621	150	measurement/tuning: port in phase E unless executor needs it
 gpu	raster.compiler.backend.gpu.indexed-attention	351	1	1046	417	workload-named: schedule entry, intrinsic, or drop (§5.4)
-gpu	raster.compiler.ir.invocation-source	346	4	2881	362	
+gpu	raster.compiler.ir.invocation-source	346	4	2881	362	C1 isolate source correspondences for typed promotion. Remove reliance on source after promotion.
 gpu	raster.gpu.value	333	2	11381	42	executor: REWRITE per §5.2/5.3; port plan-facing parts only
-gpu	raster.compiler.backend.gpu.opencl-codegen	314	2	2088	519	
-gpu	raster.compiler.ir.kernel-executable	313	16	17114	230	
-gpu	raster.compiler.ir.structured-loop-call	305	4	3265	76	
+gpu	raster.compiler.backend.gpu.opencl-codegen	314	2	2088	519	D1 retain type and pragma support used by segop-opencl. Remove runtime probing and obsolete direct wrappers.
+gpu	raster.compiler.ir.kernel-executable	313	16	17114	230	D1 keep common interface for artifacts and graphs through dispatch. Check decoder imports before changing.
+gpu	raster.compiler.ir.structured-loop-call	305	4	3265	76	D1 retain trip count and per-iteration bindings. D2 preserve dynamic host repetition with resident storage.
 gpu	raster.compiler.passes.parallel.segmented-weighted-reduction-schedule	303	1	1894	39	workload-named: schedule entry, intrinsic, or drop (§5.4)
 gpu	raster.compiler.reference.attention	295	0	760	48	workload-named: schedule entry, intrinsic, or drop (§5.4)
-gpu	raster.compiler.backend.gpu.par-opencl	283	2	2423	715	
-gpu	raster.compiler.ir.emitted-parallel-equation	266	9	12152	452	
+gpu	raster.compiler.backend.gpu.par-opencl	283	2	2423	715	D4 retire direct form conversion after legacy pipeline removal. Test packed integer operations.
+gpu	raster.compiler.ir.emitted-parallel-equation	266	9	12152	452	D1 preserve equation to scheduled graph correspondence without upward pass imports.
 gpu	raster.compiler.passes.parallel.indexed-attention-recognize	255	1	2872	8	workload-named: schedule entry, intrinsic, or drop (§5.4)
-gpu	raster.compiler.equation-artifact	254	1	5833	282	
-gpu	raster.compiler.backend.gpu.kernel-body-target	248	4	11765	264	
+gpu	raster.compiler.equation-artifact	254	1	5833	282	Defer persistence until template identity is stable. Validate integrity separately from storage.
+gpu	raster.compiler.backend.gpu.kernel-body-target	248	4	11765	264	D1 keep capability-checked scalar versus matrix emission from verified bodies.
 gpu	raster.gpu.runtime-root	248	5	4727	280	driver: port behind §5.2 driver interface
-gpu	raster.compiler.ir.contract-stages	235	7	535	51	
+gpu	raster.compiler.ir.contract-stages	235	7	535	51	B1 extract sequential par expansion helpers. C1 retain ordered stage and accumulator semantics.
 gpu	raster.compiler.passes.parallel.matrix-input-fusion	233	1	266	269	workload-named: schedule entry, intrinsic, or drop (§5.4)
 gpu	raster.compiler.passes.parallel.attention-route	232	0	2542	29	workload-named: schedule entry, intrinsic, or drop (§5.4)
 gpu	raster.compiler.reference.segmented-weighted-reduction	229	0	1216	11	workload-named: schedule entry, intrinsic, or drop (§5.4)
 gpu	raster.gpu.measurement	226	4	3926	194	measurement/tuning: port in phase E unless executor needs it
-gpu	raster.compiler.ir.emitted-equation-dispatch	207	5	7055	331	
-gpu	raster.compiler.ir.numerical-contract	202	41	11854	212	
+gpu	raster.compiler.ir.emitted-equation-dispatch	207	5	7055	331	D1 preserve per-alternative numerical permissions and model checks when selecting KernelDispatch candidates.
+gpu	raster.compiler.ir.numerical-contract	202	41	11854	212	C1 share arithmetic and accuracy policy across typed SOAC, AD, SIMD and GPU refinements.
 gpu	raster.gpu.cuda-nvrtc	198	1	562	202	driver: port behind §5.2 driver interface
 gpu	raster.gpu.cuda-driver	194	1	1017	194	driver: port behind §5.2 driver interface
 gpu	raster.compiler.backend.gpu.matrix-fragment-source	192	2	606	204	workload-named: schedule entry, intrinsic, or drop (§5.4)
-gpu	raster.compiler.backend.gpu.emitted-graph-interface	188	2	5220	206	
+gpu	raster.compiler.backend.gpu.emitted-graph-interface	188	2	5220	206	D1 keep ordered public ABI finalization for emitted graphs.
 gpu	raster.gpu.cuda-execution	187	1	226	187	driver: port behind §5.2 driver interface
-gpu	raster.compiler.ir.execution-plan	182	4	1001	0	
-gpu	raster.compiler.source-dependencies	182	1	108	182	
-gpu	raster.compiler.ir.contraction-closure	179	8	726	231	
-gpu	raster.compiler.passes.parallel.staged-scalar-body	173	2	667	221	
+gpu	raster.compiler.ir.execution-plan	182	4	1001	0	D2 preserve queue ordering and completion dependencies. Keep driver handles out of logical events.
+gpu	raster.compiler.source-dependencies	182	1	108	182	Defer with persistent templates. Preserve conservative invalidation for transitive deftm calls.
+gpu	raster.compiler.ir.contraction-closure	179	8	726	231	C1 bind lexical operands to typed values for soac-dialect and later schedules.
+gpu	raster.compiler.passes.parallel.staged-scalar-body	173	2	667	221	C1 extract admission used by typed-soac-frontend. D1 owns loop body generation.
 gpu	raster.compiler.ir.segmented-weighted-reduction-schedule	171	3	848	5	workload-named: schedule entry, intrinsic, or drop (§5.4)
-gpu	raster.compiler.analysis.physical-liveness	169	1	1018	197	
+gpu	raster.compiler.analysis.physical-liveness	169	1	1018	197	D2 keep as an independent storage audit. Reuse requires completion and escape checks.
 gpu	raster.gpu.cuda-transfer	158	1	0	158	driver: port behind §5.2 driver interface
 gpu	raster.compiler.ir.attention-ad	157	1	344	0	workload-named: schedule entry, intrinsic, or drop (§5.4)
-gpu	raster.compiler.ir.kernel-artifact	156	31	32445	59	
-gpu	raster.compiler.passes.parallel.resident-program-projection	151	1	0	155	
+gpu	raster.compiler.ir.kernel-artifact	156	31	32445	59	D1 keep target source, ABI, preconditions and launch together. Isolate CPU reporting from this type.
+gpu	raster.compiler.passes.parallel.resident-program-projection	151	1	0	155	D4 retire backward projection to marker ABI with the descriptor pipeline.
 gpu	raster.compiler.passes.parallel.product-reduction-regions	147	3	567	199	workload-named: schedule entry, intrinsic, or drop (§5.4)
-gpu	raster.compiler.passes.parallel.staged-contraction-body	146	1	2027	398	
+gpu	raster.compiler.passes.parallel.staged-contraction-body	146	1	2027	398	D1 retain packed reduction body subject to staged numerical and layout checks.
 gpu	raster.gpu.cuda-driver-probe	145	1	427	155	driver: port behind §5.2 driver interface
-gpu	raster.compiler.passes.parallel.contract-lower	138	3	7190	82	
+gpu	raster.compiler.passes.parallel.contract-lower	138	3	7190	82	D1 consolidate form to SegRed lowering with typed scheduling after checking mixed-matrix consumers.
 gpu	raster.compiler.passes.parallel.segmented-weighted-reduction-route	138	2	743	4	workload-named: schedule entry, intrinsic, or drop (§5.4)
 gpu	raster.compiler.passes.parallel.indexed-attention-route	135	1	281	62	workload-named: schedule entry, intrinsic, or drop (§5.4)
-gpu	raster.compiler.equation-artifact-store	134	1	1746	152	
+gpu	raster.compiler.equation-artifact-store	134	1	1746	152	Defer persistent cache IO. Keep independent of pure compilation and live resource owners.
 gpu	raster.compiler.passes.parallel.segmented-weighted-reduction-fuse	124	3	615	0	workload-named: schedule entry, intrinsic, or drop (§5.4)
 gpu	raster.compiler.ir.matrix-stage	118	5	4566	160	workload-named: schedule entry, intrinsic, or drop (§5.4)
 gpu	raster.compiler.passes.parallel.product-consumer-route	117	1	320	153	workload-named: schedule entry, intrinsic, or drop (§5.4)
-gpu	raster.compiler.passes.parallel.staged-contraction-admission	107	2	0	111	
+gpu	raster.compiler.passes.parallel.staged-contraction-admission	107	2	0	111	C1 isolate producer facts used at frontend admission. Move packed schedule feasibility to D1.
 gpu	raster.gpu.storage-representation	103	2	107	103	executor: REWRITE per §5.2/5.3; port plan-facing parts only
-gpu	raster.compiler.passes.parallel.staged-contraction-schedule	96	4	323	96	
+gpu	raster.compiler.passes.parallel.staged-contraction-schedule	96	4	323	96	D1 retain staged operand, body equivalence and precision checks for approved schedules.
 gpu	raster.compiler.backend.gpu.matrix-target	94	3	2122	372	workload-named: schedule entry, intrinsic, or drop (§5.4)
-gpu	raster.compiler.backend.gpu.storage-representation	94	1	3804	94	
+gpu	raster.compiler.backend.gpu.storage-representation	94	1	3804	94	D2 keep bit-pattern probes for storage semantics. Move snapshot identity to the appropriate owner.
 gpu	raster.compiler.passes.parallel.mixed-matrix-validation	94	2	3425	122	workload-named: schedule entry, intrinsic, or drop (§5.4)
-gpu	raster.compiler.build-manifest	93	1	2806	95	
+gpu	raster.compiler.build-manifest	93	1	2806	95	Defer with persistence. Preserve compiler build identity in cache admission.
 gpu	raster.compiler.passes.parallel.mixed-matrix-candidate	92	2	3425	100	workload-named: schedule entry, intrinsic, or drop (§5.4)
-gpu	raster.compiler.passes.parallel.typed-contraction-context	92	6	7858	102	
+gpu	raster.compiler.passes.parallel.typed-contraction-context	92	6	7858	102	D1 retain shared operation context across verified contraction schedules.
 gpu	raster.compiler.core.intel-block-io	90	7	885	96	workload-named: schedule entry, intrinsic, or drop (§5.4)
-gpu	raster.compiler.passes.parallel.staged-scalar-admission	86	1	0	108	
-gpu	raster.compiler.ir.emitted-structured-loop	85	5	3422	39	
+gpu	raster.compiler.passes.parallel.staged-scalar-admission	86	1	0	108	D1 preserve non-emitting staged scalar feasibility independent of body generation.
+gpu	raster.compiler.ir.emitted-structured-loop	85	5	3422	39	D1 retain checked relation between scheduled loop and emitted iteration graph.
 gpu	raster.compiler.passes.parallel.attention-lower	85	1	145	12	workload-named: schedule entry, intrinsic, or drop (§5.4)
-gpu	raster.compiler.passes.scalar.host-entry-contract	84	1	80	84	
+gpu	raster.compiler.passes.scalar.host-entry-contract	84	1	80	84	C2 move to CPU compiler. Only production caller is backend.cpu.aot.
 gpu	raster.gpu.resident-value	82	5	2618	49	executor: REWRITE per §5.2/5.3; port plan-facing parts only
-gpu	raster.compiler.ir.kernel-body-abi	79	7	877	44	
-gpu	raster.compiler.ir.kernel-precondition	79	8	2617	149	
+gpu	raster.compiler.ir.kernel-body-abi	79	7	877	44	D1 keep typed projection from body parameters to kernel ABI without reconstructing slot order.
+gpu	raster.compiler.ir.kernel-precondition	79	8	2617	149	D1 preserve validated extent and original object conditions before launch.
 gpu	raster.compiler.passes.parallel.indexed-weighted-reduction-capability	70	2	462	70	workload-named: schedule entry, intrinsic, or drop (§5.4)
 gpu	raster.compiler.passes.parallel.product-consumer-schedule	67	1	0	71	workload-named: schedule entry, intrinsic, or drop (§5.4)
 gpu	raster.gpu.compatibility-map	61	2	721	61	driver: port behind §5.2 driver interface
 gpu	raster.compiler.backend.gpu.matrix-target-names	58	2	0	58	workload-named: schedule entry, intrinsic, or drop (§5.4)
 gpu	raster.gpu.cuda-prepared-execution	58	2	417	62	driver: port behind §5.2 driver interface
 gpu	raster.gpu.tuning-cache	56	1	1412	0	measurement/tuning: port in phase E unless executor needs it
-gpu	raster.compiler.backend.gpu.layout-transform	55	0	1185	101	
+gpu	raster.compiler.backend.gpu.layout-transform	55	0	1185	101	D1 test-only entry for cast and transpose. Port if required by retained workloads.
 gpu	raster.gpu.invocation-observation	55	3	317	57	executor: REWRITE per §5.2/5.3; port plan-facing parts only
-gpu	raster.compiler.backend.gpu.target	40	6	1750	0	
+gpu	raster.compiler.backend.gpu.target	40	6	1750	0	D1 retain emitter capability predicates distinct from device capability claims.
 gpu	raster.gpu.runtime-backend	39	2	1063	39	driver: port behind §5.2 driver interface
-gpu	raster.compiler.passes.parallel.execution-plan	37	2	0	0	
-gpu	raster.compiler.passes.local-storage-reuse	34	1	345	34	
-gpu	raster.compiler.backend.gpu.parallel-program-opencl	25	1	2862	0	
-gpu	raster.compiler.backend.gpu.entry	16	1	0	0	
-gpu	raster.compiler.backend.gpu.cuda-codegen	10	1	1189	367	
+gpu	raster.compiler.passes.parallel.execution-plan	37	2	0	0	C1 keep reduce, scan and compound phase descriptions with lowering. Distinct from queue event plans.
+gpu	raster.compiler.passes.local-storage-reuse	34	1	345	34	D2 preserve completion and nonescape requirements before reusing temporary storage.
+gpu	raster.compiler.backend.gpu.parallel-program-opencl	25	1	2862	0	D1 retire wrapper after pipeline adopts parallel-program-c-family and retains target validation.
+gpu	raster.compiler.backend.gpu.entry	16	1	0	0	D1 relocate effective dtype policy to per-target entry when retiring pipeline.
+gpu	raster.compiler.backend.gpu.cuda-codegen	10	1	1189	367	D1 fold matrix wrapper into dialect projection. Retain fragment legality and epilogue checks.
 sci	raster.ode.core	2052				in CPU probe set
 sci	raster.sci.distributions	1146				
 sci	raster.linalg.blas	1128				
