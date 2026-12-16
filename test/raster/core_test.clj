@@ -131,8 +131,19 @@
 (deftm describe [^Point2D p] (str "(" (:x p) "," (:y p) ")"))
 (deftm describe [^String s] s)
 
+(defvalue Dimensions [size :- Long count :- Long])
+
+(deftest value-field-contract
+  (let [^Dimensions d (->Dimensions 17 23)
+        other (->Dimensions 17 23)]
+    (is (= 17 (.-size d) (:size d)))
+    (is (= 23 (.-count d) (:count d)))
+    (is (= :absent (:missing d :absent)))
+    (is (= d other))
+    (is (= (hash d) (hash other)))))
+
 (deftest defvalue-test
-  (testing "creates record"
+  (testing "constructs a structured value"
     (let [p (->Point2D 1.0 2.0)]
       (is (= 1.0 (:x p)))
       (is (= 2.0 (:y p)))))

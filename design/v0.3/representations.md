@@ -209,3 +209,16 @@ race-freedom argument covering writers and readers, including publication.
 Retain ordinary storage semantics otherwise. A product representation in
 separate primitive arrays is a useful next comparison under the same
 ownership constraints.
+
+### Public value contract
+
+Keep `raster.core/defvalue` in the CPU core. Existing callers include Complex,
+Int8, Float16, scientific distributions and agent state. Preserve positional
+factories, typed fields, keyword lookup with defaults, dispatch, parametric
+specialization and the generated structure-of-arrays helpers. The current
+stock fallback uses deftype with ILookup and value equality. Earlier
+documentation said defrecord. Full map behavior would introduce collisions
+with fields named size and count. Keep those fields accessible on both VMs.
+A representation change must preserve observable behavior, including any
+existing references inside a product. Identity-free outer storage does not
+imply exclusive ownership of its fields.

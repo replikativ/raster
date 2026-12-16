@@ -1224,9 +1224,10 @@
       :else nil)))
 
 (defmacro defvalue
-  "Define a value type with :- Type annotations. On Valhalla JDK, generates
-  real value class bytecode for stack allocation and array flattening. Falls
-  back to defrecord otherwise.
+  "Define a structured value with :- Type annotations. Generates a JVM
+  value class when available and uses deftype otherwise. Both support
+  positional construction, field access, keyword lookup and dispatch.
+  Storage layout and allocation depend on the VM and the use site.
 
   Supports :implements to participate in abstract type hierarchies:
     (defvalue Vec3 [x :- Double, y :- Double, z :- Double] :implements AbstractVector)
@@ -1283,7 +1284,7 @@
           ;; A value class with any value-class-typed field is not SoA-eligible
           ;; (SoA needs primitive-array fields only).
           has-value-class-field? (boolean (some value-class-field-tag annotations))
-          ;; Build hinted params for defrecord fallback (Double→^double, etc.)
+          ;; Build hinted params for deftype fallback (Double→^double, etc.)
           hinted (types/build-record-hinted-params params annotations)
           ;; Parse :implements from opts
           [kv-opts rest-specs] (loop [items (seq opts) kvs {} specs []]
@@ -1416,7 +1417,7 @@
                        ~soa-aget-body)
                     `(defn ~aset-fn-sym [~'soa ~'i ~'v]
                        (do ~@soa-aset-stmts))]))))
-        ;; Fallback: defrecord
+        ;; Stock JVM fallback
         (let [rest-specs (vec (remove #{:implements implements} rest-specs))
               factory-sym (symbol (str "->" name))
               tc-param-types (mapv (fn [ann]
