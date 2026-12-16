@@ -41,11 +41,11 @@ representation. Example of a closed two-field parameter after checking:
   Reject unsupported tied updates before writing anything. Large signatures
   may pack into a container without changing path identity or calling order.
 
-**Current failure.** In [the tree probe](tree_probe.clj), `defmodel` computes
-5 − 2 as 0. The [flattening pass](../../modules/raster-core/src/raster/compiler/core/params_flatten.clj)
-generates `[w__w w__w]` and reads the same binding twice. The diagnostic
-tests a fixed two-slot mapping in an isolated expansion. B1 must create this
-mapping once at shape preparation and carry it to deferred body rewriting.
+**Regression fixed in B1.** In [the tree probe](tree_probe.clj), `defmodel`
+formerly computed 5 − 2 as 0 because both `:k/w` and `:q/w` became `w__w`.
+The [flattening pass](../../modules/raster-core/src/raster/compiler/core/params_flatten.clj)
+now allocates distinct slots at shape preparation and carries them into
+deferred body rewriting. The probe checks the public path returns 3.
 Test namespace collisions, separator collisions, an ordinary argument named
 `w__w`, shadowing, nested vectors, repeated references, aliases and unused
 leaves through lazy JIT, AOT and the packed train step.

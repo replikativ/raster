@@ -1,14 +1,44 @@
 # Package B1 — `raster-core`
 
 Implements spec §3 (module table, row 1), rules R1, R7, R8, gates G1 (rows 1–2), G2, G4, G5.
-Reference code at `676ac1f2`. Proposed scope after A2. Worktree for this package: `~/Development/raster-b1-core`
-(create from `v0.3`; remove when the PR merges or is abandoned).
+Reference code at `676ac1f2`. See [B0](numerical-model.md) and the
+[representation design](representations.md) for the local semantics and
+evidence consumed by larger plans. Cluster planning stays optional.
 
-Before extraction, review [B0](numerical-model.md) and the [representation design](representations.md), especially closed tree
-encoding, definition invalidation and observable effects. Keep cluster planning
-optional. B1 supplies local semantics and evidence consumed by larger plans.
+## Extraction status on design/03-baseline
 
-## Module page
+The [standalone CPU module](../../modules/raster-core/README.md) runs with
+Clojure and the TypedClojure checker as its only direct runtime dependencies.
+On stock JDK 25 the isolated suite passes 174 tests with 1,211 assertions.
+The root build includes both source trees in one jar. No separate artifact
+has been published.
+
+The targeted root run passed 318 tests with 2,148 assertions, overlapping
+the module suite. The [audit](audit.clj) checks direct Raster requires for
+the 43 extracted namespaces separately from the proposed ledger. The
+remaining ledger edge from complex numbers to geometric algebra is outside
+the extracted module. Dynamic resolution still needs independent review.
+
+On stock JDK 25 the Lorenz reference, lazy and AOT runs agreed after 59
+attempts. Lotka–Volterra sensitivities passed the finite difference check.
+DP5 still reports unresolved dispatch for `->DP5` and `make-cache`. Some
+generated training helpers still have Object parameters. These correctness
+checks provide no timing or GPU guarantee.
+
+The module has 28,918 source lines and 2,475 test lines. G5 remains open.
+We moved the structured frontend and shared contraction operations into
+core early so structured calls and sequential parallel forms work without
+the rest of the compiler. Revisit the budget after splitting the large
+namespaces and auditing optional hooks. Scientific Dual overloads now
+register when their owning scientific namespace loads.
+
+The resolved interpreter and emitter cover explicit regions only. The
+existing walker still handles ordinary source. Remaining work includes
+definition guards for emitted code, ownership of TypedClojure annotations,
+optional pass isolation, Valhalla verification and controlled timing.
+The following scope and gates remain design targets.
+
+## Target module page
 
 `raster-core` is typed multiple dispatch with a lazy JIT: `deftm`, `ftm`, `defvalue`,
 `specialize`; polymorphic numerics, math and arrays; the `par` macros with their sequential JVM
@@ -19,7 +49,7 @@ Public surface: `raster.core`, `raster.numeric`, `raster.math`, `raster.arrays`,
 `raster.types.*`, `raster.random`, `raster.ad.forward`. Everything under
 `raster.compiler.core.*` and `raster.compiler.backend.jvm.*` is internal.
 
-Dependencies: Clojure, TypedClojure checker, `beichte`, `pattern`, `boring`. No native
+Direct runtime dependencies are Clojure and the TypedClojure checker. No native
 libraries. Valhalla is optional: value-class features are detected at run time.
 
 ## Scope

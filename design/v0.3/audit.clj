@@ -32,10 +32,17 @@
                     target)))]))))
 
 (let [files (filter #(re-find #"\.cljc?$" (.getName %)) (concat core-files (file-seq (io/file "src"))))
-      graph (into {} (map declared files))
+      declarations (into {} (map (juxt identity declared)) files)
+      graph (into {} (vals declarations))
+      extracted (set (map (comp first declarations) core-files))
+      leaks (for [n extracted, d (graph n) :when (not (extracted d))] [n d])
       edges (for [[n deps] graph, d deps :when (not= (ledger n) (ledger d))] [n d])]
   (assert (= (count files) (count graph)))
   (assert (= (set (keys graph)) (set (keys ledger))))
+  ;; The ledger includes future moves. Check the actual source boundary too.
+  (when (seq leaks)
+    (throw (ex-info "Standalone core requires external Raster namespaces" {:edges (vec leaks)})))
+  (println "Standalone core:" (count extracted) "namespaces, no external Raster requires")
   (prn (frequencies (vals ledger)))
   (doseq [[[from to] pairs] (sort-by key (group-by #(mapv ledger %) edges))]
     (println from "->" to (count pairs) "edges from" (count (set (map first pairs))) "namespaces"))

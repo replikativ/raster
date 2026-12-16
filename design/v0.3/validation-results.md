@@ -78,6 +78,7 @@ clojure -J-Xmx4g -J-Xss8m -J--enable-native-access=ALL-UNNAMED \
   -Sdeps '{:paths ["src" "modules/raster-core/src" "test"]}' -M design/v0.3/validation_probe.clj
 ```
 
-The first command reproduced the named-field error with ordinary result 0.0
-and distinct-slot result 3.0. The second reports each counter as a pair of
+Before B1 the first probe returned 0.0 for ordinary fields and 3.0 for distinct
+slots. It now asserts that the ordinary model returns 3.0. The second command
+reports each counter as a pair of
 total invocations and distinct first arguments by identity.
