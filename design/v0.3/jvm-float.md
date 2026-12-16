@@ -290,3 +290,53 @@ zero snapshots and took 9 ms. This measures one synthetic effect-query
 batch, not a fraction of total compile time. Check snapshot lifetimes
 around macro expansion, Var changes and namespace loading before sharing
 any analyzer environment. Keep Beichte as the effect authority.
+
+## Beichte analyzer refresh experiment
+
+The Raster integration stays on Beichte 0.2.7. Compare it in separate
+JVMs with the 0.2.12 release and the local Beichte change at `a66bda7`.
+Use the Phase A environment and a checkout of that change in ../beichte.
+
+```sh
+raster_probe "$ref" design/v0.3/effect-cost.clj --pipeline
+raster_probe "$candidate" design/v0.3/effect-cost.clj --pipeline
+local_beichte='{:paths ["src" "modules/raster-core/src" "test" "bench" "examples"] :deps {org.replikativ/beichte {:local/root "../beichte"}}}'
+raster_probe "$local_beichte" design/v0.3/effect-cost.clj --pipeline
+```
+
+The probe prints the loaded implementation and namespace count. Loading
+the pipeline matters because each full snapshot traverses the entire
+loaded environment. On JDK 25 with 331 namespaces, each arithmetic form
+triggered an initial build, three inline refreshes and one final refresh.
+Beichte uses tools.analyzer.jvm's own map and refresh callback. During a
+single AST construction it checks namespace identity, membership and
+persistent mapping and alias identities at the original refresh points.
+It restores the initial map on a match and delegates on a mismatch. An
+existing outer analyzer environment keeps control. Neither ASTs nor effect
+classifications acquire a new cache lifetime.
+
+| Implementation | Builds per 100 fresh forms | Allocated bytes per form | Time per 100 forms |
+|---|---:|---:|---:|
+| 0.2.7 | 500 | 2,674,208–2,674,530 | 480–495 ms |
+| 0.2.12 | 500 | 2,688,230–2,688,545 | 342–415 ms |
+| Local | 100 | 1,154,333–1,154,335 | 146–199 ms |
+
+Each row excludes the first warmup batch and covers three different sets
+of 100 arithmetic expressions. Every descriptor was pure and repeated
+queries matched the first results with zero builds. Times are indicative
+because other work ran on this machine. Allocation is measured on the
+calling thread. These measurements isolate effect queries. They do not
+measure whole-program compilation, runtime throughput or cold startup.
+
+An independent short-form check with 60 loaded namespaces saw smaller
+allocation savings and overlapping timings. Namespace validation still
+scans loaded namespaces at every refresh. Re-evaluate the contract if
+tools.analyzer.jvm changes its namespace representation or refresh policy.
+No cross-query reuse or atomicity across concurrent namespace edits is
+assumed. The Beichte release and a separate Raster dependency upgrade
+remain pending.
+
+Validation with the local Beichte source passed 70 Raster tests with
+332 assertions across effects, DCE, CSE, local constructors, normal
+returns and huge helper outlining. The native cases used Clang 22 via
+`RASTER_CC`. The Beichte suite passed 30 tests with 287 assertions.
