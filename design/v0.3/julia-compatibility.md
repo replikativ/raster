@@ -87,3 +87,75 @@ The oracle checks 133 same-width input pairs, including signed extrema,
 zeros and values around 2^53. Compare raw Float64 bits, integer widths and
 values, and division errors through ordinary and nested typed calls.
 The fixture does not establish mixed-width, GPU or general Julia parity.
+
+## Differential corpus
+
+Run `bash design/v0.3/port_matrix.sh` at the repository root with JDK 25
+and the Clojure CLI. Set JULIA to the executable path if needed. It generates
+fresh EDN using Julia, runs the port corpus and repeats the division check
+in the isolated core module. Julia is only a test dependency.
+
+The [oracle](port_oracle.jl) and [probe](port_probe.clj) exercise these boundaries.
+
+* All 16 ordered pairs of Int32, Int64, Float32 and Float64 exercise multiple
+  dispatch, addition and the first component of promotion. Reverse pairs
+  cover the other component. Four more additions cross the Float32 integer
+  precision boundary.
+* Conversions include integral, fractional and out-of-range inputs. Signed
+  addition crosses the maximum of each integer width.
+* A Point uses defvalue field access and a squared norm. The stock fallback
+  uses deftype with lookup and value semantics. The preview backend can use
+  a JVM value class. This test checks results, without assuming flat storage.
+* A parametric sum of squares uses empty, singleton and nonempty Float32
+  and Float64 arrays, including a reduction sensitive to accumulation order.
+
+The probe checks ordinary calls against calls inside concrete deftm methods.
+These sites may retain dynamic dispatch. For the parametric reduction it
+compares lazy JIT with explicit compile-aot. It repeats the rows backwards
+in the same process to exercise warmed dispatch. Five rows pin known
+differences on both sides. Julia rejects the ambiguous tuple while Raster
+uses priority, Julia wraps Int64 addition while Raster throws, and three
+inexact Float64 to Int64 conversions use JVM truncation or saturation
+in Raster. Changes on either side require revisiting these expectations.
+
+### Dispatch before conversion
+
+For a Float32 and an Int64, the applicable Number method of n/+ promotes
+the pair to Float32. Selecting the first overload reachable via independent
+casts previously gave Float64 inside a typed caller. Adding one to 16777216
+then produced 16777217 instead of 16777216. The compiler now honors
+applicable methods before searching for conversions. A user-defined
+Number method may do anything, including ignoring promotion entirely.
+
+The legacy compiler still searches for implicit casts when no applicable
+method exists. The corpus makes no equivalence claim for that case. Before
+expanding that behavior, specify whether the generic explicitly admits
+conversion and require ordinary calls and specialized calls to agree on
+failure as well as success. The current corpus also leaves aliasing,
+user-defined promotion rules and changes to definitions after compilation
+outside its coverage.
+
+### Open counterexample for missing methods
+
+Reproduce in the core REPL after requiring deftm and raster.numeric.
+
+```clojure
+(deftm only [x :- Double y :- Double] :- Double (+ x y))
+(deftm wrap [x :- Float y :- Double] (only x y))
+(only (float 1) 2.0) ; throws, no matching method
+(wrap (float 1) 2.0) ; returns 3.0
+```
+
+The equivalent Julia method `only64(x::Float64,y::Float64) = x + y`
+rejects the mixed tuple. The discrepancy is outside the 80 passing or
+explicitly classified rows. The typed caller gets a synthetic conversion
+from try-promote-tags. The walker emits casts, and forward AD coverage
+uses the resulting tuple to check nested carrier methods. In particular,
+the promoted-safe example in carrier_tuple_test.clj relies on this behavior.
+
+Proposed policy for the next iteration is to make the default missing
+method fail consistently. Move intentional promotions into explicit
+method bodies or a single conversion policy shared by dispatch,
+specialization and AD. A method taking Float64 alone cannot establish
+that its caller intends to coerce other numbers. Preserve the AD tests
+for correct carrier tracking with explicitly converted arguments.
