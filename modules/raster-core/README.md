@@ -4,6 +4,9 @@ This directory is a runnable CPU subset. Use JDK 25 and run `clojure -M:test`
 here for an isolated test, or run the normal suite at the repository root to
 include the rest of Raster. The root jar still packages both source trees.
 
+**0.3 migration**  For Integer pairs and Long pairs, `n//` now returns Double.
+Use `n/quot` for truncating integer division. Zero and signed overflow throw
+for integer quotients. See the [Julia porting guide](../../design/v0.3/julia-compatibility.md).
 ```clojure
 (require '[raster.core :refer [deftm]] '[raster.numeric :as n])
 

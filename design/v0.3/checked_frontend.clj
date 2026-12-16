@@ -2,6 +2,7 @@
   "B2 experiment, outside the published classpath. Only consume checker-produced
   trees from trusted methods. No parsing of source heads or second expansion."
   (:require [raster.core :as core]
+            [raster.types.promote :as promote]
             [raster.compiler.core.dispatch :as dispatch]
             [raster.compiler.core.inference :as inf]
             [raster.compiler.core.method-entry :as me]
@@ -98,31 +99,54 @@
         (require! (= (set (keys @sites)) (ir/validate! region)) :sites ast)
         {:region region :tags @tags :sites @sites}))))
 
-(defn verify-abi [{:keys [tags region] :as program} m]
-  (let [params (::core/deftm-tags m) ret (::core/return-tag m)]
+(defn- conversion-site [from to arg result]
+  ;; Admit an exact declared conversion only. In particular, do not
+  ;; silently narrow through the generic Number fallback.
+  (let [token (some-> (types/primitive-info to) promote/type-tag)
+        classes [(class token) (types/primitive-info from)]
+        table (::core/dispatch-table (meta #'promote/convert))
+        entry (first (filter #(= classes (:check-classes %)) (get @table 2)))]
+    (require! (and token entry) :return-carrier nil)
+    {:var #'promote/convert :conversion [from to] :token token
+     :arguments [arg] :result result :dispatch-tags (:tags entry)}))
+
+(defn verify-abi [{:keys [tags region sites] :as program} m]
+  (let [params (::core/deftm-tags m) ret (::core/return-tag m)
+        carriers (volatile! tags)
+        calls (volatile! sites)]
     (require! (and (= params (mapv tags (:params region))) (<= (count params) 20)
                    (every? some? (::core/deftm-annotations m))
                    (every? '#{double long boolean} (conj (vec params) ret))) :signature nil)
-    (letfn [(verify [{:keys [bindings exit]}]
+    (letfn [(adapt [{:keys [bindings exit] :as block}]
               (doseq [[id [op v]] bindings :when (= :const op)]
                 (require! (and (some? v) (= (class v) (types/primitive-info (tags id))))
                           :constant-carrier nil))
               (let [[op id yes no] exit]
                 (case op
-                  :return (require! (= ret (tags id)) :return-carrier nil)
+                  :return
+                  (if (= ret (tags id))
+                    block
+                    (let [result (count @carriers)
+                          site (keyword (str "convert-" result))]
+                      (vswap! calls assoc site (conversion-site (tags id) ret id result))
+                      (vswap! carriers conj ret)
+                      {:bindings (conj bindings [result [:call site [id]]])
+                       :exit [:return result]}))
                   :if (do (require! (= 'boolean (tags id)) :condition-carrier nil)
-                          (verify yes) (verify no))
+                          (assoc block :exit [:if id (adapt yes) (adapt no)]))
                   (require! false :exit nil))))]
-      (verify (:body region)))
-    (assoc program :parameters (mapv types/primitive-info params)
-                   :result (types/primitive-info ret))))
+      (let [adapted (update region :body adapt)]
+        (require! (= (set (keys @calls)) (ir/validate! adapted)) :sites nil)
+        (assoc program :region adapted :tags @carriers :sites @calls
+               :parameters (mapv types/primitive-info params)
+               :result (types/primitive-info ret))))))
 
 (defn- select-site [tags {:keys [var arguments result] :as site}]
   (let [m (meta var) table (::core/dispatch-table m) owner (::core/dispatch-owner m)
-        args (mapv tags arguments)]
+        args (or (:dispatch-tags site) (mapv tags arguments))]
     (require! (and table (identical? var (:var owner)) (identical? table (:table owner))
                    (identical? @var (:root owner))) :dispatcher site)
-    (require! (and (<= 1 (count args) 3) (every? '#{double long} args))
+    (require! (and (<= 1 (count args) 3) (or (:conversion site) (every? '#{double long} args)))
               :carriers site)
     (let [sig (binding [*ns* (:ns m)] (inf/registered-call-signature (symbol var) args))
           methods (get @table (count args))
@@ -150,7 +174,7 @@
 (defn- link [{:keys [var args methods entry table owner subtypes]}]
   ;; Check runtime selection once for the first real argument tuple.
   ;; Exact boxed scalar classes make membership independent of value.
-  (let [classes (mapv types/tag->check-class args)
+  (let [classes (:check-classes entry)
         target (or (:typed-target-fn entry) (:target-fn entry))
         linked (volatile! nil)]
     (fn [& values]
@@ -170,6 +194,13 @@
             (vreset! linked live))))
       (apply target values))))
 
+(defn- bind-token [{:keys [token conversion]} f]
+  (if-not conversion f
+    (fn [v]
+      (require! (identical? token (promote/type-tag (types/primitive-info (second conversion))))
+                :stale-conversion nil)
+      (f token v))))
+
 (defn emit-jvm [{:keys [region sites]}]
   ;; Only generated locals, validated constants and control reach eval.
   ;; Capture functions as values so neither user names nor source forms are emitted.
@@ -179,7 +210,7 @@
         body (#'ir/emit* region targets locals)
         factory (binding [*ns* (the-ns 'checked-frontend)]
                   (eval (list 'fn [(mapv targets ids)] (list 'fn locals body))))]
-    (factory (mapv #(or (:target (sites %)) (link (sites %))) ids))))
+    (factory (mapv #(let [s (sites %)] (bind-token s (or (:target s) (link s)))) ids))))
 
 (defn- lineage [v]
   (let [m (meta v)
@@ -197,7 +228,7 @@
           program (verify-abi (import-region (checked v)) (meta v))
           selected (specialize program)
           compiled (emit-jvm selected)
-          targets (update-vals (:sites selected) #(or (:target %) (:var %)))
+          targets (update-vals (:sites selected) #(bind-token % (or (:target %) (:var %))))
           wrap (fn [f]
                  (fn [& xs]
                    (require! (me/source-entry-current? owner) :stale-source nil)

@@ -21,6 +21,7 @@
 (r/deftm long-sum [x :- Long y :- Long] :- Long (n/+ x y))
 (r/deftm choose [b :- Boolean x :- Double] :- Double
   (if b (n/* x x) (n/+ x 1.0)))
+(r/deftm widen [x :- Long] :- Double x)
 (r/deftm constant [x :- Double] :- Double 1)
 (r/deftm converted [x :- Double] :- Long x)
 (r/deftm mixed [b :- Boolean x :- Double] :- Double (if b x 4))
@@ -39,7 +40,10 @@
   (try (f) nil (catch clojure.lang.ExceptionInfo e (:declined (ex-data e)))))
 
 (deftest differential
-  (doseq [[v inputs] [[#'overloaded [[-0.0] [-1.0] [Double/NaN]]]
+  (doseq [[v inputs] [[#'constant [[0.0]]]
+                      [#'widen [[0] [9007199254740993] [Long/MAX_VALUE]]]
+                      [#'mixed [[true -0.0] [false 1.0]]]
+                      [#'overloaded [[-0.0] [-1.0] [Double/NaN]]]
                       [#'rounded [[0.5] [-1.5] [Double/NaN] [Double/POSITIVE_INFINITY]]]
                       [#'magnitude [[Long/MIN_VALUE] [-3] [0]]]
                       [#'converted-root [[-1] [0] [9007199254740993]]]
@@ -88,8 +92,17 @@
     (is (= :static-signature (failure #(b/import-region (assoc-in ast (into path [:args 0 :o-tag]) Long/TYPE)))))
     (is (= :static-signature (failure #(b/import-region (assoc-in ast (conj path :method) 'absent)))))))
 
+(deftest return-conversion
+  (let [{:keys [program jvm]} (plan #'mixed)]
+    (is (= [['long 'double]] (vec (keep :conversion (vals (:sites program))))))
+    (is (= 0 (count (get-in program [:region :body :exit 2 :bindings]))))
+    (when jvm
+      (with-redefs [raster.types.promote/type-tag (constantly nil)]
+        (is (= 2.0 (jvm true 2.0)))
+        (is (= :stale-conversion (failure #(jvm false 2.0))))))))
+
 (deftest boundaries
-  (doseq [v [#'constant #'converted #'mixed]]
+  (doseq [v [#'converted]]
     (is (= :return-carrier (:declined (plan v))) (str v)))
   (doseq [v [#'counted #'captured]]
     (is (:declined (plan v)) (str v)))

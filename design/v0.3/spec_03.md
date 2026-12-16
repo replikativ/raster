@@ -2,6 +2,7 @@
 
 Read the [Phase A findings](phase-a.md) and the proposed B0 contracts for the
 [numerical model](numerical-model.md) and [cluster compilation](cluster.md).
+See [Julia porting and scalar dispatch](julia-compatibility.md) for the implemented subset and compatibility changes.
 B0 keeps cluster planning in scope from the start. The archive decisions below
 concern old implementations and timing of extraction.
 

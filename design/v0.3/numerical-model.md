@@ -119,6 +119,7 @@ registration, coherence and locality belong to explicit storage plans with
 capacity limits and matching teardown. Count staging and transient peaks.
 
 ## 5. Numerical policy
+See [scalar dispatch and division](julia-compatibility.md) for the current CPU subset.
 
 Default to the selected source operation's behavior. Record input, accumulator
 and result precision, rounding, conversions, integer overflow and division
