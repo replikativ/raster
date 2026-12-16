@@ -1,5 +1,6 @@
 (ns joint-pass-cases
   (:require [clojure.test :refer [deftest is]]
+            [raster.compiler.passes.reverse :as reverse-ad]
             [raster.compiler.ir.ordered :as ordered] [raster.compiler.passes.forward :as forward]
             [joint :as j] [joint-cases :as cases] [joint-plan :as jp]
             [joint-passes :as passes] [joint-soac :as bridge] [joint-probe :as probe]
@@ -124,13 +125,19 @@
         program (list 'soac-program facts (conj body eq) '[sum prev sum])
         xs [[0.0 0.5 -2.0 1.0] [1.0 1.5 1.0 -0.5]]
         dx [[1.0 1.0 1.0 1.0] [-1.0 0.25 0.0 1.0]]]
-    (doseq [[p args] [[program xs] [(forward/jvp program) (into xs dx)]]]
-      (let [expected (mapv vector (ordered/interpret p args))
-            graph (bridge/lower p)]
-        (is (= expected (j/run graph args)))
-        (is (= :differentiate-before-lowering (cases/decline #(j/derive graph [0] :pull))))
-        (doseq [fuse? [true false]]
-          (cases/devices (jp/plan graph {:fuse? fuse?}) [args] 1 [expected]))))))
+    (let [pull (reverse-ad/vjp program)
+          seeds [0.25 -1.0 2.0]
+          planes (fn [vs] (mapv #(if (vector? %) % [%]) vs))]
+      (doseq [[p args] [[program xs] [(forward/jvp program) (into xs dx)]
+                        [pull (into xs seeds)]
+                        [(forward/jvp pull) (vec (concat xs seeds dx [0.0 0.0 0.0]))]]]
+        (let [expected (planes (ordered/interpret p args))
+              args (planes args)
+              graph (bridge/lower p)]
+          (is (= expected (j/run graph args)))
+          (is (= :differentiate-before-lowering (cases/decline #(j/derive graph [0] :pull))))
+          (doseq [fuse? [true false]]
+            (cases/devices (jp/plan graph {:fuse? fuse?}) [args] 1 [expected])))))))
 
 (deftest shared-pointwise-values
   (doseq [n [1 7 608]]
@@ -143,3 +150,25 @@
       (is (empty? (:owners (jp/plan graph {:fuse? false}))))
       (is (= :stale-plan (cases/decline #(jp/source (assoc plan :owners {}) :opencl))))
       (cases/devices plan [args] 1 [expected]))))
+
+(deftest ordered-reverse-loss
+  (doseq [n [1 7 608]]
+    (let [p (reverse-ad/vjp (ordered-probe/loss n))
+          xs [(vec (repeat n 1.0)) (vec (repeat n -0.25)) 0.5]
+          grad (vec (repeat n 0.75))
+          expected [[(* n 0.5625)] grad grad]
+          graph (bridge/lower p)
+          args (assoc xs 2 [0.5])]
+      (is (= (assoc expected 0 (* n 0.5625)) (ordered/interpret p xs)))
+      (is (= expected (j/run graph args)))
+      (cases/devices (jp/plan graph) [args] 1 [expected]))))
+
+(deftest scalar-plane-contract
+  (let [source (j/program [1] (fn [_ ids] ids))
+        [tag facts body outputs] (bridge/export-maps source)
+        candidate (list tag (assoc-in facts [:values 'v0 :shape] []) body outputs)]
+    (is (= :soac-domain (cases/decline #(bridge/verify-maps source candidate)))))
+  (is (= :slice (cases/decline #(j/program [3] (fn [e [x]]
+                                                 [(e :slice [x] {:length 2 :offset 2})])))))
+  (is (= :constant (cases/decline #(j/program [3] (fn [e _]
+                                                    [(e :constant [] {:length 3 :value ##Inf})]))))))

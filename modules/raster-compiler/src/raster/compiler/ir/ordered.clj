@@ -1,18 +1,20 @@
 (ns raster.compiler.ir.ordered
-  "Closed FP64 fragment of TypedSOAC. Map and simultaneous left fold.
+  "Closed FP64 fragment of TypedSOAC. Pointwise regions and bidirectional scans.
   Immutable tensors, no captures, alias promises or implicit effect roots."
   (:require [pattern.nanopass.dialect :as dialect :refer [def-dialect]]))
 
 (def-dialect OrderedSOAC
-  (terminals [sym symbol?] [m map?])
+  (terminals [sym symbol?] [m map?] [z double?])
   (Scalar [s :enforce]
-          ?sym
+          ?sym ?z
           (raster.numeric/+ ?s:a ?s:b)
           (raster.numeric/* ?s:a ?s:b))
   (Local [d :enforce] (let-value ?sym :double ?s))
   (Region [r :enforce] (region [(?:* d)] [(?:+ s)]))
   (Lambda [l :enforce] (lambda [(?:* ?sym:parameter)] ?r))
   (Operation [o :enforce]
+             (scalar ?m [(?:* ?sym:array)] [] ?l)
+             (scan ?m [(?:* ?sym:array)] [] ?l)
              (map ?m [(?:* ?sym:array)] [] ?l)
              (reduce ?m [(?:* ?sym:array)] [] ?l))
   (Equation [q :enforce] (= ?sym [(?:+ ?sym:result)] ?o))
@@ -38,7 +40,7 @@
   (letfn [(scope! [env x]
             (if (symbol? x)
               (require! (env x) :unbound [id x])
-              (doseq [arg (rest x)] (scope! env arg))))]
+              (when-not (double? x) (doseq [arg (rest x)] (scope! env arg)))))]
     (let [bound (reduce (fn [env [_ name _ expr]]
                           (require! (and (not (env name)) (not= name index)) :shadow [id name])
                           (scope! env expr)
@@ -49,8 +51,10 @@
 (defn- check-equation! [{:keys [values equations]} bound
                          [_ id results [kind attrs arrays _ lambda]]]
   (let [{:keys [index extent accumulators identities dtypes order]} attrs
-        fold? (= 'reduce kind)
-        n (if fold? (count results) 0)
+        fold? (#{'reduce 'scan} kind)
+        scalar? (= 'scalar kind)
+        n (if (and fold? (vector? accumulators)) (count accumulators) 0)
+        shape (if scalar? [] [extent])
         facts (equations id)]
     (require! (and (= #{} (:effects facts)) (= {} (:aliases facts))) :effect id)
     (require! (and (symbol? index) (nat-int? extent)
@@ -59,15 +63,23 @@
                    (or (nil? (:attributes attrs))
                        (= {:stable-array-captures [] :pointwise-storage-inputs []} (:attributes attrs))))
               :domain id)
+    (when scalar? (require! (= 1 extent) :domain id))
     (if fold?
-      (require! (and (= :left order) (vector? accumulators)
+      (require! (and (pos? n) (if (= 'reduce kind)
+                                (and (= :left order) (= n (count results)))
+                                (and (#{:left :right} order) (<= n (count results))))
+                     (vector? accumulators)
                      (= accumulators (vec (take n (second lambda))))
-                     (vector? identities) (= n (count identities)) (every? double? identities)
+                     (vector? identities) (= n (count identities))
+                     (every? #(or (double? %)
+                                  (and (symbol? %) (bound %) (= [] (:shape (values %)))))
+                             identities)
                      (vector? dtypes) (= dtypes (vec (repeat n :double)))) :fold id)
       (require! (every? #{:index :extent :attributes} (keys attrs)) :map id))
     (require! (and (unique? results) (not-any? bound results)) :duplicate id)
-    (require! (every? #(and (bound %) (= [extent] (:shape (values %)))) arrays) :operand id)
-    (require! (every? #(= (if fold? [] [extent]) (:shape (values %))) results) :shape id)
+    (require! (every? #(and (bound %) (= shape (:shape (values %)))) arrays) :operand id)
+    (require! (= (mapv #(if (< % n) [] shape) (range (count results)))
+                 (mapv #(:shape (values %)) results)) :shape id)
     (check-region! lambda index (+ n (count arrays)) (count results) id)
     (into bound results)))
 
@@ -80,7 +92,7 @@
     (require! (and (map? values) (map? equations) (= #{} effects)
                    (vector? inputs) (every? symbol? inputs) (unique? inputs)
                    (every? tensor? (vals values))
-                   (every? #(= 1 (count (:shape (values %)))) inputs)
+                   (every? #(contains? values %) inputs)
                    (unique? ids) (= (set ids) (set (keys equations)))) :facts :program)
     (let [bound (reduce (partial check-equation! facts) (set inputs) body)]
       (require! (= bound (set (keys values))) :values :program)
@@ -90,33 +102,44 @@
 (defn region
   "Evaluate a checked region with the supplied scalar algebra. Locals
   evaluate once in order. All results see the same incoming carry."
-  [[_ params [_ locals results]] args {:keys [plus times]}]
+  [[_ params [_ locals results]] args {:keys [plus times] :as algebra}]
   (letfn [(term [env x]
-            (if (symbol? x) (get env x)
-                (let [[op a b] x]
-                  ((case op raster.numeric/+ plus raster.numeric/* times)
-                   (term env a) (term env b)))))]
+            (cond (symbol? x) (get env x)
+                  (double? x) ((get algebra :constant identity) x)
+                  :else
+                  (let [[op a b] x]
+                    ((case op raster.numeric/+ plus raster.numeric/* times)
+                     (term env a) (term env b)))))]
     (let [env (reduce (fn [env [_ name _ expr]] (assoc env name (term env expr)))
                       (zipmap params args) locals)]
       (mapv #(term env %) results))))
 
+(defn- execute [algebra env [_ _ results [kind attrs arrays _ lambda]]]
+  (let [{:keys [extent identities order]} attrs
+        sources (mapv env arrays)]
+    (if (= 'scalar kind)
+      (into env (zipmap results (region lambda sources algebra)))
+      (let [initial (mapv #(if (symbol? %) (env %) %) identities)
+            k (count initial)
+            indices (if (= :right order) (range (dec extent) -1 -1) (range extent))
+            blank (vec (repeat extent nil))
+            step (fn [[carry rows] i]
+                   (let [args (into carry (map #(% i)) sources)
+                         row (region lambda args algebra)]
+                     [(subvec row 0 k)
+                      (mapv #(assoc %1 i %2) rows (subvec row k))]))
+            [final rows] (reduce step [initial (vec (repeat (- (count results) k) blank))] indices)]
+        (into env (zipmap results (into (vec final) rows)))))))
+
 (defn interpret
-  "Reference semantics. Arrays are vectors. Reduction results are scalars."
+  "Arrays are vectors. Scans emit final scalars and rows at original indices."
   ([program args] (interpret program args {:plus + :times *}))
   ([program args algebra]
    (let [[_ {:keys [inputs values]} body outputs] (validate! program)]
      (require! (and (= (count inputs) (count args))
                     (every? (fn [[id xs]]
-                              (and (vector? xs) (= [(count xs)] (:shape (values id)))
-                                   (every? double? xs)))
+                              (let [shape (:shape (values id))]
+                                (if (empty? shape) (double? xs)
+                                    (and (vector? xs) (= [(count xs)] shape) (every? double? xs)))))
                             (map vector inputs args))) :arguments :program)
-     (letfn [(execute [env [_ _ results [kind attrs arrays _ lambda]]]
-               (let [sources (mapv env arrays)
-                     fold? (= 'reduce kind)
-                     start (if fold? (:identities attrs) (vec (repeat (count results) [])))
-                     step (fn [state i]
-                            (let [args (mapv #(% i) sources)
-                                  row (region lambda (if fold? (into state args) args) algebra)]
-                              (if fold? row (mapv conj state row))))]
-                 (into env (zipmap results (reduce step start (range (:extent attrs)))))))]
-       (mapv (reduce execute (zipmap inputs args) body) outputs)))))
+     (mapv (reduce (partial execute algebra) (zipmap inputs args) body) outputs))))

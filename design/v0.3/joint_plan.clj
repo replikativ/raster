@@ -49,11 +49,16 @@
                     (dst "g") "=acc;}"))
       (loop! length (str (dst (address id attr "i")) "+=" value ";")))))
 
+(defn- literal [x]
+  (ad/admit! (Double/isFinite x) :constant)
+  (Double/toHexString x))
+
 (defn- fold! [[_ {:keys [inputs]} [equation]] sources dst emit-locals!]
-  (let [[_ _ _ [_ {:keys [extent identities]} arrays _ lambda]] equation
+  (let [[_ _ _ [_ {:keys [extent identities order]} arrays _ lambda]] equation
         ids (range (count identities))
         names (mapv #(str "carry" %) ids)
-        operands (into names (map (zipmap inputs sources) arrays))
+        env (zipmap inputs sources)
+        operands (into names (map env arrays))
         serial (volatile! -1)
         binary (fn [op x y]
                  (let [v (str "tmp" (vswap! serial inc))]
@@ -61,11 +66,18 @@
                    v))]
     (println "{")
     (doseq [i ids]
-      (println (str "double " (names i) "=" (Double/toHexString (identities i)) ";")))
-    (println (str "for(int i=0;i<" extent ";++i){"))
+      (let [x (identities i)]
+        (println (str "double " (names i) "=" (if (symbol? x) (env x) (literal x)) ";"))))
+    (println (if (= order :right)
+               (str "for(int i=" (dec extent) ";i>=0;--i){")
+               (str "for(int i=0;i<" extent ";++i){")))
     (emit-locals!)
     (let [next-values (ordered/region lambda operands
-                                      {:plus (partial binary "+") :times (partial binary "*")})]
+                                      {:plus (partial binary "+") :times (partial binary "*")
+                                       :constant literal})
+          k (count ids)]
+      (doseq [[row value] (map-indexed vector (drop k next-values))]
+        (println (str (dst (str (+ k (* row extent)) "+i")) "=" value ";")))
       ;; Snapshot even a bare carry reference before updating any carry.
       (doseq [i ids] (println (str "double next" i "=" (next-values i) ";")))
       (doseq [i ids] (println (str (names i) "=next" i ";"))))
@@ -92,6 +104,8 @@
                 (case op
                   (:add :multiply) (str "(" (expression x ix) (if (= op :add) "+" "*")
                                         (expression y ix) ")")
+                  :constant (literal (:value attr))
+                  :slice (expression x (str "(" (:offset attr) "+" ix ")"))
                   :gather (expression x (address id attr ix)))))]
       (doseq [id (sort live) :let [idx (:indices (last (nodes id)))] :when idx]
         (println (str "const int idx" id "[]={" (str/join "," idx) "};")))
@@ -112,10 +126,13 @@
           (println "for(int step=0;step<steps;++step){")
           (doseq [[id _ w] intervals :let [[op [x] attr] (nodes id)]]
             (case op
-              :fold (fold! attr (mapv #(expression % "i") (second (nodes id))) #(temp id %)
+              :fold (let [scalar (set (j/scalar-ports attr))
+                          args (second (nodes id))
+                          sources (mapv #(expression %2 (if (scalar %1) "0" "i")) (range) args)]
+                      (fold! attr sources #(temp id %)
                            (fn []
                              (doseq [v (locals id)]
-                               (println (str "double " (local v) "=" (rhs v "i") ";")))))
+                               (println (str "double " (local v) "=" (rhs v "i") ";"))))))
               :scatter (scatter! factored? id attr #(temp id %) (expression x "i"))
               :scan
               (let [ix (if (= attr :prefix) "i" (str "(" (dec w) "-i)"))]

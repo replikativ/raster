@@ -26,6 +26,11 @@
     (do (ad/admit! (= #{:length :groups :stride} (set (keys p))) :projection)
         (extent! stride))))
 
+(defn width [v] (or (first (:shape v)) 1))
+
+(defn scalar-ports [[_ {:keys [inputs values]}]]
+  (keep-indexed #(when (empty? (:shape (values %2))) %1) inputs))
+
 (defn- infer [widths node]
   (ad/admit! (and (vector? node) (= 3 (count node))) :node)
   (let [[op xs attr] node]
@@ -35,14 +40,23 @@
       (case op
         :input (do (ad/admit! (empty? xs) :arity) (extent! attr))
         (:add :multiply) (do (ad/admit! (and (= 2 (count xs)) (= a b) (nil? attr)) :binary) a)
+        :constant (do (ad/admit! (and (empty? xs) (map? attr) (= #{:length :value} (set (keys attr)))
+                                       (double? (:value attr))
+                                       (Double/isFinite (:value attr))) :constant)
+                      (extent! (:length attr)))
+        :slice (let [{:keys [offset length]} attr]
+                 (ad/admit! (and (= 1 (count xs)) (map? attr) (= #{:offset :length} (set (keys attr)))
+                                 (nat-int? offset) (pos-int? length)
+                                 (<= (+' offset length) a)) :slice)
+                 (extent! length))
         :fold
         (let [[_ {:keys [inputs values]} body outputs] (ordered/validate! attr)
               [_ _ results [kind attrs]] (first body)]
-          (ad/admit! (and (= 1 (count body)) (= 'reduce kind) (= outputs results)
-                          (= (mapv widths xs) (mapv #(first (:shape (values %))) inputs))
+          (ad/admit! (and (= 1 (count body)) (#{'reduce 'scan} kind) (= outputs results)
+                          (= (mapv widths xs) (mapv #(width (values %)) inputs))
                           (<= (:extent attrs) Integer/MAX_VALUE)
-                          (every? #(Double/isFinite %) (:identities attrs))) :fold)
-          (extent! (count outputs)))
+                          (every? #(or (symbol? %) (Double/isFinite %)) (:identities attrs))) :fold)
+          (extent! (reduce + (map #(width (values %)) outputs))))
         :scan (do (ad/admit! (and (= 1 (count xs)) (#{:prefix :suffix} attr)) :scan) a)
         (:gather :scatter)
         (let [_ (check-index! attr)
@@ -109,7 +123,7 @@
          (fn [[live rows] id [op xs attr]]
            (let [edges (case op
                          :input []
-                         :fold (ad/admit! false :differentiate-before-lowering)
+                         (:fold :slice :constant) (ad/admit! false :differentiate-before-lowering)
                          (:add :multiply) (ad/edges op xs live #(vector :read %))
                          (when (live (first xs)) [[(first xs) [op attr]]]))]
              (if (seq edges)
@@ -165,8 +179,12 @@
 (defn- evaluate [{:keys [plus times zero]} [op xs a] values]
   (let [[x y] (mapv values xs)]
     (case op
-      :fold (do (ad/admit! (double? zero) :fold-algebra)
-                (ordered/interpret a (mapv values xs) {:plus plus :times times}))
+      :constant (vec (repeat (:length a) (:value a)))
+      :slice (subvec x (:offset a) (+ (:offset a) (:length a)))
+      :fold (let [args (reduce #(update %1 %2 first) (mapv values xs) (scalar-ports a))]
+              (ad/admit! (double? zero) :fold-algebra)
+              (into [] (mapcat #(if (vector? %) % [%]))
+                    (ordered/interpret a args {:plus plus :times times})))
       :add (mapv plus x y)
       :multiply (mapv times x y)
       :gather (mapv #(x (group-at a %)) (range (:length a)))

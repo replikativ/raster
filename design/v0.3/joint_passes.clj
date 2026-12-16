@@ -12,9 +12,12 @@
 
 (defn- fusion [{:keys [nodes outs live users]} {:keys [fuse?] :or {fuse? true}}]
   (let [results (set outs)
+        ;; Initial carries are read once outside the iteration domain.
+        seeds (into #{} (mapcat (fn [[op xs attr]]
+                                 (when (= op :fold) (map xs (j/scalar-ports attr))))) nodes)
         owners (if fuse?
                  (flow/iteration-owners users outs
-                                        #(#{:add :multiply} (first (nodes %)))
+                                        #(and (not (seeds %)) (#{:add :multiply} (first (nodes %))))
                                         #(= :fold (first (nodes %))))
                  {})
         decision (fn [id]
@@ -24,8 +27,12 @@
                      (results id) :visible
                      (not fuse?) :disabled
                      (owners id) :iteration-local
+                     ;; A packed loop result is already materialized.
+                     ;; Repeated projections only change the read offset.
+                     (and (= :slice (first (nodes id)))
+                          (= :fold (first (nodes (first (second (nodes id))))))) :inline
                      (not= 1 (count (users id))) :shared
-                     (#{:add :multiply :gather} (first (nodes id))) :inline
+                     (#{:add :multiply :gather :slice :constant} (first (nodes id))) :inline
                      :else :ordered))
         decisions (mapv decision (range (count nodes)))]
     {:fuse? fuse? :decisions decisions :owners owners

@@ -104,20 +104,27 @@ at distance two. This measures no generated code. See the script for reproductio
 ### Ordered TypedSOAC and differentiation
 
 The standalone [Pattern dialect and interpreter](../../modules/raster-compiler/src/raster/compiler/ir/ordered.clj)
-own the first V2 fragment. Program facts name immutable FP64 vectors with
+own the first V2 fragment. Program facts name immutable FP64 scalars and vectors with
 concrete extents. The validator checks ordered SSA bindings, region scope,
 plain tensors, effect and alias declarations, arity and shapes. Regions
-contain binary FP64 addition and multiplication, parameter references and
+contain binary FP64 addition and multiplication, double literals, parameter references and
 ordered scalar locals. There is no method lookup in this IR. The frontend
 must already have resolved the numerical operations.
 
-* A map computes one row of a tuple per index.
+* A map computes one row of a tuple per index. A scalar region computes
+  one tuple of rank-zero values. This keeps a scalar seed distinct from
+  an array of length one, even when both occupy one backend slot.
 * A reduce with `:order :left` visits indices in increasing order. Each
   transition reads the same incoming tuple, then replaces all carries
   together. On an empty domain it returns its initial tuple unchanged.
   No associative law or neutral element is required. The inherited
   `reduce` requires a reassociation certificate, so ordered folds stay
   outside that optimizer.
+* A scan can run left or right. The first k results are final carry
+  scalars. Remaining results are vectors of per-step emissions, always
+  written at their original indices. The lambda returns the k next
+  carries and the emissions together, all computed before the update.
+  An initial value can be a double or an earlier scalar value ID.
 * Output positions may repeat. For example the two partial derivatives
   of `(x+y)²` share a value. The legacy fusion adapter supplies distinct
   roots, restores the projection and checks the full ordered result.
@@ -125,33 +132,63 @@ must already have resolved the numerical operations.
 The [forward pass](../../modules/raster-compiler/src/raster/compiler/passes/forward.clj)
 maps a checked program back into the same dialect. Each scalar operation
 produces named primal and tangent locals. Each loop carries both tuples.
-Initial tangents are zero since initial values are constants. Inputs and
+Constant initial values have zero tangents. Dynamic initial values use
+the tangent of the corresponding scalar port. Inputs and
 outputs place all primal ports first and all tangent ports second. Applying
 the pass again gives higher directional derivatives. Both the reference
 interpreter and code generation use the same region traversal. No user form
 is evaluated by the pass.
 
+The [reverse pass](../../modules/raster-compiler/src/raster/compiler/passes/reverse.clj)
+takes the same program and produces another checked program. Its input
+ports are the primal inputs followed by a seed for each output position.
+It returns the primal outputs followed by a cotangent for each input.
+Contributions to a repeated value accumulate in deterministic occurrence
+order. Inactive inputs receive shape-correct zeros.
+
+1. Trace the region once symbolically into scalar SSA. Close the live
+   output set over incoming carry dependencies until it stops growing.
+2. Transpose active arithmetic in reverse definition order. Slice the
+   resulting region from its returned cotangents. The surviving reads
+   identify primal arrays and exact incoming carries needed at each step.
+3. Reuse a scan row that already emits the corresponding carry parameter.
+   Otherwise append a row for that carry. No row is needed for an additive
+   accumulator whose pullback never reads its primal state.
+4. Run the transposed region as an oppositely directed scan. Seed the
+   final carry cotangents, read row seeds at the original indices, and
+   propagate the resulting initial cotangents to dynamic initial values.
+   On an empty domain the carry cotangents pass through unchanged.
+
+This retains the old reverse pass's exact checkpoint requirement. Each
+saved carry costs one FP64 value per iteration. Scalar intermediates are
+recomputed from those inputs. A bounded-memory schedule that replays
+segments from sparse checkpoints remains open. See the [transpose and
+numerical checks](../../modules/raster-compiler/test/raster/compiler/passes/reverse_test.clj)
+for mixed derivatives, repeated arguments, inactive carries and zero trips.
+
 The experimental [lowering](joint_soac.clj) maps a fold to one closed
-equation and a packed vector of final carries. The [emitter](joint_plan.clj)
+equation and a packed vector of final carries followed by emitted rows. The [emitter](joint_plan.clj)
 uses generated C names and snapshots all next values before the commit.
 For each pointwise producer, placement follows every live use. If all
 paths preserve the index and reach the same fold, the emitter calculates
 that value once per iteration in a scalar local. A visible result, a second
 loop or an intervening gather blocks this placement. The ordinary single-use
 inlining policy remains available independently.
-Differentiate before lowering. The graph-level transpose has no general
-recurrence rule yet. The backend requires positive input widths and finite
-initial values. Empty vectors remain interpreter-only.
+Differentiate before lowering. The graph-level transpose declines lowered
+recurrences. The backend requires positive input widths and finite literals. Empty vectors remain interpreter-only.
 
 Try this in the joint REPL. The loss is the sum of squared elementwise sums.
 
 ```clojure
 (require '[ordered-probe :as example] '[raster.compiler.ir.ordered :as ir]
          '[raster.compiler.passes.forward :as forward] '[joint-soac :as bridge]
-         '[joint-passes :as passes])
+         '[joint-passes :as passes] '[raster.compiler.passes.reverse :as rev])
 (def d (forward/jvp (example/loss 2)))
 (ir/interpret d [[1.0 2.0] [2.0 2.0] [1.0 1.0] [0.0 0.0]])
 ;; [25.0 14.0]
+(def pull (rev/vjp (example/loss 2)))
+(ir/interpret pull [[1.0 2.0] [2.0 2.0] 1.0])
+;; [25.0 [6.0 8.0] [6.0 8.0]]
 (select-keys (:plan (passes/inspect (bridge/lower d))) [:scratch :decisions])
 ```
 
@@ -159,7 +196,7 @@ Run `design/v0.3/check-joint ordered` for the 608-element schedule
 comparison. Each of 64 problems has an independent analytic derivative
 check. C and OpenCL outputs are then checked against the interpreted graph.
 
-On the RTX 3080 Ti, one 64-problem run took 1,224 µs materialized and
+On the RTX 3080 Ti, one 64-problem forward run took 1,224 µs materialized and
 670 µs fused on resident OpenCL buffers. Declared private scratch per
 problem was 3,652 doubles materialized, 1,218 with the earlier single-use
 policy and reuse, and four with iteration-local sharing. This count excludes
@@ -168,9 +205,16 @@ result at lengths 1, 7 and 608. The earlier single-use timing was similar
 in a separate run. No speedup over that policy is established. The
 factoring option changes only scatters and yields no distinct fold schedule.
 
+For the seeded reverse pass on the same workload, one run measured
+859 µs materialized and 414 µs fused on resident OpenCL buffers. Scratch
+fell from 4,258 to 1,826 doubles per problem. The sum requires no carry
+history. A shared primal intermediate, the reverse scan output and the
+gradient still require storage. Timings are illustrative. The forward
+timings varied considerably across runs on the shared host.
+
 C1 remains open. Extend this grammar as operations acquire interpreters,
-AD rules and backend coverage. The next challenges are transpose of loops
-with residual storage, explicit permission for reduction trees and V3–V4
+AD rules and backend coverage. The next challenges are checkpoint scheduling,
+reverse scan consumer fusion, explicit permission for reduction trees and V3–V4
 schedules. Keep the inherited optimizer as a differential reference.
 The standalone compiler has no production jar entry yet.
 

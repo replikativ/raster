@@ -34,32 +34,35 @@
              :equations (zipmap (map second equations) (repeat (soac/default-equation-facts)))})
            equations (mapv value outs)))))
 
-(defn- lower-fold [emit env facts [_ id results [_ _ arrays] :as equation]]
+(defn- lower-fold [emit env facts [_ id results [_ attrs arrays] :as equation]]
   ;; Keep a closed V2 equation as the loop body. The temporary backend
   ;; represents a tuple of final carries as one packed scratch value.
-  (let [inputs (vec (distinct arrays))
+  (let [inputs (vec (distinct (concat arrays (filter symbol? (:identities attrs)))))
         sub (list 'soac-program
                   {:inputs inputs :effects #{}
                    :values (select-keys (:values facts) (into inputs results))
                    :equations (select-keys (:equations facts) [id])}
                   [equation] results)
         packed (emit :fold (mapv env inputs) sub)
-        n (count results)]
-    (if (= n 1) [packed]
-        (mapv #(emit :gather [packed] (j/indexed n [%])) (range n)))))
+        widths (mapv #(j/width (get-in facts [:values %])) results)]
+    (if (= 1 (count results)) [packed]
+        (mapv #(emit :slice [packed] {:offset %1 :length %2}) (reductions + 0 widths) widths))))
 
 (defn lower
   "Lower checked V2 to the experimental array backend."
   [program]
   (let [[_ {:keys [inputs values] :as facts} body outputs] (ordered/validate! program)]
     (j/program
-     (mapv #(first (:shape (values %))) inputs)
+     (mapv #(j/width (values %)) inputs)
      (fn [emit ids]
        (let [algebra {:plus #(emit :add [%1 %2] nil) :times #(emit :multiply [%1 %2] nil)}
-             bind (fn [env [_ _ results [kind _ arrays _ lambda] :as equation]]
+             bind (fn [env [_ _ results [kind attrs arrays _ lambda] :as equation]]
                     (let [ids (case kind
-                                map (ordered/region lambda (mapv env arrays) algebra)
-                                reduce (lower-fold emit env facts equation))]
+                                (map scalar)
+                                (ordered/region lambda (mapv env arrays)
+                                                (assoc algebra :constant
+                                                       #(emit :constant [] {:length (:extent attrs) :value %})))
+                                (reduce scan) (lower-fold emit env facts equation))]
                       (into env (zipmap results ids))))
              env (reduce bind (zipmap inputs ids) body)]
          (mapv env outputs))))))
@@ -70,6 +73,9 @@
   input widths or output order. Only the rechecked graph can execute."
   [original candidate]
   (ad/admit! (every? #(#{:input :add :multiply} (first %)) (:nodes original)) :soac-domain)
+  ;; The physical ABI packs scalars into a one-element plane. They
+  ;; remain distinct from rank-one tensors at the rewrite boundary.
+  (ad/admit! (every? #(= 1 (count (:shape %))) (vals (:values (second candidate)))) :soac-domain)
   (let [table (volatile! {})
         intern! (fn [term]
                   (or (get @table term)

@@ -15,14 +15,17 @@
                  name))
         add (partial bind 'raster.numeric/+)
         mul (partial bind 'raster.numeric/*)
-        algebra {:plus (fn [[x dx] [y dy]] [(add x y) (add dx dy)])
+        algebra {:constant (fn [x] [x 0.0])
+                 :plus (fn [[x dx] [y dy]] [(add x y) (add dx dy)])
                  :times (fn [[x dx] [y dy]]
                           [(mul x y) (add (mul dx y) (mul x dy))])}
         pairs (mapv (fn [_] [(fresh) (fresh)]) (second lambda))
         flatten-ports (fn [xs] (into (mapv first xs) (map second xs)))
         carries (flatten-ports (take carry-count pairs))
         parameters (into carries (flatten-ports (drop carry-count pairs)))
-        outputs (flatten-ports (ir/region lambda pairs algebra))]
+        values (ir/region lambda pairs algebra)
+        outputs (into (flatten-ports (take carry-count values))
+                      (flatten-ports (drop carry-count values)))]
     [carries (list 'lambda parameters (list 'region @locals outputs))]))
 
 (defn jvp [program]
@@ -32,13 +35,14 @@
         tangent (zipmap names available)
         both (fn [ids] (into ids (map tangent ids)))
         lift (fn [[_ id results [kind attrs arrays _ lambda]]]
-               (let [n (if (= 'reduce kind) (count results) 0)
+               (let [n (count (:accumulators attrs))
                      [accs f] (lift-region lambda n (:index attrs))
                      attributes (cond-> attrs
                                   (pos? n) (assoc :accumulators accs)
-                                  (pos? n) (update :identities into (repeat n 0.0))
+                                  (pos? n) (update :identities into (map #(get tangent % 0.0) (:identities attrs)))
                                   (pos? n) (update :dtypes into (repeat n :double)))]
-                 (list '= id (both results) (list kind attributes (both arrays) [] f))))
+                 (list '= id (into (both (subvec results 0 n)) (both (subvec results n)))
+                       (list kind attributes (both arrays) [] f))))
         ;; Transformation evidence from a prior optimizer belongs to its
         ;; original equations. Publish only facts justified by this pass.
         fresh-facts {:inputs (both inputs) :effects #{}
