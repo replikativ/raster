@@ -1,8 +1,9 @@
 (ns joint-pass-cases
   (:require [clojure.test :refer [deftest is]]
+            [raster.compiler.ir.ordered :as ordered] [raster.compiler.passes.forward :as forward]
             [joint :as j] [joint-cases :as cases] [joint-plan :as jp]
             [joint-passes :as passes] [joint-soac :as bridge] [joint-probe :as probe]
-            [joint-examples :as ex] [joint-tower :as tower]))
+            [ordered-probe :as ordered-probe] [joint-examples :as ex] [joint-tower :as tower]))
 
 (defn offset-square []
   (j/program [4 4] (fn [e [a b]] (let [x (e :add [a b] nil)] [(e :multiply [x x] nil)]))))
@@ -89,3 +90,56 @@
   (let [results (probe/candidates (ex/irregular) {})]
     (is (= :schedule (get-in (last results) [:failure :pass])))
     (is (empty? (probe/rank results :opencl-us)))))
+
+(deftest ordered-forward-over-reverse
+  (let [g (offset-square)
+        pull (:joint (j/derive g [0 1] :pull))
+        args [[-0.0 1.0 0.5 -3.0] [-0.0 0.25 1.0 2.0] [1.0 0.5 -1.0 3.0]]
+        directions [[1.0 -1.0 0.25 2.0] [0.0 2.0 -1.0 1.0] [0.0 0.5 0.0 2.0]]
+        inputs (into args directions)
+        expected (vec (apply concat (tower/directional pull args directions :dual)))
+        {:keys [before after]} (bridge/optimize pull)]
+    (doseq [program [before after]]
+      (let [derived (forward/jvp program)
+            graph (bridge/lower derived)]
+        (is (= expected (ordered/interpret derived inputs)))
+        (is (= expected (j/run graph inputs)))
+        (cases/devices (jp/plan graph) [inputs] 1 [(ordered/interpret derived inputs)])))))
+
+(deftest ordered-fold-targets
+  ;; A nonlinear recurrence with two simultaneous carries. The second
+  ;; result reads the OLD first carry. Names intentionally collide with C.
+  (let [source (bridge/export-maps (offset-square))
+        [_ facts body [x]] source
+        scalar (assoc (get-in facts [:values x]) :shape [])
+        facts (-> facts (update :values assoc 'sum scalar 'prev scalar)
+                  (assoc-in [:equations 'step] {:effects #{} :aliases {}}))
+        eq (list '= 'step '[sum prev]
+                 (list 'reduce {:index 'i :extent 4 :order :left :accumulators '[carry0 tmp0]
+                                :dtypes [:double :double] :identities [1.0 -0.0]}
+                       [x x] []
+                       '(lambda [carry0 tmp0 a b]
+                          (region [(let-value next0 :double (raster.numeric/* carry0 a))]
+                                  [(raster.numeric/+ next0 b) carry0]))))
+        program (list 'soac-program facts (conj body eq) '[sum prev sum])
+        xs [[0.0 0.5 -2.0 1.0] [1.0 1.5 1.0 -0.5]]
+        dx [[1.0 1.0 1.0 1.0] [-1.0 0.25 0.0 1.0]]]
+    (doseq [[p args] [[program xs] [(forward/jvp program) (into xs dx)]]]
+      (let [expected (mapv vector (ordered/interpret p args))
+            graph (bridge/lower p)]
+        (is (= expected (j/run graph args)))
+        (is (= :differentiate-before-lowering (cases/decline #(j/derive graph [0] :pull))))
+        (doseq [fuse? [true false]]
+          (cases/devices (jp/plan graph {:fuse? fuse?}) [args] 1 [expected]))))))
+
+(deftest shared-pointwise-values
+  (doseq [n [1 7 608]]
+    (let [graph (bridge/lower (forward/jvp (ordered-probe/loss n)))
+          plan (jp/plan graph)
+          args (mapv #(vec (repeat n %)) [1.0 -0.25 0.25 0.5])
+          expected [[(* n 0.5625)] [(* n 1.125)]]]
+      (is (= 4 (:scratch plan)))
+      (is (some #(> (count ((:users plan) %)) 1) (keys (:owners plan))))
+      (is (empty? (:owners (jp/plan graph {:fuse? false}))))
+      (is (= :stale-plan (cases/decline #(jp/source (assoc plan :owners {}) :opencl))))
+      (cases/devices plan [args] 1 [expected]))))

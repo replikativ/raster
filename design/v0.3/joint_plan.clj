@@ -1,6 +1,7 @@
 (ns joint-plan
   "Schedule pure array equations. The same plan feeds host C and OpenCL."
-  (:require [clojure.string :as str] [joint :as j] [joint-passes :as passes] [checked-ad :as ad]))
+  (:require [raster.compiler.ir.ordered :as ordered]
+            [clojure.string :as str] [joint :as j] [joint-passes :as passes] [checked-ad :as ad]))
 
 (def verify-storage! passes/verify-storage!)
 
@@ -48,8 +49,34 @@
                     (dst "g") "=acc;}"))
       (loop! length (str (dst (address id attr "i")) "+=" value ";")))))
 
-(defn- body! [{:keys [nodes locations widths outs feedback factored? parallel? live fused slots buffers intervals]}]
+(defn- fold! [[_ {:keys [inputs]} [equation]] sources dst emit-locals!]
+  (let [[_ _ _ [_ {:keys [extent identities]} arrays _ lambda]] equation
+        ids (range (count identities))
+        names (mapv #(str "carry" %) ids)
+        operands (into names (map (zipmap inputs sources) arrays))
+        serial (volatile! -1)
+        binary (fn [op x y]
+                 (let [v (str "tmp" (vswap! serial inc))]
+                   (println (str "double " v "=" x op y ";"))
+                   v))]
+    (println "{")
+    (doseq [i ids]
+      (println (str "double " (names i) "=" (Double/toHexString (identities i)) ";")))
+    (println (str "for(int i=0;i<" extent ";++i){"))
+    (emit-locals!)
+    (let [next-values (ordered/region lambda operands
+                                      {:plus (partial binary "+") :times (partial binary "*")})]
+      ;; Snapshot even a bare carry reference before updating any carry.
+      (doseq [i ids] (println (str "double next" i "=" (next-values i) ";")))
+      (doseq [i ids] (println (str (names i) "=next" i ";"))))
+    (println "}")
+    (doseq [i ids] (println (str (dst i) "=" (names i) ";")))
+    (println "}")))
+
+(defn- body! [{:keys [nodes locations widths outs feedback factored? parallel? live fused owners slots buffers intervals]}]
   (let [at locations
+        locals (group-by owners (sort (keys owners)))
+        local #(str "element" %)
         state #(str "s" %1 "[" %2 "]")
         temp #(str "b" (slots %1) "[" %2 "]")
         input (fn [id ix] (let [[k offset] (at id)] (str "a" k "[(" offset "+" ix ")*n+lane]")))]
@@ -57,6 +84,7 @@
               (cond
                 (contains? feedback id) (state id ix)
                 (contains? at id) (input id ix)
+                (owners id) (local id)
                 (fused id) (rhs id ix)
                 :else (temp id ix)))
             (rhs [id ix]
@@ -84,6 +112,10 @@
           (println "for(int step=0;step<steps;++step){")
           (doseq [[id _ w] intervals :let [[op [x] attr] (nodes id)]]
             (case op
+              :fold (fold! attr (mapv #(expression % "i") (second (nodes id))) #(temp id %)
+                           (fn []
+                             (doseq [v (locals id)]
+                               (println (str "double " (local v) "=" (rhs v "i") ";")))))
               :scatter (scatter! factored? id attr #(temp id %) (expression x "i"))
               :scan
               (let [ix (if (= attr :prefix) "i" (str "(" (dec w) "-i)"))]

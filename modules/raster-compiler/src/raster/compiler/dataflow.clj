@@ -35,3 +35,23 @@
                          ends))
                      (zipmap roots (repeat (count operands))) (reverse (range (count operands))))]
     (mapv #(vector % (ends %) (sizes %)) material)))
+
+(defn iteration-owners
+  "Given ordered live uses, assign a producer to a loop only if every
+  occurrence reaches that same loop through index-preserving users.
+  The caller classifies pointwise producers and terminal loop consumers.
+  Visible results, fanout across loops and unknown index maps stop motion."
+  [users roots pointwise? loop?]
+  (let [visible (set roots)]
+    (reduce
+     (fn [owners i]
+       (if (and (pointwise? i) (not (visible i)) (seq (users i)))
+         (let [targets (map (fn [[consumer _]]
+                              (if (loop? consumer) consumer (owners consumer)))
+                            (users i))
+               owner (first targets)]
+           (if (and owner (every? #(= owner %) (rest targets)))
+             (assoc owners i owner)
+             owners))
+         owners))
+     {} (reverse (range (count users))))))

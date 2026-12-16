@@ -52,3 +52,14 @@
           (let [result (storage/allocate intervals reuse?)]
             (is (= (reference-allocate intervals reuse?) result))
             (is (storage/verify! args roots sizes material result))))))))
+
+(deftest iteration-ownership
+  ;; 1 is used twice by 2 and again by 3. All reads feed loop 4.
+  (let [args [[] [0] [1 1] [1 2] [3] [1]]
+        owners (fn [roots pointwise]
+                 (flow/iteration-owners (:users (flow/index args roots)) roots pointwise #{4 5}))]
+    (is (= {1 4 2 4 3 4} (owners [4] #{1 2 3})))
+    (is (= {2 4 3 4} (owners [4 5] #{1 2 3})))
+    (is (= {3 4} (owners [2 4] #{1 2 3})))
+    ;; A non-pointwise path back to the same loop blocks shared producer 1.
+    (is (= {3 4} (owners [4] #{1 3})))))

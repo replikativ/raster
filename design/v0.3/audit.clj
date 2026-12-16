@@ -24,7 +24,7 @@
     ;; Only explicit inventory entries override the historical destinations.
     (into m (for [port ports n (planned port)] [n (:layer port)]))))
 
-(defn declared [file]
+(defn declared [file & [test-peers]]
   (with-open [r (java.io.PushbackReader. (io/reader file))]
     (binding [*read-eval* false]
       (let [[op n & clauses] (read {:read-cond :allow :features #{:clj}} r)]
@@ -34,7 +34,7 @@
                       :let [target (if (symbol? spec) spec (first spec))]
                       :when (str/starts-with? (str target) "raster.")]
                   (do
-                    (when (or (not (contains? ledger target))
+                    (when (or (not (or (contains? ledger target) (contains? test-peers target)))
                               (and (sequential? spec) (sequential? (second spec))))
                       (throw (ex-info "Unknown namespace or prefix" {:ns n :spec spec})))
                     target)))]))))
@@ -56,7 +56,8 @@
           extracted (set (map (comp first declarations) files))
           allowed (apply set/union extracted (map inventory requires))
           leaks (for [n extracted d (graph n) :when (not (allowed d))] [n d])
-          tests (set (map (comp first declared) tests-files))
+          peers (set (mapcat :tests units))
+          tests (set (map #(first (declared % peers)) tests-files))
           oversized (into {} (for [f files :let [n (count (str/split-lines (slurp f)))]
                                    :when (> n 1500)] [(first (declarations f)) n]))]
       (when-not (and (seq units)
@@ -67,7 +68,7 @@
       (when-not (= (count tests) (count tests-files))
         (throw (ex-info "Duplicate module test namespace" {})))
       (check-set! :sources (inventory module) extracted)
-      (check-set! :tests (set (mapcat :tests units)) tests)
+      (check-set! :tests peers tests)
       (check-set! :pending-splits (set (keys pending-splits)) (set (keys oversized)))
       (when (seq leaks)
         (throw (ex-info "Illegal module dependency" {:module module :edges (vec leaks)})))

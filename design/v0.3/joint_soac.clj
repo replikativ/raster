@@ -3,6 +3,7 @@
   Closed primitive equations only. Run after differentiation."
   (:require [joint :as j] [checked-ad :as ad]
             [raster.compiler.pass :as pass]
+            [raster.compiler.ir.ordered :as ordered]
             [raster.compiler.ir.abstract-value :as av]
             [raster.compiler.ir.soac-dialect :as soac]
             [raster.compiler.passes.parallel.typed-soac-fusion :as fusion]))
@@ -11,8 +12,7 @@
 
 (defn export-maps [graph]
   (let [{:keys [nodes widths inputs outs]} (j/check graph)
-        _ (ad/admit! (and (every? #(#{:input :add :multiply} (first %)) nodes)
-                          (= (count outs) (count (distinct outs)))) :soac-domain)
+        _ (ad/admit! (every? #(#{:input :add :multiply} (first %)) nodes) :soac-domain)
         equations
         (vec (keep-indexed
               (fn [i [op args]]
@@ -25,49 +25,44 @@
                           (list 'map {:index 'i :extent (widths i)} (mapv value ids) []
                                 (soac/lambda-form params [expr]))))))
               nodes))]
-    (soac/make
-     (soac/default-program-facts
-      {:inputs (mapv value inputs)
-       :values (into {} (map-indexed (fn [i w] [(value i) (av/tensor {:dtype :double :shape [w]})])
-                                      widths))
-       :equations (zipmap (map second equations) (repeat (soac/default-equation-facts)))})
-     equations (mapv value outs))))
+    (ordered/validate!
+     (list 'soac-program
+           (soac/default-program-facts
+            {:inputs (mapv value inputs)
+             :values (into {} (map-indexed (fn [i w] [(value i) (av/tensor {:dtype :double :shape [w]})])
+                                            widths))
+             :equations (zipmap (map second equations) (repeat (soac/default-equation-facts)))})
+           equations (mapv value outs)))))
 
-(defn- read-region [emit args lambda]
-  (let [{:keys [parameters locals body-results effect-results]} (soac/lambda-parts lambda)]
-    (ad/admit! (and (not effect-results) (= (count args) (count parameters))) :region)
-    (letfn [(term [env x]
-              (if (contains? env x) (env x)
-                  (do
-                    (ad/admit! (and (seq? x) (= 3 (count x))) :scalar)
-                    (emit (case (first x)
-                            raster.numeric/+ :add
-                            raster.numeric/* :multiply
-                            (ad/admit! false :scalar))
-                          (mapv #(term env %) (rest x)) nil))))]
-      (let [env (reduce (fn [e {:keys [id dtype init]}]
-                          (ad/admit! (= dtype :double) :carrier)
-                          (assoc e id (term e init)))
-                        (zipmap parameters args) locals)]
-        (mapv #(term env %) body-results)))))
+(defn- lower-fold [emit env facts [_ id results [_ _ arrays] :as equation]]
+  ;; Keep a closed V2 equation as the loop body. The temporary backend
+  ;; represents a tuple of final carries as one packed scratch value.
+  (let [inputs (vec (distinct arrays))
+        sub (list 'soac-program
+                  {:inputs inputs :effects #{}
+                   :values (select-keys (:values facts) (into inputs results))
+                   :equations (select-keys (:equations facts) [id])}
+                  [equation] results)
+        packed (emit :fold (mapv env inputs) sub)
+        n (count results)]
+    (if (= n 1) [packed]
+        (mapv #(emit :gather [packed] (j/indexed n [%])) (range n)))))
 
-(defn- import-maps [program]
-  (soac/validate! program)
-  (let [{:keys [values inputs effects equations]} (soac/facts program)]
-    (ad/admit! (and (empty? effects) (every? #(empty? (:effects %)) (vals equations))
-                    (every? #(and (= :double (:dtype %)) (= 1 (count (:shape %)))
-                                  (empty? (:effects %))) (vals values))) :soac-domain)
+(defn lower
+  "Lower checked V2 to the experimental array backend."
+  [program]
+  (let [[_ {:keys [inputs values] :as facts} body outputs] (ordered/validate! program)]
     (j/program
      (mapv #(first (:shape (values %))) inputs)
      (fn [emit ids]
-       (let [bind (fn [env eq]
-                    (let [{:keys [kind arrays captures lambda]} (soac/operation-parts eq)]
-                      (ad/admit! (and (= 'map kind) (empty? captures)) :soac-domain)
-                      (let [results (read-region emit (mapv env arrays) lambda)]
-                        (ad/admit! (= (count results) (count (nth eq 2))) :results)
-                        (into env (zipmap (nth eq 2) results)))))
-             env (reduce bind (zipmap inputs ids) (soac/equations program))]
-         (mapv env (soac/outputs program)))))))
+       (let [algebra {:plus #(emit :add [%1 %2] nil) :times #(emit :multiply [%1 %2] nil)}
+             bind (fn [env [_ _ results [kind _ arrays _ lambda] :as equation]]
+                    (let [ids (case kind
+                                map (ordered/region lambda (mapv env arrays) algebra)
+                                reduce (lower-fold emit env facts equation))]
+                      (into env (zipmap results ids))))
+             env (reduce bind (zipmap inputs ids) body)]
+         (mapv env outputs))))))
 
 (defn verify-maps
   "Intern ordered arithmetic in a shared table for comparison ONLY.
@@ -87,9 +82,20 @@
                                                   [op (mapv v args)]))))
                             [] nodes)]
                    [(mapv widths inputs) (mapv ids outs)]))
-        imported (import-maps candidate)]
+        imported (lower candidate)]
+    (ad/admit! (every? #(#{:input :add :multiply} (first %)) (:nodes imported)) :soac-domain)
     (ad/admit! (= (number (j/check original)) (number imported)) :changed-arithmetic)
     imported))
+
+(defn- legacy-fusion [[_ facts body outputs]]
+  ;; Legacy fusion takes unique roots. The public ABI is an ordered
+  ;; projection and two partial derivatives can denote the same value.
+  (let [roots (vec (distinct outputs))
+        projection (mapv (zipmap roots (range)) outputs)
+        [candidate stats] (fusion/fusion-fixpoint (soac/make facts body roots))
+        [tag facts body results] (soac/validate! candidate)]
+    (ad/admit! (= (count roots) (count results)) :results)
+    [(list tag facts body (mapv results projection)) stats]))
 
 (def ^:private optimizer
   (pass/pipeline
@@ -99,7 +105,7 @@
      :run (fn [{:keys [graph]} _] {:program (export-maps graph)})}
     {:pass :propose :from :typed-soac :to :candidate
      :reads [:program] :options [] :provides [:proposal]
-     :run (fn [{:keys [program]} _] {:proposal (fusion/fusion-fixpoint program)})}
+     :run (fn [{:keys [program]} _] {:proposal (legacy-fusion program)})}
     {:pass :verify :from :candidate :to :equations
      :reads [:graph :program :proposal] :options [] :replaces [:graph]
      :provides [:graph :before :after :stats]

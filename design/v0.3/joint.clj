@@ -2,7 +2,8 @@
   "Closed FP64 array experiment. Slot IDs are topological indices. Array
   shapes are concrete widths. No method lookup or user callbacks at execution."
   (:refer-clojure :exclude [derive])
-  (:require [checked-frontend :as frontend] [checked-linear :as lin] [checked-ad :as ad]))
+  (:require [raster.compiler.ir.ordered :as ordered]
+            [checked-frontend :as frontend] [checked-linear :as lin] [checked-ad :as ad]))
 
 ;; A projection maps each position in a flattened domain to one group.
 ;; The compact [stride groups length] form includes broadcast, rows and columns.
@@ -34,6 +35,14 @@
       (case op
         :input (do (ad/admit! (empty? xs) :arity) (extent! attr))
         (:add :multiply) (do (ad/admit! (and (= 2 (count xs)) (= a b) (nil? attr)) :binary) a)
+        :fold
+        (let [[_ {:keys [inputs values]} body outputs] (ordered/validate! attr)
+              [_ _ results [kind attrs]] (first body)]
+          (ad/admit! (and (= 1 (count body)) (= 'reduce kind) (= outputs results)
+                          (= (mapv widths xs) (mapv #(first (:shape (values %))) inputs))
+                          (<= (:extent attrs) Integer/MAX_VALUE)
+                          (every? #(Double/isFinite %) (:identities attrs))) :fold)
+          (extent! (count outputs)))
         :scan (do (ad/admit! (and (= 1 (count xs)) (#{:prefix :suffix} attr)) :scan) a)
         (:gather :scatter)
         (let [_ (check-index! attr)
@@ -100,6 +109,7 @@
          (fn [[live rows] id [op xs attr]]
            (let [edges (case op
                          :input []
+                         :fold (ad/admit! false :differentiate-before-lowering)
                          (:add :multiply) (ad/edges op xs live #(vector :read %))
                          (when (live (first xs)) [[(first xs) [op attr]]]))]
              (if (seq edges)
@@ -155,6 +165,8 @@
 (defn- evaluate [{:keys [plus times zero]} [op xs a] values]
   (let [[x y] (mapv values xs)]
     (case op
+      :fold (do (ad/admit! (double? zero) :fold-algebra)
+                (ordered/interpret a (mapv values xs) {:plus plus :times times}))
       :add (mapv plus x y)
       :multiply (mapv times x y)
       :gather (mapv #(x (group-at a %)) (range (:length a)))

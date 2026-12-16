@@ -1,0 +1,49 @@
+(ns raster.compiler.passes.forward
+  "Source-to-source JVP on closed ordered TypedSOAC. Differentiate every
+  input. Input and output ports are primals followed by tangents."
+  (:require [raster.compiler.ir.ordered :as ir]))
+
+(defn- lift-region [lambda carry-count index]
+  ;; Rebind the entire lexical scope. Never derive a name from a user name.
+  (let [counter (volatile! -1)
+        fresh (fn [] (loop [] (let [id (symbol (str "s" (vswap! counter inc)))]
+                                (if (= index id) (recur) id))))
+        locals (volatile! [])
+        bind (fn [op a b]
+               (let [name (fresh)]
+                 (vswap! locals conj (list 'let-value name :double (list op a b)))
+                 name))
+        add (partial bind 'raster.numeric/+)
+        mul (partial bind 'raster.numeric/*)
+        algebra {:plus (fn [[x dx] [y dy]] [(add x y) (add dx dy)])
+                 :times (fn [[x dx] [y dy]]
+                          [(mul x y) (add (mul dx y) (mul x dy))])}
+        pairs (mapv (fn [_] [(fresh) (fresh)]) (second lambda))
+        flatten-ports (fn [xs] (into (mapv first xs) (map second xs)))
+        carries (flatten-ports (take carry-count pairs))
+        parameters (into carries (flatten-ports (drop carry-count pairs)))
+        outputs (flatten-ports (ir/region lambda pairs algebra))]
+    [carries (list 'lambda parameters (list 'region @locals outputs))]))
+
+(defn jvp [program]
+  (let [[_ {:keys [inputs values] :as facts} body outs] (ir/validate! program)
+        names (concat inputs (mapcat #(nth % 2) body))
+        available (remove (set names) (map #(symbol (str "t" %)) (range)))
+        tangent (zipmap names available)
+        both (fn [ids] (into ids (map tangent ids)))
+        lift (fn [[_ id results [kind attrs arrays _ lambda]]]
+               (let [n (if (= 'reduce kind) (count results) 0)
+                     [accs f] (lift-region lambda n (:index attrs))
+                     attributes (cond-> attrs
+                                  (pos? n) (assoc :accumulators accs)
+                                  (pos? n) (update :identities into (repeat n 0.0))
+                                  (pos? n) (update :dtypes into (repeat n :double)))]
+                 (list '= id (both results) (list kind attributes (both arrays) [] f))))
+        ;; Transformation evidence from a prior optimizer belongs to its
+        ;; original equations. Publish only facts justified by this pass.
+        fresh-facts {:inputs (both inputs) :effects #{}
+                     :values (into values (for [[id v] values] [(tangent id) v]))
+                     :equations (zipmap (keys (:equations facts))
+                                        (repeat {:effects #{} :aliases {} :provenance {} :attributes {}}))
+                     :provenance {} :attributes {} :diagnostics []}]
+    (ir/validate! (list 'soac-program fresh-facts (mapv lift body) (both outs)))))

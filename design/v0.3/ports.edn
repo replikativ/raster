@@ -56,4 +56,10 @@
            :tests [raster.compiler.pass-test]}
           {:owner :c1/ordered-region
            :sources [raster.compiler.dataflow raster.compiler.storage]
-           :tests [raster.compiler.storage-test]}]}]
+           :tests [raster.compiler.storage-test]}
+          {:owner :c1/ordered-ir
+           :sources [raster.compiler.ir.ordered]
+           :tests [raster.compiler.ir.ordered-test]}
+          {:owner :c3/ordered-forward
+           :sources [raster.compiler.passes.forward]
+           :tests [raster.compiler.passes.forward-test]}]}]

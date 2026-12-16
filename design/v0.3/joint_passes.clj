@@ -12,17 +12,24 @@
 
 (defn- fusion [{:keys [nodes outs live users]} {:keys [fuse?] :or {fuse? true}}]
   (let [results (set outs)
+        owners (if fuse?
+                 (flow/iteration-owners users outs
+                                        #(#{:add :multiply} (first (nodes %)))
+                                        #(= :fold (first (nodes %))))
+                 {})
         decision (fn [id]
                    (cond
                      (not (live id)) :dead
                      (= :input (first (nodes id))) :input
                      (results id) :visible
                      (not fuse?) :disabled
+                     (owners id) :iteration-local
                      (not= 1 (count (users id))) :shared
                      (#{:add :multiply :gather} (first (nodes id))) :inline
                      :else :ordered))
         decisions (mapv decision (range (count nodes)))]
-    {:fuse? fuse? :decisions decisions :fused (set (filter #(= :inline (decisions %)) live))}))
+    {:fuse? fuse? :decisions decisions :owners owners
+     :fused (set (filter #(#{:inline :iteration-local} (decisions %)) live))}))
 
 (defn- schedule [{:keys [nodes inputs outs widths live fused]}
                  {:keys [feedback factored? parallel?] :or {feedback {} factored? false parallel? false}}]
@@ -76,7 +83,7 @@
           (fn [g _] (select-keys (j/check g) [:inputs :widths])))
    (stage :uses :typed :indexed [:nodes :outs] [] [:operands :live :users] uses)
    (stage :fusion :indexed :placed [:nodes :outs :live :users] [:fuse?]
-          [:fuse? :decisions :fused] fusion)
+          [:fuse? :decisions :owners :fused] fusion)
    (stage :schedule :placed :scheduled [:nodes :inputs :outs :widths :live :fused]
           [:feedback :factored? :parallel?]
           [:feedback :factored? :parallel? :work-items :material] schedule)
