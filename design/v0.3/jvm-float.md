@@ -513,3 +513,59 @@ Compare the two implementations under matched inputs before considering
 a change. A guarded alternative must preserve receiver selection before
 operands, source Var replacement, original exceptions, output buffer
 identity and alias behavior. Account separately for gradient array storage.
+
+## Dense input-gradient sibling experiment
+
+In a fresh process use the preceding training command with
+`-Draster.probe.jfr` omitted and `--dense-sibling` after the script path.
+The [experiment](training-calls.clj) captures the actual static method
+generated alongside compute. It compares that method with the original
+callable, then temporarily rebinds the source Var in an already compiled
+training step. Reflection and the argument array are included in the
+sibling measurements. No production call site selects the sibling here.
+
+### Loop control belongs to the compiler
+
+The generated map loop used an unqualified less-than symbol. In raster.nn
+it resolved to raster.numeric/<, introducing a generic two-argument call
+and boxing both counters on every test. Rebinding that Var to return false
+left the three output columns at zero. The original callable returned
+[14 19 24]. The compiler had introduced an observable dependency.
+
+The explicit int-counted expansions for map!, its offset variant, map2!,
+butterfly!, reduce and the JVM dotimes path now name the core operations
+for loop control and address arithmetic. Supplied operands retain their
+lexical context. Tests use shadowing functions for int, < and +, including
+a body that deliberately invokes the local +. This covers the counted
+expansions under test. Other inherited macro builders still need review.
+
+### Results and dispatch policy
+
+Across two exploratory runs after the fix the sibling allocated 224 bytes
+per call on all three fixtures. Live allocation was 6,528 bytes for 16×16,
+618,240 for 160×160 and 33,792 for 10×128. The 10×128 sibling took 2–3.4 µs
+after the change and 59–92 µs before. Measurements on this shared machine
+are indicative. Training width 160 uses a 160×16 input-gradient operation,
+so the square kernel's savings do not transfer directly. One paired run
+reduced allocation from 302,664 to 241,064 bytes per step with overlapping
+elapsed times. At width 4, allocation dropped from 4,032 to 2,336 bytes.
+Both routes passed the finite-difference parameter update checks. The
+probe also compares output identity, raw bits of all buffers, empty
+dimensions, aliasing, cancellation and partial writes on a short matrix.
+
+Keep the production source-call path for now. Its receiver-class check
+allows invoking the selected instance. It cannot establish that a sibling
+compiled from a walked body is equivalent to this instance. In particular
+the compiler discovers sibling methods from metadata, while the current
+receiver and its dependencies can change.
+
+A first admissible route would use a producer-owned entry for the exact
+source definition and compiled body, with a checked parameter and result
+contract. Start with proven array inputs and a returned destination alias.
+Require that internal calls remain live or carry equivalent invalidation
+and evaluation-order guarantees. Select the original receiver before
+operands, preserve invalid receiver traps, evaluate operands once, then
+call the sibling only with matching evidence. Fall back to the already
+selected receiver on any miss. Never retry a kernel after it starts
+writing. Exercise replacement during operand evaluation and changes to
+nested definitions before enabling that route.
