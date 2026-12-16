@@ -37,7 +37,8 @@
                                      (is (= {'y 'double} (:tc-binding-tags opts)))
                                      (is (= :float (:element-dtype opts)))
                                      form)]
-      (is (= '[x] (pipeline/walk-body-with-tc '[x] '[x] '[double] '[Double] *ns* :float)))
+      (let [body '[(let [y x] y)]]
+        (is (= body (pipeline/walk-body-with-tc body '[x] '[double] '[Double] *ns* :float))))
       (is (= 1 (count @calls))))))
 
 (defn- analysis [entry]

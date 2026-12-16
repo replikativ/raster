@@ -66,7 +66,7 @@
             [raster.compiler.core.types :as types]
             [raster.compiler.core.value-completion :as value-completion]
             [raster.compiler.core.op-descriptor :as op]
-            [raster.compiler.core.walker :as walker]
+            [raster.compiler.core.frontend :as frontend]
             [raster.compiler.core.inference :as inf]
             [raster.compiler.core.macroexpand :as mex]
             [raster.ad.purity :as purity]
@@ -127,14 +127,11 @@
   stamped onto loop* forms — silent double/float divergence inside one compile
   (the GPU emitters' `WARN loop-value-ctype` firings)."
   [body params tags annotations source-ns element-dtype]
-  (let [type-env (inf/build-param-type-env params tags annotations)
-        ;; Run TC for per-binding type inference
-        tc-binding-tags (when annotations
-                          (inf/safe-tc-binding-tags '<compile> params annotations body source-ns))
-        walk-opts (cond-> {:type-env type-env :source-ns (or source-ns *ns*)}
-                    (seq tc-binding-tags) (assoc :tc-binding-tags tc-binding-tags)
-                    (#{:float :double} element-dtype) (assoc :element-dtype element-dtype))]
-    (mapv #(walker/walk-body % walk-opts) body)))
+  (frontend/walk-source body params annotations
+                        {:label '<compile> :source-ns source-ns
+                         :diagnostics? rcore/*warn-on-boxed-dispatch*
+                         :type-env (inf/build-param-type-env params tags annotations)
+                         :element-dtype element-dtype}))
 
 (defn get-walked-body [f-var & [dtype]]
   (let [resolved (or (resolve-deftm-var f-var dtype) f-var)

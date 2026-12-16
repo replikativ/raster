@@ -47,6 +47,7 @@
   (:require [clojure.string :as str]
             [raster.compiler.core.types :as types]
             [raster.compiler.core.dispatch :as dispatch]
+            [raster.compiler.core.frontend :as frontend]
             [raster.compiler.core.inference :as inf]
             [raster.compiler.core.dtype :as dtype]
             [raster.compiler.core.util :as util]
@@ -324,19 +325,11 @@
   not at definition time. This gives TC-quality code in the JIT path."
   [source-body params tags annotations source-ns]
   (binding [*ns* (or source-ns *ns*)]
-  (let [type-env (build-walker-type-env params annotations)
-        tc-binding-tags (inf/safe-tc-binding-tags '<jit> params annotations source-body source-ns)
-        ;; Effective element dtype from the dispatch tags — the SAME rule as
-        ;; compile-aot's get-walked-body. Without it the lazy-JIT tier walked a
-        ;; float body dtype-blind: bare 0.0 accumulator inits typed double →
-        ;; the DEFAULT execution tier computed f64 where compile-aot computes
-        ;; f32 (numeric divergence between tiers + per-element widening casts).
-        element-dtype (dtype/infer-dtype-from-tags tags)
-        walk-opts (cond-> {:type-env type-env :source-ns (or source-ns *ns*)}
-                    (seq tc-binding-tags) (assoc :tc-binding-tags tc-binding-tags)
-                    (#{:float :double} element-dtype) (assoc :element-dtype element-dtype))]
-    ;; walk-body closes the core (macroexpand-core) at its single canonical point.
-    (mapv #(walker/walk-body % walk-opts) source-body))))
+    (frontend/walk-source source-body params annotations
+                          {:label '<jit> :source-ns *ns*
+                           :diagnostics? *warn-on-boxed-dispatch*
+                           :type-env (build-walker-type-env params annotations)
+                           :element-dtype (dtype/infer-dtype-from-tags tags)})))
 
 (def ^:dynamic *jit-simd?*
   "Opt-in: vectorize par/map and par/reduce in the lazy-JIT bytecode upgrade via
