@@ -194,6 +194,15 @@ See the [inline experiment](inline-evidence.md).
 
 A future Klara frontend may enter at V1b with equivalent checked evidence.
 
+### 5.1b Resource evidence
+
+The [resource semantics](resource-semantics.md) connect V1 binding, escape
+and effect evidence to V2 logical access footprints and V8 reservations.
+Prove the equivalence of a destructive realization and separately authorize
+its physical access. The inherited buffer-fusion pass has open counterexamples
+and cannot serve as the uniqueness checker. Explicit mutation retains the
+source alias and failure contract.
+
 ### 5.2 Executor (rewritten, §5.3)
 
 The [resident memory contract](resident-model.md) separates content versions,
