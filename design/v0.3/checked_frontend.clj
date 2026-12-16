@@ -32,17 +32,18 @@
   (let [c (:class n) params (mapv :tag (:args n)) ret (:o-tag n)]
     (require! (and (:validated? n) (class? c) (symbol? (:method n))
                    (every? class? params) (class? ret)) :descriptor n)
-    (let [matches (filter #(and (= (name (:method n)) (.getName ^java.lang.reflect.Method %))
-                                (= (count params) (.getParameterCount ^java.lang.reflect.Method %))
-                                (java.lang.reflect.Modifier/isStatic (.getModifiers ^java.lang.reflect.Method %)))
-                          (.getMethods ^Class c))
-          ^java.lang.reflect.Method m (first matches)]
-      ;; An independent compilation of the backing method may resolve an
-      ;; overload differently. Require a unique candidate even with validation.
-      (require! (and m (not (next matches)) (= c (.getDeclaringClass m))
-                     (= params (vec (.getParameterTypes m))) (= ret (.getReturnType m))
-                     (not (.isVarArgs m)) (not (.isBridge m))
-                     (every? #{Double/TYPE Long/TYPE Boolean/TYPE} (conj params ret)))
+    ;; Look up the validated descriptor, never rank overloads again.
+    ;; Require the operand's original carrier as well as the parameter
+    ;; class. A checked cast in the tree is a separate executable call.
+    (require! (and (= params (mapv :o-tag (:args n)))
+                   (every? #{Double/TYPE Long/TYPE Boolean/TYPE} (conj params ret)))
+              :static-signature n)
+    (let [^java.lang.reflect.Method m
+          (try (.getMethod ^Class c (name (:method n)) (into-array Class params))
+               (catch NoSuchMethodException _ nil))]
+      (require! (and m (= c (.getDeclaringClass m)) (= ret (.getReturnType m))
+                     (java.lang.reflect.Modifier/isStatic (.getModifiers m))
+                     (not (.isVarArgs m)) (not (.isBridge m)))
                 :static-signature n)
       m)))
 

@@ -10,6 +10,10 @@
 (r/deftm sine [x :- Double] :- Double (StrictMath/sin x))
 (r/deftm hyp [x :- Double y :- Double] :- Double (StrictMath/hypot y x))
 (r/deftm overloaded [x :- Double] :- Double (StrictMath/abs x))
+(r/deftm rounded [x :- Double] :- Long (Math/round x))
+(r/deftm magnitude [x :- Long] :- Long (Math/abs x))
+(r/deftm converted-root [x :- Long] :- Double (Math/sqrt (double x)))
+(r/deftm stepped [x :- Long] :- Long (Math/abs (inc x)))
 (r/deftm cube [x :- Double] :- Double
   (let [y (n/* x x) z (n/* y x)] z))
 (r/deftm shadow [x :- Double] :- Double
@@ -35,7 +39,12 @@
   (try (f) nil (catch clojure.lang.ExceptionInfo e (:declined (ex-data e)))))
 
 (deftest differential
-  (doseq [[v inputs] [[#'sine [[-0.0] [1.0] [Double/NaN] [Double/POSITIVE_INFINITY]]]
+  (doseq [[v inputs] [[#'overloaded [[-0.0] [-1.0] [Double/NaN]]]
+                      [#'rounded [[0.5] [-1.5] [Double/NaN] [Double/POSITIVE_INFINITY]]]
+                      [#'magnitude [[Long/MIN_VALUE] [-3] [0]]]
+                      [#'converted-root [[-1] [0] [9007199254740993]]]
+                      [#'stepped [[-3] [1]]]
+                      [#'sine [[-0.0] [1.0] [Double/NaN] [Double/POSITIVE_INFINITY]]]
                       [#'hyp [[-2.0 4.0] [0.0 -0.0]]]
                       [#'cube [[2.5] [-0.0] [Double/NaN]]]
                       [#'shadow [[-1.0] [3.0]]]
@@ -76,8 +85,8 @@
         path [:methods 0 :body :ret]]
     (is (= :descriptor (failure #(b/import-region (assoc-in ast (conj path :validated?) false)))))
     (is (= :static-signature (failure #(b/import-region (assoc-in ast (into path [:args 0 :tag]) Long/TYPE)))))
-    (is (= :static-signature (failure #(b/import-region (assoc-in ast (conj path :method) 'abs)))))
-    (is (contains? #{:checker :static-signature} (:declined (plan #'overloaded))))))
+    (is (= :static-signature (failure #(b/import-region (assoc-in ast (into path [:args 0 :o-tag]) Long/TYPE)))))
+    (is (= :static-signature (failure #(b/import-region (assoc-in ast (conj path :method) 'absent)))))))
 
 (deftest boundaries
   (doseq [v [#'constant #'converted #'mixed]]
@@ -91,6 +100,11 @@
       (is (= :stale-source (with-redefs-fn {v identity} #(failure (fn [] (run 1.0))))))))
   (let [p (plan #'shadow)]
     (is (= :stale (with-redefs [n/+ (fn [& _] -1.0)] (failure #((:jvm p) 1.0)))))))
+
+(deftest nested-overflow
+  (let [p (plan #'stepped)]
+    (doseq [f [(:reference p) (:jvm p) stepped]]
+      (is (thrown? ArithmeticException (f Long/MAX_VALUE))))))
 
 (deftest strictness
   (let [p (plan #'discard)]

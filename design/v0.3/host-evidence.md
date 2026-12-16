@@ -4,7 +4,66 @@
 [inline experiment](inline-evidence.md). No dependency change is required
 for these measurements. All Raster probes here use TypedClojure 1.4.0.
 
-## Take the operand from the executable tree
+## Current result · typed JVM parameters
+
+The shared checker adapter now uses the same primitive parameter hints
+as the typed implementation. The checker still receives the original
+logical annotations. This removes the Math override table and its two
+synthetic result handlers. TypedClojure selects the descriptor.
+The experimental importer looks it up directly and checks the declared
+class, invocation kind, original operand carriers, parameter classes,
+return class and slot tags. It never ranks competing overloads.
+
+On the 98-method sample, 65 check cleanly, 16 import, and 11 select.
+Among 344 host nodes, 332 are validated and 174 pass the experimental
+descriptor filter. Passing that filter alone gives no guarantee that a
+whole region can execute. No runtime acceleration is inferred from counts.
+
+The [wider audit](math_coverage.clj) compares the same backing Vars against
+the previous adapter at 0ea0721e, in fresh JVMs. These counts overlap
+the sample above.
+
+| Namespace | Methods | Clean before | Clean now | Projected result equals declared tag now |
+|---|---:|---:|---:|---:|
+| raster.math | 81 | 74 | 81 | 81 |
+| raster.numeric | 205 | 185 | 187 | 162 |
+
+Nine new clean results and no lost clean results. Twelve previously
+incorrect double projections now agree with the methods, including round,
+signum, abs, min and max. Among numeric bodies, 18 still decline and
+25 clean checks have a missing or different result tag. A broader Number
+result for division, for example, cannot justify a particular primitive
+representation. Keep those cases separate from proven type errors.
+
+The [descriptor probe](descriptor_probe.clj) compares the outer Math
+descriptor with the last Math call in each of ten independently compiled
+straight-line Clojure fixtures. All ten match. Nine pass checking.
+Implicit Long to double widening for sqrt still fails checking. The
+explicit double conversion passes and executes as its own ordered call.
+The public ordinary path can still execute when the checked plan declines.
+This probe does not establish equivalence for arbitrary source rewrites,
+boxed method entry points, instance interop or private helper methods.
+
+The standalone suite passed 180 tests and 1,299 assertions. A targeted
+root run passed 68 tests and 314 assertions. The experimental importer
+passed 7 tests and 109 assertions including nested overflow, rounding
+and precision loss at a long-to-double cast. The API and numerical tests
+for defvalue, complex, Int8 and float also passed before this change on
+stock 25 and Valhalla 28 with and without preview. These suites overlap.
+
+Run the following in addition to the B2 commands.
+
+```bash
+(cd modules/raster-core && clojure -Srepro -M ../../design/v0.3/descriptor_probe.clj)
+(cd modules/raster-core && clojure -Srepro -M ../../design/v0.3/math_coverage.clj)
+```
+
+## Historical experiment at 3808db5b
+
+The remaining sections and isolated override-removal commands describe
+the earlier version, before reuse of declared parameter carriers.
+
+### Take the operand from the executable tree
 
 The JVM analyzer's validated static calls record the declaring class, method,
 parameter classes on the arguments and return class in `:o-tag`. A parameter
@@ -29,7 +88,7 @@ handle, so compare against ordinary execution as well. Restrict the
 experiment to trusted trees. There are no guards for changes to inline
 expanders or arbitrary compiler extensions.
 
-## Coverage and a Raster bug
+### Coverage and a Raster bug
 
 Same 98-method sample, 63 checked methods in all three runs.
 
@@ -65,7 +124,7 @@ Clojure before relaxing the unique-candidate restriction. A checked
 argument tree remains useful for diagnostics. Defer proposing retention
 as a required API until measuring remaining gaps after host resolution.
 
-## Verification
+### Verification
 
 The [differential suite](checked_cases.clj) passed 6 tests with 71
 assertions, including invalid descriptors, overloaded methods, signed

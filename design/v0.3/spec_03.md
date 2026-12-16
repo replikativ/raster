@@ -174,6 +174,12 @@ partially executed program following invalidation. AD and parallel lowering
 must declare which refinements they consume and which evidence they
 preserve or invalidate. Pattern may express transformations over these
 values. Pattern matches confer no authority to change semantics.
+For typed JVM methods, V1a consumes the same declared parameter carriers
+as the typed implementation. The analyzer selects the host descriptor.
+V1b preserves the original operand carriers separately from the parameter
+classes that the analyzer writes on uses. V1d requires an exact match or
+an explicit conversion with specified semantics. See the [host audit](host-evidence.md).
+
 For inline expansion, V1a may retain the checked invocation as provenance.
 Only the expansion defines executable evaluation order. Never pair arguments
 by position across this boundary. V1b requires lexical links valid in scope
