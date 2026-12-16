@@ -16,40 +16,42 @@
   "Read MNIST images (IDX format, gzipped). dtype ∈ {:double :float}.
   Returns a vector of n typed arrays of length rows*cols, each pixel
   scaled to [0, 1]."
-  [^String path dtype]
-  (with-open [dis (DataInputStream. (GZIPInputStream. (java.io.FileInputStream. path)))]
-    (let [magic (.readInt dis)
-          _     (assert (= magic 2051) (str "bad image magic " magic))
-          n     (.readInt dis)
-          rows  (.readInt dis)
-          cols  (.readInt dis)
-          dim   (* rows cols)]
-      (mapv (fn [_]
-              (if (= dtype :float)
-                (let [arr (float-array dim)]
-                  (dotimes [j dim]
-                    (aset arr j (float (/ (double (Byte/toUnsignedInt (.readByte dis))) 255.0))))
-                  arr)
-                (let [arr (double-array dim)]
-                  (dotimes [j dim]
-                    (aset arr j (/ (double (Byte/toUnsignedInt (.readByte dis))) 255.0)))
-                  arr)))
-            (range n)))))
+  ([path dtype] (parse-idx-images path dtype Long/MAX_VALUE))
+  ([^String path dtype limit]
+   (with-open [dis (DataInputStream. (GZIPInputStream. (java.io.FileInputStream. path)))]
+     (let [magic (.readInt dis)
+           _     (assert (= magic 2051) (str "bad image magic " magic))
+           n     (.readInt dis)
+           rows  (.readInt dis)
+           cols  (.readInt dis)
+           dim   (* rows cols)]
+       (mapv (fn [_]
+               (if (= dtype :float)
+                 (let [arr (float-array dim)]
+                   (dotimes [j dim]
+                     (aset arr j (float (/ (double (Byte/toUnsignedInt (.readByte dis))) 255.0))))
+                   arr)
+                 (let [arr (double-array dim)]
+                   (dotimes [j dim]
+                     (aset arr j (/ (double (Byte/toUnsignedInt (.readByte dis))) 255.0)))
+                   arr)))
+             (range (min n limit)))))))
 
 (defn parse-idx-labels
   "Read MNIST labels (IDX format, gzipped) as one-hot vectors of length 10.
   dtype ∈ {:double :float}."
-  [^String path dtype]
-  (with-open [dis (DataInputStream. (GZIPInputStream. (java.io.FileInputStream. path)))]
-    (let [magic (.readInt dis)
-          _     (assert (= magic 2049) (str "bad label magic " magic))
-          n     (.readInt dis)]
-      (mapv (fn [_]
-              (let [lbl (Byte/toUnsignedInt (.readByte dis))]
-                (if (= dtype :float)
-                  (let [arr (float-array 10)] (aset arr lbl (float 1.0)) arr)
-                  (let [arr (double-array 10)] (aset arr lbl 1.0) arr))))
-            (range n)))))
+  ([path dtype] (parse-idx-labels path dtype Long/MAX_VALUE))
+  ([^String path dtype limit]
+   (with-open [dis (DataInputStream. (GZIPInputStream. (java.io.FileInputStream. path)))]
+     (let [magic (.readInt dis)
+           _     (assert (= magic 2049) (str "bad label magic " magic))
+           n     (.readInt dis)]
+       (mapv (fn [_]
+               (let [lbl (Byte/toUnsignedInt (.readByte dis))]
+                 (if (= dtype :float)
+                   (let [arr (float-array 10)] (aset arr lbl (float 1.0)) arr)
+                   (let [arr (double-array 10)] (aset arr lbl 1.0) arr))))
+             (range (min n limit)))))))
 
 (defn parse-idx-labels-int
   "Read MNIST labels as a flat int-array of class indices [0..9]."
