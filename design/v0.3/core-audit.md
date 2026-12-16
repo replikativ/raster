@@ -70,7 +70,7 @@ The remaining 12 pairs occur only in prose and can stay unchanged.
   loaded namespaces. A test file's imports alone can mislead. For instance,
   `test/raster/par_contract_test.clj` requires only `raster.par` from Raster but expands
   through GPU-assigned code today.
-- B2 has five direct sci-to-compiler requires under the original ledger. Moving Jet resolves
+- B3 has five direct sci-to-compiler requires under the original ledger. Moving Jet resolves
   one. Move template registration in `linalg/blas.clj:22,1114` and `linalg/contract.clj:19,46`
   behind a client that depends on both modules. Separate the reverse operations in
   `sym/fn_algebra.clj:16,177,257` and symbolic simplification in `sym/diff.clj:23,254`

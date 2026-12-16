@@ -1,5 +1,9 @@
 # Raster 0.3 — handoff (state as of 2026-12-15)
 
+Current direction is [spec v2](spec_03.md), [B1 status](package_B1_core.md)
+and [B2 checked frontend](package_B2_frontend.md). The original baseline
+and proposed work sequence below are historical.
+
 You are picking up a rebuild of Raster, a typed-multiple-dispatch numerical compiler for Clojure.
 This file gives you the decision, the current state, what is trustworthy and what is not, and the
 next steps. Read it first, then the spec.
@@ -148,7 +152,7 @@ Fix these when you next revise them:
 3. **B1 `raster-core`.** Execute `package_B1_core.md` after correcting its G2 line. The plan is a
    GPT (Sol) author and an Opus reviewer; the reviewer gets the brief and the diff, not the
    author's rationale.
-4. Later packages follow spec §8: B2 sci, C1–C3 compiler, D1–D5 gpu, state, decoder cut-over, dl.
+4. Later packages follow spec §8: B2 checked frontend, B3 sci, C1–C3 compiler, D1–D5 gpu, state, decoder cut-over, dl.
 
 ## 7. Constraints
 

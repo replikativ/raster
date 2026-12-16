@@ -1,15 +1,21 @@
-# Raster 0.3 — modular rebuild by extraction (spec v1, 2026-12-01)
+# Raster 0.3 — modular rebuild by extraction (spec v2, 2026-12-15)
 
 Read the [Phase A findings](phase-a.md) and the proposed B0 contracts for the
 [numerical model](numerical-model.md) and [cluster compilation](cluster.md).
 B0 keeps cluster planning in scope from the start. The archive decisions below
 concern old implementations and timing of extraction.
 
-Status: draft for review; supersedes v0 of this file. Basis: `origin/main` @ 55006365f
+Status: draft for review; supersedes v1 of this file. Basis: `origin/main` @ 55006365f
 (2026-11-04). §2 numbers are measured (static analysis plus two JVM probes on standard JDK);
 everything marked **[confirm]** is inferred and must be checked before an agent relies on it.
 Companion: `design/v0.3/ledger_03.tsv` (one row per source namespace; the
 `module` column records the original partition and `note` includes the review).
+
+Revision 2 makes the checked frontend B2 and moves the former B2 science
+extraction to B3. The [B2 brief](package_B2_frontend.md) defines the
+experiment. The [evidence report](frontend-evidence.md) records measured
+coverage and open questions. B1 remains open. The B2 probe does not enable
+a second production frontend or waive any release gate.
 
 ## 1. Decision
 
@@ -123,13 +129,21 @@ declared dependencies on the classpath, (b) it brings the tests that pin its beh
 any that assert on emitted source text, and (c) files over 1,500 lines are split by value or
 phase as part of the port.
 
+R9 **One owner per fact.** TypedClojure owns source analysis, including
+lexical resolution and source types. Extensions must preserve the checked
+children of their operation. Raster owns method selection and numerical
+representation. Rewrites consume validated evidence and record new
+definitions, conversions and dependencies. A backend may reject a missing
+fact. It cannot recover a source type from an operation spelling. Existing
+heuristic inference is migration debt, never precedent for a new pass.
+
 ## 5. Compiler and GPU model
 
 ### 5.1 Values
 
 | # | Value | 0.2 namespace | Produced by | Consumed by | Module |
 |---|---|---|---|---|---|
-| V1 | walked typed form | `core.walker`, `core.inference` | frontend | all | core |
+| V1 | checked, resolved, selected and represented program (§5.1a) | `core.walker`, `core.inference` | checked frontend | CPU, AD and V2 import | core |
 | V2 | TypedSOAC program | `ir.soac-dialect` | typed frontend | fusion, AD, scheduling | compiler |
 | V3 | ParallelProgram | `ir.parallel-program` | typed route | scheduling, emission | compiler |
 | V4 | SegOp | `ir.segop` | `soac-lower` | JVM SIMD, kernel bodies | compiler |
@@ -143,6 +157,24 @@ These are responsibilities. V7 arises during V3 promotion, and the graph in V6
 precedes emission. Keep immutable templates distinct from V8 bindings to live storage.
 V4/V5 is a proposed module boundary. The [dependency audit](gpu-audit.md) identifies
 imports that must first be separated. Current reverse AD mostly runs on V1 forms.
+
+### 5.1a Frontend nanopasses
+
+| Value | Producer | Invariant checked at handoff |
+|---|---|---|
+| V1a checked tree | TypedClojure under the defining namespace | No delayed or terminal errors. Evidence is attached to specific nodes. A clean root alone does not imply complete child evidence. |
+| V1b resolved program | Lexical import | Scoped IDs preserve binding identity, argument order, branch scope, exceptions and simultaneous carries. No source reconstruction or second macro expansion. |
+| V1c selected program | Raster dispatch | Every static call records the selected definition, source operation, dependencies and guards. Otherwise retain an explicit dynamic call or decline. |
+| V1d represented program | Numerical representation | Each parameter, operand, result, branch join and loop carry has a compatible carrier or an explicit conversion. Representations follow the numerical contract. |
+
+These are refinements of V1, independent of device placement. Admission checks
+can reject unsupported boundary carriers before selection. Validate all
+exits before execution. Preserve observable ordering and never restart a
+partially executed program following invalidation. AD and parallel lowering
+must declare which refinements they consume and which evidence they
+preserve or invalidate. Pattern may express transformations over these
+values. Pattern matches confer no authority to change semantics.
+A future Klara frontend may enter at V1b with equivalent checked evidence.
 
 ### 5.2 Executor (rewritten, §5.3)
 
@@ -165,6 +197,7 @@ target, and the executor holds no global session state.
 
 ### 5.3 Written fresh rather than ported
 
+- The V1 importer and validators (§5.1a), retiring the corresponding legacy paths as coverage moves.
 - The executor and driver interface (§5.2), replacing the session API, record/replay, chains,
   bare kernel-graph binding, `PreparedParallelProgram`, and the non-plan parts of `gpu.link`.
 - Pipeline orchestration: one entry namespace per target, each requiring only its own passes.
@@ -225,7 +258,8 @@ adds executable traces and four arithmetic lemmas with explicit assumptions.
 | A | A2 Ledger review | every `REVIEW*` row and every **[confirm]** resolved | Fable / — |
 | B | B0 Numerical model | Review value, specialization, memory and whole-cluster contracts before extraction | — |
 | B | B1 `raster-core` | audited core set ported; G1 core rows, G4; released as 0.3.0-alpha | Sol / Opus |
-| B | B2 `raster-sci` | ported on core | Sol / Opus |
+| B | B2 [checked frontend](package_B2_frontend.md) | V1 contracts, coverage and differential CPU experiment | independent review required |
+| B | B3 `raster-sci` | ported on core | Sol / Opus |
 | C | C1 `raster-compiler` IR + passes | V2–V4 with validators, R2 test | Opus / Sol |
 | C | C2 JVM/CPU AOT entry | `compile-aot` without gpu on the classpath | Opus / Sol |
 | C | C3 Reverse AD | ported onto C1; R7 | Opus / Sol |
@@ -238,8 +272,7 @@ adds executable traces and four arithmetic lemmas with explicit assumptions.
 | E | E2 Multi-device | Project a checked cluster schedule onto local LinkPlans. Recover distributed and AMR fixtures as needed | — |
 
 Order and risk:
-- A and B are cheap and independent of every open question about the GPU. B1 ships something
-  users asked for.
+- B2 tests V1 before further extraction. Production replacement requires its own review and the existing B1 release gates.
 - C2 is the first real test of the split: it fails if the typed route cannot be separated from
   the GPU emitters at V4/V5.
 - D4 is the test of the last three months of GPU work. If the decoder cannot reach parity on the

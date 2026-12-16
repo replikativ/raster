@@ -29,7 +29,7 @@ An unsupported active operation must decline explicitly.
 
 ## Changes to the module ledger
 
-- **B1/B2.** Move the eleven `sci.special` Dual extensions at `ad/forward.clj:583–709`
+- **B1/B3.** Move the eleven `sci.special` Dual extensions at `ad/forward.clj:583–709`
   to sci. Assign `ad.jet` to core as in §3 and check its two-argument constructors against
   the unary declarations at `compiler/core/tc_extensions.clj:54,112`. The aggregate
   `raster.ad` requires reverse and belongs with compiler. Isolate the `value+grad` branches of `sym/fn_algebra.clj:177,257`

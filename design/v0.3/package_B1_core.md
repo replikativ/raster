@@ -9,12 +9,12 @@ evidence consumed by larger plans. Cluster planning stays optional.
 
 The [standalone CPU module](../../modules/raster-core/README.md) runs with
 Clojure and the TypedClojure checker as its only direct runtime dependencies.
-On stock JDK 25 the isolated suite passes 178 tests with 1,240 assertions
+On stock JDK 25 the isolated suite passes 179 tests with 1,245 assertions
 in both configurations, ordinary and precompiled checker classes.
 The root build includes both source trees in one jar. No separate artifact
 has been published.
 
-The targeted frontend root run passed 328 tests with 2,079 assertions, overlapping
+The targeted frontend root run passed 336 tests with 2,112 assertions, overlapping
 the module suite. The [audit](audit.clj) checks direct Raster requires for
 the 46 extracted namespaces separately from the proposed ledger. The
 remaining ledger edge from complex numbers to geometric algebra is outside
@@ -26,7 +26,7 @@ DP5 still reports unresolved dispatch for `->DP5` and `make-cache`. Some
 generated training helpers still have Object parameters. These correctness
 checks provide no timing or GPU guarantee.
 
-The module has 28,921 source lines and 2,521 test lines. G5 remains open.
+The module has 28,936 source lines and 2,530 test lines. G5 remains open.
 We moved the structured frontend and shared contraction operations into
 core early so structured calls and sequential parallel forms work without
 the rest of the compiler. Revisit the budget after splitting the large
@@ -36,7 +36,7 @@ register when their owning scientific namespace loads.
 The [shared frontend](binding-query.md) requests TypedClojure evidence
 for annotated scalar code and larger bodies alike. The scalar recognizer
 was removed. Typed macro expansion and dispatch error reporting have
-separate namespaces. The explicit interpreter tests IR semantics.
+separate namespaces. The [B2 experiment](package_B2_frontend.md) tests checked import and IR semantics.
 Remaining work includes preserving checked lexical identities, replacing
 legacy structural inference, defining representation passes, isolating
 optional transforms, splitting the walker and bytecode backend, Valhalla
