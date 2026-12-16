@@ -1,0 +1,178 @@
+(ns checked-frontend
+  "B2 experiment, outside the published classpath. Only consume checker-produced
+  trees from trusted methods. No parsing of source heads or second expansion."
+  (:require [raster.core :as core]
+            [raster.compiler.core.dispatch :as dispatch]
+            [raster.compiler.core.inference :as inf]
+            [raster.compiler.core.method-entry :as me]
+            [raster.compiler.core.resolved :as ir]
+            [raster.compiler.core.types :as types]))
+
+(defn- require! [ok reason node]
+  (when-not ok
+    (throw (ex-info "Outside checked frontend fragment"
+                    {:declined reason :op (:op node)
+                     :origin (select-keys (:env node) [:line :column])}))))
+
+(defn checked [v]
+  (let [m (meta v)]
+    (require! (and (::core/deftm m) (seq (::core/deftm-source-body m))
+                   (some some? (::core/deftm-annotations m))) :source nil)
+    (let [r (inf/check-method-form (:name m) (::core/deftm-params m)
+                                   (::core/deftm-annotations m) (::core/deftm-source-body m)
+                                   (:ns m))]
+      (require! (and (:checked-ast r) (nil? (:ex r)) (empty? (:type-errors r))
+                     (some? (get-in r [:ret :t]))
+                     (not= "TCError" (some-> r :ret :t class .getSimpleName))) :checker nil)
+      (:checked-ast r))))
+
+(defn import-region [ast]
+  (require! (and (= :fn (:op ast)) (= 1 (count (:methods ast)))
+                 (not (:variadic? ast))) :method ast)
+  (let [{:keys [params body]} (first (:methods ast))
+        tags (volatile! [])
+        sites (volatile! {})]
+    (letfn [(id! [node]
+              (let [i (count @tags)]
+                (vswap! tags conj (inf/checked-node-tag node))
+                i))
+            (bind [env b id]
+              (require! (and (= :binding (:op b)) (instance? clojure.lang.Atom (:atom b))
+                             (not (contains? env (:atom b)))) :binder b)
+              (assoc env (:atom b) id))
+            (expr [env out n tail?]
+              (case (:op n)
+                :local (or (get env (:atom n)) (require! false :unbound n))
+                :const (let [v (:val n) id (id! n)]
+                         (require! (and (contains? n :val) (ir/scalar-literal? v)) :literal n)
+                         (vswap! out conj [id [:const v]])
+                         id)
+                :do (do (doseq [s (:statements n)] (expr env out s false))
+                        (expr env out (:ret n) tail?))
+                :let (let [scope (reduce (fn [e b] (bind e b (expr e out (:init b) false)))
+                                         env (:bindings n))]
+                       (expr scope out (:body n) tail?))
+                :if (do (require! tail? :non-tail-branch n)
+                        [:if (expr env out (:test n) false)
+                         (block env (:then n)) (block env (:else n))])
+                :invoke
+                (let [f (:fn n) v (:var f)]
+                  (require! (and (= :var (:op f)) (var? v) (not (:dynamic (meta v))))
+                            :callee f)
+                  (let [ids (mapv #(expr env out % false) (:args n))
+                        id (id! n) site (keyword (str "site-" id))]
+                    (vswap! sites assoc site {:var v :arguments ids :result id
+                                              :origin (select-keys (:env n) [:line :column])})
+                    (vswap! out conj [id [:call site ids]])
+                    id))
+                (require! false :unsupported n)))
+            (block [env node]
+              (let [out (volatile! []) result (expr env out node true)]
+                {:bindings @out :exit (if (vector? result) result [:return result])}))]
+      (let [env (reduce (fn [e p] (bind e p (id! p))) {} params)
+            region {:params (mapv #(get env (:atom %)) params) :body (block env body)}]
+        (require! (= (set (keys @sites)) (ir/validate! region)) :sites ast)
+        {:region region :tags @tags :sites @sites}))))
+
+(defn verify-abi [{:keys [tags region] :as program} m]
+  (let [params (::core/deftm-tags m) ret (::core/return-tag m)]
+    (require! (and (= params (mapv tags (:params region))) (<= (count params) 20)
+                   (every? some? (::core/deftm-annotations m))
+                   (every? '#{double long boolean} (conj (vec params) ret))) :signature nil)
+    (letfn [(verify [{:keys [bindings exit]}]
+              (doseq [[id [op v]] bindings :when (= :const op)]
+                (require! (and (some? v) (= (class v) (types/primitive-info (tags id))))
+                          :constant-carrier nil))
+              (let [[op id yes no] exit]
+                (case op
+                  :return (require! (= ret (tags id)) :return-carrier nil)
+                  :if (do (require! (= 'boolean (tags id)) :condition-carrier nil)
+                          (verify yes) (verify no))
+                  (require! false :exit nil))))]
+      (verify (:body region)))
+    (assoc program :parameters (mapv types/primitive-info params)
+                   :result (types/primitive-info ret))))
+
+(defn- select-site [tags {:keys [var arguments result] :as site}]
+  (let [m (meta var) table (::core/dispatch-table m) owner (::core/dispatch-owner m)
+        args (mapv tags arguments)]
+    (require! (and table (identical? var (:var owner)) (identical? table (:table owner))
+                   (identical? @var (:root owner))) :dispatcher site)
+    (require! (and (<= 1 (count args) 3) (every? '#{double long} args))
+              :carriers site)
+    (let [sig (binding [*ns* (:ns m)] (inf/registered-call-signature (symbol var) args))
+          methods (get @table (count args))
+          entry (first (filter #(= args (:tags %)) methods))]
+      (require! (and entry (= args (:tags sig)) (some? (:typed-impl sig))
+                     (identical? (:typed-impl sig) (:typed-impl entry))
+                     (some? (tags result)) (= (tags result) (:return-tag sig))
+                     (not (:promotion-casts sig))) :selection site)
+      (assoc site :entry entry :methods methods :table table :args args
+             :owner (me/var-snapshot var) :subtypes @dispatch/subtype-registry))))
+
+(defn specialize [{:keys [tags] :as program}]
+  (update program :sites #(update-vals % (partial select-site tags))))
+
+(defn- link [{:keys [var args methods entry table owner subtypes]}]
+  ;; Check runtime selection once for the first real argument tuple.
+  ;; Exact boxed scalar classes make membership independent of value.
+  (let [classes (mapv types/tag->check-class args)
+        target (or (:typed-target-fn entry) (:target-fn entry))
+        linked (volatile! nil)]
+    (fn [& values]
+      (require! (and (me/var-snapshot-current? owner)
+                     (identical? subtypes @dispatch/subtype-registry)
+                     (not dispatch/*trace-dispatch*)) :stale nil)
+      (require! (= classes (mapv class values)) :argument-class nil)
+      ;; A lazy upgrade replaces the implementation field, even for
+      ;; another site in the same namespace. Check the actual dispatch
+      ;; target on a table change. Never retry already executed calls.
+      (let [live (get @table (count args))]
+        (when-not (and @linked (identical? @linked live))
+          (let [selected (first (filter #(#'dispatch/entry-matches? % values) live))]
+            (require! (and (= args (:tags selected))
+                           (identical? target (or (:typed-target-fn selected) (:target-fn selected))))
+                      :runtime-selection nil)
+            (vreset! linked live))))
+      (apply target values))))
+
+(defn emit-jvm [{:keys [region sites]}]
+  ;; Only generated locals, validated constants and control reach eval.
+  ;; Capture functions as values so neither user names nor source forms are emitted.
+  (let [ids (vec (ir/validate! region))
+        locals (mapv (fn [_] (gensym "arg")) (:params region))
+        targets (zipmap ids (repeatedly #(gensym "callee")))
+        body (#'ir/emit* region targets locals)
+        factory (binding [*ns* (the-ns 'checked-frontend)]
+                  (eval (list 'fn [(mapv targets ids)] (list 'fn locals body))))]
+    (factory (mapv #(link (sites %)) ids))))
+
+(defn- lineage [v]
+  (let [m (meta v)
+        impl (ns-resolve (:ns m) (symbol (str (:name m) "-impl")))
+        iface (:tag (meta impl))]
+    (me/capture-source-entry
+     v {:params (::core/deftm-params m) :tags (::core/deftm-tags m)
+        :annotations (::core/deftm-annotations m) :source-body (::core/deftm-source-body m)
+        :source-ns (:ns m) :typed-interface iface :return-tag (::core/return-tag m)})))
+
+(defn prepare [v]
+  (try
+    (let [owner (lineage v)
+          _ (require! (me/source-entry-current? owner) :source nil)
+          program (verify-abi (import-region (checked v)) (meta v))
+          selected (specialize program)
+          compiled (emit-jvm selected)
+          targets (update-vals (:sites program) :var)
+          wrap (fn [f]
+                 (fn [& xs]
+                   (require! (me/source-entry-current? owner) :stale-source nil)
+                   (require! (= (:parameters program) (mapv class xs)) :argument-class nil)
+                   (let [value (apply f xs)]
+                     (require! (= (:result program) (class value)) :result-class nil)
+                     value)))]
+      {:program program
+       :reference (wrap (fn [& xs] (ir/interpret (:region program) targets xs)))
+       :jvm (wrap compiled)})
+    (catch clojure.lang.ExceptionInfo e
+      (if (:declined (ex-data e)) (ex-data e) (throw e)))))

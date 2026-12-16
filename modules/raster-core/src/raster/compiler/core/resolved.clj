@@ -81,12 +81,7 @@
         :if (recur env (if (env arg) yes no))
         :recur (recur (zipmap params (mapv env arg)) body)))))
 
-(defn emit-body
-  "Lower to the existing CPU frontend. The compiler supplies trusted call
-  symbols and argument locals. The caller owns method and environment guards.
-  Returns data only. No expansion, method selection or eval occurs here."
-  [{:keys [params body] :as region} targets locals]
-  (check-sites region targets qualified-symbol?)
+(defn- emit* [{:keys [params body]} targets locals]
   (check (and (= (count params) (count locals)) (every? simple-symbol? locals)
               (= (count locals) (count (set locals)))) :locals locals)
   (let [recursive? (volatile! false)
@@ -116,3 +111,11 @@
         (if @recursive?
           (list 'loop (vec (mapcat #(vector % %) locals)) expr)
           expr)))))
+
+(defn emit-body
+  "Lower to the existing CPU frontend. The compiler supplies trusted call
+  symbols and argument locals. The caller owns method and environment guards.
+  Returns data only. No expansion, method selection or eval occurs here."
+  [region targets locals]
+  (check-sites region targets qualified-symbol?)
+  (emit* region targets locals))
