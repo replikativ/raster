@@ -813,3 +813,20 @@
           (is (= (list 'let []
                        (list (symbol ns-name "alias-block--flat") 'w__l__W 'x))
                  body)))))))
+
+(deftest slot-identity-preserves-source-bindings
+  (let [shape '(HMap {:k/w Long :q/w Long :a__b Long :a (HMap {:b Long})
+                      :a-b Long :a_b Long})
+        body '(let [tree_slot__0 11 w__a__b 19]
+                [(:k/w w) (:q/w w) (:a__b w) (:b (:a w)) (:a-b w) (:a_b w)
+                 tree_slot__0 w__a__b w__w])
+        result (pf/prepare-deftm '[w w__w] [shape 'Long] body)
+        leaves (get-in result [:treedefs 'w :leaves])
+        args (pf/flatten-value shape {:k/w 1 :q/w 2 :a__b 3 :a {:b 4} :a-b 5 :a_b 6})]
+    (is (= 7 (count (set (map (comp munge str) (:params result))))))
+    (is (= (mapv :sym leaves) (vec (butlast (:params result)))))
+    (is (= [1 2 3 4 5 6 11 19 23]
+           (apply (eval (list 'fn (:params result) (:body result))) (conj args 23)))))
+  (let [{:keys [env tree-arg-syms]} (pf/prepare-deftm-shape '[w] '[(HMap {:x Long})])]
+    (is (thrown? clojure.lang.ExceptionInfo
+                 (pf/prepare-deftm-body '(let [w__x 0] (:x w)) env tree-arg-syms)))))

@@ -231,7 +231,7 @@
   env entries are one of:
 
     Structured-view: {:root R :path P :spec S}
-      Path access resolves to a flat positional arg via path->sym.
+      Path access resolves through the prepared slot index.
 
     Flat-view:       {:flat-view true :flat-source <expr> :flat-spec S
                       :starting-at I :path P :spec S'}
@@ -727,6 +727,39 @@
             (recur (rest pairs) (conj out bsym walked-val) (dissoc e bsym)))))
       [out e])))
 
+(defn- collect-symbols
+  "Return the set of all symbols that appear anywhere in form."
+  [form]
+  (let [acc (volatile! #{})]
+    (clojure.walk/postwalk
+     (fn [x] (when (symbol? x) (vswap! acc conj x)) x)
+     form)
+    @acc))
+
+(defn- allocate-slots
+  "Assign one symbol to each distinct [root path]. Reserve source names and
+  JVM field spellings. A readable path is only a preferred display name."
+  [paths reserved]
+  (first
+   (reduce (fn [[slots used :as state] [root path :as id]]
+             (if (contains? slots id)
+               state
+               (let [preferred (path->sym root path)
+                     sym (loop [s preferred i (count slots)]
+                           (if (or (contains? used (munge (str s)))
+                                   (not (re-matches #"[a-zA-Z_][a-zA-Z_0-9-]*" (str s))))
+                             (recur (symbol (str "tree_slot__" i)) (inc i))
+                             s))]
+                 [(assoc slots id sym) (conj used (munge (str sym)))])))
+           [{} (into #{} (map (comp munge str)) reserved)]
+           paths)))
+
+(defn- env-paths [env]
+  (for [[_ {:keys [root path spec flat-view]}] env
+        :when (and root (not flat-view))
+        leaf (flatten-spec spec)]
+    [root (into (vec path) (:path leaf))]))
+
 (defn rewrite-body
   "Rewrite body: replace static tree access with flat-arg references.
 
@@ -735,15 +768,25 @@
   order. The caller can use `flatten-spec` over the original arg specs to get
   the *full* canonical order including unreferenced leaves."
   [body init-env]
-  (let [leaves   (atom [])
+  (let [slots (or (::slots init-env)
+                  (allocate-slots (env-paths init-env) (collect-symbols body)))
+        _ (when (::deferred init-env)
+            (when-let [collision (some (collect-symbols body) (vals slots))]
+              (throw (ex-info "Deferred tree slot conflicts with source binding"
+                              {:slot collision}))))
+        init-env (dissoc init-env ::slots ::deferred)
+        slot (fn [{:keys [root path]}]
+               (or (get slots [root path])
+                   (throw (ex-info "Missing structured binding" {:root root :path path}))))
+        leaves   (atom [])
         seen     (atom #{})
         record-leaf!
-        (fn [{:keys [root path spec]}]
+        (fn [{:keys [root path spec] :as resolved}]
           (let [k {:root root :path path}]
             (when-not (@seen k)
               (swap! seen conj k)
               (swap! leaves conj {:root root :path path :spec spec
-                                  :sym  (path->sym root path)}))))]
+                                  :sym  (slot resolved)}))))]
     (letfn [(walk [form env]
               (let [;; Compute splice candidate once. Skipped for forms that
                     ;; we know are not plain seq calls (walk!, scan-vec) so
@@ -785,7 +828,7 @@
                     ;; structured-view leaf: emit a flat positional arg sym
                       :else
                       (do (record-leaf! r)
-                          (path->sym (:root r) (:path r)))))
+                          (slot r))))
 
                 ;; let / let* / loop / loop*
                 ;; Splice ::splice-statements forms returned by walk!/scan-vec
@@ -1132,15 +1175,6 @@
                  (util/free-syms body))]
       (if (not-any? free (take-nth 2 (second prepared-body))) body prepared-body))))
 
-(defn- collect-symbols
-  "Return the set of all symbols that appear anywhere in form."
-  [form]
-  (let [acc (volatile! #{})]
-    (clojure.walk/postwalk
-     (fn [x] (when (symbol? x) (vswap! acc conj x)) x)
-     form)
-    @acc))
-
 (defn- assert-no-dangling-tree-refs!
   "Tree args are removed from the deftm signature by the pre-flatten pass.
   Any reference to a tree-arg symbol (or a sub-tree alias bound only to a
@@ -1174,55 +1208,55 @@
   into prepare-deftm-body so the deftm macro can defer it to lazy JIT
   time while still emitting the --flat deftm with the right arity at
   macro time."
-  [params annotations]
-  (let [param-inner (fn [ann] (when (tree-arg? ann) (unwrap-params ann)))
-        _ (doseq [[p ann] (map vector params annotations)
-                  :when (tree-arg? ann)]
-            (try (validate-tree-spec! (unwrap-params ann))
-                 (catch clojure.lang.ExceptionInfo e
-                   (throw (ex-info (str "Invalid Params spec for arg `" p "`: "
-                                        (.getMessage e))
-                                   (assoc (ex-data e) :param p)
-                                   e)))))
-        init-env (into {}
-                       (keep (fn [[p ann]]
-                               (when-let [inner (param-inner ann)]
-                                 [p {:root p :path [] :spec inner}]))
-                             (map vector params annotations)))
-        canonical-leaves
-        (into {}
-              (keep (fn [[p ann]]
-                      (when-let [inner (param-inner ann)]
-                        [p (mapv (fn [{:keys [path] :as leaf}]
-                                   (assoc leaf :sym (path->sym p path)))
-                                 (flatten-spec inner))]))
-                    (map vector params annotations)))
-        tree-arg-syms (vec (keep (fn [[p ann]] (when (tree-arg? ann) p))
-                                 (map vector params annotations)))
-        [new-params new-anns]
-        (reduce (fn [[ps as] [p ann]]
-                  (if (tree-arg? ann)
-                    (let [leaves (canonical-leaves p)]
-                      [(into ps (map :sym) leaves)
-                       (into as (map (fn [{:keys [type kind]}]
-                                       (case kind
-                                         :param  (list 'Param type)
-                                         :frozen (list 'Frozen type)
-                                         type))
-                                     leaves))])
-                    [(conj ps p) (conj as ann)]))
-                [[] []]
-                (map vector params annotations))
-        treedefs (into {}
-                       (keep (fn [[p ann]]
-                               (when-let [inner (param-inner ann)]
-                                 [p {:spec inner :leaves (canonical-leaves p)}]))
-                             (map vector params annotations)))]
-    {:params        new-params
-     :annotations   new-anns
-     :treedefs      treedefs
-     :env           init-env
-     :tree-arg-syms tree-arg-syms}))
+  ([params annotations] (prepare-deftm-shape params annotations nil))
+  ([params annotations reserved]
+   (let [param-inner (fn [ann] (when (tree-arg? ann) (unwrap-params ann)))
+         _ (doseq [[p ann] (map vector params annotations)
+                   :when (tree-arg? ann)]
+             (try (validate-tree-spec! (unwrap-params ann))
+                  (catch clojure.lang.ExceptionInfo e
+                    (throw (ex-info (str "Invalid Params spec for arg `" p "`: "
+                                         (.getMessage e))
+                                    (assoc (ex-data e) :param p)
+                                    e)))))
+         init-env (into {}
+                        (keep (fn [[p ann]]
+                                (when-let [inner (param-inner ann)]
+                                  [p {:root p :path [] :spec inner}]))
+                              (map vector params annotations)))
+         tree-arg-syms (filterv #(contains? init-env %) params)
+         leaves (update-vals init-env #(flatten-spec (:spec %)))
+         slots (allocate-slots (for [root tree-arg-syms leaf (leaves root)]
+                                 [root (:path leaf)])
+                               (into (or reserved #{}) params))
+         canonical-leaves
+         (into {} (for [root tree-arg-syms]
+                    [root (mapv #(assoc % :sym (slots [root (:path %)])) (leaves root))]))
+         [new-params new-anns]
+         (reduce (fn [[ps as] [p ann]]
+                   (if (tree-arg? ann)
+                     (let [leaves (canonical-leaves p)]
+                       [(into ps (map :sym) leaves)
+                        (into as (map (fn [{:keys [type kind]}]
+                                        (case kind
+                                          :param  (list 'Param type)
+                                          :frozen (list 'Frozen type)
+                                          type))
+                                      leaves))])
+                     [(conj ps p) (conj as ann)]))
+                 [[] []]
+                 (map vector params annotations))
+         treedefs (into {}
+                        (keep (fn [[p ann]]
+                                (when-let [inner (param-inner ann)]
+                                  [p {:spec inner :leaves (canonical-leaves p)}]))
+                              (map vector params annotations)))]
+     {:params        new-params
+      :annotations   new-anns
+      :treedefs      treedefs
+      :env           (cond-> (assoc init-env ::slots slots)
+                       (nil? reserved) (assoc ::deferred true))
+      :tree-arg-syms tree-arg-syms})))
 
 (defn prepare-deftm-body
   "Body half of prepare-deftm. Given env (from prepare-deftm-shape) and
@@ -1230,9 +1264,8 @@
   the rewritten body. Throws if any tree-arg root symbol leaks through
   the rewrite (i.e. used as a value rather than a path).
 
-  Pure function — safe to call at macro time, lazy JIT time, or any time
-  in between. The defmodel macro defers this to lazy JIT so the walker
-  pre-flatten happens alongside the type walker, not at source-read time."
+  For separate shape preparation reserve source symbols up front, or
+  a conflicting deferred body will decline instead of capturing a local."
   [body env tree-arg-syms]
   (let [{body' :body} (rewrite-body body env)]
     (assert-no-dangling-tree-refs! body' tree-arg-syms)
@@ -1246,7 +1279,7 @@
            :treedefs {root-sym {:spec ... :leaves [{:path :sym :kind :type}]}}}"
   [params annotations body]
   (let [{:keys [params annotations treedefs env tree-arg-syms]}
-        (prepare-deftm-shape params annotations)
+        (prepare-deftm-shape params annotations (collect-symbols body))
         new-body (prepare-deftm-body body env tree-arg-syms)]
     {:params      params
      :annotations annotations

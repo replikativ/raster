@@ -38,3 +38,22 @@
                       (is (= (class (double-array 0)) (class double-values)))
                       (is (< (Math/abs (- single-value (double (aget ^floats single 0)))) 1.0e-6))
                       (is (< (Math/abs (- double-value (aget ^doubles double-values 0))) 1.0e-12)))))))))
+
+(params/defmodel qualified-loss
+  [w :- (Params (HMap :mandatory {:k/w (Param (Array double))
+                                  :q/w (Param (Array double))}))]
+  :- Double
+  (n/- (aget (:k/w w) 0) (aget (:q/w w) 0)))
+
+(deftest qualified-fields-through-training
+  (let [w {:k/w (double-array [5.0]) :q/w (double-array [2.0])}
+        step (params/compile-train-step #'qualified-loss {:optimizer :sgd})]
+    (is (= 3.0 (qualified-loss w)))
+    (is (= 3.0 ((params/compile-aot #'qualified-loss) w)))
+    (let [[loss grad] ((params/value+grad #'qualified-loss) w)]
+      (is (= 3.0 loss))
+      (is (= [1.0] (vec (:k/w grad))))
+      (is (= [-1.0] (vec (:q/w grad)))))
+    (is (= 3.0 ((:train-fn step) w 100.0 0.125)))
+    (is (= [4.875] (vec (:k/w w))))
+    (is (= [2.125] (vec (:q/w w))))))

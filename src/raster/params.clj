@@ -261,14 +261,17 @@
 ;; ----------------------------------------------------------------------
 
 (defn- path-key
-  "Stable keyword key for a leaf path. (path-key [:layers 0 :Wq]) => :layers.0.Wq.
-  Uses '.' as separator: '/' would make a multi-slash keyword that violates the
-  keyword spec (≤1 slash) and that rewrite-clj/cljfmt can't parse, while '__'
-  could collide with the wrapper sym names."
+  "Keep :layers.0.Wq for ordinary paths. Escape delimiters inside keyword
+  components so nested fields and qualified keys have distinct optimizer state."
   [path]
-  (keyword (str/join "."
-                     (map (fn [p] (if (keyword? p) (name p) (str p)))
-                          path))))
+  (let [escape (fn [s] (-> s (str/replace "%" "%25") (str/replace "." "%2E")
+                           (str/replace "/" "%2F")))
+        component (fn [p]
+                    (if (keyword? p)
+                      (str (when-let [ns (namespace p)] (str (escape ns) "%3A"))
+                           (escape (name p)))
+                      (str p)))]
+    (keyword (str/join "." (map component path)))))
 
 (defn leaves-by-kind
   "Return a flat map of {path-key -> leaf-value} for leaves matching `kind`.

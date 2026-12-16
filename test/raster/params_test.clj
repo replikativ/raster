@@ -126,3 +126,12 @@
         "smoke check setup")
     (is (= '[w__W w__b] (mapv :sym (:leaves td)))
         "leaves are in sorted-key canonical order")))
+
+(deftest optimizer-paths-do-not-collapse-fields
+  (let [spec '(HMap {:k/w (Param Long) :q/w (Param Long) :a.b (Param Long)
+                     :a (HMap {:b (Param Long)}) :a%2Eb (Param Long)})
+        w {:k/w 1 :q/w 2 :a.b 3 :a {:b 4} :a%2Eb 5}
+        flat (rp/trainable-leaves spec w)]
+    (is (= 5 (count flat)))
+    (is (= {:k/w 2 :q/w 3 :a.b 4 :a {:b 5} :a%2Eb 6}
+           (rp/unflatten-by-kind :param spec w (update-vals flat inc))))))
