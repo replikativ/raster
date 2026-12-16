@@ -136,6 +136,12 @@
   [opts]
   (get opts (keyword "typed.cljc.checker.check" "check-expr")))
 
+(defn- checked-invoke
+  "Finish the callee like TypedClojure normal-invoke. Receive checked
+   arguments so nested calls are never traversed a second time here."
+  [expr cargs opts]
+  (assoc expr :fn ((check-expr-from-opts opts) (:fn expr) nil opts) :args cargs))
+
 (defn- make-value-propagating-handler
   "Create an invoke-special handler that propagates Value types through
   a numeric operation. When all args are (t/Val <number>), computes the
@@ -152,8 +158,8 @@
               (when (every? number? vals)
                 (let [result (apply op-fn vals)]
                   (-> expr
-                      (assoc :args cargs
-                             u/expr-type (below/maybe-check-below
+                      (checked-invoke cargs opts)
+                      (assoc u/expr-type (below/maybe-check-below
                                           (r/ret (r/Value-maker result))
                                           expected
                                           opts))))))))))))
@@ -189,8 +195,8 @@
             t (r/ret-t (u/expr-type (first cargs)))]
         (when (and (r/Value? t) (number? (:val t)))
           (-> expr
-              (assoc :args cargs
-                     u/expr-type (below/maybe-check-below
+              (checked-invoke cargs opts)
+              (assoc u/expr-type (below/maybe-check-below
                                   (r/ret (r/Value-maker (inc (:val t))))
                                   expected
                                   opts))))))))
@@ -203,8 +209,8 @@
             t (r/ret-t (u/expr-type (first cargs)))]
         (when (and (r/Value? t) (number? (:val t)))
           (-> expr
-              (assoc :args cargs
-                     u/expr-type (below/maybe-check-below
+              (checked-invoke cargs opts)
+              (assoc u/expr-type (below/maybe-check-below
                                   (r/ret (r/Value-maker (dec (:val t))))
                                   expected
                                   opts))))))))
@@ -334,8 +340,8 @@
                         (r/ret promoted)))]
           (when ret
             (-> expr
-                (assoc :args cargs
-                       u/expr-type (below/maybe-check-below ret expected opts)))))))))
+                (checked-invoke cargs opts)
+                (assoc u/expr-type (below/maybe-check-below ret expected opts)))))))))
 
 ;; Register promoting handlers for arithmetic ops. These override TC's normal
 ;; overload resolution with promotion-aware, single-check type inference,
@@ -386,8 +392,8 @@
         ;; Accept if index is any integer type and array is a known array type
         (when (and elem-type idx-info (= :integer (:category idx-info)))
           (-> expr
-              (assoc :args cargs
-                     u/expr-type (below/maybe-check-below
+              (checked-invoke cargs opts)
+              (assoc u/expr-type (below/maybe-check-below
                                   (r/ret elem-type)
                                   expected
                                   opts))))))))
@@ -403,8 +409,8 @@
         ;; Accept if index is any integer type and array is a known array type
         (when (and elem-type idx-info (= :integer (:category idx-info)))
           (-> expr
-              (assoc :args cargs
-                     u/expr-type (below/maybe-check-below
+              (checked-invoke cargs opts)
+              (assoc u/expr-type (below/maybe-check-below
                                   (r/ret elem-type)
                                   expected
                                   opts))))))))

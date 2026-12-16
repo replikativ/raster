@@ -72,3 +72,12 @@
     (is (= 'double (:ret-tag shadow)))
     (is (not (contains? (:binding-tags shadow) 'y)))
     (is (= {'y 'double} (:binding-tags known)))))
+
+(deftest extension-preserves-checked-call-identities
+  (let [result (inf/check-method-form 'chain '[x] '[Double] '[(n/* (n/+ x x) x)] here)
+        body (get-in result [:checked-ast :methods 0 :body :ret])]
+    (is (nil? (:ex result)))
+    (is (empty? (:type-errors result)))
+    (is (identical? #'n/* (get-in body [:fn :var])))
+    (is (identical? #'n/+ (get-in body [:args 0 :fn :var])))
+    (is (= 'double (inf/checked-node-tag body)))))

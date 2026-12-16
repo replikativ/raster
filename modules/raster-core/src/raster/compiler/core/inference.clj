@@ -208,6 +208,10 @@
       (symbol? t) (or (class-sym->dispatch-tag t) (get tc-alias->dispatch-tag t))
       :else (tc-type->tag t))))
 
+(defn ^:no-doc checked-node-tag [node]
+  (when-let [tcr (get node tc-expr-type-key)]
+    (tcr->dispatch-tag tcr)))
+
 (defn- collect-binding-types-from-checked-ast
   "Walk a TC :checked-ast, collecting {binding-sym → dispatch-tag} from the
    u/expr-type stamped on each :let / :loop binding node. This replaces reading
@@ -228,8 +232,7 @@
                 (when (#{:let :loop} (:op x))
                   (doseq [b (:bindings x)]
                     (let [sym (:form b)
-                          tag (when-let [tcr (get b tc-expr-type-key)]
-                                (tcr->dispatch-tag tcr))]
+                          tag (checked-node-tag b)]
                       ;; Retain missing evidence too. An unrepresentable inner
                       ;; binding must veto a name-wide hint from an outer one.
                       (when (symbol? sym)
@@ -285,6 +288,23 @@
                           (.getMessage first-error) " → retry: " (.getMessage retry-error))))
           nil)))))
 
+(defn ^:no-doc check-method-form
+  "Single TypedClojure request used by the legacy projection and checked IR experiments.
+  The result includes diagnostics. Consumers must reject errors before reading the AST."
+  [fn-name params annotations body source-ns]
+  (let [check-fn (tc-check-form-info source-ns)
+        fn-params (vec (mapcat (fn [p ann]
+                                 (let [tc-type (if ann
+                                                 (raster-ann->tc-type ann)
+                                                 'clojure.core.typed/Any)]
+                                   [p :- tc-type]))
+                               params annotations))
+        body-expr (if (= 1 (count body)) (first body) (cons 'do body))
+        wrapped (list 'clojure.core.typed/fn fn-params body-expr)]
+    ;; Resolve referred operations in the defining namespace.
+    (binding [*ns* (if source-ns (the-ns source-ns) *ns*)]
+      (check-with-ast-fallback check-fn wrapped fn-name))))
+
 (defn tc-analyze-deftm-body
   "Analyze a deftm body once with Typed Clojure.
 
@@ -306,21 +326,7 @@
     ;; These are polymorphic fallbacks where TC can't add value — every operation
     ;; on Any will fail type checking, producing noise.
     (when (some some? annotations)
-      (let [check-fn (tc-check-form-info source-ns)
-            fn-params (vec (mapcat (fn [p ann]
-                                     (let [tc-type (if ann
-                                                     (raster-ann->tc-type ann)
-                                                     'clojure.core.typed/Any)]
-                                       [p :- tc-type]))
-                                   params annotations))
-            body-expr (if (= 1 (count body)) (first body) (cons 'do body))
-            wrapped (list 'clojure.core.typed/fn fn-params body-expr)
-            ;; Resolve refer'd ops against the body's own namespace.
-            result (binding [*ns* (if source-ns
-                                    (if (instance? clojure.lang.Namespace source-ns)
-                                      source-ns (the-ns source-ns))
-                                    *ns*)]
-                     (check-with-ast-fallback check-fn wrapped fn-name))]
+      (let [result (check-method-form fn-name params annotations body source-ns)]
         (when result
           (when (and (seq (:type-errors result))
                      (or *tc-warn-on-error?*
