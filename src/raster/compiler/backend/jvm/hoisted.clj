@@ -6,7 +6,8 @@
    The wrapper handles its own lifecycle: on the first invoke() call,
    it allocates buffers by calling the initFn. No Clojure fn wrapper
    needed on the hot path — the wrapper IS the callable."
-  (:require [raster.compiler.backend.jvm.bytecode :as bytecode]
+  (:require [raster.compiler.backend.jvm.carrier :as carrier :refer [class-desc-of]]
+            [raster.compiler.backend.jvm.bytecode :as bytecode]
             [raster.compiler.core.types :as types]
             [raster.compiler.core.method-entry :as me])
   (:import [java.lang.classfile ClassFile]
@@ -28,14 +29,6 @@
 (def ^:private bool-box-cd (ClassDesc/of "java.lang" "Boolean"))
 ;; AFunction extends AFn and implements IObj (metadata), Comparator, Serializable
 (def ^:private afn-cd (ClassDesc/of "clojure.lang" "AFunction"))
-
-(defn- class-desc-of [^Class cls]
-  (ClassDesc/ofDescriptor (.descriptorString cls)))
-
-(defn- tag->jvm-info [tag _source-ns]
-  (let [ptj @(resolve 'raster.compiler.backend.jvm.bytecode/param-tag->jvm)
-        info (ptj tag)]
-    (assoc info :class Object)))
 
 (defn- emit-load [code stack-type slot]
   (case stack-type
@@ -97,28 +90,24 @@
         statics-class (:class statics-result)
         statics-cd (class-desc-of statics-class)
         {:keys [field-tags fn-param-tags return-tag compute-name iface-class]} instance-spec
-        src-ns (or (:source-ns (first fn-specs)) *ns*)
-        field-infos (mapv #(tag->jvm-info % src-ns) field-tags)
+        field-infos (mapv carrier/specialized-info field-tags)
         field-names (mapv #(str "f" %) (range (count field-tags)))
         field-cds (mapv :class-desc field-infos)
-        fn-param-infos (mapv #(tag->jvm-info % src-ns) fn-param-tags)
+        fn-param-infos (mapv carrier/specialized-info fn-param-tags)
         ;; IFn__ typed params (function parameters) use Object in the method
         ;; signature. The compiled body has an instanceof guard for typed dispatch.
         ;; This allows callers to pass plain IFn dispatch functions.
         fn-param-cds (mapv (fn [info tag]
                              (if (and (= :ref (:stack-type info))
                                       (symbol? tag)
-                                      (.contains (str tag) "IFn__"))
+                                      (carrier/typed-interface? tag))
                                obj-cd
                                (:class-desc info)))
                            fn-param-infos fn-param-tags)
-        ret-info (tag->jvm-info return-tag src-ns)
+        ret-info (carrier/specialized-info return-tag)
         iface-cd (class-desc-of iface-class)
         compute-method (get (:methods statics-result) compute-name)
-        compute-param-types (.getParameterTypes ^java.lang.reflect.Method compute-method)
-        compute-mt (MethodTypeDesc/of
-                    (class-desc-of (.getReturnType ^java.lang.reflect.Method compute-method))
-                    (into-array ClassDesc (mapv class-desc-of compute-param-types)))
+        compute-mt (carrier/method-desc compute-method)
         compute-mn (.getName ^java.lang.reflect.Method compute-method)
         void-cd (ClassDesc/ofDescriptor "V")
         empty-cds (into-array ClassDesc [])

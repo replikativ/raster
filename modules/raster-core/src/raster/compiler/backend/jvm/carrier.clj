@@ -1,10 +1,13 @@
 (ns raster.compiler.backend.jvm.carrier
   "Physical stack results for retained JVM operations. A missing proof forbids
    primitive transport. This never infers a source type or removes evaluation."
-  (:require [raster.compiler.core.dtype :as dtype]
+  (:require [raster.compiler.core.types :as types]
+            [raster.compiler.core.dtype :as dtype]
             [raster.compiler.core.op-descriptor :as op]
             [raster.compiler.core.source-arithmetic :as arithmetic]
-            [raster.compiler.core.value-completion :as completion]))
+            [raster.compiler.core.value-completion :as completion])
+  (:import [java.lang.constant ClassDesc MethodTypeDesc]
+           [java.lang.reflect Method]))
 
 (defn- literal-result
   "Physical primitive carrier of a supported retained numeric literal. Magnitude
@@ -52,6 +55,65 @@
         (.equals c Character/TYPE) :int
         (.equals c Void/TYPE) :void
         :else :ref))
+
+(defn class-desc-of ^ClassDesc [^Class c]
+  (ClassDesc/ofDescriptor (.descriptorString c)))
+
+(defn method-desc ^MethodTypeDesc [^Method method]
+  (MethodTypeDesc/of (class-desc-of (.getReturnType method))
+                     (into-array ClassDesc (map class-desc-of (.getParameterTypes method)))))
+
+(defn typed-interface? [tag]
+  (and tag (.contains (str tag) "IFn__")))
+
+(defn- layout [^Class cls]
+  {:class cls :class-desc (class-desc-of cls) :stack-type (class-type->stack cls)})
+
+(defn- named-class [tag]
+  (when tag
+    (try (Class/forName (str tag) false (.getClassLoader (class named-class)))
+         (catch ClassNotFoundException _ nil))))
+
+(defn- common-class [tag]
+  (case tag
+    objects (Class/forName "[Ljava.lang.Object;")
+    Void Void/TYPE
+    (get types/tag->java-class tag)))
+
+(defn specialized-info
+  "Physical ABI for specialized methods, hoisted fields and wrapper methods.
+   The incoming hints are already normalized. Preserve narrow descriptors
+   even when their operand stack representation is int."
+  [tag]
+  (layout (or (when (class? tag) tag)
+              (common-class tag)
+              (when (#{'Byte 'Short 'Character} tag)
+                (get types/tag->java-class (types/boxed->primitive-tag tag)))
+              (named-class tag)
+              Object)))
+
+(defn deftm-info
+  "Physical ABI for discovered deftm siblings. Dispatch annotations use
+   boxed names for numeric scalars and erase callable parameters so a plain
+   IFn can still take the guarded branch. Keep the original source namespace
+   for unqualified reference hints."
+  [tag source-ns]
+  (layout
+   (cond
+     (or (nil? tag) (typed-interface? tag)) Object
+     (= 'Number tag) Number
+     :else
+     ;; Discovered sibling methods historically erase the narrow integral
+     ;; hints. Changing that ABI requires updating their bridges as well.
+     (or (when-not (#{'byte 'short 'char} tag)
+           (common-class tag))
+         (when (#{'Double 'Float 'Integer 'Long} tag)
+           (get types/tag->java-class (types/boxed->primitive-tag tag)))
+         (named-class tag)
+         (when source-ns
+           (let [resolved (ns-resolve source-ns (symbol (str tag)))]
+             (when (class? resolved) resolved)))
+         Object))))
 
 (defn completion-result [{:keys [contract]}]
   (when (#{:jvm-bytecode-floating-input :jvm-bytecode-integral-input} (:source-context contract))

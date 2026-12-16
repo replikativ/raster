@@ -5,7 +5,7 @@
   Architecture: macroexpand-all first, then handle only Clojure's ~12
   special forms + function calls.  Same approach as partial-cps/ioc.clj.
   This generalizes to arbitrary Clojure code in deftm bodies."
-  (:require [raster.compiler.backend.jvm.carrier :as carrier :refer [class-type->stack]]
+  (:require [raster.compiler.backend.jvm.carrier :as carrier :refer [class-type->stack class-desc-of typed-interface?]]
             [raster.compiler.backend.jvm.invocation :as invocation]
             [raster.compiler.ir.par :as par]
             [raster.compiler.ir.form :as form-ir]
@@ -114,10 +114,6 @@
       :double (.ldc code (double value)))
     carrier))
 
-(defn- typed-interface?
-  "True if this symbol/string names a Raster typed function interface (IFn__)."
-  [s] (and s (.contains (str s) "IFn__")))
-
 ;; ================================================================
 (def ^:private string-cd (ClassDesc/ofDescriptor "Ljava/lang/String;"))
 
@@ -139,9 +135,6 @@
         (DynamicConstantDesc/ofNamed ConstantDescs/BSM_INVOKE "_"
                                      (ClassDesc/ofDescriptor "Lclojure/lang/Var;")
                                      (into-array ConstantDesc [rt-var-handle ns-name sym-name]))))
-
-(defn- class-desc-of ^ClassDesc [^Class c]
-  (ClassDesc/ofDescriptor (.descriptorString c)))
 
 (declare infer-arg-stack-type-structural)
 
@@ -351,8 +344,7 @@
       (when method
         {:class (class-desc-of cls-class)
          :method meth-name
-         :method-type (MethodTypeDesc/of (class-desc-of (.getReturnType method))
-                                         (into-array ClassDesc (mapv class-desc-of (.getParameterTypes method))))
+         :method-type (carrier/method-desc method)
          :deftm-params params
          :deftm-call-args call-args
          :java-param-types (vec (.getParameterTypes method))}))))
@@ -2153,12 +2145,12 @@
       (.invokestatic code math-cd op mm-mt))
     target))
 
-(declare emit-boxed-ifn-call tag->jvm-info)
+(declare emit-boxed-ifn-call)
 
 (defn- emit-retained-array-checkcast
   [code tag stack-type verified? ctx]
   (when (and (= stack-type :ref) (not verified?))
-    (.checkcast code (:class-desc (tag->jvm-info tag (:source-ns ctx))))))
+    (.checkcast code (:class-desc (carrier/deftm-info tag (:source-ns ctx))))))
 
 (defn- emit-untyped-array-call
   "Use Clojure's existing runtime array dispatch when no array storage type is retained.
@@ -5119,7 +5111,7 @@
   (into #{} (map :var) (scan-deftm-inputs forms source-ns)))
 
 ;; ================================================================
-;; tag->jvm-info — type tag to JVM descriptor mapping
+;; Retained method inputs
 ;; ================================================================
 
 (defn ^:no-doc emission-input-snapshots
@@ -5147,91 +5139,6 @@
            (types/abstract-dispatch?
             (types/resolve-type-reference-symbol (or source-ns *ns*) tag false)))
     'Object tag))
-
-(defn- tag->jvm-info
-  "Map a deftm type tag to JVM type information.
-  Returns {:class Class, :class-desc ClassDesc, :stack-type keyword}"
-  [tag source-ns]
-  (case tag
-    (double Double) {:class Double/TYPE :class-desc D-cd :stack-type :double}
-    (long Long)     {:class Long/TYPE :class-desc J-cd :stack-type :long}
-    (int Integer)   {:class Integer/TYPE :class-desc I-cd :stack-type :int}
-    boolean         {:class Boolean/TYPE :class-desc (ClassDesc/ofDescriptor "Z") :stack-type :bool}
-    (float Float)   {:class Float/TYPE :class-desc F-cd :stack-type :float}
-    (void Void)     {:class Void/TYPE :class-desc V-cd :stack-type :void}
-    ;; Array types — use typed descriptors ([D, [J, etc.) for precise
-    ;; method signatures. Matches param-tag->jvm and typed interface params.
-    doubles         {:class (Class/forName "[D") :class-desc dblarr-cd :stack-type :ref}
-    floats          {:class (Class/forName "[F") :class-desc fltarr-cd :stack-type :ref}
-    longs           {:class (Class/forName "[J") :class-desc lngarr-cd :stack-type :ref}
-    ints            {:class (Class/forName "[I") :class-desc intarr-cd :stack-type :ref}
-    bytes           {:class (Class/forName "[B") :class-desc (ClassDesc/ofDescriptor "[B") :stack-type :ref}
-    shorts          {:class (Class/forName "[S") :class-desc (ClassDesc/ofDescriptor "[S") :stack-type :ref}
-    chars           {:class (Class/forName "[C") :class-desc (ClassDesc/ofDescriptor "[C") :stack-type :ref}
-    booleans        {:class (Class/forName "[Z") :class-desc (ClassDesc/ofDescriptor "[Z") :stack-type :ref}
-    objects         {:class (Class/forName "[Ljava.lang.Object;") :class-desc objarr-cd :stack-type :ref}
-    Number          {:class Number :class-desc number-cd :stack-type :ref}
-    Object          {:class Object :class-desc obj-cd :stack-type :ref}
-    ;; Default: resolve class from tag symbol
-    (if (nil? tag)
-      {:class Object :class-desc obj-cd :stack-type :ref}
-      (let [tag-str (str tag)]
-        (if (typed-interface? tag-str)
-          ;; Fn-typed params: keep JVM type as Object so the wrapper doesn't
-          ;; CHECKCAST (which fails for plain defn callers). The BC body uses
-          ;; the :hint metadata for typed invokeinterface when available.
-          {:class Object :class-desc obj-cd :stack-type :ref}
-          (let [cls (or (try (Class/forName tag-str) (catch Exception _ nil))
-                        (when source-ns
-                          (when-let [r (ns-resolve source-ns (symbol tag-str))]
-                            (when (class? r) r)))
-                        Object)]
-            {:class cls
-             :class-desc (class-desc-of cls)
-             :stack-type :ref}))))))
-
-(defn- param-tag->jvm
-  "Map a specialized function param type hint to JVM descriptor info for fn-spec params.
-  Returns {:class-desc ClassDesc, :stack-type keyword}"
-  [tag]
-  (if (class? tag)
-    {:class tag :class-desc (class-desc-of tag) :stack-type (class-type->stack tag)}
-    (case tag
-    double   {:class-desc D-cd :stack-type :double}
-    float    {:class-desc F-cd :stack-type :float}
-    long     {:class-desc J-cd :stack-type :long}
-    int      {:class-desc I-cd :stack-type :int}
-    ;; byte/short/char are int-width on the JVM stack; without these cases a
-    ;; Byte-tagged deftm param fell to the boxed default while the typed
-    ;; interface declared primitive B — a VerifyError'ing bridge mismatch
-    ;; (surfaced converting raster.types.int8 ops to deftm).
-    (byte Byte)      {:class-desc (ClassDesc/ofDescriptor "B") :stack-type :int}
-    (short Short)    {:class-desc (ClassDesc/ofDescriptor "S") :stack-type :int}
-    (char Character) {:class-desc (ClassDesc/ofDescriptor "C") :stack-type :int}
-    ;; Void deftms must compile to a V-returning method — the $TI wrapper's
-    ;; invk already handles crd "V" (aconst_null). Without this case 'void
-    ;; fell to the Class/forName default → Object descriptor while emit-body
-    ;; produced :void → bare RETURN in an Object method (VerifyError on the
-    ;; first direct JVM call of a monomorphic Void deftm).
-    (void Void) {:class-desc V-cd :stack-type :void}
-    boolean  {:class-desc (ClassDesc/ofDescriptor "Z") :stack-type :bool}
-    objects  {:class (Class/forName "[Ljava.lang.Object;") :class-desc objarr-cd :stack-type :ref}
-    doubles  {:class (Class/forName "[D") :class-desc dblarr-cd :stack-type :ref}
-    floats   {:class (Class/forName "[F") :class-desc fltarr-cd :stack-type :ref}
-    longs    {:class (Class/forName "[J") :class-desc (ClassDesc/ofDescriptor "[J") :stack-type :ref}
-    ints     {:class (Class/forName "[I") :class-desc (ClassDesc/ofDescriptor "[I") :stack-type :ref}
-    bytes    {:class (Class/forName "[B") :class-desc (ClassDesc/ofDescriptor "[B") :stack-type :ref}
-    shorts   {:class (Class/forName "[S") :class-desc (ClassDesc/ofDescriptor "[S") :stack-type :ref}
-    chars    {:class (Class/forName "[C") :class-desc (ClassDesc/ofDescriptor "[C") :stack-type :ref}
-    booleans {:class (Class/forName "[Z") :class-desc (ClassDesc/ofDescriptor "[Z") :stack-type :ref}
-    Number   {:class Object :class-desc obj-cd :stack-type :ref}
-    Object   {:class Object :class-desc obj-cd :stack-type :ref}
-    ;; Default: try to resolve class (handles IFn__ interfaces, defvalue types, etc.)
-    (let [tag-str (str tag)]
-      (if-let [cls (when (pos? (count tag-str))
-                     (try (Class/forName tag-str) (catch Exception _ nil)))]
-        {:class cls :class-desc (class-desc-of cls) :stack-type :ref}
-        {:class Object :class-desc obj-cd :stack-type :ref})))))
 
 ;; ================================================================
 ;; compile-specialized-class!
@@ -5285,13 +5192,13 @@
                                    method-params (filterv #(or (symbol? %) (vector? %)) params)
                                    param-jvm-infos (mapv (fn [p]
                                                            (if (symbol? p)
-                                                             (param-tag->jvm (:tag (meta p)))
+                                                             (carrier/specialized-info (:tag (meta p)))
                                                              ;; destructuring vector → Object
                                                              {:class-desc obj-cd :stack-type :ref}))
                                                          method-params)
                                    param-descs (mapv :class-desc param-jvm-infos)
                                    param-stack-types (mapv :stack-type param-jvm-infos)
-                                   ret-jvm (param-tag->jvm return-tag)
+                                   ret-jvm (carrier/specialized-info return-tag)
                                    ret-cd (:class-desc ret-jvm)
                                    ret-st (:stack-type ret-jvm)
                                    mt (MethodTypeDesc/of ret-cd
@@ -5317,8 +5224,8 @@
                                     deftm-params (:raster.core/deftm-params m)
                                     deftm-tags (mapv (partial physical-tag deftm-ns) (:raster.core/deftm-tags m))
                                     return-tag (:raster.core/return-tag m)
-                                    param-infos (mapv #(tag->jvm-info % deftm-ns) deftm-tags)
-                                    return-info (tag->jvm-info (or return-tag 'Object) deftm-ns)
+                                    param-infos (mapv #(carrier/deftm-info % deftm-ns) deftm-tags)
+                                    return-info (carrier/deftm-info (or return-tag 'Object) deftm-ns)
                                     param-cds (mapv :class-desc param-infos)
                                     mt (MethodTypeDesc/of (:class-desc return-info)
                                                           (into-array ClassDesc param-cds))
@@ -5667,16 +5574,13 @@
         result (compile-specialized-class! class-name [spec])
         method-sym (symbol method-name)
         method (get (:methods result) method-sym)
-        ;; Compute method-type and return-stack-type for callers that need them
-        param-jvm-infos (mapv #(param-tag->jvm %) tags)
-        ret-jvm (param-tag->jvm (or return-tag 'Object))
-        mt (MethodTypeDesc/of (:class-desc ret-jvm)
-                              (into-array ClassDesc (mapv :class-desc param-jvm-infos)))]
+        ;; Report the descriptor actually emitted, including erased parameters.
+        mt (carrier/method-desc method)]
     {:class (:class result)
      :method method
      :class-desc (class-desc-of (:class result))
      :method-type mt
-     :return-stack-type (:stack-type ret-jvm)
+     :return-stack-type (class-type->stack (.getReturnType ^java.lang.reflect.Method method))
      :bytes (:bytes result)}))
 
 (defn- fresh-input-method-name

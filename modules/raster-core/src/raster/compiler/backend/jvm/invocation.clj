@@ -1,13 +1,11 @@
 (ns raster.compiler.backend.jvm.invocation
   "Lower resolved Raster interfaces. The receiver is an operand, evaluated
    and checked before the arguments. Its identity survives nested calls."
-  (:require [raster.compiler.backend.jvm.carrier :as carrier])
+  (:require [raster.compiler.backend.jvm.carrier :as carrier :refer [class-desc-of]])
   (:import [java.lang.classfile CodeBuilder]
            [java.lang.constant ClassDesc ConstantDesc ConstantDescs DynamicConstantDesc
                                MethodTypeDesc MethodHandleDesc DirectMethodHandleDesc$Kind]
            [java.lang.reflect Method]))
-
-(defn- desc [^Class cls] (ClassDesc/ofDescriptor (.descriptorString cls)))
 
 (defn plan [^Class iface arity mode ret-tag preserve? consumer]
   (let [matches (filter #(and (= "invk" (.getName ^Method %))
@@ -31,8 +29,8 @@
                       nil))
           conversion (when (and global? preserve? (= result Object)
                                 (#{Float/TYPE Double/TYPE} consumer)) consumer)]
-      {:method method :mode mode :interface (desc iface) :parameters params
-       :descriptor (MethodTypeDesc/of (desc result) (into-array ClassDesc (map desc params)))
+      {:method method :mode mode :interface (class-desc-of iface) :parameters params
+       :descriptor (carrier/method-desc method)
        :adapted adapted :conversion conversion :return-carrier (or adapted result)
        :stack (carrier/class-type->stack (or conversion adapted result))})))
 
@@ -41,14 +39,14 @@
    a Var nor an implementation. Only the immediate consumer can authorize
    a Number conversion. asType alone would reject custom Number results."
   [target carrier]
-  (let [mh (desc java.lang.invoke.MethodHandle)
+  (let [mh (class-desc-of java.lang.invoke.MethodHandle)
         filter-return (MethodHandleDesc/ofMethod
-                       DirectMethodHandleDesc$Kind/STATIC (desc java.lang.invoke.MethodHandles)
+                       DirectMethodHandleDesc$Kind/STATIC (class-desc-of java.lang.invoke.MethodHandles)
                        "filterReturnValue" (MethodTypeDesc/of mh (into-array ClassDesc [mh mh])))
-        unbox (MethodHandleDesc/ofMethod DirectMethodHandleDesc$Kind/VIRTUAL (desc Number)
+        unbox (MethodHandleDesc/ofMethod DirectMethodHandleDesc$Kind/VIRTUAL (class-desc-of Number)
                                          (if (= carrier Double/TYPE) "doubleValue" "floatValue")
-                                         (MethodTypeDesc/of (desc carrier) (make-array ClassDesc 0)))
-        converter (.asType unbox (MethodTypeDesc/of (desc carrier) (into-array ClassDesc [(desc Object)])))]
+                                         (MethodTypeDesc/of (class-desc-of carrier) (make-array ClassDesc 0)))
+        converter (.asType unbox (MethodTypeDesc/of (class-desc-of carrier) (into-array ClassDesc [(class-desc-of Object)])))]
     (DynamicConstantDesc/ofNamed ConstantDescs/BSM_INVOKE "_" mh
                                  (into-array ConstantDesc [filter-return target converter]))))
 
@@ -79,9 +77,9 @@
     (when-not (= mode :local-typed-interface) (.checkcast code interface))
     (doseq [[i param] (map-indexed vector parameters)] (argument! i param))
     (if (or adapted conversion)
-      (.invokevirtual code (desc java.lang.invoke.MethodHandle) "invoke"
-                      (MethodTypeDesc/of (desc (or conversion adapted))
-                                         (into-array ClassDesc (cons interface (map desc parameters)))))
+      (.invokevirtual code (class-desc-of java.lang.invoke.MethodHandle) "invoke"
+                      (MethodTypeDesc/of (class-desc-of (or conversion adapted))
+                                         (into-array ClassDesc (cons interface (map class-desc-of parameters)))))
       (.invokeinterface code interface "invk" descriptor))
     (when guard? (.labelBinding code done))
     stack))
