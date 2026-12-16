@@ -7,10 +7,10 @@
 (defn comparison-carrier
   "Select the common comparison carrier from independently known operand carriers.
    Unlike arithmetic promotion, mixed Float/integer comparisons widen to Double.
-   Unknown/Object carriers retain the JVM emitter's Double conversion path; this
-   decision is not evidence that those conversions complete normally."
+   References and booleans require the original generic comparison semantics."
   [left right]
   (cond
+    (or (#{:ref :bool} left) (#{:ref :bool} right)) :ref
     (= [:int :int] [left right]) :int
     (and (#{:int :long} left) (#{:int :long} right)) :long
     (= [:float :float] [left right]) :float

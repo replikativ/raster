@@ -2224,81 +2224,55 @@
                 (emit-arith-op code op target)
                 (recur (rest remaining) target)))))))))
 
-(defn- emit-comparison
-  "Emit comparison bytecode. Uses int/long comparison when both operands are
-   integer types (enables C2 loop optimizations: unrolling, auto-vectorization).
-   Floating comparisons choose the NaN direction so ordered predicates are false.
-   Only binary comparisons supported; chained comparisons like (< a b c)
-   must be desugared to (and (< a b) (< b c)) before reaching bytecode."
-  [code op args locals ctx]
-  (when (not= 2 (count args))
-    (throw (ex-info (str "Comparison " op " requires exactly 2 args in bytecode, got " (count args)
-                         ". Chained comparisons must be desugared before compilation.")
-                    {:op op :arg-count (count args)})))
-  (let [end-label  (.newLabel code)
-        true-label (.newLabel code)
-        ;; Peek at operand types before emitting, to choose the right strategy
-        a1 (first args) a2 (second args)
-        t1-hint (cond (and (seq? a1) (= 'int (first a1))) :int
-                      (and (seq? a1) (= 'long (first a1))) :long
-                      (and (seq? a1) (= 'float (first a1))) :float
-                      (and (symbol? a1) (= :int (:type (get locals a1)))) :int
-                      (and (symbol? a1) (= :long (:type (get locals a1)))) :long
-                      (and (symbol? a1) (= :float (:type (get locals a1)))) :float
-                      :else nil)
-        t2-hint (cond (and (seq? a2) (= 'int (first a2))) :int
-                      (and (seq? a2) (= 'long (first a2))) :long
-                      (and (seq? a2) (= 'float (first a2))) :float
-                      (and (symbol? a2) (= :int (:type (get locals a2)))) :int
-                      (and (symbol? a2) (= :long (:type (get locals a2)))) :long
-                      (and (symbol? a2) (= :float (:type (get locals a2)))) :float
-                      :else nil)
-        carrier (source-arithmetic/comparison-carrier t1-hint t2-hint)
-        use-int? (= carrier :int)
-        use-long? (= carrier :long)
-        use-float? (= carrier :float)]
-    (if use-int?
-      ;; Both int: use if_icmpXX (no conversion, fastest path for loop counters)
-      (let [t1 (emit-form code a1 locals ctx)
-            _ (when (not= t1 :int) (emit-coerce code t1 :int))
-            t2 (emit-form code a2 locals ctx)
-            _ (when (not= t2 :int) (emit-coerce code t2 :int))]
-        (case op
-          "<"  (.if_icmplt code true-label) "<=" (.if_icmple code true-label)
-          ">"  (.if_icmpgt code true-label) ">=" (.if_icmpge code true-label)
-          "==" (.if_icmpeq code true-label) "not=" (.if_icmpne code true-label)))
-      (if use-long?
-        ;; Both long (or mixed int/long → promote to long): use lcmp + ifXX
-        (let [t1 (emit-form code a1 locals ctx)
-              _ (when (not= t1 :long) (emit-coerce code t1 :long))
-              t2 (emit-form code a2 locals ctx)
-              _ (when (not= t2 :long) (emit-coerce code t2 :long))]
-          (.lcmp code)
-          (case op
-            "<"  (.iflt code true-label) "<=" (.ifle code true-label)
-            ">"  (.ifgt code true-label) ">=" (.ifge code true-label)
-            "==" (.ifeq code true-label) "not=" (.ifne code true-label)))
-        (if use-float?
-          ;; Both float: compare without f2d widening.
-          (let [t1 (emit-form code a1 locals ctx)
-                _ (when (not= t1 :float) (emit-coerce code t1 :float))
-                t2 (emit-form code a2 locals ctx)
-                _ (when (not= t2 :float) (emit-coerce code t2 :float))]
-            (emit-floating-order code :float op)
-            (case op
-              "<"  (.iflt code true-label) "<=" (.ifle code true-label)
-              ">"  (.ifgt code true-label) ">=" (.ifge code true-label)
-              "==" (.ifeq code true-label) "not=" (.ifne code true-label)))
-          ;; Default: promote both to double, retaining ordered NaN behavior.
-          (let [t1 (emit-form code a1 locals ctx)
-                _ (when (not= t1 :double) (emit-coerce code t1 :double))
-                t2 (emit-form code a2 locals ctx)
-                _ (when (not= t2 :double) (emit-coerce code t2 :double))]
-            (emit-floating-order code :double op)
-            (case op
-              "<"  (.iflt code true-label) "<=" (.ifle code true-label)
-              ">"  (.ifgt code true-label) ">=" (.ifge code true-label)
-              "==" (.ifeq code true-label) "not=" (.ifne code true-label))))))
+(declare emit-completed-value-spill! reload-completed-value!)
+
+(defn- emit-comparison-branch!
+  "One lowering for core predicates in value and branch positions. Choose
+   the carrier from actual operands, including literals and nested calls.
+   Preserve evaluation order and the predicate's original unordered sense."
+  [code op args locals ctx label invert?]
+  (let [ctx (dissoc ctx :void-context :object-result?)
+        operand (if (= op "not=") emit-object-value emit-form)
+        left (operand code (first args) locals ctx)
+        right (operand code (second args) locals ctx)
+        target (source-arithmetic/comparison-carrier left right)
+        branch (if invert?
+                 (case op "<" ">=" "<=" ">" ">" "<=" ">=" "<" "==" "not=" "not=" "==")
+                 op)]
+    ;; Only the right operand needs spilling when converting the lower value.
+    (when (not= left target)
+      (let [saved (emit-completed-value-spill! code ctx (constantly right))]
+        (emit-coerce code left target)
+        (reload-completed-value! code saved)))
+    (when (not= right target) (emit-coerce code right target))
+    (case target
+      :ref
+      (let [unequal? (= op "not=")]
+        ;; Core not= complements general equivalence, including nil and
+        ;; collection values. Numeric == instead uses Numbers.equiv.
+        (.invokestatic code (ClassDesc/of (if unequal? "clojure.lang.Util" "clojure.lang.Numbers"))
+                       (case op "<" "lt" "<=" "lte" ">" "gt" ">=" "gte" "equiv")
+                       (MethodTypeDesc/of Z-cd (into-array ClassDesc [obj-cd obj-cd])))
+        (if (= unequal? invert?) (.ifne code label) (.ifeq code label)))
+      :int
+      (case branch
+        "<" (.if_icmplt code label) "<=" (.if_icmple code label)
+        ">" (.if_icmpgt code label) ">=" (.if_icmpge code label)
+        "==" (.if_icmpeq code label) "not=" (.if_icmpne code label))
+      (:long :float :double)
+      (do
+        (if (= target :long) (.lcmp code) (emit-floating-order code target op))
+        (case branch
+          "<" (.iflt code label) "<=" (.ifle code label)
+          ">" (.ifgt code label) ">=" (.ifge code label)
+          "==" (.ifeq code label) "not=" (.ifne code label))))))
+
+(defn- emit-comparison [code op args locals ctx]
+  (when-not (= 2 (count args))
+    (throw (ex-info "Binary comparison required" {:op op :arg-count (count args)})))
+  (let [end-label (.newLabel code)
+        true-label (.newLabel code)]
+    (emit-comparison-branch! code op args locals ctx true-label false)
     ;; Produce primitive int 0/1 (:bool), NOT a boxed Boolean — matching the
     ;; type-predicate emitters above and Clojure's own intrinsic comparison
     ;; codegen. Consumers branch on :bool directly (if/when/loop → ifeq, 0=false)
@@ -2435,8 +2409,6 @@
       :long   (do (.laload code) :long)
       :int    (do (case arr-tag bytes (.baload code) shorts (.saload code) (.iaload code)) :int)
       :ref    (do (.aaload code) :ref)))))
-
-(declare emit-completed-value-spill! reload-completed-value!)
 
 (defn- emit-aset-completed-spills
   "Spill only this store's completed operands, at their original evaluation
@@ -2958,7 +2930,8 @@
                       ;; publication, after lazy child materialization. An
                       ;; unrelated whole-owner assertion here would interrupt
                       ;; that existing retry boundary.
-                      (= (the-ns 'clojure.core) (:ns (meta v))))))))))
+                      (and (identical? (the-ns 'clojure.core) (.ns ^clojure.lang.Var v))
+                           (= head (.sym ^clojure.lang.Var v))))))))))
 
 (defn- emit-deftm-invokestatic
   "Emit invokestatic for a compiled deftm method with typed argument coercions."
@@ -3772,37 +3745,6 @@
                     locals pairs)]
     (emit-body code body new-locals ctx)))
 
-(defn- comparison-pred-parts
-  "Return [op-name arg1 arg2] when `pred` is a 2-arg comparison the if-handler can
-   branch-fold to IF_ICMPxx — whether written bare/qualified (`(< a b)`,
-   `(raster.numeric/< a b)`) or devirtualized by the walker to `.invk`
-   (`(.invk raster.numeric/_lt__m_long_long-impl a b)`). Folding the .invk form is
-   essential for hot loops: otherwise every loop/`if` test compiles to an
-   invokedynamic call into the comparison impl (which boxes through
-   Boolean.TRUE/FALSE) instead of a single IF_ICMPxx — and C2's counted-loop
-   recognition needs the IF_ICMPxx at the back-edge."
-  [pred]
-  (when (and (seq? pred) (symbol? (first pred)))
-    (let [h (first pred)]
-      (cond
-        (and (contains? #{"<" "<=" ">" ">=" "==" "not="} (name h))
-             (= 2 (count (rest pred))))
-        [(name h) (nth pred 1) (nth pred 2)]
-
-        ;; devirtualized, pre-macroexpand: (.invk impl a b)
-        (and (= '.invk h) (= 3 (count (rest pred))) (symbol? (second pred)))
-        (when-let [op (util/impl->op (second pred))]
-          (when (contains? #{"<" "<=" ">" ">=" "==" "not="} (name op))
-            [(name op) (nth pred 2) (nth pred 3)]))
-
-        ;; devirtualized, post-macroexpand dot-form: (. impl invk a b)
-        ;; (macroexpand-all-preserving rewrites (.invk impl a b) to this)
-        (and (= '. h) (= 4 (count (rest pred)))
-             (= 'invk (nth pred 2)) (symbol? (nth pred 1)))
-        (when-let [op (util/impl->op (nth pred 1))]
-          (when (contains? #{"<" "<=" ">" ">=" "==" "not="} (name op))
-            [(name op) (nth pred 3) (nth pred 4)]))))))
-
 (defn- emit-if-handler
   "Emit bytecode for (if pred then else).
   Handles branch folding for int/long/double comparisons, Clojure truthiness
@@ -3818,61 +3760,14 @@
         has-else? (>= (count args) 3)
         else-label (.newLabel code)
         end-label  (.newLabel code)
-        ;; Branch folding: if pred is (< a b), emit IF_ICMPGE directly
-        ;; instead of materializing boolean. Critical for C2 counted loop
-        ;; recognition which requires IF_ICMPxx at the loop back-edge.
-        cmp-parts (comparison-pred-parts pred)
-        branch-folded?
-        (when cmp-parts
-          (let [pn (nth cmp-parts 0)
-                a1 (nth cmp-parts 1) a2 (nth cmp-parts 2)
-                val-ctx (dissoc ctx :void-context :object-result?)
-                t1 (emit-form code a1 locals val-ctx)
-                t2 (emit-form code a2 locals val-ctx)]
-            (cond
-                  ;; Both int → IF_ICMPxx (inverted for else branch)
-              (and (= t1 :int) (= t2 :int))
-              (do (case pn "<" (.if_icmpge code else-label) "<=" (.if_icmpgt code else-label)
-                        ">" (.if_icmple code else-label) ">=" (.if_icmplt code else-label)
-                        "==" (.if_icmpne code else-label) "not=" (.if_icmpeq code else-label))
-                  true)
-                  ;; Both long → LCMP + IFxx
-              (and (= t1 :long) (= t2 :long))
-              (do (.lcmp code)
-                  (case pn "<" (.ifge code else-label) "<=" (.ifgt code else-label)
-                        ">" (.ifle code else-label) ">=" (.iflt code else-label)
-                        "==" (.ifne code else-label) "not=" (.ifeq code else-label))
-                  true)
-                  ;; Both double: preserve the original predicate's NaN direction.
-              (and (= t1 :double) (= t2 :double))
-              (do (emit-floating-order code :double pn)
-                  (case pn "<" (.ifge code else-label) "<=" (.ifgt code else-label)
-                        ">" (.ifle code else-label) ">=" (.iflt code else-label)
-                        "==" (.ifne code else-label) "not=" (.ifeq code else-label))
-                  true)
-                  ;; Mixed types → coerce both to double
-              :else
-              (let [;; t2 on top, t1 below. Store t2, coerce t1, reload+coerce t2
-                    tmp (let [s @(:next-slot ctx)]
-                          (case t2
-                            (:int :bool) (do (.istore code s) (swap! (:next-slot ctx) inc) s)
-                            :float  (do (.fstore code s) (swap! (:next-slot ctx) inc) s)
-                            :long   (do (.lstore code s) (swap! (:next-slot ctx) + 2) s)
-                            :double (do (.dstore code s) (swap! (:next-slot ctx) + 2) s)
-                                ;; :ref — store as Object, will coerce to double on reload
-                            (do (.astore code s) (swap! (:next-slot ctx) inc) s)))]
-                (when (not= t1 :double) (emit-coerce code t1 :double))
-                (case t2 (:int :bool) (do (.iload code tmp) (.i2d code))
-                      :long (do (.lload code tmp) (.l2d code))
-                      :float (do (.fload code tmp) (.f2d code))
-                      :double (.dload code tmp)
-                             ;; :ref — reload Object, unbox to double
-                      (do (.aload code tmp) (emit-coerce code :ref :double)))
-                (emit-floating-order code :double pn)
-                (case pn "<" (.ifge code else-label) "<=" (.ifgt code else-label)
-                      ">" (.ifle code else-label) ">=" (.iflt code else-label)
-                      "==" (.ifne code else-label) "not=" (.ifeq code else-label))
-                true))))
+        ;; A lexical function, user overload or late-bound .invk retains
+        ;; its ordinary callable semantics even when named like a comparison.
+        h (when (seq? pred) (first pred))
+        branch-folded? (and (symbol? h) (= 3 (count pred))
+                            (#{"<" "<=" ">" ">=" "==" "not="} (name h))
+                            (not (contains? locals h)) (is-clojure-core? h ctx))
+        _ (when branch-folded?
+            (emit-comparison-branch! code (name h) (rest pred) locals ctx else-label true))
         ;; Predicate must always produce a value (to branch on),
         ;; so strip :void-context from ctx.
         pred-type (when-not branch-folded?

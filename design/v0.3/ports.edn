@@ -21,12 +21,13 @@
    :sources [raster.compiler.core.dtype raster.compiler.core.numeric-constant
              raster.compiler.core.op-descriptor raster.compiler.core.source-arithmetic
              raster.compiler.core.util raster.compiler.ir.form raster.compiler.backend.intrinsics]
-   :tests [raster.compiler.core.dtype-test raster.compiler.core.numeric-constant-test]}
+   :tests [raster.compiler.core.dtype-test raster.compiler.core.numeric-constant-test
+           raster.compiler.core.source-arithmetic-test]}
   {:owner :b1/jvm
    :sources [raster.compiler.backend.jvm.bytecode raster.compiler.backend.jvm.split
              raster.compiler.backend.jvm.valhalla raster.runtime.callsites raster.compiler.support.mangled]
    :tests [raster.compiler.core.resolved-dispatch-test raster.compiler.core.index-test
-           raster.compiler.backend.jvm.float-test]}
+           raster.compiler.backend.jvm.float-test raster.compiler.backend.jvm.comparison-test]}
   {:owner :b1/parallel
    :sources [raster.par raster.par.runtime raster.compiler.ir.par raster.compiler.ir.contract
              raster.compiler.ir.contract-stages raster.compiler.passes.parallel.descriptors

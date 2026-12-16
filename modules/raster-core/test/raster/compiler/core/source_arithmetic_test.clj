@@ -9,8 +9,10 @@
                           [:double [:double :double :double :double]]]
           [right result] (map vector [:int :long :float :double] expected)]
     (is (= result (arithmetic/comparison-carrier left right))))
-  (doseq [[left right] [[:ref :int] [nil :float] [:float nil]]]
+  (doseq [[left right] [[nil :float] [:float nil]]]
     (is (= :double (arithmetic/comparison-carrier left right))))
+  (doseq [[left right] [[:ref :int] [:long :ref] [:ref :ref] [:bool :bool]]]
+    (is (= :ref (arithmetic/comparison-carrier left right))))
   ;; Source oracle: narrowing the integer to Float here silently changes true to false.
   (is (< (float 16777216) (int 16777217)))
   (is (< (float 16777216) (long 16777217))))
