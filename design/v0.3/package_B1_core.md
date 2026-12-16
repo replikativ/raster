@@ -5,6 +5,9 @@ Reference code at `676ac1f2`. See [B0](numerical-model.md) and the
 [representation design](representations.md) for the local semantics and
 evidence consumed by larger plans. Cluster planning stays optional.
 
+See the [JVM Float32 acceptance cases](jvm-float.md) for the current emitter
+review, allocation probe and outstanding size gate.
+
 ## Initial extraction snapshot on design/03-baseline
 
 The counts below are historical. See the [porting process](porting.md)

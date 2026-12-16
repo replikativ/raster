@@ -1,0 +1,60 @@
+(ns raster.compiler.backend.jvm.float-test
+  (:require [clojure.test :refer [deftest is]]
+            [raster.core :as r]
+            [raster.numeric :as n]
+            [raster.compiler.backend.jvm.bytecode :as bc])
+  (:import [java.lang.classfile ClassFile Instruction]
+           [java.lang.classfile.instruction InvokeDynamicInstruction]))
+
+(r/deftm affine [a :- Float x :- Float b :- Float] :- Float
+  (n/+ (n/* a x) b))
+
+(r/deftm reduce-sum [xs :- (Array float) a :- Float] :- Float
+  (loop [i 0 acc a]
+    (if (< i (alength xs))
+      (recur (inc i) (n/+ acc (aget xs i))) acc)))
+
+(r/deftm dot [xs :- (Array float) ys :- (Array float) a :- Float] :- Float
+  (loop [i 0 acc a]
+    (if (< i (alength xs))
+      (recur (inc i) (n/+ acc (n/* (aget xs i) (aget ys i)))) acc)))
+
+(r/deftm mixed [x :- Float y :- Double] :- Double (n/+ x y))
+
+(defn inspect [v]
+  (let [body (r/ensure-walked-body! v)
+        m (meta (r/resolve-deftm-var v))
+        c (bc/compile-deftm-method! "raster.compiled.FloatProbe" "probe" (::r/deftm-params m)
+                                     (::r/deftm-tags m) (::r/return-tag m) body (:ns m))
+        instructions (for [method (.methods (.parse (ClassFile/of) ^bytes (:bytes c)))
+                           :when (.isPresent (.code method))
+                           ins (.elementList (.get (.code method)))
+                           :when (instance? Instruction ins)] ins)]
+    {:run (fn [args] (.invoke ^java.lang.reflect.Method (:method c) nil (object-array args)))
+     :opcodes (frequencies (map #(str (.opcode ^Instruction %)) instructions))
+     :dynamic (mapv #(.stringValue (.type ^InvokeDynamicInstruction %))
+                    (filter #(instance? InvokeDynamicInstruction %) instructions))}))
+
+(deftest float-arithmetic-at-each-step
+  ;; 4097² is 16785409. Binary32 rounds the product down before
+  ;; cancellation. Fusing the two operations or widening both gives 1.
+  (doseq [[v args ops] [[#'affine (mapv float [4097 4097 -16785408]) ["FMUL" "FADD"]]
+                        [#'reduce-sum [(float-array [16777216 1 -16777216]) (float 0)]
+                         ["FALOAD" "FADD"]]
+                        [#'dot [(float-array [4097]) (float-array [4097]) (float -16785408)]
+                         ["FALOAD" "FMUL" "FADD"]]]]
+    (let [ordinary (apply v args)
+          {:keys [run opcodes]} (inspect v)]
+      (doseq [value [ordinary (run args)]]
+        (is (instance? Float value))
+        (is (= 0 (Float/floatToRawIntBits value))))
+      (is (every? opcodes ops) (str v))
+      (is (not-any? opcodes ["F2D" "DADD" "DMUL"]) (str v)))))
+
+(deftest intentional-widening
+  (let [args [(float 16777216) 1.0]
+        expected (apply mixed args)
+        {:keys [run opcodes]} (inspect #'mixed)]
+    (is (= 16777217.0 expected (run args)))
+    (is (instance? Double (run args)))
+    (is (contains? opcodes "F2D"))))
