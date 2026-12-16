@@ -145,7 +145,7 @@
             (loop! (widths id) (str "out[(" offset "+i)*n+lane]=" (expression id "i") ";")))
           (println "}else{")
           (doseq [[id src] (sort feedback)]
-            (loop! (widths id) (str (state id "i") "=" (temp src "i") ";")))
+            (loop! (widths id) (str (state id "i") "=" (expression src "i") ";")))
           (println "}}"))))))
 
 (defn- emit-source [proposal target entry]

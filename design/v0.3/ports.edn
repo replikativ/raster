@@ -65,4 +65,7 @@
            :tests [raster.compiler.passes.forward-test]}
           {:owner :c3/ordered-reverse
            :sources [raster.compiler.passes.reverse]
-           :tests [raster.compiler.passes.reverse-test]}]}]
+           :tests [raster.compiler.passes.reverse-test]}
+          {:owner :c1/scan-fusion
+           :sources [raster.compiler.passes.scan-fusion]
+           :tests [raster.compiler.passes.scan-fusion-test]}]}]

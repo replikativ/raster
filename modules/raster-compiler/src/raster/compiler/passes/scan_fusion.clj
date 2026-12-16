@@ -1,0 +1,100 @@
+(ns raster.compiler.passes.scan-fusion
+  "Compose consumers of ordered scan rows. Only the checked, pure V2
+  language enters. No assumption of associativity or of unique storage."
+  (:require [raster.compiler.ir.ordered :as ir]
+            [raster.compiler.pass :as pass]))
+
+(defn- placement
+  "Place each group at its first scan. A consumer may join the latest
+  producer of its array arguments. Initial carries must be available
+  before the loop starts, including when the domain is empty."
+  [body]
+  (reduce-kv
+   (fn [{:keys [owners] :as plan} i [_ id results [kind attrs arrays]]]
+     (let [source (reduce max -1 (keep owners arrays))
+           [_ _ _ [producer domain]] (get body source)
+           reason (cond
+                    (not= producer 'scan) :no-scan
+                    (not (#{'map 'scan 'reduce} kind)) :consumer
+                    (not= (:extent attrs) (:extent domain)) :extent
+                    (and (:order attrs) (not= (:order attrs) (:order domain))) :direction
+                    (some #(>= (get owners % -1) source) (:identities attrs)) :initial-state
+                    :else :compose)
+           anchor (if (= :compose reason) source i)]
+       (-> plan
+           (assoc :owners (into owners (map #(vector % anchor) results)))
+           (update-in [:groups anchor] (fnil conj []) i)
+           (update :decisions conj {:id id :anchor (second (body anchor)) :reason reason}))))
+   {:owners {} :groups (sorted-map) :decisions []} body))
+
+(defn- boundary [body outputs owners]
+  (reduce (fn [visible [_ _ results [_ _ arrays]]]
+            (let [anchor (owners (first results))]
+              (into visible (remove #(= anchor (owners %))) arrays)))
+          (set outputs) body))
+
+(defn- compose
+  "Rebuild one lexical scope by interpreting the old regions over SSA
+  names. All transition results read the incoming tuple. Row uses refer
+  to the producer's computed expression, never to its next iteration."
+  [members visible]
+  (let [[_ id _ [_ domain]] (first members)
+        results (mapcat #(nth % 2) members)
+        internal (set results)
+        arrays (vec (distinct (remove internal (mapcat #(nth (last %) 2) members))))
+        fresh (let [n (volatile! -1)] (fn [] (symbol (str "s" (vswap! n inc)))))
+        params (mapv (fn [_] (fresh)) arrays)
+        locals (volatile! [])
+        bind (fn [op a b]
+               (let [x (fresh)]
+                 (vswap! locals conj (list 'let-value x :double (list op a b)))
+                 x))
+        algebra {:plus (partial bind 'raster.numeric/+)
+                 :times (partial bind 'raster.numeric/*)}
+        step (fn [state [_ _ ids [_ attrs inputs _ lambda]]]
+               (let [init (:identities attrs)
+                     k (count init)
+                     carries (mapv (fn [_] (fresh)) init)
+                     args (into carries (map (:env state)) inputs)
+                     row (ir/region lambda args algebra)]
+                 (-> state
+                     (update :env into (zipmap ids row))
+                     (update :initial into init)
+                     (update :accs into carries)
+                     (update :final into (take k ids))
+                     (update :rows into (filter visible) (drop k ids)))))
+        {:keys [env initial accs final rows]}
+        (reduce step {:env (zipmap arrays params) :initial [] :accs [] :final [] :rows []} members)
+        ids (into final rows)
+        attrs {:index 'i :extent (:extent domain) :order (:order domain)
+               :accumulators accs :identities initial :dtypes (vec (repeat (count accs) :double))}
+        lambda (list 'lambda (into accs params) (list 'region @locals (mapv env ids)))]
+    (list '= id ids (list 'scan attrs arrays [] lambda))))
+
+(defn- rewrite [[tag facts body outputs :as program] {:keys [owners groups decisions]}]
+  (let [visible (boundary body outputs owners)
+        fused (mapv (fn [[i group]]
+                      (if (next group) (compose (mapv body group) visible) (body i)))
+                    groups)
+        retained (into (set (:inputs facts)) (mapcat #(nth % 2)) fused)
+        removed (vec (remove retained (mapcat #(nth % 2) body)))
+        equations (into {} (for [[i group] groups
+                                 :let [id (second (body i))]]
+                             [id (if (next group) {:effects #{} :aliases {}}
+                                     (get-in facts [:equations id]))]))
+        next-facts (assoc facts :equations equations :values (select-keys (:values facts) retained))]
+    {:program (if (= (count body) (count fused)) program
+                  (ir/validate! (list tag next-facts fused outputs)))
+     :decisions decisions :removed removed}))
+
+(def ^:private pipeline
+  (pass/pipeline
+   :ordered [:program]
+   [{:pass :place :from :ordered :to :placed :reads [:program] :options [] :provides [:placement]
+     :run (fn [{:keys [program]} _] {:placement (placement (nth (ir/validate! program) 2))})}
+    {:pass :compose :from :placed :to :ordered :reads [:program :placement] :options []
+     :replaces [:program] :provides [:program :decisions :removed]
+     :run (fn [{:keys [program placement]} _] (rewrite program placement))}]))
+
+(defn inspect [program] (pass/run pipeline {:program program} {} nil))
+(defn fuse [program] (:program (inspect program)))

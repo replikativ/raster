@@ -3,6 +3,7 @@
   Closed primitive equations only. Run after differentiation."
   (:require [joint :as j] [checked-ad :as ad]
             [raster.compiler.pass :as pass]
+            [raster.compiler.passes.scan-fusion :as scans]
             [raster.compiler.ir.ordered :as ordered]
             [raster.compiler.ir.abstract-value :as av]
             [raster.compiler.ir.soac-dialect :as soac]
@@ -34,24 +35,42 @@
              :equations (zipmap (map second equations) (repeat (soac/default-equation-facts)))})
            equations (mapv value outs)))))
 
-(defn- lower-fold [emit env facts [_ id results [_ attrs arrays] :as equation]]
+(defn- pack-rows
+  "Two row ports returning the same SSA name can share a physical
+  plane. Carries have distinct initial values. Keep literals separate
+  too, since numeric equality would conflate signed zeros."
+  [[_ id ids [kind attrs arrays _ [_ params [_ locals body]]] :as equation]]
+  (let [k (count (:identities attrs))
+        keys (mapv (fn [i x] (if (and (>= i k) (symbol? x)) x i)) (range) body)
+        order (vec (distinct keys))
+        projection (mapv (zipmap order (range)) keys)]
+    (if (= (count order) (count ids))
+      [equation projection]
+      (let [positions (mapv (zipmap keys (range)) order)
+            lambda (list 'lambda params (list 'region locals (mapv body positions)))]
+        [(list '= id (mapv ids positions) (list kind attrs arrays [] lambda)) projection]))))
+
+(defn- lower-fold [emit env facts source]
   ;; Keep a closed V2 equation as the loop body. The temporary backend
   ;; represents a tuple of final carries as one packed scratch value.
-  (let [inputs (vec (distinct (concat arrays (filter symbol? (:identities attrs)))))
+  (let [[[_ id results [_ attrs arrays] :as equation] projection] (pack-rows source)
+        inputs (vec (distinct (concat arrays (filter symbol? (:identities attrs)))))
         sub (list 'soac-program
                   {:inputs inputs :effects #{}
                    :values (select-keys (:values facts) (into inputs results))
                    :equations (select-keys (:equations facts) [id])}
                   [equation] results)
         packed (emit :fold (mapv env inputs) sub)
-        widths (mapv #(j/width (get-in facts [:values %])) results)]
-    (if (= 1 (count results)) [packed]
-        (mapv #(emit :slice [packed] {:offset %1 :length %2}) (reductions + 0 widths) widths))))
+        widths (mapv #(j/width (get-in facts [:values %])) results)
+        slots (if (= 1 (count results)) [packed]
+                  (mapv #(emit :slice [packed] {:offset %1 :length %2})
+                        (reductions + 0 widths) widths))]
+    (mapv slots projection)))
 
-(defn lower
+(defn- lower-checked
   "Lower checked V2 to the experimental array backend."
   [program]
-  (let [[_ {:keys [inputs values] :as facts} body outputs] (ordered/validate! program)]
+  (let [[_ {:keys [inputs values] :as facts} body outputs] program]
     (j/program
      (mapv #(j/width (values %)) inputs)
      (fn [emit ids]
@@ -66,6 +85,14 @@
                       (into env (zipmap results ids))))
              env (reduce bind (zipmap inputs ids) body)]
          (mapv env outputs))))))
+
+(defn lower-unfused
+  "Reference path for measuring the effect of scan composition."
+  [program]
+  (lower-checked (ordered/validate! program)))
+
+(defn lower [program]
+  (lower-checked (scans/fuse program)))
 
 (defn verify-maps
   "Intern ordered arithmetic in a shared table for comparison ONLY.

@@ -145,7 +145,7 @@
           plan (jp/plan graph)
           args (mapv #(vec (repeat n %)) [1.0 -0.25 0.25 0.5])
           expected [[(* n 0.5625)] [(* n 1.125)]]]
-      (is (= 4 (:scratch plan)))
+      (is (= 2 (:scratch plan)))
       (is (some #(> (count ((:users plan) %)) 1) (keys (:owners plan))))
       (is (empty? (:owners (jp/plan graph {:fuse? false}))))
       (is (= :stale-plan (cases/decline #(jp/source (assoc plan :owners {}) :opencl))))
@@ -161,6 +161,8 @@
           args (assoc xs 2 [0.5])]
       (is (= (assoc expected 0 (* n 0.5625)) (ordered/interpret p xs)))
       (is (= expected (j/run graph args)))
+      (is (= (+ 2 (* 2 n)) (:scratch (jp/plan graph))))
+      (is (apply = (rest (:outs graph))))
       (cases/devices (jp/plan graph) [args] 1 [expected]))))
 
 (deftest scalar-plane-contract
@@ -172,3 +174,37 @@
                                                  [(e :slice [x] {:length 2 :offset 2})])))))
   (is (= :constant (cases/decline #(j/program [3] (fn [e _]
                                                     [(e :constant [] {:length 3 :value ##Inf})]))))))
+
+(deftest prefix-loss-feedback
+  (doseq [n [1 7 608]]
+    (let [p (ordered-probe/prefix-loss n)
+          xs (vec (take n (cycle [0.5 0.25 -0.25])))
+          args [xs [1.0]]
+          advance (fn [seed] (ordered/interpret p [xs seed]))
+          [total loss] (advance (first (advance 1.0)))
+          graph (bridge/lower p)
+          feedback {(second (:inputs graph)) (first (:outs graph))}
+          plan (jp/plan graph {:feedback feedback})]
+      (is (= 2 (:scratch plan)))
+      (is (= [:view :view] (mapv (:decisions plan) (:outs graph))))
+      (is (= (j/run (bridge/lower-unfused p) args) (j/run graph args)))
+      (cases/devices plan [args] 2 [[[total] [loss]]]))))
+
+(deftest packed-row-identity
+  (let [[tag facts [[eq id _ [kind attrs inputs captures]]] _] (ordered-probe/prefix-loss 2)
+        array (get-in facts [:values 'x])
+        facts (-> facts
+                  (update :values select-keys '[x start total row])
+                  (update :values assoc 'copy array 'neg array 'pos array)
+                  (update :equations select-keys [id]))
+        lambda '(lambda [a x] (region [] [(raster.numeric/+ a x) x x -0.0 0.0]))
+        results '[total row copy neg pos]
+        p (list tag facts [(list eq id results (list kind attrs inputs captures lambda))] results)
+        graph (bridge/lower p)
+        [_ row copy neg pos] (:outs graph)
+        args [[1.0 -2.0] [0.5]]
+        expected [[-0.5] [1.0 -2.0] [1.0 -2.0] [-0.0 -0.0] [0.0 0.0]]]
+    (is (= row copy))
+    (is (not= neg pos))
+    (is (= (cases/bits [expected]) (cases/bits [(j/run graph args)])))
+    (cases/devices (jp/plan graph) [args] 1 [expected])))

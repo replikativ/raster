@@ -24,19 +24,19 @@
                    (cond
                      (not (live id)) :dead
                      (= :input (first (nodes id))) :input
+                     ;; A read-only plane needs no copy even for visible
+                     ;; outputs. Liveness keeps the packed owner through exit.
+                     (and fuse? (= :slice (first (nodes id)))
+                          (= :fold (first (nodes (first (second (nodes id))))))) :view
                      (results id) :visible
                      (not fuse?) :disabled
                      (owners id) :iteration-local
-                     ;; A packed loop result is already materialized.
-                     ;; Repeated projections only change the read offset.
-                     (and (= :slice (first (nodes id)))
-                          (= :fold (first (nodes (first (second (nodes id))))))) :inline
                      (not= 1 (count (users id))) :shared
                      (#{:add :multiply :gather :slice :constant} (first (nodes id))) :inline
                      :else :ordered))
         decisions (mapv decision (range (count nodes)))]
     {:fuse? fuse? :decisions decisions :owners owners
-     :fused (set (filter #(#{:inline :iteration-local} (decisions %)) live))}))
+     :fused (set (filter #(#{:inline :iteration-local :view} (decisions %)) live))}))
 
 (defn- schedule [{:keys [nodes inputs outs widths live fused]}
                  {:keys [feedback factored? parallel?] :or {feedback {} factored? false parallel? false}}]

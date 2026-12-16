@@ -166,6 +166,38 @@ segments from sparse checkpoints remains open. See the [transpose and
 numerical checks](../../modules/raster-compiler/test/raster/compiler/passes/reverse_test.clj)
 for mixed derivatives, repeated arguments, inactive carries and zero trips.
 
+### Composing scan consumers
+
+Functional combinators are the primary source of recurrence structure.
+Recovering equivalent structure from imperative loops is a separate frontend
+optimization for porting code. The [scan pass](../../modules/raster-compiler/src/raster/compiler/passes/scan_fusion.clj)
+works on validated equations and needs no source pattern recognition.
+The joint experiment runs it automatically before lowering. The inherited
+public compiler and its combinator entry points are unchanged.
+
+The placement pass considers a consumer at the latest loop that supplies
+one of its array arguments. A map reads the row at the same index. A
+downstream scan or reduction also needs the same traversal direction and
+all its initial values available before that loop starts. In particular,
+a loop seeded from the first loop's final state must wait. Pointwise maps
+can follow either direction because the fragment excludes effects, traps
+from user code and explicit index arithmetic. Opposite-direction scans
+remain separate, including a backward scan that reads a forward tape.
+
+Composition concatenates carry tuples in program order. Each old lambda
+is interpreted over fresh scalar names. Intermediate row results are
+reused as local values without re-evaluating their defining expressions.
+Rows that escape the group remain results. The public output projection,
+including repeated positions, is unchanged. No arithmetic is reassociated.
+This is a greedy placement policy. It does not search over alternative
+loop orders or merge independent scans horizontally.
+
+The backend packs identical row references once when they name exactly
+the same scalar binding. Literal equality would conflate signed zeros.
+Final carries retain independent slots even when their update expressions
+agree because their initial values can differ. Read-only projections keep
+their packed owner live through result export and simultaneous feedback.
+
 The experimental [lowering](joint_soac.clj) maps a fold to one closed
 equation and a packed vector of final carries followed by emitted rows. The [emitter](joint_plan.clj)
 uses generated C names and snapshots all next values before the commit.
@@ -192,29 +224,42 @@ Try this in the joint REPL. The loss is the sum of squared elementwise sums.
 (select-keys (:plan (passes/inspect (bridge/lower d))) [:scratch :decisions])
 ```
 
+Inspect the composition of a prefix sum, pointwise square and left fold.
+
+```clojure
+(require '[raster.compiler.passes.scan-fusion :as scans])
+(def prefix (example/prefix-loss 608))
+(select-keys (scans/inspect prefix) [:decisions :removed])
+;; Both consumers join prefix. The eliminated rows are [row squares].
+(mapv #(-> (% prefix) (passes/inspect) :plan :scratch)
+      [bridge/lower-unfused bridge/lower])
+;; [610 2]
+```
+
 Run `design/v0.3/check-joint ordered` for the 608-element schedule
-comparison. Each of 64 problems has an independent analytic derivative
-check. C and OpenCL outputs are then checked against the interpreted graph.
+comparison. Each of 64 problems has an independent numerical check.
+C and OpenCL outputs are compared with the interpreted graph. The
+`:separate` case bypasses V2 scan composition. The later placement
+options, including `:fuse?`, only govern the physical array graph.
 
-On the RTX 3080 Ti, one 64-problem forward run took 1,224 µs materialized and
-670 µs fused on resident OpenCL buffers. Declared private scratch per
-problem was 3,652 doubles materialized, 1,218 with the earlier single-use
-policy and reuse, and four with iteration-local sharing. This count excludes
-scalar locals, registers and any driver spills. Tests check the four-slot
-result at lengths 1, 7 and 608. The earlier single-use timing was similar
-in a separate run. No speedup over that policy is established. The
-factoring option changes only scatters and yields no distinct fold schedule.
+| Workload | Earlier scratch doubles per problem | Current |
+| --- | ---: | ---: |
+| Prefix sum, square, sum | 610 with separate loops | 2 |
+| Squared loss, forward derivative | 4 with copied output planes | 2 |
+| Squared loss, reverse derivative | 1,826 before composition and shared planes | 1,218 |
 
-For the seeded reverse pass on the same workload, one run measured
-859 µs materialized and 414 µs fused on resident OpenCL buffers. Scratch
-fell from 4,258 to 1,826 doubles per problem. The sum requires no carry
-history. A shared primal intermediate, the reverse scan output and the
-gradient still require storage. Timings are illustrative. The forward
-timings varied considerably across runs on the shared host.
+These are planned scratch capacities, excluding registers, driver spills
+and caller-owned inputs and outputs. For the prefix example the two
+remaining values are the final prefix and the accumulated loss. Tests
+check lengths 1, 7 and 608, including using the first result as the next
+initial state. The reverse example still retains a shared primal array
+and a packed scan result. Alternating measurements on the RTX 3080 Ti
+with 64 and 1,024 problems showed no consistent OpenCL latency win.
+Legality and measured profitability remain separate decisions.
 
 C1 remains open. Extend this grammar as operations acquire interpreters,
 AD rules and backend coverage. The next challenges are checkpoint scheduling,
-reverse scan consumer fusion, explicit permission for reduction trees and V3–V4
+placement costs, explicit permission for reduction trees and V3–V4
 schedules. Keep the inherited optimizer as a differential reference.
 The standalone compiler has no production jar entry yet.
 
