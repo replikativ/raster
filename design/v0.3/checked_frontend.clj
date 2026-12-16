@@ -268,6 +268,9 @@
                 :stale-conversion nil)
       (f token v))))
 
+(defn site-target [s]
+  (bind-token s (or (:target s) (link s))))
+
 (defn emit-jvm [{:keys [region sites]}]
   ;; Only generated locals, validated constants and control reach eval.
   ;; Capture functions as values so neither user names nor source forms are emitted.
@@ -277,7 +280,7 @@
         body (#'ir/emit* region targets locals)
         factory (binding [*ns* (the-ns 'checked-frontend)]
                   (eval (list 'fn [(mapv targets ids)] (list 'fn locals body))))]
-    (factory (mapv #(let [s (sites %)] (bind-token s (or (:target s) (link s)))) ids))))
+    (factory (mapv (comp site-target sites) ids))))
 
 (defn- lineage [v]
   (let [m (meta v)
@@ -363,7 +366,7 @@
                    (let [value (apply f xs)]
                      (require! (= (:result program) (class value)) :result-class nil)
                      value)))]
-      {:program program :lowered lowered
+      {:program program :lowered lowered :owner owner
        :reference (wrap (fn [& xs] (ir/interpret (:region program) targets xs)))
        :jvm (wrap compiled)})
     (catch clojure.lang.ExceptionInfo e

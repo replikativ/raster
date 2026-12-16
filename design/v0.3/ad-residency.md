@@ -1,0 +1,128 @@
+# Linearization and resident GPU values
+
+B2 and D design experiment, following the [AD audit](ad-audit.md) and
+[GPU audit](gpu-audit.md). Two independent oracles, no public compiler switch.
+
+## What should cross the boundary?
+
+The derivative of a program at a point depends on **values at that point**.
+For y = x² the transpose reads x, even when the forward output y is retained.
+Recovering x from y loses its sign. A logical use of x does not require a
+new allocation if the original version remains available.
+
+| Invocation | Required evidence | Legal implementation |
+| --- | --- | --- |
+| Joint value and VJP | Seed ready, no intervening observer, immutable inputs, legal lane order | Share the lane input and fuse both results |
+| Delayed VJP, stable input | Enforceable read lease through all transposes | Borrow the input version across kernels |
+| Delayed VJP, mutable input | No such lease, mutation or new upload allowed | Save the old version, or fork storage on write |
+| Nonlinear recurrence | Exact dynamic sequence of required carries | Save, or recompute from pinned checkpoints under a verified replay policy |
+| Additive recurrence with carry-independent derivative | No live coefficient depends on the carry | Omit the primal carry tape, still account for control and other coefficients |
+
+These choices are independent of whether the JVM inlines a call. Early
+scheduling can destroy information needed for the decision. Preserve the
+unscheduled region, use identities and selected methods through differentiation.
+
+## Checked scalar evidence
+
+[checked_ad.clj](checked_ad.clj) instruments calls in the existing V1
+interpreter. The original interpreter owns branches, blocks and simultaneous
+loop transitions. Each dynamic arithmetic result receives its own ID.
+The test uses exact Double add/multiply witnesses, two passive Long operations
+and the checked Float/Double ABI adapters. Unknown sites decline before
+evaluation. This closed set is for the oracle only.
+
+One linearization supports both push and pull. Fan-out retains repeated
+edges, each conversion projects to the destination tangent carrier on push
+and the source carrier on pull. This is the conventional floating AD
+approximation, not the mathematical derivative of rounding. An absent
+cotangent skips work. A present zero can multiply infinity and yield NaN.
+Dead linear rows are removed after the strict primal executes.
+
+In a 1,000-step sum, no primal coefficients survive. The oracle still stores
+1,000 linear rows. For a := a² + x, each executed step saves one value of a,
+including when two successive values compare equal. It shares the value
+between both product edges. This measures logical demand, not total heap
+use. The dynamic trace is a test oracle, unsuitable as a GPU loop lowering.
+Production AD should derive a structured loop once, describe its residuals
+per iteration and keep the original trip and exit semantics.
+
+## Storage and runtime contract proposed for the port
+
+1. AD supplies value IDs, dynamic instances, derivative consumers, numerical
+   precision and any evidence permitting recomputation. A result that
+   escapes as a callable pullback is a future reader, even before submission.
+2. Typed fusion consumes that demand and the available outputs and seeds.
+   Establish same-index access, alias freedom, compatible domains, ordering
+   of possible traps, and numerical policy. A residual may become a lane
+   local, borrowed value or saved result. Keep an unfused legal candidate.
+3. Placement maps outstanding versions to allocation IDs and byte ranges.
+   Account for both saved bytes and borrowed storage kept alive, including
+   cross-device copies. A small view may pin a large allocation. Prefer
+   measured schedules using launch cost, transfer bytes, register pressure,
+   spills, occupancy and recomputation cost. Minimize time within a memory
+   budget. A lower launch count alone cannot establish optimality.
+4. Execution binds those ranges to a runtime generation. An overlapping
+   write needs a different version or proof that every previous reader has
+   finished and no callable or external lease remains. Physical reuse on
+   another stream needs a completion dependency. Releasing a pullback stops
+   new uses but cannot retire already submitted work. Uncertain completion
+   prevents reuse. Apply the same rule to transfers and remote readers.
+
+Preserve the checks in gpu/link_module.clj for dependency identity,
+generation and overlapping writes. Its entry leases and the driver's
+prepared-use tokens cover different lifetimes. The eventual LinkPlan
+executor needs both. Test release during submission, repeated seeds,
+forked views, partial overlap, stale generations and failed completion
+before moving the public runtime. Do not infer safety from shape or reuse
+a buffer simply because its last kernel has been submitted.
+
+## CUDA differential experiment
+
+[cuda_ad.clj](cuda_ad.clj) starts from the inherited normalized V2 square
+map fixture. Its primal produces y and a saved copy of x. Its transpose
+takes a seed and that copy. The split test overwrites x in device memory
+with 99 after each primal and invokes the pullback twice, checking that
+both results still use the old input and that y survives. It never reads
+the residual back to the host.
+
+For the joint test the seed is ready and the input is private to the
+invocation. Merely joining the original equations left two kernels in
+the exploratory run. Vertical fusion requires a single producer result.
+Here the second result is literally the lane input, proven by the typed
+lambda. The test removes this redundant result, substitutes the original
+input ID in the transpose, and keeps the input's original ownership.
+The existing typed horizontal fusion pass then combines independent maps.
+The fixture-specific adapter is an experiment, not a general alias rewrite.
+The emitted argument order differed from the logical output order. Bind
+by value ID and check the physical ABI before launch.
+
+This uses the CUDA transport directly in a fresh JDK 25 process. The
+checked scalar oracle is separate. It does not generate these GPU kernels.
+The probe waits for completion on each replay. It does not exercise async
+overlap, the public Compiled route, native CUDA Graph capture, runtime
+shutdown or automatic scheduling. Fresh-process cleanup checks child leases.
+
+### Observed results
+
+On the RTX 3080 Ti, 513 Float lanes crossed two 256-thread boundaries.
+Two split primals and four delayed transposes passed with 2,052 residual
+bytes per primal. Four joint invocations passed with one horizontal fusion,
+one emitted kernel and no separate residual buffer. Both paths used the
+same two inputs and two seeds. The child lease count returned to zero.
+These are buffer sizes and correctness observations, not timings or total
+device memory measurements. The independent checked suites passed 21 tests
+with 401 assertions and four AD tests with 124 assertions on JDK 25.
+
+### Reproduce
+
+Run from the repository root with the JDK and shell function in
+[Phase A](phase-a.md#running-the-probes). The CUDA toolkit path below
+is specific to the comparison host.
+
+```sh
+bin/core-with-checker ../../design/v0.3/checked_cases.clj
+bin/core-with-checker ../../design/v0.3/checked_ad_cases.clj
+export CUDA_HOME="$HOME/opt/raster-ref/jax/lib/python3.12/site-packages/nvidia/cu13"
+export LD_LIBRARY_PATH="$CUDA_HOME/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+raster_probe "$ref" design/v0.3/cuda_ad.clj
+```

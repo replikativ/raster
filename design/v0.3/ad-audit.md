@@ -4,6 +4,9 @@ Static audit of 0.2 at `676ac1f2`. Paths below start at `src/raster/`. The AD fa
 `ad/**` and `compiler/ad/**` total 19,063 lines. The three largest files contribute
 13,489. This note proposes boundaries for C1–C3. No new performance results are claimed.
 
+See the [checked AD and CUDA residency experiment](ad-residency.md) for
+the later v0.3 boundary tests and proposed memory contract.
+
 **Keep reverse AD inside the compiler for the first extraction.** The compiler inliner
 and AD still call each other. Resolve those dependencies before considering a separate
 artifact. Keep the [existing linearization contract](../autodiff.md) and extend the

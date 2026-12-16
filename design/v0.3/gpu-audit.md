@@ -1,5 +1,8 @@
 # Phase A2 · GPU and compiler boundary
 
+See the [resident AD experiment](ad-residency.md) for the later CUDA
+forward, transpose and fusion checks.
+
 Static audit of Raster `676ac1f2` and pretrained-rstr `98bad4d`. The ledger's module column
 records the starting partition. The 72 previously blank GPU notes now propose destinations
 and removals. The other 63 already have broad dispositions. Of 135 GPU rows (67,285 lines),
