@@ -1084,7 +1084,7 @@
   (:form (materialize/materialize-pass form nil)))
 
 ;; Forward declarations for mutual recursion
-(declare emit-form emit-object-value emit-boxed-ifn-call)
+(declare emit-form emit-input emit-object-value emit-boxed-ifn-call)
 
 (defn- emit-result-form [code expression locals ctx]
   (if (:object-result? ctx)
@@ -2479,7 +2479,7 @@
     ;; the value across the store (Clojure semantics: aset returns val).
     (let [void? (:void-context ctx)]
       (case arr-tag
-        doubles (let [t (emit-form code val locals ctx)]
+        doubles (let [t (emit-input code val locals ctx Double/TYPE)]
                   (when (not= t :double) (emit-coerce code t :double))
                   (if void?
                     (do (.dastore code) :void)
@@ -2487,7 +2487,7 @@
                       (swap! (:next-slot ctx) + 2)
                       (.dstore code tmp) (.dload code tmp)
                       (.dastore code) (.dload code tmp) :double)))
-        floats  (let [t (emit-form code val locals ctx)]
+        floats  (let [t (emit-input code val locals ctx Float/TYPE)]
                   (when (not= t :float) (emit-coerce code t :float))
                   (if void?
                     (do (.fastore code) :void)
@@ -2988,7 +2988,7 @@
   [code expression ^Class carrier locals ctx]
   (if (= Object carrier)
     (emit-object-value code expression locals ctx)
-    (emit-form code expression locals ctx)))
+    (emit-input code expression locals ctx carrier)))
 
 (defn- emit-java-static-call
   "Emit bytecode for Java static method calls (e.g. Math/sin, System/arraycopy).
@@ -3898,7 +3898,7 @@
   - Regular path: invokeinterface/invokevirtual with optional instanceof guard"}
   emit-dot-handler
   (fn emit-dot-handler
-  [code args locals ctx]
+  [code args locals ctx consumer]
   (let [[obj member & margs] args
         object-call-result? (or (:object-call-result? ctx) (:preserve-source-call-results? ctx))
         ctx (dissoc ctx :object-call-result?)
@@ -3954,6 +3954,11 @@
                                     (void Void)       Void/TYPE
                                     nil))
             is-var? (and (namespace obj) (not (get locals obj)))
+            ;; Fuse only an immediate Object -> Number conversion. The
+            ;; original invocation still returns Object for retained evidence.
+            conversion (when (and is-var? object-call-result? (= Object ret-class)
+                                  (or (= consumer Double/TYPE) (= consumer Float/TYPE)))
+                         consumer)
             _ (retain-invocation-context!
                method obj (vec method-args)
                (cond is-var? :global-typed-indy
@@ -3965,7 +3970,7 @@
           ;; → emit args first, then invokedynamic (static-like, no receiver).
           ;; Uses primitive return type when available → bootstrap targets compute_prim
           ;; for zero-boxing cross-function calls.
-          (let [^Class indy-ret-class (or prim-ret-class ret-class)]
+          (let [^Class indy-ret-class (or conversion prim-ret-class ret-class)]
             (doseq [[arg ^Class pt] (map vector method-args param-types)]
               (let [t (emit-argument-value code arg pt locals ctx)
                     target (class-type->stack pt)]
@@ -3978,7 +3983,7 @@
                                              (into-array ClassDesc (mapv class-desc-of param-types)))
                   indy-desc (DynamicCallSiteDesc/of
                              bsm-handle
-                             "invoke"
+                             (if conversion "invokeNumber" "invoke")
                              call-mt
                              (into-array ConstantDesc
                                          [(str (namespace obj))
@@ -4036,10 +4041,8 @@
                         (.checkcast code (class-desc-of pt))))))
                 (.invokeinterface code iface-cd "invk" call-mt)
                 (.labelBinding code end-label)))))
-        ;; Stack type: primitive for invokedynamic with compute_prim, :ref for local path
-        (if (and is-var? prim-ret-class)
-          (class-type->stack prim-ret-class)
-          (class-type->stack ret-class)))
+        ;; Report the physical result of the entire dynamic instruction.
+        (class-type->stack (if is-var? (or conversion prim-ret-class ret-class) ret-class)))
       ;; Regular . path — var deref + invokeinterface/invokevirtual
       (let [obj-type (emit-form code obj locals ctx)
             obj-meta-tag (or (:raster.type/tag (meta obj)) (:tag (meta obj)))
@@ -5112,17 +5115,22 @@
       (primitive? t) (do (emit-box-to-ref code t) :ref)
       :else t)))
 
-(defn- emit-form
+(defn- emit-form [code form locals ctx]
+  (emit-input code form locals ctx nil))
+
+(defn- emit-input
   "Emit bytecode for a macroexpanded, walked Clojure form.
   code:   CodeBuilder
   form:   the Clojure form (after macroexpand-all)
+  consumer: immediate JVM input carrier, never inherited by child expressions.
+  Only a direct invocation can absorb the caller's pending conversion.
   locals: {symbol -> {:slot int, :type (:ref :double :long :int)}}
   ctx:    {:class-desc ClassDesc, :element-type symbol,
            :sibling-methods {name-str -> {:method-name str, :method-type MethodTypeDesc}},
            :next-slot (atom int), :loop-label Label, :loop-vars [...],
            :source-ns Namespace (for symbol resolution)}
   Returns :ref :double :long :int :void"
-  [code form locals ctx]
+  [code form locals ctx consumer]
   ;; Coerce lazy seqs to proper lists — SIMD codegen may produce lazy seqs
   ;; from map/for that need to be materialized for pattern matching
   (let [form (if (and (seq? form) (not (list? form)))
@@ -5183,7 +5191,7 @@
           (if (and (symbol? head) head-name
                    (.startsWith head-name ".") (not= head-name "."))
             (let [member-sym (symbol (subs head-name 1))]
-              (emit-dot-handler code (cons (first args) (cons member-sym (rest args))) locals ctx))
+              (emit-dot-handler code (cons (first args) (cons member-sym (rest args))) locals ctx consumer))
 
             (case (when (symbol? head) head)
 
@@ -5234,7 +5242,7 @@
 
           ;; . (dot) — instance method or field access
               .
-              (emit-dot-handler code args locals ctx)
+              (emit-dot-handler code args locals ctx consumer)
 
               try
               (emit-try code args locals ctx)

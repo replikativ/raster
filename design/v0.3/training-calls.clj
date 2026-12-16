@@ -1,11 +1,10 @@
 (ns training-calls
   "Isolated experiment. Run in a fresh process, never in a shared REPL.
-   Both counterfactuals override compiler decisions for one fixture only."
+   The control disables immediate consumer evidence for this fixture."
   (:require [clojure.test :as test]
             [raster.compiler.pipeline-quality-test :as fixture]
             [raster.compiler.pipeline :as pipeline]
             [raster.compiler.backend.jvm.bytecode :as bc]
-            [raster.compiler.passes.scalar.normal-return :as normal]
             [raster.tooling.inspect :as inspect])
   (:import [java.lang.management ManagementFactory]
            [com.sun.management ThreadMXBean]))
@@ -13,30 +12,10 @@
 (defn compile-step []
   (pipeline/compile-aot #'fixture/test-train-step :simd? false))
 
-(defn helper-trial []
-  (let [original normal/result-fact]
-    (with-redefs [normal/result-fact
-                  (fn [expr env]
-                    (if (and (seq? expr) (= 2 (count expr))
-                             (#{'clojure.core/long 'clojure.core/double} (first expr)))
-                      {:presence :present}
-                      (original expr env)))]
-      (compile-step))))
-
-(defn store-trial []
-  ;; Intentionally overbroad. Tests an upper bound on removing boxing,
-  ;; including nested arguments. See jvm-float.md for the counterexample.
-  (let [store @#'bc/emit-aset-intrinsic emit @#'bc/emit-form]
-    (with-redefs-fn
-      {#'bc/emit-aset-intrinsic
-       (fn [code [_ _ value :as args] locals ctx]
-         (store code args locals (assoc ctx ::store value)))
-       #'bc/emit-form
-       (fn [code expr locals ctx]
-         (emit code expr locals
-               (cond-> (dissoc ctx ::store)
-                 (and (identical? (::store ctx) expr) (seq? expr) (= '. (first expr)))
-                 (dissoc :preserve-source-call-results? :object-call-result?))))}
+(defn control []
+  (let [emit @#'bc/emit-input]
+    (with-redefs-fn {#'bc/emit-input (fn [code expr locals ctx _]
+                                     (emit code expr locals ctx nil))}
       compile-step)))
 
 (defn checked [label build]
@@ -67,11 +46,10 @@
        :loss (run)})))
 
 (try
-  (let [steps {:base (checked :base compile-step)
-               :helper (checked :helper helper-trial)
-               :store (checked :store store-trial)}]
+  (let [steps {:base (checked :base control)
+               :consumer (checked :consumer compile-step)}]
     (doseq [[width reps] [[4 50000] [160 1000]]]
-      (let [results (for [label [:base :helper :store :store :helper :base]]
+      (let [results (for [label [:base :consumer :consumer :base]]
                       (let [result (measure (steps label) width reps)]
                         (prn width label result)
                         (:loss result)))]

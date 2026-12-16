@@ -77,14 +77,19 @@
               ;; Reuse the typed call in the AOT pipeline's direct store
               ;; shape. Source walking may insert an extra float cast.
               call (last (r/ensure-walked-body! scalar-var))
-              body (list (list 'let* ['_ (list 'clojure.core/aset 'xs 0 call)]
-                               '(clojure.core/aget xs 0)))
-              store (:run (inspect-body (ns-resolve scope 'store) body))
+              compile-store (fn [value]
+                              (inspect-body (ns-resolve scope 'store)
+                                            (list (list 'let* ['_ (list 'clojure.core/aset 'xs 0 value)]
+                                                        '(clojure.core/aget xs 0)))))
+              emitted (compile-store call)
+              store (:run emitted)
               xs (float-array 1)
               check (fn [expected]
                       (is (= expected (scalar [(float 3)])))
                       (is (= expected (store [xs (float 3)])))
                       (is (= expected (aget xs 0))))]
+          (is (some #{"(F)F"} (:dynamic emitted)))
+          (is (not-any? #{"(F)Ljava/lang/Object;"} (:dynamic emitted)))
           (check (float 9))
           (eval '(raster.core/deftm leaf [x :- Float] :- Float (raster.numeric/+ x x)))
           (check (float 6))
@@ -92,8 +97,35 @@
           ;; array write currently observes Number.floatValue on that Object.
           (let [source (r/resolve-deftm-var (ns-resolve scope 'leaf))
                 impl (ns-resolve scope (symbol (str (:name (meta source)) "-impl")))
-                replacement (reify raster.fn.IFn__float (invk [_ _] (double 7)))]
-            (with-redefs-fn {impl replacement}
-              #(is (= (float 7) (store [xs (float 3)]) (aget xs 0)))))
+                invoke #(store [xs (float 3)])
+                returns (fn [value] (reify raster.fn.IFn__float (invk [_ _] value)))
+                conversions (atom 0)
+                custom (proxy [Number] []
+                         (floatValue [] (swap! conversions inc) (float -0.0)))]
+            (with-redefs-fn {impl (returns (double 7))}
+              #(is (= (float 7) (invoke) (aget xs 0))))
+            (with-redefs-fn {impl (returns custom)}
+              #(is (= Integer/MIN_VALUE (Float/floatToRawIntBits (invoke)))))
+            (is (= 1 @conversions))
+            ;; The inner result conversion replaces the receiver before
+            ;; the outer call. Both calls have the same typed signature.
+            (let [nested (:run (compile-store (list (first call) (second call) call)))
+                  switch (proxy [Number] []
+                           (floatValue []
+                             (alter-var-root impl (constantly (returns (double 13))))
+                             (float 4)))]
+              (with-redefs-fn {impl (returns switch)}
+                #(is (= (float 13) (nested [xs (float 3)])))))
+            (doseq [[root failure] [[(returns nil) NullPointerException]
+                                    [(returns :invalid) ClassCastException]
+                                    [(Object.) clojure.lang.ExceptionInfo]]]
+              (aset xs 0 (float 11))
+              (with-redefs-fn {impl root}
+                #(is (= failure
+                        (try (invoke) nil
+                             (catch java.lang.reflect.InvocationTargetException e
+                               (class (.getCause e)))))))
+              (is (= (float 11) (aget xs 0)))
+              (is (= (float 6) (invoke)))))
           (check (float 6))))
       (finally (remove-ns (ns-name scope))))))

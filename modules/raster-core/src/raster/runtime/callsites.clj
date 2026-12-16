@@ -14,7 +14,7 @@
   not a concurrent world-age guarantee.
 
   Start a fresh process after upgrading: the defonce registry's type changed."
-  (:import [java.lang.invoke MutableCallSite MethodHandle MethodHandles
+  (:import [java.lang.invoke ConstantCallSite MutableCallSite MethodHandle MethodHandles
             MethodHandles$Lookup MethodType]
            [java.lang.ref WeakReference]
            [java.util WeakHashMap]
@@ -110,21 +110,35 @@
   "Bootstrap method for invokedynamic call sites.
   Called by the JVM the first time each invokedynamic instruction is executed.
 
-  name:     invocation name (unused, e.g. \"invoke\")
-  type:     the call site's method type (matches the .invk signature)
+  name:     invokeNumber includes a floating Number conversion
+  type:     instruction descriptor, including any fused conversion
   ns-name:  namespace of the -impl var (passed as extra bootstrap arg)
   var-name: name of the -impl var (passed as extra bootstrap arg)
 
   JVM member names cannot contain dots or slashes, so ns-name and var-name
   are passed as separate ConstantDesc bootstrap arguments."
-  [^MethodHandles$Lookup _lookup ^String _name ^MethodType type
+  [^MethodHandles$Lookup _lookup ^String name ^MethodType type
    ^String ns-name ^String var-name]
   (let [impl-var (RT/var ns-name var-name)
-        site (MutableCallSite. type)]
+        convert? (= name "invokeNumber")
+        mt (if convert? (.changeReturnType type Object) type)
+        site (MutableCallSite. mt)]
     ;; Do not let an invalid initial root become a sticky BootstrapMethodError.
     ;; Registration reads and links the root atomically with watch installation.
-    (register-callsite! impl-var site type)
-    site))
+    (register-callsite! impl-var site mt)
+    (if-not convert?
+      site
+      ;; Keep the original Object site live through its dynamic invoker.
+      ;; Only the conversion is constant. Relinks keep the Object ABI,
+      ;; including implementations with a different or absent compute_prim.
+      (let [carrier (.returnType type)
+            unbox (.findVirtual (MethodHandles/lookup) Number
+                                (if (= carrier Double/TYPE) "doubleValue" "floatValue")
+                                (MethodType/methodType carrier))]
+        (ConstantCallSite.
+         (MethodHandles/filterReturnValue
+          (.dynamicInvoker site)
+          (.asType unbox (MethodType/methodType carrier ^Class Object))))))))
 
 (defn invalidate!
   "Relink every live registered site from the Var's current raw root.

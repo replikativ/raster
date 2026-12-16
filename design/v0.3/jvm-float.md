@@ -134,6 +134,7 @@ It does not measure value classes or establish an advantage for Valhalla.
 
 ## Outlined training and live method replacement
 
+The original three-way experiment is preserved at `fb04a16a`.
 Run `raster_probe "$ref" design/v0.3/training-calls.clj` with the
 [Phase A environment](phase-a.md) in a fresh process. The experiment
 temporarily rebinds compiler functions. Neither trial is a production pass.
@@ -162,7 +163,7 @@ within 48 bytes of two 24-byte boxes per updated parameter (28,480).
 The experiment includes all matching stores. It cannot attribute every
 allocation to a particular loop or establish a general throughput gain.
 
-### Admission for the next port
+### Original admission criteria
 
 The [live caller test](../../modules/raster-core/test/raster/compiler/backend/jvm/float_test.clj)
 keeps the same emitted methods across a Float leaf redefinition. Both
@@ -186,3 +187,54 @@ replace that pair. A return annotation or a method named compute_prim
 is insufficient. Test nil, custom Number conversions, receiver changes
 during operands, invalid roots and repair, and aliased Object results before
 switching callers. No additional type inference belongs in this path.
+
+## Lifted immediate floating conversions
+
+The current [probe](training-calls.clj) compares the production path with
+the same emitter given no immediate consumer evidence. Run it in its own JVM.
+The special case for inferred helper presence and the unsafe store override
+have both been removed from the probe.
+
+The JVM emitter owns the conversion at an ordinary Float32 or Float64
+array store or a resolved JVM argument. That carrier is an explicit input
+to one emission. Only a direct global typed call on the preserved Object
+path can absorb it. Child expressions start afresh. A let initializer,
+conditional branch, Object argument or lexical receiver gains no permission
+from its enclosing context. Source inference and the primitive entry contract
+are unchanged. The retained invocation describes the original Object result.
+
+Previously the instruction returned Object and the consumer emitted a
+Number checkcast and floatValue or doubleValue. The new invokeNumber
+instruction returns the consumer's primitive. Its bootstrap composes
+the same two operations using MethodHandles.filterReturnValue. The inner
+MutableCallSite has the original Object descriptor and remains registered
+with the Var watch. The ConstantCallSite holds the composition via
+dynamicInvoker, so replacing the root still changes the selected target.
+The conversion handle adapts its input from Object to Number, preserving
+virtual dispatch, nil traps and conversion side effects. No new class
+registry, primitive method equivalence proof or source-level rewrite is
+needed. Box removal depends on JVM optimization.
+
+The port covers immediate inputs only. Explicit casts, control flow,
+same-frame loop spills, cross-helper propagation and non-floating conversions
+retain their existing lowering. The existing primitive ABI's stricter
+replacement behavior remains a separate question. The isolated tests check
+the emitted descriptor, same-signature redefinition, a Double result at a
+Float store, virtual Number conversion, signed zero, invalid roots, failure
+before writing and recovery. The Java differential suite still checks
+Float32 arithmetic and SGD.
+
+Two JDK 25 comparison runs (four warm samples per configuration) gave
+the following results. Other JVM tests ran concurrently, so compare
+within these runs only. The byte counts were more stable than timing.
+
+| Width | Control ns/step | Current ns/step | Control B/step | Current B/step |
+|---|---:|---:|---:|---:|
+| 4 | 3,823–5,354 | 2,541–3,653 | 8,208–8,232 | 4,032 |
+| 160 | 495,795–634,281 | 275,100–299,397 | 1,669,632 | 302,664 |
+
+Explicit doubleValue calls in compute fell from 18 to 2. The control and
+current build agreed on loss and passed the nonzero-rate update check.
+The isolated port run passed 207 tests with 2,268 assertions. The inherited
+JVM, pipeline quality and runtime callsite suites passed 278 tests with
+6,332 assertions. These are CPU results for the training fixture above.
