@@ -1,14 +1,9 @@
 (ns raster.compiler.backend.jvm.split
   "C2-aware bytecode splitting for JVM compilation.
 
-  Splits large method bodies into ≤280-byte same-class invokestatic helpers
-  so that C2's FreqInlineSize=325 threshold allows chain inlining. This
-  enables the lazy JIT path to achieve AOT-level performance without
-  IR-level inlining.
-
-  The splitter works on walked IR (let* bodies) before bytecode emission.
-  It estimates bytecode size per form, greedily partitions into chunks,
-  and extracts each chunk as a same-class static helper method.
+  The lazy emitter uses the estimator and TARGET-SIZE to decide when to
+  extract parallel forms. The greedy partitioner below is a separate
+  utility. Estimates bound neither emitted bytecode nor HotSpot decisions.
 
   Size model calibrated against actual bytecode measurements:
     return x          →  2 bytes
@@ -25,12 +20,8 @@
 ;; ================================================================
 
 (def ^:const TARGET-SIZE
-  "Target maximum bytecode size per method chunk.
-  Must be under C2's FreqInlineSize (325 bytes) to ensure inlining.
-  Leave margin for method prologue/epilogue + chunk call overhead.
-  The orchestrator compute_static also includes let bindings (~15 bytes
-  per binding) which can't be split, so the effective budget for body
-  forms in the orchestrator is TARGET-SIZE minus binding overhead."
+  "Estimated size threshold for considering helper extraction. Leaves
+  headroom below a typical hot call budget of 325 bytes."
   280)
 
 (defn- estimate-symbol-load

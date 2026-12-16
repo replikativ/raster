@@ -27,6 +27,9 @@
   (if flag xs ys))
 (r/deftm allocate [i :- Long] :- (Array double) (double-array i))
 (r/deftm float-result [x :- Double] :- Float x)
+(r/deftm widen-call [x :- Double] :- Double (let [y (float-result x)] y))
+(r/deftm choose-call [flag :- Boolean x :- Double] :- Double
+  (if flag (float-result x) (float-result (Math/abs x))))
 (r/deftm log-result [x :- Float] :- Float (Math/log (double x)))
 (r/deftm float-sign [x :- Float] :- Float (Math/signum (float x)))
 (r/deftm int-abs [x :- Integer] :- Integer (Math/abs x))
@@ -55,6 +58,10 @@
 (r/deftm identity-double [x :- Double] :- Double x)
 (r/deftm counted [x :- Long] :- Long
   (loop [i 0 acc x] (if (< i x) (recur (inc i) (n/+ acc x)) acc)))
+(r/deftm increment-leaf [x :- Long] :- Long (inc x))
+(r/deftm guarded-call [flag :- Boolean x :- Long] :- Long
+  (if flag (increment-leaf (inc x)) x))
+(r/deftm count-call [x :- Long] :- Long (counted x))
 (r/deftm rotate [x :- Long y :- Long limit :- Long] :- Long
   (loop [i 0 a x b y]
     (if (< i limit) (recur (inc i) b a) a)))
@@ -211,6 +218,37 @@
     (doseq [f [reference jvm] other [nil (float-array 1) (object-array 1)]]
       (is (= :argument-class (failure #(f a other 0 3.0))))
       (is (= [1.0] (vec a))))))
+
+(deftest inline-checked-calls
+  (doseq [[caller callee copies inputs]
+          [[#'widen-call #'float-result 1 [[16777217.0] [-0.0] [Double/MAX_VALUE] [Double/NaN]]]
+           [#'choose-call #'float-result 2 [[true -16777217.0] [false -16777217.0]]]
+           [#'count-call #'counted 1 [[0] [4] [1000]]]]]
+    (let [v (backing callee)
+          {:keys [reference jvm lowered declined]} (b/prepare-inline (backing caller) v)]
+      (is (fn? jvm) (str caller " " declined))
+      (when jvm
+        (is (= copies (count (filter :guard (vals (:sites lowered))))))
+        (doseq [args inputs]
+          (let [expected (apply caller args)]
+            (is (java.util.Objects/equals expected (apply reference args)))
+            (is (java.util.Objects/equals expected (apply jvm args)))))
+        (is (= :stale-callee (with-redefs-fn {v identity}
+                               #(failure (fn [] (apply jvm (first inputs)))))))))))
+
+(deftest inline-guard-order
+  (let [v (backing #'increment-leaf)
+        caller (backing #'guarded-call)
+        {:keys [jvm declined]} (b/prepare-inline caller v)]
+    (is (= :inline-miss (:declined (b/prepare-inline caller (backing #'counted)))))
+    (is (fn? jvm) (str declined))
+    (when jvm
+      (is (= 3 (jvm true 1)))
+      (with-redefs-fn {v identity}
+        (fn []
+          (is (= 1 (jvm false 1)))
+          (is (thrown? ArithmeticException (jvm true Long/MAX_VALUE)))
+          (is (= :stale-callee (failure #(jvm true 1)))))))))
 
 (deftest ieee-result-conversion
   (let [{:keys [program reference jvm]} (plan #'float-result)]

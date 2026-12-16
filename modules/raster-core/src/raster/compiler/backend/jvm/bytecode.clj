@@ -5605,8 +5605,8 @@
   Bodies are macroexpand-all'd before bytecode emission.
 
   Auto-discovers deftm vars referenced in walked bodies and compiles them as
-  typed static methods in the same class. This enables JIT inlining across
-  deftm call boundaries (same-class invokestatic is always inlined).
+  typed static methods in the same class. HotSpot decides whether to
+  inline each static call using the compiled code and runtime profile.
 
   fn-specs: [{:name sym, :params [...], :walked-body [...], :element-type sym,
               :source-ns Namespace (for symbol resolution)}]

@@ -24,6 +24,9 @@ typing, argument or return conversions, and stale dependencies. The
 prototype has no automatic fallback. Check failures before execution.
 A guard failure during execution terminates the invocation.
 
+See the [inlining map and differential case](inlining.md) for the one-level
+checked expansion experiment and the inherited AD boundary.
+
 **Scoped loops.** The B2 resolved unit owns the semantics of
 `[:loop slots initial-ids body]`. Initializers run in order once, with each
 earlier value available to later initializers. The body captures the outer
