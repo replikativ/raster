@@ -356,3 +356,41 @@ running raster.inspection retained both the original DP5 factory class and
 its namespace mapping after inspection and AOT compilation, then ran the
 lazy solver. The effect cache and scalar pass tests passed 73 tests with
 346 assertions including the native cases.
+
+## Float32 frame transport in the standalone JVM module
+
+The [outliner](../../modules/raster-core/src/raster/compiler/core/outline.clj)
+now lives in raster-core under the JVM port. The original closure pass
+still chooses when to request a split. The former root implementation
+has been removed. Parameters and call operands use the same ordered set
+of frame kinds for each helper. The caller allocates one array per used
+kind, sized to the maximum number of simultaneous outputs of that kind.
+A chunk without live outputs needs no frame parameters.
+
+A float live-out can cross a cut when the binding has a float tag and the
+producer is a Float literal, an explicit qualified core float conversion
+or a qualified core array load with matching float-array evidence.
+The operation descriptor owns conversion tags and the dtype table owns
+the primitive frame tags and constructors. A logical Float result alone
+does not justify writing a float slot. Generic calls, nullable branches
+and conflicting annotations decline this optimization. A refusal leaves
+the original block intact. This change does not prove the inherited
+Double and integral carrier selection rules or provide a general proof
+for arbitrary scalar expressions.
+
+The [core tests](../../modules/raster-core/test/raster/compiler/core/outline_test.clj)
+exercise mixed frame layouts, lexical capture of a local named count,
+zero-output chunks, refused producers, and actual generated methods.
+Raw Float bits survive an array round trip, including negative zero,
+a subnormal and a NaN payload. An ordered sum reuses one slot through
+two cuts and multiple iterations. The production-budget regression in
+[the closure suite](../../test/raster/compiler/huge_helper_outline_test.clj)
+produced five helpers for 512 explicit Float32 additions. Starting at
+16777216, every increment rounded back to the original value.
+
+The isolated module passed 214 tests with 2,305 assertions. The inherited
+outlining, hoisted, loop-carrier and pipeline-quality suites passed 51
+tests with 515 assertions. The production-budget regression passed separately.
+No claim about C2 compilation or speed follows from the method count.
+The standalone source size is now 29,133 .clj lines, above the 28,000
+line B1 budget. That acceptance gate remains open.

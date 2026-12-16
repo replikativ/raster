@@ -1,7 +1,7 @@
 (ns raster.compiler.core.outline
   "Split oversized sequential binding blocks into sibling static methods.
 
-   HotSpot never JIT-compiles a method whose bytecode exceeds 8000 bytes
+   HotSpot can decline to JIT a method whose bytecode exceeds 8000 bytes
    (-XX:+DontCompileHugeMethods, the default). A hoisted helper that holds a
    whole loop body, such as the backward sweep of a reduction, or a compute
    orchestrator with a thousand bindings, can exceed that and then runs
@@ -10,18 +10,19 @@
    This namespace cuts large `let`/`let*` blocks into chunks. Each chunk becomes
    a sibling method that receives its free variables as typed parameters and
    writes the values later code still reads (its live-outs) into per-call frame
-   arrays: `double[]` for doubles, `long[]` for longs and ints, `Object[]` for
-   everything else. The original position calls the chunk and reads the
+   arrays. Each helper takes only the frame kinds it writes. The caller reads the
    live-outs back with `aget`, so evaluation order and every operation stay
    where they were.
 
    A value's frame follows its physical tag at the binding site. A binding
    tagged Object (for example a helper result whose presence is unproven) is
    stored as Object and never unboxed by the split."
-  (:require [raster.compiler.core.util :as util]
+  (:require [raster.compiler.core.dtype :as dtype]
+            [raster.compiler.core.op-descriptor :as op]
+            [raster.compiler.core.util :as util]
             [raster.compiler.ir.form :as form]))
 
-(def ^:private primitive-frame '{double :double long :long int :long})
+(def ^:private frame-order [:double :float :long :object])
 
 (defn- normalize-tag [tag]
   (if (and (sequential? tag) (= 'Array (first tag)))
@@ -31,15 +32,33 @@
 (defn- tag-of [env sym]
   (normalize-tag (or (:tag (meta sym)) (get env sym) (:raster.type/tag (meta sym)))))
 
-(defn- free-syms [form]
-  (binding [util/*shadowing-locals* (or util/*shadowing-locals* #{})]
+(defn- free-syms [env form]
+  (binding [util/*shadowing-locals* (into (or util/*shadowing-locals* #{}) (keys env))]
     (util/free-syms form)))
 
-(defn- frame-of
-  "Frame kind for a live-out with `tag`; nil when the value cannot be carried."
-  [tag lenient?]
-  (or (primitive-frame tag)
-      (when (and lenient? (not (contains? '#{float boolean byte short char} tag))) :object)))
+(defn- float-producer?
+  "Require a direct primitive producer. A result stamp alone cannot exclude
+   nil, Object identity or a wider intermediate. Generic calls stay opaque."
+  [env expr]
+  (or (instance? Float expr)
+      (and (seq? expr)
+           (let [[head arg] expr]
+             (and (qualified-symbol? head)
+                  (= "clojure.core" (namespace head))
+                  (not (contains? env head))
+                  (or (and (= 2 (count expr)) (= 'float (op/cast-result-tag head)))
+                      (and (= 'clojure.core/aget head) (= 3 (count expr))
+                           (symbol? arg)
+                           (= 'floats (get env arg))
+                           (every? #{'floats} (vals (select-keys (meta arg) [:tag :raster.type/tag]))))))))))
+
+(defn- frame-of [tag env expr lenient?]
+  (case tag
+    double :double
+    (long int) :long
+    float (when (float-producer? env expr) :float)
+    (boolean byte short char) nil
+    (when lenient? :object)))
 
 (defn- param-tag
   "Parameter tag for an input with `tag`; nil when unsupported."
@@ -61,12 +80,13 @@
                                     :size (+ (:size current) size)}))))
           [{:pairs [] :size 0}] pairs))
 
-(def ^:private frame-tag '{:double doubles :long longs :object objects})
+(defn- frame-tag [kind]
+  (if (= kind :object) 'objects (dtype/array-tag-for-dtype kind)))
 
 (defn outline-bindings
   "Rewrite the binding pairs of one block whose result is `body` (a vector of
    forms evaluated after the bindings). Returns
-   {:pairs new-pairs :helpers [...] :frame {:double n :long n :object n}}
+   {:pairs new-pairs :helpers [...] :frame {kind capacity}}
    or nil when some symbol cannot be carried.
 
    options: :size-of :chunk-budget :new-name :frames {kind sym}, :lenient?
@@ -80,7 +100,7 @@
            env env
            out-pairs []
            helpers []
-           frame {:double 0 :long 0 :object 0}
+           frame {}
            remaining (vec (mapcat :pairs outlined))]
       (if (empty? groups)
         {:pairs (into out-pairs tail-pairs) :helpers helpers :frame frame}
@@ -88,14 +108,17 @@
               remaining (subvec remaining (count gpairs))
               defined (mapv first gpairs)
               defined-set (set defined)
+              env' (into env (map (fn [s] [s (tag-of env s)]) defined))
               inputs (vec (sort-by str (remove (set exclude)
-                                               (free-syms (list 'let* (vec (mapcat identity gpairs)) nil)))))
-              used-later (free-syms (list* 'let* (vec (mapcat identity (concat remaining tail-pairs))) body))
+                                               (free-syms env (list 'let* (vec (mapcat identity gpairs)) nil)))))
+              used-later (free-syms env' (list* 'let* (vec (mapcat identity (concat remaining tail-pairs))) body))
               live-outs (filterv #(contains? used-later %) defined)
               input-tags (mapv #(param-tag (tag-of env %) lenient?) inputs)
-              env' (into env (map (fn [s] [s (tag-of env s)]) defined))
-              kinds (mapv #(frame-of (tag-of env' %) lenient?) live-outs)]
-          (when (and (every? some? input-tags)
+              producers (into {} gpairs)
+              kinds (mapv #(frame-of (tag-of env' %) env' (get producers %) lenient?) live-outs)
+              used (filterv (set kinds) frame-order)]
+          (when (and (= (count defined-set) (count defined))
+                     (every? some? input-tags)
                      (every? some? kinds)
                      (not-any? defined-set inputs))
             (let [name (new-name)
@@ -103,21 +126,19 @@
                                   (-> acc
                                       (assoc-in [:slot s] [k (get-in acc [:next k])])
                                       (update-in [:next k] inc)))
-                                {:slot {} :next {:double 0 :long 0 :object 0}}
+                                {:slot {} :next (zipmap used (repeat 0))}
                                 (map vector live-outs kinds))
                   store (fn [s]
                           (let [[k i] (get-in slots [:slot s])]
-                            (case k
-                              :double (list 'clojure.core/aset (frames :double) i s)
-                              :long (list 'clojure.core/aset (frames :long) i (list 'clojure.core/long s))
-                              :object (list 'clojure.core/aset (frames :object) i s))))
+                            (list 'clojure.core/aset (frames k) i
+                                  (if (= k :long) (list 'clojure.core/long s) s))))
                   read (fn [s]
                          (let [[k i] (get-in slots [:slot s])
                                value (list 'clojure.core/aget (frames k) i)]
                            (if (= 'int (tag-of env' s)) (list 'clojure.core/int value) value)))
                   helper {:name name
                           :params (into (mapv (fn [k] (with-meta (frames k) {:tag (frame-tag k)}))
-                                              [:double :long :object])
+                                              used)
                                         (map (fn [s t] (with-meta s {:tag t})) inputs input-tags))
                           :return-tag 'double
                           :body (list 'let* (vec (mapcat identity gpairs))
@@ -125,7 +146,7 @@
                   call-sym (with-meta (gensym "outlined_") {:tag 'double})]
               (recur (rest groups) env'
                      (-> out-pairs
-                         (conj [call-sym (list* name (frames :double) (frames :long) (frames :object) inputs)])
+                         (conj [call-sym (list* name (concat (map frames used) inputs))])
                          (into (map (fn [s] [s (read s)]) live-outs)))
                      (conj helpers helper)
                      (merge-with max frame (:next slots))
@@ -134,12 +155,12 @@
 (defn frame-bindings
   "Binding pairs that allocate the frames used by outlined chunks."
   [frames frame]
-  [[(with-meta (frames :double) {:tag 'doubles}) (list 'clojure.core/double-array (max 1 (:double frame)))]
-   [(with-meta (frames :long) {:tag 'longs}) (list 'clojure.core/long-array (max 1 (:long frame)))]
-   [(with-meta (frames :object) {:tag 'objects}) (list 'clojure.core/object-array (max 1 (:object frame)))]])
+  (for [k frame-order :let [size (frame k)] :when (pos? (or size 0))]
+    [(with-meta (frames k) {:tag (frame-tag k)})
+     (list (if (= :object k) 'clojure.core/object-array (dtype/jvm-array-constructor k)) size)]))
 
 (defn new-frames []
-  {:double (gensym "outline_dframe_") :long (gensym "outline_lframe_") :object (gensym "outline_oframe_")})
+  (into {} (map (fn [k] [k (gensym "outline_frame_")]) frame-order)))
 
 (defn- walk
   "Outline oversized blocks inside loops of `form`, tracking binder tags."
@@ -189,7 +210,7 @@
    With no helpers, :form is `form` unchanged."
   [form {:keys [env] :as options}]
   (let [frames (new-frames)
-        state (atom {:helpers [] :frame {:double 0 :long 0 :object 0}})
+        state (atom {:helpers [] :frame {}})
         rewritten (walk form (or env {}) (assoc options :frames frames :lenient? false) state)
         {:keys [helpers frame]} @state]
     (if (empty? helpers)

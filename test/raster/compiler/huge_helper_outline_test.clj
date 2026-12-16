@@ -4,6 +4,7 @@
             [clojure.walk]
             [raster.core]
             [raster.compiler.core.outline :as outline]
+            [raster.compiler.core.closure :as closure]
             [raster.compiler.pipeline :as pipeline]))
 
 (defn- chain-pairs
@@ -119,3 +120,31 @@
     (is (identical? read-x (second (second (:body (first helpers))))))
     (is (identical? literal (nth rewritten 2)))
     (is (= 321 (:line (meta (last rewritten)))))))
+
+(defn- float-slot [i] (with-meta (symbol (str "v" i)) {:tag 'float}))
+
+(defn- float-chain [n]
+  (let [bindings (into [(float-slot 0) '(clojure.core/aget xs i)]
+                       (mapcat (fn [k]
+                                 [(float-slot k)
+                                  (list 'clojure.core/float
+                                        (list 'clojure.core/+ (float-slot (dec k)) (float 1)))])
+                               (range 1 (inc n))))
+        step (list 'let* bindings
+                   (list 'recur '(clojure.core/inc i)
+                         (list 'clojure.core/float (list 'clojure.core/+ 'acc (float-slot n)))))
+        loop-form (list 'loop* [(with-meta 'i {:tag 'long}) 0 (with-meta 'acc {:tag 'float}) (float 0)]
+                        (list 'if '(clojure.core/< i (clojure.core/alength xs)) step 'acc))]
+    (list 'let* [(with-meta 'result {:tag 'float}) loop-form] 'result)))
+
+(deftest production-budget-preserves-float-rounding
+  ;; Exercise the closure pass with its real cut budget. At 2^24 each
+  ;; +1 rounds back to the same float, even across helper calls.
+  (let [compiled (closure/hoist-and-compile
+                  (float-chain 512) '[xs] '[xs]
+                  {:param-env '{xs floats} :dtype :float :return-tag 'float})
+        chunks (filter (fn [[name _]] (.contains ^String name "_chunk_")) (:helper-map compiled))]
+    (is (< 1 (count chunks)))
+    (is (every? (fn [[_ h]] (= 'floats (:tag (meta (first (:params h)))))) chunks))
+    (doseq [[xs expected] [[[] 0.0] [[1 2] 1027.0] [[16777216] 16777216.0]]]
+      (is (= (float expected) ((:fn compiled) (float-array xs)))))))
