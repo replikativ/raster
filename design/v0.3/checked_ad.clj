@@ -8,7 +8,7 @@
             [raster.compiler.core.resolved :as ir]
             [raster.numeric :as n]))
 
-(defn- admit! [ok reason]
+(defn admit! [ok reason]
   (when-not ok (throw (ex-info "Outside checked AD experiment" {:declined reason}))))
 
 ;; Witnesses for this experiment only. Capture exact methods in a fresh JVM.
@@ -32,62 +32,77 @@
 (defrecord Active [id value])
 (defn- active? [x] (instance? Active x))
 (defn- primal [x] (if (active? x) (:value x) x))
-(defn- fp? [c] (or (= Double c) (= Float c)))
+(defn fp? [c] (or (= Double c) (= Float c)))
 (defn- project [c x] (if (= c Float) (unchecked-float x) (double x)))
 
 ;; Edges have the form [source-id coefficient]. A nil coefficient is the
 ;; identity. A dynamic coefficient refers to a particular execution of a slot.
-(defn- edges [op xs]
-  (keep-indexed
-   (fn [i x]
-     (when (active? x)
-       [(:id x) (when (= op :multiply) (nth xs (- 1 i)))]))
-   xs))
+(defn partials [op args]
+  (case op
+    (:guard :passive) []
+    :multiply (let [[x y] args] [[x y] [y x]])
+    (:add :convert) (mapv #(vector % nil) args)))
+
+(defn edges [op args source coefficient]
+  (into [] (keep (fn [[x k]]
+                   (when-some [id (source x)]
+                     [id (when (some? k) (coefficient k))])))
+        (partials op args)))
+
+(defn live-rows [nodes outputs]
+  ;; Discard dead linear work only after executing all strict primal calls.
+  (loop [rows (rseq nodes) live (set outputs) out ()]
+    (if-let [[id _ terms :as row] (first rows)]
+      (if (live id)
+        (recur (next rows) (into live (map first terms)) (conj out row))
+        (recur (next rows) live out))
+      (vec out))))
 
 (defn- compact [nodes result]
-  ;; Discard dead linear work only after executing all strict primal calls.
-  (loop [rows (rseq nodes) live #{result} out () saved {}]
-    (if-let [[id carrier terms :as row] (first rows)]
-      (if (live id)
-        (let [coeffs (filter active? (map second terms))]
-          (recur (next rows) (into live (map first terms))
-                 (conj out [id carrier (mapv (fn [[src k]] [src (if (active? k) [:read (:id k)] k)]) terms)])
-                 (into saved (map (juxt :id :value) coeffs))))
-        (recur (next rows) live out saved))
-      {:rows (vec out) :saved saved})))
+  (let [rows (live-rows nodes [result])
+        coeffs (filter active? (map second (mapcat last rows)))
+        freeze (fn [[src k]] [src (if (active? k) [:read (:id k)] k)])]
+    {:rows (mapv (fn [[id c terms]] [id c (mapv freeze terms)]) rows)
+     :saved (into {} (map (juxt :id :value)) coeffs)}))
 
-(defn linearize [{:keys [owner lowered]} args]
-  (let [{:keys [region sites parameters result]} lowered
-        _ (admit! (me/source-entry-current? owner) :stale-source)
-        _ (admit! (and (fp? result) (= parameters (mapv class args))
-                       (every? #{Double Float Long Boolean} parameters)) :signature)
+(defn prepare-primal [{:keys [owner lowered]} args]
+  (let [{:keys [sites parameters result]} lowered]
+    (admit! (me/source-entry-current? owner) :stale-source)
+    (admit! (and (fp? result) (= parameters (mapv class args))
+                 (every? #{Double Float Long Boolean} parameters)) :signature)
+    (assoc lowered :ops (update-vals sites rule) :targets (update-vals sites b/site-target))))
+
+(defn linearize [plan args]
+  (let [{:keys [region targets ops parameters result]} (prepare-primal plan args)
         inputs (mapv (fn [id x] (if (fp? (class x)) (->Active id x) x)) (range) args)
         nodes (volatile! [])
-        targets (update-vals
-                 sites
-                 (fn [site]
-                   (let [op (rule site) f (b/site-target site)]
-                     (fn [& xs]
-                       (let [v (apply f (mapv primal xs))
-                             terms (when-not (#{:guard :passive} op) (vec (edges op xs)))]
-                         (if (seq terms)
-                           (let [id (+ (count inputs) (count @nodes))]
-                             (vswap! nodes conj [id (class v) terms])
-                             (->Active id v))
-                           v))))))
+        targets (into {}
+                      (for [[site f] targets]
+                        [site
+                         (fn [& xs]
+                           (let [v (apply f (mapv primal xs))
+                                 terms (edges (ops site) xs #(when (active? %) (:id %)) identity)]
+                             (if (seq terms)
+                               (let [id (+ (count inputs) (count @nodes))]
+                                 (vswap! nodes conj [id (class v) terms])
+                                 (->Active id v))
+                               v)))]))
         y (ir/interpret region targets inputs)
         _ (admit! (= result (class (primal y))) :result)
         id (when (active? y) (:id y))
         {:keys [rows saved]} (compact @nodes id)
-        program (lin/validate
-                 {:inputs (mapv (fn [{:keys [id]}] [id (parameters id)]) (filter active? inputs))
-                  :outputs [[id result]] :rows rows :residuals (update-vals saved class)})]
-    {:value (primal y) :saved saved :program program :transpose (delay (lin/transpose program))}))
+        program {:inputs (mapv (fn [{:keys [id]}] [id (parameters id)]) (filter active? inputs))
+                 :outputs [[id result]] :rows rows :residuals (update-vals saved class)}
+        {:keys [forward backward transpose]} (lin/prepare program)]
+    {:value (primal y) :saved saved :program program :transpose transpose
+     :domain (mapv second (:inputs program))
+     :forward #(forward saved %)
+     :backward #(backward saved %)}))
 
-(defn push [{:keys [program saved value]} direction]
-  (admit! (= (mapv second (:inputs program)) (mapv class direction)) :direction)
-  (or (first (lin/run program saved direction)) (project (class value) 0.0)))
+(defn push [{:keys [domain forward value]} direction]
+  (admit! (= domain (mapv class direction)) :direction)
+  (or (first (forward direction)) (project (class value) 0.0)))
 
-(defn pull [{:keys [transpose saved value]} seed]
+(defn pull [{:keys [backward value]} seed]
   (admit! (or (nil? seed) (= (class value) (class seed))) :seed)
-  (lin/run @transpose saved [seed]))
+  (backward [seed]))

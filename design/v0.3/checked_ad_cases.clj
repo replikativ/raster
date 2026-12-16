@@ -4,6 +4,8 @@
 (load-file "../../design/v0.3/checked_frontend.clj")
 (load-file "../../design/v0.3/checked_linear.clj")
 (load-file "../../design/v0.3/checked_ad.clj")
+(load-file "../../design/v0.3/checked_loop.clj")
+(require '[checked-loop :as loops])
 (require '[checked-frontend :as b] '[checked-ad :as ad] '[checked-linear :as lin])
 
 (r/deftm iterate-x [x :- Double steps :- Long] :- Double
@@ -180,6 +182,89 @@
             p {:inputs (ports (range 3)) :outputs (ports ids) :rows rows :residuals {}}
             expected (apply mapv (fn [& col] (reduce + (map * seeds col))) (map matrix ids))]
         (is (= expected (mapv #(or % 0.0) (lin/run (lin/transpose p) {} seeds))))))))
+
+(r/deftm switch-carry [x :- Double y :- Double split :- Long steps :- Long] :- Double
+  (loop [i 0 a x b y]
+    (if (< i steps)
+      (if (< i split)
+        (recur (inc i) b a)
+        (recur (inc i) (n/* a b) (n/+ a x)))
+      (n/+ (n/* b x) a))))
+
+(r/deftm reset-carry [x :- Double split :- Long steps :- Long] :- Double
+  (loop [i 0 a x]
+    (if (< i steps)
+      (if (< i split)
+        (recur (inc i) 2.0)
+        (recur (inc i) (n/* a x)))
+      a)))
+
+(r/deftm invariant-factor [x :- Double scale :- Double steps :- Long] :- Double
+  (let [factor (n/+ scale scale)]
+    (loop [i 0 a x]
+      (if (< i steps) (recur (inc i) (n/* a factor)) a))))
+
+(r/deftm rounded-exit [x :- Double steps :- Long] :- Float
+  (loop [i 0 a x]
+    (if (< i steps) (recur (inc i) (n/+ a x)) a)))
+
+(defn bits [x] (when (some? x) (Double/doubleToLongBits x)))
+
+(defn compare-loop [p args direction seed]
+  (let [trace (ad/linearize p args)
+        looped (loops/linearize p args)]
+    (is (= (bits (:value trace)) (bits (:value looped))) (str args))
+    (is (= (bits (ad/push trace direction)) (bits (ad/push looped direction))) (str args))
+    (doseq [s [seed nil -0.0]]
+      (is (= (mapv bits (ad/pull trace s)) (mapv bits (ad/pull looped s))) (str [args s])))))
+
+(deftest structured-loop
+  (let [p (plan #'rounded-exit)
+        a (loops/linearize p [1.0 2])]
+    (is (instance? Float (:value a)))
+    (is (instance? Float (ad/push a [1.0])))
+    (is (= (float 50331652) (ad/push a [16777217.0])))
+    (is (= [3.0] (ad/pull a (float 1.0)))))
+  (doseq [v [#'iterate-x #'sum-x #'square-sum]
+          :let [p (plan v)] n [-1 0 1 2 5 17] x [0.125 -0.0 Double/POSITIVE_INFINITY]]
+    (compare-loop p [x n] [-0.31] 0.7))
+  (let [p (plan #'coupled) q (plan #'switch-carry) r (plan #'reset-carry)
+        t (plan #'invariant-factor)
+        rng (java.util.Random. 311)
+        sample #(- (.nextDouble rng) 0.5)]
+    (dotimes [i 32]
+      (let [[x y u v s] (repeatedly 5 sample)
+            y (if (even? i) x y)
+            n (long (mod i 13)) split (long (mod i 6))]
+        (compare-loop p [x y n] [u v] s)
+        (compare-loop q [x y split n] [u v] s)
+        (compare-loop r [x split n] [u] s)
+        (compare-loop t [x y n] [u v] s)))))
+
+(deftest storage-and-reuse
+  (let [p (plan #'sum-x)
+        small (loops/linearize p [2.0 10])
+        big (loops/linearize p [2.0 10000])
+        programs #(mapv (comp :program :kernel) (:runs %))]
+    (is (= (programs small) (programs big)))
+    (is (= [1 1 9999 1] (mapv :count (:runs big))))
+    (is (every? #(and (empty? (:frames %)) (empty? (:stable %))) (:runs big)))
+    (is (= [10001.0] (ad/pull big 1.0)))
+    (is (= 20002.0 (ad/push big [2.0])))
+    (is (= :direction (decline #(ad/push small []))))
+    (is (= :seed (decline #(ad/pull small (float 1.0))))))
+  (let [p (plan #'iterate-x)
+        a (loops/linearize p [0.125 25])
+        saved (mapcat :frames (:runs a))
+        pull (ad/pull a -0.7)]
+    (is (= 25 (count saved)))
+    (is (every? #(= 1 (count %)) saved))
+    (loops/linearize p [-0.25 23])
+    (is (= pull (ad/pull a -0.7))))
+  (let [p (plan #'square-sum)
+        a (loops/linearize p [0.25 1000])]
+    (is (= [250.25] (mapcat vals (mapcat :frames (:runs a))))))
+  (is (= :loop-shape (decline #(loops/linearize (plan #'product) [1.0 1.0])))))
 
 (let [{:keys [fail error]} (run-tests 'checked-ad-cases)]
   (shutdown-agents)

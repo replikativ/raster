@@ -56,25 +56,35 @@
 
 (defn- project [c x] (if (= c Float) (unchecked-float x) (double x)))
 
-(defn run
+(defn evaluator
   "A missing seed skips its edge. A numeric zero participates in arithmetic.
   Round each contribution and each ordered addition in its destination."
-  [program saved args]
+  [program]
   (let [{:keys [inputs outputs residuals rows]} (validate program)]
-    (check (and (map? saved) (= residuals (update-vals saved class))) :residuals)
-    (check (and (= (count inputs) (count args))
-                (every? true? (map (fn [[_ c] x] (or (nil? x) (= c (class x)))) inputs args)))
-           :arguments)
-    (let [step (fn [env [id c terms]]
-                 (assoc env id
-                        (reduce
-                         (fn [sum [src k]]
-                           (if-some [x (env src)]
-                             (let [v (project c (cond (nil? k) x
-                                                      (vector? k) (* (saved (second k)) x)
-                                                      :else (* k x)))]
-                               (if (nil? sum) v (project c (+ sum v))))
-                             sum))
-                         nil terms)))
-          env (reduce step (zipmap (map first inputs) args) rows)]
-      (mapv (fn [[id]] (env id)) outputs))))
+    (fn evaluate [saved args]
+      (check (and (map? saved) (= residuals (update-vals saved class))) :residuals)
+      (check (and (= (count inputs) (count args))
+                  (every? true? (map (fn [[_ c] x] (or (nil? x) (= c (class x)))) inputs args)))
+             :arguments)
+      (let [step (fn [env [id c terms]]
+                   (assoc env id
+                          (reduce
+                           (fn [sum [src k]]
+                             (if-some [x (env src)]
+                               (let [v (project c (cond (nil? k) x
+                                                        (vector? k) (* (saved (second k)) x)
+                                                        :else (* k x)))]
+                                 (if (nil? sum) v (project c (+ sum v))))
+                               sum))
+                           nil terms)))
+            env (reduce step (zipmap (map first inputs) args) rows)]
+        (mapv (fn [[id]] (env id)) outputs)))))
+
+(defn run [program saved args]
+  ((evaluator program) saved args))
+
+(defn prepare [program]
+  (let [transpose (delay (transpose program))
+        back (delay (evaluator @transpose))]
+    {:program program :transpose transpose :forward (evaluator program)
+     :backward (fn [saved seeds] (@back saved seeds))}))

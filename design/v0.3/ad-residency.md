@@ -91,12 +91,48 @@ clojure -Srepro -J-Xss16m -J-Xmx2g -J-XX:ActiveProcessorCount=4 \
   -M verified/linear_proofs.clj
 ```
 
-The next test for a structured lowering is to transpose a loop body once,
-retain simultaneous carries and replay its exact dynamic residual reads
-in reverse iteration order. Compare with this oracle on empty loops,
-coupled carries and nonlinear exits. Count control storage independently
-of saved values and keep execution order unless a numerical policy permits
-a different reduction.
+## Structured loop experiment
+
+[checked_loop.clj](checked_loop.clj) stages a linear program for each
+executed path through a loop body and each distinct incoming layout of
+active values. It annotates entry, backedges and returns with observation
+calls. V1 still executes the checked primal once, including strict unused
+calls, conditionals and simultaneous updates. The observers never change
+the operands of a transition. Unsupported shapes decline. There is no
+automatic retry after executing any primal work.
+
+A layout maps each active lexical slot to a representative. For example,
+in `a := a² + x` starting at x, the first multiplication and the direct
+use of x all contribute to the same input. On the next trip the carry
+has a separate identity. Passing the original x and a as two independent
+ports on the first trip could regroup floating additions in the transpose.
+The layout tracks identity through copies, permutations and resets. It
+never compares floating values. Each distinct output becomes one port,
+ordered by first destination, and the next segment consumes those ports
+in that order.
+
+The schedule records consecutive uses of a segment as a run. Each run
+stores a count, invariant coefficients once and one frame per use only
+when there are varying residuals. Push walks runs and frames in order.
+Pull walks both backwards with a delayed transpose per segment. The
+same push and pull interface accepts either representation. No derivative
+action reexecutes the primal or reads the current method table.
+
+* At 10 and 10,000 steps, the additive test has the same four programs
+  (entry, initially shared input, steady state, exit). Only the count
+  changes. There are no coefficient frames.
+* Squaring that sum at the exit saves one coefficient. The recurrence
+  with a square on every step saves one per iteration.
+* A changing path or layout can require a run on every iteration.
+  Residual pruning is local to the segment. A future overwrite can make
+  a whole carry dead, and the experiment can still record it.
+
+Scope is a single top-level loop with branching, straight-line initializers
+and exits, and the same checked primitive rules as the trace oracle.
+Nested loops, scoped blocks and general recursion remain open. The cache
+lives for one primal invocation. This is an executable specification for
+structured lowering, with interpreter and allocation costs still present.
+A backend should preserve the loop and lower its transitions directly.
 
 ## Storage and runtime contract proposed for the port
 
@@ -183,9 +219,9 @@ raster_probe "$ref" design/v0.3/cuda_ad.clj
 
 Run the isolated experiment from modules/raster-core with
 `clojure -Srepro -J-Xmx2500m -J-Xss8m -M ../../design/v0.3/checked_ad_cases.clj`.
-The ten cases passed 378 assertions on JDK 25, including 64 generated
-programs compared with independently propagated dense matrix columns. The experiment exercises the resolved interpreter,
-its emitted JVM implementation and ordinary Raster calls.
+The JDK 25 suite includes 64 generated programs compared with independently
+propagated dense matrix columns. The experiment exercises the resolved
+interpreter, its emitted JVM implementation and ordinary Raster calls.
 
 The coupled recurrence starts with x = a and y = b, then advances both
 to (x × y + a, x), using the old values. Thirty seeded cases include
@@ -198,6 +234,28 @@ numerical zero seed.
 
 For an additive recurrence with a squared exit, the two edges of the
 square need one saved final coefficient, even after 1,000 iterations.
-This counts saved scalar values. The interpreter still builds linear
-rows per executed operation. A production constant-space lowering would
-also have to eliminate those rows or replace them with a loop plan.
+This counts saved scalar values. The trace oracle builds linear rows
+per executed operation. The structured experiment above reuses the linear
+programs.
+
+### Allocation probe
+
+Run [checked_loop_alloc.clj](checked_loop_alloc.clj) in place of the cases
+script above. HotSpot 25, 1,000 steps at x = 0.125, calling-thread allocated
+bytes per invocation, median of seven after six warmups. Both paths reuse
+prepared evaluators. Linearization includes the primal. The repeated pull
+excludes initial transposition. These counts include temporaries and say
+nothing about elapsed time or peak live memory.
+
+| Loop | Representation | Linearize | Repeated pull |
+| --- | --- | ---: | ---: |
+| Sum | Trace | 11,988,296 | 547,280 |
+| Sum | Structured | 5,491,816 | 2,520,872 |
+| Squared carry plus x | Trace | 19,913,744 | 1,537,744 |
+| Squared carry plus x | Structured | 7,674,128 | 3,282,696 |
+
+The structured representation reduces construction allocation in both
+examples. Repeated pulls allocate more. The interpreter still passes
+vectors through checked segment boundaries and creates fresh environments
+per iteration. The next lowering should keep the state in typed loop
+locals across segment applications and measure this cost again.
