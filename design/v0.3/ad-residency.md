@@ -259,3 +259,72 @@ examples. Repeated pulls allocate more. The interpreter still passes
 vectors through checked segment boundaries and creates fresh environments
 per iteration. The next lowering should keep the state in typed loop
 locals across segment applications and measure this cost again.
+
+## Typed loops on OpenCL and native C
+
+[checked_loop_c.clj](checked_loop_c.clj) lowers a batch of equal derivative
+schedules to one C-family body. Each GPU work-item or CPU iteration owns
+one lane. Each run becomes a typed loop. A single transition can change
+the signature. Repeated transitions must feed the same ordered carriers
+back to their inputs. Their counts are checked int32 arguments. Changing
+a repeat count while keeping the run structure reuses the source. No
+primal values, seed values or residuals are embedded in it.
+
+The [old OpenCL emitter](../../src/raster/compiler/backend/gpu/c_emit.clj)
+stages every recur operand in a temporary of the declared destination
+type. [Wasm](../../src/raster/compiler/backend/wasm/emit.clj) stacks the
+coerced values and writes locals in reverse order. Both implement the
+same simultaneous update. Here each output has a typed temporary and a
+presence flag, and all outputs are assigned before feedback. This also
+protects slot swaps. The inherited [CPU backend](../../src/raster/compiler/backend/cpu/codegen.clj)
+shares its expression emitter with OpenCL. We reuse its compiler, cache
+and ordinary Panama invocation and the existing OpenCL ABI and runtime.
+The derivative body consumes checked rows directly. It needs no second
+pass over user syntax or numerical method selection.
+
+The [old reverse pass](../../src/raster/ad/reverse.clj) can avoid the
+carry tape for additive reductions by proving the term replayable and
+regenerating it. This experiment avoids replay altogether. The primal
+has already executed on the host. Adjoint updates consume only recorded
+coefficients, in reverse frame order for a pull. Residuals and seeds
+travel as FP64 planes with adjacent lanes contiguous. Presence travels
+in a separate plane for each port. Float destinations round each
+contribution and addition, and both compilation paths disable contraction.
+This transport requires FP64 even for Float ports.
+
+### Reproduction and limits
+
+Run the [device checks](checked_loop_device.clj) from the root in a fresh
+process with JDK 25, Clang and an OpenCL GPU supporting cl_khr_fp64.
+Set RASTER_CC to the Clang binary if it is outside PATH. Registrations
+are released by arena. The inherited runtime reserves live context
+teardown for process exit.
+
+```sh
+clojure -Srepro -J--enable-native-access=ALL-UNNAMED \
+  -J--add-modules=jdk.incubator.vector -J-Xss8m -J-Xmx3g \
+  -J-XX:ActiveProcessorCount=4 -M design/v0.3/checked_loop_device.clj
+```
+
+On a GeForce RTX 3080 Ti, driver 620.73.04, and native Clang 22,
+nine batches (539 lanes total) matched trace derivatives for both pushes
+and pulls on both targets. Compare carrier, absence and floating bits
+with NaNs canonicalized. Include partial workgroups, signed zeros,
+infinities, subnormals, repeated inputs, inactive results, changes of
+control flow, empty loops and Float exits.
+
+The single-lane sum pull used about 3 KB of calling-thread heap per
+warm native invocation at 10, 1,000 and 10,000 steps. Measure 1,000 calls
+after 1,000 warmups, including ordinary FFM staging of packed arrays.
+Compilation, primal evaluation, packing, result decoding and native
+memory are excluded. This establishes no end-to-end speedup. The GPU
+test stages arrays for every launch and measures correctness only.
+
+This probe accepts trusted schedules from checked-loop, up to 64 runs
+per batch to bound source expansion. It rejects different paths or
+lengths within a batch, missing frames, wrong carriers and oversized
+counts before launch. Numbers of runs and port layouts are specialized.
+There is no heterogeneous scheduling policy, device-resident primal,
+checkpoint planner or automatic production path here. The next useful
+comparison is a joint primal and pull with explicit ownership of each
+saved coefficient, including delayed consumers that prevent fusion.

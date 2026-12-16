@@ -1,10 +1,8 @@
 (ns checked-ad-cases
   (:require [clojure.test :refer [deftest is run-tests]]
             [raster.core :as r] [raster.numeric :as n]))
-(load-file "../../design/v0.3/checked_frontend.clj")
-(load-file "../../design/v0.3/checked_linear.clj")
-(load-file "../../design/v0.3/checked_ad.clj")
-(load-file "../../design/v0.3/checked_loop.clj")
+(doseq [file ["checked_frontend.clj" "checked_linear.clj" "checked_ad.clj" "checked_loop.clj"]]
+  (load-file (str (.getParent (java.io.File. *file*)) "/" file)))
 (require '[checked-loop :as loops])
 (require '[checked-frontend :as b] '[checked-ad :as ad] '[checked-linear :as lin])
 
