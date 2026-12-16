@@ -298,6 +298,9 @@ scope, the module line budget, and the exact gate commands. Review is by the oth
 
 ## 8a. Process
 
+Apply the [porting process](porting.md) to every change, including new code.
+The [live inventory](ports.edn) records extracted units and outstanding splits.
+
 Lessons from 0.2, each paired with the rule that replaces it.
 
 | What happened in 0.2 | Rule in 0.3 |

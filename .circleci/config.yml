@@ -54,6 +54,9 @@ jobs:
             clojure -P -M:test:ci-timed
             clojure -P -M:gpu-compile-fixtures
             clojure -P -T:build
+      - run:
+          name: Verify Raster 0.3 inventory and isolated core
+          command: bin/check-ports
       - save_cache:
           paths:
             - ~/.m2

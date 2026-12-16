@@ -5,7 +5,10 @@ Reference code at `676ac1f2`. See [B0](numerical-model.md) and the
 [representation design](representations.md) for the local semantics and
 evidence consumed by larger plans. Cluster planning stays optional.
 
-## Extraction status on design/03-baseline
+## Initial extraction snapshot on design/03-baseline
+
+The counts below are historical. See the [porting process](porting.md)
+and [live inventory](ports.edn) for current ownership and open splits.
 
 The [standalone CPU module](../../modules/raster-core/README.md) runs with
 Clojure and the TypedClojure checker as its only direct runtime dependencies.

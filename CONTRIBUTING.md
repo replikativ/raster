@@ -1,5 +1,7 @@
 # Contributing to Raster
 
+For work on v0.3, follow the [porting process](design/v0.3/porting.md) before changing code.
+
 Thank you for your interest in contributing to Raster.
 
 ## Getting Started

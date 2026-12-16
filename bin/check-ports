@@ -1,0 +1,6 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+clojure -Srepro -M design/v0.3/audit.clj
+cd modules/raster-core
+clojure -Srepro -J-Xss8m -M:test

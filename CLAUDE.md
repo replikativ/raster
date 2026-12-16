@@ -1,5 +1,7 @@
 # Raster
 
+For work on v0.3, follow the [porting process](design/v0.3/porting.md) before changing code.
+
 Typed multiple dispatch for Clojure — Julia-style polymorphic arithmetic with devirtualization. (Raster & Juliet / Julia pun)
 
 ## Project Structure

@@ -1,0 +1,47 @@
+;; Live extraction inventory. A listed unit has a destination, not release approval.
+;; The source of truth for the old tree remains ledger_03.tsv.
+{:module raster-core
+ :units
+ [{:owner :b1/dispatch
+   :sources [raster.compiler.core.applicability raster.compiler.core.dispatch
+             raster.compiler.core.dispatch-errors raster.compiler.core.method-entry
+             raster.compiler.core.typed-dispatch raster.compiler.core.types]
+   :tests [raster.compiler.core.applicability-test raster.compiler.core.numeric-dispatch-test]}
+  {:owner :b1/source
+   :sources [raster.core raster.compiler.core.frontend raster.compiler.core.inference
+             raster.compiler.core.walker raster.compiler.core.callee-identity
+             raster.compiler.core.tc-extensions raster.compiler.core.macroexpand
+             raster.compiler.core.typed-macros raster.compiler.core.specialize]
+   :tests [raster.compiler.core.host-call-test raster.compiler.core.resolved-dispatch-test]}
+  {:owner :b1/values
+   :sources [raster.compiler.core.model raster.compiler.core.params
+             raster.compiler.core.params-flatten raster.compiler.core.value-completion]
+   :tests [raster.compiler.core.params-test raster.compiler.core.params-flatten-test]}
+  {:owner :b1/representation
+   :sources [raster.compiler.core.dtype raster.compiler.core.numeric-constant
+             raster.compiler.core.op-descriptor raster.compiler.core.source-arithmetic
+             raster.compiler.core.util raster.compiler.ir.form raster.compiler.backend.intrinsics]
+   :tests [raster.compiler.core.dtype-test raster.compiler.core.numeric-constant-test]}
+  {:owner :b1/jvm
+   :sources [raster.compiler.backend.jvm.bytecode raster.compiler.backend.jvm.split
+             raster.compiler.backend.jvm.valhalla raster.runtime.callsites raster.compiler.support.mangled]
+   :tests [raster.compiler.core.resolved-dispatch-test]}
+  {:owner :b1/parallel
+   :sources [raster.par raster.par.runtime raster.compiler.ir.par raster.compiler.ir.contract
+             raster.compiler.ir.contract-stages raster.compiler.passes.parallel.descriptors
+             raster.compiler.passes.parallel.materialize]
+   :tests [raster.par-contract-test raster.compiler.ir.contract-stages-test]}
+  {:owner :b1/numerics
+   :sources [raster.numeric raster.math raster.arrays raster.random raster.types.promote raster.types.traits]
+   :tests [raster.compiler.core.numeric-dispatch-test raster.math-test raster.random-test raster.types.traits-test]}
+  {:owner :b1/forward-ad
+   :sources [raster.ad.forward raster.ad.jet]
+   :tests [raster.ad.core-test raster.ad.jet-test]}
+  {:owner :b2/resolved
+   :sources [raster.compiler.core.resolved]
+   :tests [raster.compiler.core.resolved-test raster.compiler.core.resolved-dispatch-test]}]
+ :pending-splits
+ {raster.core "Separate declarations, generated entry points and execution."
+  raster.compiler.core.inference "Separate checker evidence, call selection and legacy inference."
+  raster.compiler.core.walker "Retire source reconstruction as V1 takes over."
+  raster.compiler.backend.jvm.bytecode "Separate JVM representation, instruction selection and class emission."}}
