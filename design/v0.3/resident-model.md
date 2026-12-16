@@ -92,7 +92,40 @@ raster_probe '{:paths ["src" "modules/raster-core/src" "test" "bench" "examples"
 raster_probe "$ref" design/v0.3/cuda_ad.clj
 ```
 
-The next refinement target is one allocation owner with interval versions
-and a fake driver. Compare admission, stamps, publication and retirement
-after each operation against this byte oracle. Include simultaneous callers
-and failure between every pair of acquisitions before wiring a GPU backend.
+## D2 interval owner experiment
+
+[The candidate](d2/owner.clj) stores sorted change points per allocation.
+A write splits at its endpoints, replaces interior runs and coalesces equal
+neighbours. Nil marks unavailable contents. Tickets are opaque objects.
+An owner commits all allocation reservations, publication or retirement by
+one compare-and-set. A competing transition can force recomputation of the
+pure update. Driver calls run outside the retry loop. Conflict checks scan
+the outstanding uses on the allocation. This implementation scales with
+fragmentation and live uses, independent of byte capacity. Measure contention
+and fragmentation before selecting production data structures.
+
+[The differential suite](d2/owner_test.clj) compares admission, byte stamps,
+generation, serial, open state and active use counts on two allocations for
+12 seeded traces of 500 actions each. It exercises writes near Long/MAX_VALUE,
+races reversed multi-buffer reservations, duplicate publication and concurrent
+release against reserve. It injects preparation, submission and wait failures
+as well as a drained failure. The schedule affects assertion counts. The
+concurrency test is bounded evidence, not a proof of linearizability.
+
+```sh
+clojure -J-Xmx1g -Sdeps '{:paths ["verified" "design/v0.3"]}' -M -m d2.owner-test
+```
+
+The CUDA probe uses this owner to authorize transfers and launches. Each
+distinct root buffer has a separate identifier and a lifetime pin until
+the recording and prepared bindings are destroyed. A rejected residual
+overwrite cannot reach preparation. The low-level transport continues to
+own native allocation and destruction. A production binder must canonicalize
+aliased views and pin their allocation generations before exposing bindings.
+The experiment trusts a fixed driver, synchronous transfer completion,
+whole contiguous outputs and caller-provided access declarations. Its
+signal operation is private to the trusted execution protocol. It does
+not establish recovery of native resources after an unknown driver error.
+Require a cleanup owner, generation-bound plan validation, injected failures
+during native acquisition and teardown, and measured steady-state costs
+before switching any public path.
