@@ -38,25 +38,25 @@ The five additions were long-array `oftype`, double-array `aget`, int-array
 `alength`, and Float `log` and `sqrt`. Nineteen methods still stop at static
 signatures. These counts measure eligibility for the experiment only.
 
-Two observations block automatic substitution. Reproduce with the
+At 044b1fa8 two observations blocked automatic substitution.
+The checked-index migration below addresses the first. Reproduce with the
 [checked cases](checked_cases.clj) using the [B2 commands](package_B2_frontend.md).
 
-* Current JVM `deftm` implicit array indexing narrows a long with L2I.
+* Earlier JVM `deftm` implicit array indexing narrowed a long with L2I.
   At 2^32, a read accesses element zero and a write changes it. Clojure
   and B2 throw ArithmeticException before the access. The behavior
   persisted after 10,000 warmup calls. Explicit `(int i)` throws on
   both paths, including the sampled `raster.arrays/aget`. The
   [outlined index](../../test/raster/compiler/backend/jvm/array_index_region_test.clj)
   and [reverse AD](../../test/raster/ad/owned_active_index_test.clj)
-  intentionally match the raw narrowing of the current primal.
+  then matched the raw narrowing of the old primal.
 * Current JVM `float` emission uses D2F. Float log of zero returns negative
   infinity and sqrt of positive infinity returns positive infinity.
   Clojure's RT.floatCast and B2 throw IllegalArgumentException in both cases.
 
-The checked cases passed 18 tests and 333 assertions. The existing JVM
+Before migration the checked cases passed 18 tests and 333 assertions. The existing JVM
 array-index region, owned active index and whole bytecode gradient suites
-passed 32 tests and 462 assertions. The compatibility cases explicitly
-assert both outcomes. For scalar Float probes, use the exact method and
+passed 32 tests and 462 assertions. The compatibility cases then asserted both outcomes. For scalar Float probes, use the exact method and
 verify its tags. The current `resolve-deftm-var` option `:dtype :float`
 looks for a `floats` array and can fall back to a scalar Double overload.
 
@@ -64,8 +64,18 @@ For migration, specify the source conversion operation at V1 before
 choosing storage. A checked cast, truncating cast and IEEE rounding can
 have the same input and result carriers. Require the same operation and
 exception order in the primal, outlined operands and AD. A backend may
-elide a check with proof for the actual value range. No production
-conversion policy has changed.
+elide a check with proof for the actual value range.
+
+### Checked index migration
+
+The extracted JVM backend now uses the explicit integral conversion emitter
+for typed reads and writes. Retained reads record `:checked-int` and the
+outlined method applies that completion after checking the original operand
+carrier. Old observations without this evidence are refused. Recompile old
+artifacts before comparing results. Allocation counts retain their separate
+raw JVM completion. Targeted index, allocation and reverse tests passed
+36 tests and 528 assertions on JDK 25. The standalone core passed 192
+tests and 1,612 assertions. Accelerator lowering remains unverified.
 
 ## Previous experiment · exact primitive host calls
 

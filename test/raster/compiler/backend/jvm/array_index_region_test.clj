@@ -23,7 +23,7 @@
                             (vals (:invocation-catalog emission))))]
     {:emission emission :read read :primal @receiver})))
 
-(deftest outlined-index-preserves-physical-ports-overflow-and-raw-narrowing
+(deftest outlined-index-preserves-physical-ports-overflow-and-checked-narrowing
   (let [{:keys [emission read primal]} (owned-read)
         observed (bytecode/retained-array-read emission read)
         region (bytecode/compile-array-index-region emission read)
@@ -34,8 +34,12 @@
     (is (= Integer/TYPE (.getReturnType ^java.lang.reflect.Method (:method region))))
     (is (= #{'i 'stride 'offset} (set (:parameters region))))
     (is (= 7 (invoke 2 3 1)))
-    (is (= 0 (invoke 0 1 4294967296)))
-    (is (= 2.0 (primal (double-array [2.0]) 0 1 4294967296)))
+    (is (= :checked-int (get-in observed [:input :completion])))
+    (doseq [index [2147483648 -2147483649 4294967296 Long/MAX_VALUE Long/MIN_VALUE]]
+      (is (thrown? ArithmeticException (invoke 0 1 index)))
+      (is (thrown? ArithmeticException (primal (double-array [2.0]) 0 1 index))))
+    (doseq [index [Integer/MIN_VALUE Integer/MAX_VALUE]]
+      (is (= index (invoke 0 1 index))))
     (is (= -1 (invoke 0 1 -1)))
     (is (thrown? ArithmeticException (invoke Long/MAX_VALUE 2 0)))
     (is (thrown? ArithmeticException (invoke Long/MAX_VALUE 1 1)))

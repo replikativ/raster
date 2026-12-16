@@ -106,8 +106,8 @@
         (is (< (Math/abs (- value (* x total))) 1e-12))
         (is (< (Math/abs (- dx total)) 1e-12))
         (is (every? nil? [inactive-data inactive-count inactive-stride inactive-offset]))))
-    (is (= [1.4 2.0 nil nil nil nil] (invoke 0.7 (double-array [2.0]) 1 1 4294967296)))
-    (is (thrown? ArrayIndexOutOfBoundsException (invoke 0.7 (double-array [2.0]) 1 1 Long/MAX_VALUE)))
+    (doseq [index [4294967296 Long/MAX_VALUE Long/MIN_VALUE]]
+      (is (thrown? ArithmeticException (invoke 0.7 (double-array [2.0]) 1 1 index))))
     (is (thrown? ArrayIndexOutOfBoundsException (invoke 0.7 (double-array [2.0]) 1 1 -1)))
     (is (thrown? NullPointerException (invoke 0.7 nil 1 1 0)))
     (is (= [0.0 0.0 nil nil nil nil] (invoke 0.7 nil 0 1 0)))))

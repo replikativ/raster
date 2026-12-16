@@ -52,9 +52,10 @@
         (is (= (reduce + 0.0 (map #(let [v (aget theta %)] (* v v)) indices)) value))
         (is (= expected (vec actual)))
         (is (every? nil? [inactive-count inactive-stride inactive-offset]))))
-    (is (= [4.0 [4.0] nil nil nil]
-           (let [[v g & rest] (gradient (double-array [2.0]) 1 1 4294967296)]
-             (into [v (vec g)] rest))))
+    (is (thrown? ArithmeticException (gradient (double-array [2.0]) 1 1 4294967296)))
+    (is (= [0.0 [0.0]]
+           (let [[v g] (gradient (double-array [2.0]) 0 1 4294967296)]
+             [v (vec g)])))
     (is (thrown? ArrayIndexOutOfBoundsException (gradient (double-array [2.0]) 1 1 -1)))
     (is (thrown? NullPointerException (gradient nil 1 1 0)))))
 

@@ -175,6 +175,10 @@ partially executed program following invalidation. AD and parallel lowering
 must declare which refinements they consume and which evidence they
 preserve or invalidate. Pattern may express transformations over these
 values. Pattern matches confer no authority to change semantics.
+V1 records [conversion semantics](numerical-model.md#conversion-semantics)
+at the operation that consumes a value. Every primal and derivative
+lowering must preserve the same completion point and exception order.
+
 For typed JVM methods, V1a consumes the same declared parameter carriers
 as the typed implementation. The analyzer selects the host descriptor.
 V1b preserves the original operand carriers separately from the parameter

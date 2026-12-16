@@ -2346,13 +2346,38 @@
   (.checkcast code ifn-cd)
   (emit-boxed-ifn-call code args locals ctx))
 
+(defn- emit-checked-integral
+  "Complete a source conversion on the stack. Array indices use the same
+   check as explicit int, including when outlined for the reverse pass."
+  [code input result]
+  (cond
+    (= input result) nil
+    (= [input result] [:int :long]) (.i2l code)
+    ;; Keep the existing checked primitive Long narrowing, including
+    ;; its ArithmeticException behavior, distinct from unchecked-int.
+    (= [input result] [:long :int])
+    (.invokestatic code math-cd "toIntExact"
+                   (MethodTypeDesc/of I-cd (into-array ClassDesc [J-cd])))
+    :else
+    (let [descriptor (case input
+                       :float F-cd :double D-cd :ref obj-cd
+                       ;; Boolean's int-shaped stack slot is not a number.
+                       :bool (do (emit-box-to-ref code input) obj-cd)
+                       ;; A void operand completes its effects, then yields nil.
+                       :void (do (.aconst_null code) obj-cd))]
+      (.invokestatic code rt-cd (str (name result) "Cast")
+                     (MethodTypeDesc/of (if (= :int result) I-cd J-cd)
+                                        (into-array ClassDesc [descriptor])))))
+  result)
+
 (defn- retain-array-read! [ctx array index index-type result-type locals proof]
   (when-let [token (::call-occurrence ctx)]
     (when me/*emission-inputs*
       (let [record {:status :known :expression (::call-expression ctx)
                     :array array :array-local (get locals array)
                     :result-type result-type
-                    :input (assoc (physical-operand-input index locals ctx) :type index-type)
+                    :input (assoc (physical-operand-input index locals ctx)
+                                  :type index-type :completion :checked-int)
                     :primitive-index? (and (contains? #{:int :long} index-type) (empty? (:open proof)))
                     :index-routes (:routes proof)
                     :element-type (:element-type ctx)}]
@@ -2403,7 +2428,7 @@
     (let [proof (atom {:open {} :routes []})
           t (emit-form code idx locals (assoc ctx ::index-proof proof))]
       (retain-array-read! ctx arr idx t (array-read-stack-type arr locals) locals @proof)
-      (when (not= t :int) (emit-coerce code t :int)))
+      (emit-checked-integral code t :int))
     (case (array-read-stack-type arr locals)
       :double (do (.daload code) :double)
       :float  (do (.faload code) :float)
@@ -2431,7 +2456,7 @@
                  (fn []
                    (let [t (emit-form code idx locals operand-ctx)]
                      (if (diverge? t) t
-                       (if (= t :int) t (emit-coerce code t :int)))))))
+                       (emit-checked-integral code t :int))))))
         target (case arr-tag doubles :double floats :float longs :long
                      (ints bytes shorts) :int :ref)
         completed (when (and index (not (diverge? (:type index))))
@@ -2476,8 +2501,7 @@
       (let [arr-type (emit-form code arr locals ctx)]
     ;; Known storage only; unknown references use runtime dispatch above.
     (emit-retained-array-checkcast code arr-tag arr-type arr-verified? ctx)
-    (let [t (emit-form code idx locals ctx)]
-      (when (not= t :int) (emit-coerce code t :int)))
+    (emit-checked-integral code (emit-form code idx locals (dissoc ctx :void-context)) :int)
     ;; In void context (non-last statement), emit plain store (1 instr).
     ;; In value context (result used), use temp local to preserve
     ;; the value across the store (Clojure semantics: aset returns val).
@@ -2572,8 +2596,7 @@
         (do (.arraylength code) :int)))))
 
 (defn- emit-source-integral-cast
-  "Checked source conversions, not method/array ABI coercions. Select the
-   Clojure runtime overload from the actual emitted operand carrier."
+  "Record checked source casts in the index computation proof."
   [code head-name args locals ctx]
   (when (= 1 (count args))
     (let [input (emit-form code (first args) locals ctx)
@@ -2581,24 +2604,7 @@
       (if (= :diverge input)
         :diverge
         (do
-          (cond
-            (= input result) nil
-            (= [input result] [:int :long]) (.i2l code)
-            ;; Keep the existing checked primitive Long narrowing, including
-            ;; its ArithmeticException behavior, distinct from unchecked-int.
-            (= [input result] [:long :int])
-            (.invokestatic code math-cd "toIntExact"
-                           (MethodTypeDesc/of I-cd (into-array ClassDesc [J-cd])))
-            :else
-            (let [descriptor (case input
-                               :float F-cd :double D-cd :ref obj-cd
-                               ;; Boolean's int-shaped stack slot is not a number.
-                               :bool (do (emit-box-to-ref code input) obj-cd)
-                               ;; A void operand completes its effects, then yields nil.
-                               :void (do (.aconst_null code) obj-cd))]
-              (.invokestatic code rt-cd (str head-name "Cast")
-                             (MethodTypeDesc/of (if (= :int result) I-cd J-cd)
-                                                (into-array ClassDesc [descriptor])))))
+          (emit-checked-integral code input result)
           (when (contains? #{:int :long} input)
             (retain-primitive-index-route! ctx :integer-cast result))
           result)))))
@@ -5717,7 +5723,8 @@
                                    {:keys [walked-body element-type source-ns]
                                     input-port-layout ::input-port-layout
                                     body-input-context ::body-input-context
-                                    expected-body-type ::expected-body-type}]
+                                    expected-body-type ::expected-body-type
+                                    int-completion ::int-completion}]
                                   (map vector method-specs fn-specs)]
                             (.withMethodBody cb method-name method-type
                                              (int 0x0009)  ;; PUBLIC + STATIC
@@ -5858,8 +5865,10 @@
                                                        :long   (do (when (not= ret-type :long)
                                                                      (emit-coerce code ret-type :long))
                                                                    (.lreturn code))
-                                                       (:int :bool) (do (when (not= ret-type return-stack-type)
-                                                                          (emit-coerce code ret-type return-stack-type))
+                                                       (:int :bool) (do (if (= :checked-int int-completion)
+                                                                          (emit-checked-integral code ret-type :int)
+                                                                          (when (not= ret-type return-stack-type)
+                                                                            (emit-coerce code ret-type return-stack-type)))
                                                                         (.ireturn code))
                                                        :float  (do (when (not= ret-type :float)
                                                                      (emit-coerce code ret-type :float))
@@ -6137,22 +6146,21 @@
                :element-type (:element-type record)} guard)
              :input-contract contract))))
 
-(defn- compile-raw-int-input-region
+(defn- compile-int-input-region
   [emission input input-type element-type guard]
   (compile-owned-input-region
    emission input Integer/TYPE
    {:return-tag 'int :walked-body [(:operand input)]
     :element-type element-type
+    ::int-completion (:completion input)
     ::body-input-context (:context input) ::expected-body-type input-type} guard))
 
 (defn ^:no-doc compile-array-index-region
-  "Outline the actual evaluated index and raw JVM Int completion of a read.
-   No checked source `int` is inserted: the method's Int return uses the same
-   emit-coerce path as the original array load. Activity is the AD caller's
-   responsibility, and the array read remains outside this operand region."
+  "Outline the evaluated index with its original checked Int completion.
+   Activity belongs to the AD caller. The read stays outside this region."
   [emission original]
   (let [record (retained-array-read emission original)]
-    (when-not record
+    (when-not (= :checked-int (get-in record [:input :completion]))
       (throw (ex-info "Index outlining requires an original owned array read"
                       {:reason :unowned-bytecode-array-index-region})))
     (let [input (:input record)
@@ -6160,7 +6168,7 @@
                   (when-not (identical? record (retained-array-read emission original))
                     (throw (ex-info "Index region lost its owning array read"
                                     {:reason :unowned-bytecode-array-index-region}))))]
-      (compile-raw-int-input-region emission input (:type input) (:element-type record) guard))))
+      (compile-int-input-region emission input (:type input) (:element-type record) guard))))
 
 (defn ^:no-doc compile-array-count-region
   "Outline the actual count input and raw Int completion of an owned newarray.
@@ -6176,7 +6184,7 @@
                   (when-not (identical? record (retained-zero-array-allocation emission original))
                     (throw (ex-info "Count region lost its owning array allocation"
                                     {:reason :unowned-bytecode-array-count-region}))))]
-      (compile-raw-int-input-region emission input (:input-type input) (:element-type record) guard))))
+      (compile-int-input-region emission input (:input-type input) (:element-type record) guard))))
 
 (def ^:dynamic *compiling-deftms*
   "Set of deftm var symbols currently being compiled, for cycle detection."

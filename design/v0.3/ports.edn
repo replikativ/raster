@@ -25,7 +25,7 @@
   {:owner :b1/jvm
    :sources [raster.compiler.backend.jvm.bytecode raster.compiler.backend.jvm.split
              raster.compiler.backend.jvm.valhalla raster.runtime.callsites raster.compiler.support.mangled]
-   :tests [raster.compiler.core.resolved-dispatch-test]}
+   :tests [raster.compiler.core.resolved-dispatch-test raster.compiler.core.index-test]}
   {:owner :b1/parallel
    :sources [raster.par raster.par.runtime raster.compiler.ir.par raster.compiler.ir.contract
              raster.compiler.ir.contract-stages raster.compiler.passes.parallel.descriptors

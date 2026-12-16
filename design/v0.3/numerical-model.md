@@ -29,6 +29,39 @@ implement the other's checker or embed a device runtime.
   function passed as data retains its captured environment. Unknown captures
   preclude specializing on their contents.
 
+### Conversion semantics
+
+A V1 consumer needs the source operation, input and result carriers, and
+where the operation completes. A carrier pair alone cannot determine
+whether overflow throws, wraps or rounds. Keep conversions executable
+through specialization and inlining. An implementation may discharge a
+check with a proof covering the values and all paths to that use.
+
+* A typed JVM array index completes as a checked signed 32-bit integer.
+  A long outside the range raises ArithmeticException. Explicit
+  `unchecked-int` can wrap before this boundary. A representable negative
+  index reaches the ordinary bounds check. Store operands evaluate in
+  array, converted index, value order. Bounds are checked at the store.
+  An empty loop does no index work. Counts and shape products require
+  independent contracts.
+* A declared Float numerical result rounds to binary32 with IEEE
+  round-to-nearest, ties-to-even, including signed zero, infinities and
+  overflow to infinity. A checked Clojure host conversion retains its
+  own exception behavior. The distinction must survive constant folding,
+  inlining, storage, and movement to another backend.
+* Forward AD evaluates the same primal conversion once and transports
+  tangents in the declared spaces. Reverse AD retains the completed index
+  or replays an approved pure computation under the same contract. Index
+  derivatives are inactive. The transpose of a read scatters to the
+  completed index. Floating adjoints project to the input tangent space
+  on each edge before fan-in. The choice of derivative for a rounding
+  operation must be explicit in the AD rules.
+* Device code must prove equivalent behavior, provide ordered failure
+  handling or decline. Replaying a failed kernel after writes is unsafe.
+
+See the [host audit](host-evidence.md) for implementation coverage and
+known differences.
+
 ### Structured inputs are a useful first boundary
 
 Raster's [current adapter](../../modules/raster-core/src/raster/compiler/core/params_flatten.clj)

@@ -223,24 +223,15 @@
         (is (thrown? IllegalArgumentException (f x)))))))
 
 (deftest index-narrowing-contracts
-  ;; Legacy Raster explicitly tests raw JVM narrowing in both primal and AD.
-  ;; B2 executes Clojure's checked expansion. This difference blocks rollout.
-  (let [read-plan (plan #'read-at)
-        write-plan (plan #'written)
-        wrap 4294967296
+  (let [wrap 4294967296
         a (double-array [1.0])]
-    (is (= 1.0 (read-at a wrap)))
-    (written a wrap 2.0)
-    (is (= [2.0] (vec a)))
-    (doseq [f [(:jvm read-plan) (:reference read-plan)
-               (fn [^doubles arr ^long i] (aget arr i))]]
+    (doseq [f (concat (runners #'read-at) (runners #'explicit-index)
+                      [(fn [^doubles arr ^long i] (aget arr i))])]
       (is (thrown? ArithmeticException (f a wrap))))
-    (doseq [f [(:jvm write-plan) (:reference write-plan)
-               (fn [^doubles arr ^long i x] (aset arr i (double x)))]]
+    (doseq [f (conj (runners #'written)
+                    (fn [^doubles arr ^long i x] (aset arr i (double x))))]
       (is (thrown? ArithmeticException (f a wrap 3.0)))
-      (is (= [2.0] (vec a))))
-    (doseq [f (runners #'explicit-index)]
-      (is (thrown? ArithmeticException (f a wrap))))))
+      (is (= [1.0] (vec a))))))
 
 (deftest host-validation
   (let [ast (b/checked (backing #'sine))

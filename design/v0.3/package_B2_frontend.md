@@ -40,8 +40,8 @@ must agree with the checked result carrier. Missing or mismatched evidence
 declines with `:join-carrier`. Method return conversions stay at method exits.
 
 **Primitive arrays.** The [host audit](host-evidence.md) covers exact array
-references, aliasing and ordered mutation. It records two outstanding
-conversion differences that block production substitution. Its selection
+references, aliasing and ordered mutation. It records the checked-index
+migration and the remaining floating conversion gap. Its selection
 counts supersede the earlier control flow snapshot below.
 
 **Control flow snapshot on stock JDK 25.** The isolated suite passed 191 tests (1,561
