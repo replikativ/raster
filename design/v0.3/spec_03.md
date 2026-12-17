@@ -307,6 +307,11 @@ adds executable traces and four arithmetic lemmas with explicit assumptions.
 | E | E1 Adaptation | measurement-driven KernelDispatch selection | — |
 | E | E2 Multi-device | Project a checked cluster schedule onto local LinkPlans. Recover distributed and AMR fixtures as needed | — |
 
+The [precision and weight migration gates](weights.md) apply from C1 through D5.
+Preserve numerical conversions in the typed program, validate physical layouts
+separately and account for every plane in resident execution. Require decoder
+and frozen-base training parity before retiring their inherited paths.
+
 Order and risk:
 - B2 tests V1 before further extraction. Production replacement requires its own review and the existing B1 release gates.
 - C2 is the first real test of the split: it fails if the typed route cannot be separated from

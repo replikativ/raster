@@ -1,7 +1,9 @@
 # Raster 0.3 — handoff (state as of 2026-12-16)
 
 Read the [promotion review](promotion-review.md) for current module boundaries,
-review findings and the next end-to-end acceptance test.
+review findings and the next end-to-end acceptance test. Carry the
+[precision and weight contracts](weights.md) through FP32, checkpoint loading,
+resident quantized projections and adapter training.
 
 The [checked array experiment](checked-array.md) now connects ordinary
 functional methods to V1, ordered AD and native CPU execution on the

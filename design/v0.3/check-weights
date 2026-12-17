@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Inherited compatibility witnesses. Requires the sibling pretrained-rstr checkout.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+pretrained="${PRETRAINED_RSTR:-../pretrained-rstr}"
+test -f "$pretrained/src/pretrained/safetensors.clj" || {
+  echo "Set PRETRAINED_RSTR to the pretrained-rstr checkout" >&2
+  exit 1
+}
+args=(-Xmx3g -Xss8m -XX:ActiveProcessorCount=4 --enable-native-access=ALL-UNNAMED
+      --add-modules=jdk.incubator.vector)
+if [[ -n "${RASTER_OPENBLAS:-}" ]]; then
+  args+=("-Draster.openblas.path=$RASTER_OPENBLAS")
+fi
+cp=$(clojure -Srepro -Sdeps '{:paths ["src" "modules/raster-core/src" "test"]}' -Spath)
+exec java "${args[@]}" -cp "$cp:$pretrained/src" clojure.main design/v0.3/weight_cases.clj
