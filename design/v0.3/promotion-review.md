@@ -17,11 +17,11 @@ isolated classpath. Public integration remains open.
 | --- | --- | --- |
 | A, baseline | Pinned comparison tree and porting ledger | Resolve remaining dispositions and repeat the G2 performance comparison on the load-checked build |
 | B, language | Isolated core with dispatch, lexical slots, loops and checked guards | Move frontend import and linking out of the experiments, split oversized units and check the SCI surface |
-| C, compiler and AD | Isolated pass infrastructure, ordered IR, forward and reverse differentiation, checkpoint planning, lifetimes and workgroup analysis | Connect ordinary typed source to independent CPU AOT compilation |
+| C, compiler and AD | Isolated pass infrastructure, ordered IR, forward and reverse differentiation, checkpoint planning, lifetimes and workgroup analysis | Promote the isolated source-to-CPU experiment and validate the public API |
 | D, devices and applications | C and OpenCL differential probes, CUDA launch experiments and a tested ownership model | Connect delayed pullbacks to actual resident storage, then test the decoder, fine-tuning and simulation |
 | E, scheduling | Local candidate measurements and hardware contracts | Gather complete device facts, validate placement and measure transfers before multi-device search |
 
-The deepest tests start at ordered IR. The checked source bridge in
+The broadest operator tests still start at ordered IR. The earlier bridge in
 [joint.clj](joint.clj) covers a narrow straight-line Double map. It cannot
 establish that the same programs can be expressed through ordinary Raster
 functions. The [combined inspector](joint_schedule.clj) still imports the
@@ -48,7 +48,10 @@ Run `bin/check-ports` for module isolation and `design/v0.3/check-joint test`
 for the combined reference and target checks. Use `design/v0.3/check-joint trees`
 for device measurements. Timings depend on the local driver and hardware.
 
-## Next acceptance test
+## Acceptance sequence
+
+The isolated array path now covers steps 1–3 for the tested FP64 fragment,
+including composed methods and shared intermediates. Step 4 remains open.
 
 1. Start with a user-defined squared loss over two inputs, then a nonlinear
    scan whose reverse pass crosses a memory budget. Use the functional

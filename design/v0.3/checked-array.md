@@ -8,16 +8,16 @@ The inherited source tree, hardware catalogue and GPU runtime are absent.
 The [acceptance cases](checked_array_cases.clj) start from ordinary methods.
 
 ```clojure
-(r/deftm loss [xs :- (Array double) ys :- (Array double)] :- Double
-  (reduce! [a 0.0] [xs ys]
-    (let [z (n/+ xs ys)] (n/+ a (n/* z z)))))
+(r/deftm chain [xs :- (Array double) ys :- (Array double)] :- Double
+  (let [zs (broadcast [xs ys] (n/+ xs ys))]
+    (reduce! [a 0.0] [zs] (n/+ a (n/* zs zs)))))
 ```
 
 For an interactive experiment in that namespace, inspect the same V2 value
 before and after differentiation.
 
 ```clojure
-(def linked (stage #'loss 3))
+(def linked (stage #'chain 3))
 ((:guard! linked))
 (def d (rev/vjp (:program linked)))
 (ir/interpret d [[1.0 -2.0 0.5] [0.0 1.0 0.5] 1.0])
@@ -31,9 +31,15 @@ before and after differentiation.
 * The TypedClojure extension owns the generated loop and identifies its
   checked lexical binders, initial carry and transition. The same loop
   template implements broadcast, left reduction and inclusive scan.
+  The annotation records the operation and arity. Read binders from the
+  final checked tree because later analyzer passes can replace their identities.
 * The [bridge](checked_array.clj) imports that transition through the
-  existing V1 importer. It maps array arguments by binding identity and
-  checks the scalar carriers and selected methods. Only the original
+  existing V1 importer. Sequential lets extend a lexical environment after
+  each initializer. Each combinator contributes one equation, even when
+  several consumers reference its result. Captured scalar bindings become
+  additional V1 parameters on first use and rank-zero V2 operands. A fold
+  seed is a separate dependency even if the body captures the same value.
+  The bridge checks the scalar carriers and selected methods. Only the original
   Double addition and multiplication definitions supply numerical laws.
   Replacing either implementation requires fresh evidence.
 * The ordered IR owns array semantics. A scan exposes its emitted rows
@@ -56,10 +62,17 @@ fixed point and unit derivatives. Its native pullback must agree with
 full retention and with replay under a 256-byte private array budget.
 The three-step scan changes its carry and checks nonuniform gradients.
 
-This is an experimental single-operation path. All arguments must be
-equal-length Double vectors, with a fixed extent and a literal Double
-initializer for folds. Slices, captures, nested combinators, mixed
-precision and arbitrary control flow need separate admission evidence.
+The composition tests compare ordinary JVM calls with ordered interpretation
+and compiled C. They exercise shared producers, aliases, lexical shadowing,
+scalar captures, repeated uses of the initial carry and empty input. An
+unsupported operation in a discarded initializer still declines staging.
+
+This experimental path accepts equal-length Double arrays at a fixed extent
+and scalar Double arguments. Array results can feed later operations through
+lexical bindings. A fold may start from a literal, argument or earlier scalar
+result. The method returns one computed value. Slices, nested array operations
+inside scalar steps, mixed precision and arbitrary control flow need separate
+admission evidence.
 Native lowering still requires positive widths. The lookup check is
 conservative for lexical shadows and records resolved source Vars only.
 It does not establish equivalence for arbitrary macro changes or concurrent

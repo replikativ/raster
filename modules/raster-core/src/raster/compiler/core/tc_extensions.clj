@@ -470,16 +470,23 @@
              (every? simple-symbol? arrays) (= (count arrays) (count (distinct arrays)))
              (or (= kind :map) (and (vector? carry) (= 2 (count carry))
                                     (simple-symbol? (first carry)))))
-      (let [loop-node (get-in checked [:body :ret])
-            step (get-in loop-node [:body :ret :then])
-            bs (:bindings step)]
-        (if (and (= :loop (:op loop-node)) (= :let (:op step))
-                 (= (inc (count arrays)) (count bs)))
-          (assoc checked ::array-region
-                 {:kind kind :elements (vec (butlast bs)) :body (:init (last bs))
-                  :carry (second (:bindings loop-node))})
-          checked))
+      (assoc checked ::array-region {:kind kind :arity (count arrays)})
       checked)))
+
+(defn array-region
+  "Read lexical children from the final checked AST. Analyzer passes can
+  replace binding identities after check-array returns. Never retain a
+  separate copy of those children in the producer annotation."
+  [node]
+  (when-let [{:keys [kind arity]} (::array-region node)]
+    (let [loop-node (get-in node [:body :ret])
+          step (get-in loop-node [:body :ret :then])
+          bs (:bindings step)]
+      (when (and (= :let (:op node)) (= :loop (:op loop-node)) (= :let (:op step))
+                 (= (if (= kind :map) 1 2) (count (:bindings loop-node)))
+                 (= (inc arity) (count bs)))
+        {:kind kind :elements (pop bs) :body (:init (peek bs))
+         :carry (second (:bindings loop-node))}))))
 
 (defuspecial defuspecial__broadcast
   "Type rule for raster.core/broadcast"

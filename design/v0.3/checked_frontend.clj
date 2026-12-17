@@ -68,10 +68,13 @@
                 :static-signature n)
       m)))
 
-(defn import-body
-  "Import checked lexical binders and a body from a method or array region."
-  [params body loop-id]
+(defn import-open-body
+  "Import checked lexical binders and a body. Only supplied outer bindings
+  may be captured. Append a parameter at its first lexical use."
+  [params body loop-id outer]
   (let [tags (volatile! [])
+        captures (volatile! [])
+        slots (volatile! {})
         sites (volatile! {})]
     (letfn [(id! [node]
               (let [i (count @tags)]
@@ -81,6 +84,17 @@
               (require! (and (= :binding (:op b)) (instance? clojure.lang.Atom (:atom b))
                              (not (contains? env (:atom b)))) :binder b)
               (assoc env (:atom b) id))
+            (local [env n]
+              (let [key (:atom n)]
+                (or (get env key) (get @slots key)
+                    (when-let [b (outer key)]
+                      (require! (and (= :binding (:op b)) (identical? key (:atom b))
+                                     (instance? clojure.lang.Atom key)) :binder n)
+                      (let [slot (id! b)]
+                        (vswap! slots assoc key slot)
+                        (vswap! captures conj key)
+                        slot))
+                    (require! false :unbound n))))
             (expr [env out n target-id]
               ;; A value has one continuation, shared by all of its exits.
               ;; No recur may cross it, including a zero-argument recur.
@@ -92,7 +106,7 @@
                 (import-node env out n target-id)))
             (import-node [env out n target-id]
               (case (:op n)
-                :local (or (get env (:atom n)) (require! false :unbound n))
+                :local (local env n)
                 :const (let [v (:val n) id (id! n)]
                          (require! (and (contains? n :val) (ir/scalar-literal? v)) :literal n)
                          (vswap! out conj [id [:const v]])
@@ -135,9 +149,14 @@
               (let [out (volatile! []) result (expr env out node target)]
                 {:bindings @out :exit (if (vector? result) result [:return result])}))]
       (let [env (reduce (fn [e p] (bind e p (id! p))) {} params)
-            region {:params (mapv #(get env (:atom %)) params) :body (block env body loop-id)}]
+            result (block env body loop-id)
+            region {:params (into (mapv #(get env (:atom %)) params) (map @slots) @captures)
+                    :body result}]
         (require! (= (set (keys @sites)) (ir/validate! region)) :sites body)
-        {:region region :tags @tags :sites @sites}))))
+        {:region region :tags @tags :sites @sites :captures @captures}))))
+
+(defn import-body [params body loop-id]
+  (dissoc (import-open-body params body loop-id {}) :captures))
 
 (defn import-region [ast]
   (require! (and (= :fn (:op ast)) (= 1 (count (:methods ast)))

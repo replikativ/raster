@@ -17,6 +17,26 @@
 (r/deftm terminal [xs :- (Array double)] :- Double
   (reduce! [a 0.5] [xs] (n/+ (n/* a a) xs)))
 (r/deftm renamed [x :- Double y :- Double] :- Double (combine x y))
+(r/deftm repeated [xs :- (Array double)] :- Double
+  (let [other xs
+        xs (broadcast [xs other] (n/* xs other))]
+    (reduce! [a 0.0] [xs] (n/+ a xs))))
+(r/deftm captured [xs :- (Array double) seed :- Double] :- Double
+  (let [ys (scan [a seed] [xs] (n/+ a (n/* xs seed)))]
+    (reduce! [b seed] [ys] (n/+ b ys))))
+(r/deftm discarded [xs :- (Array double)] :- Double
+  (let [unused (broadcast [xs] (n/- xs xs))]
+    (reduce! [a 0.0] [xs] (n/+ a xs))))
+(r/deftm chain [xs :- (Array double) ys :- (Array double)] :- Double
+  (let [zs (broadcast [xs ys] (n/+ xs ys))]
+    (reduce! [a 0.0] [zs] (n/+ a (n/* zs zs)))))
+(r/deftm forked [xs :- (Array double)] :- (Array double)
+  (let [ys (broadcast [xs] (n/* xs xs))
+        zs (scan [a 0.0] [ys] (n/+ a ys))]
+    (broadcast [ys zs] (n/* ys zs))))
+(r/deftm scaled [xs :- (Array double) seed :- Double] :- (Array double)
+  (let [total (reduce! [a seed] [xs] (n/+ a xs))]
+    (broadcast [xs] (n/* total xs))))
 (r/deftm unsupported [xs :- (Array double)] :- (Array double)
   (broadcast [xs] (n/- xs xs)))
 
@@ -49,6 +69,42 @@
   (let [p (:plan (backend/inspect-storage program 65536))]
     (is (= (mapv #(Double/doubleToLongBits %) (flatten expected))
            (mapv #(Double/doubleToLongBits %) (native p args))))))
+
+(deftest public-jvm-agreement
+  ;; Non-symmetric values expose input permutations and wrong scope links.
+  (doseq [n [1 7]
+          :let [x (mapv #(- (* 0.25 %) 0.75) (range n))
+                y (mapv #(- 0.5 (* 0.125 %)) (range n))]
+          [v args] [[#'chain [x y]] [#'forked [x]] [#'repeated [x]]
+                    [#'scaled [x -0.25]] [#'captured [x -0.25]]]]
+    (let [value (apply v (map #(if (vector? %) (double-array %) %) args))]
+      (check! (stage v n) args [(if (double? value) value (vec value))]))))
+
+(deftest lexical-composition
+  (let [r (stage #'repeated 3) c (stage #'captured 3)
+        x [1.0 2.0 3.0] ones [1.0 1.0 1.0]]
+    (check! (update r :program rev/vjp) [x 1.0] [14.0 [2.0 4.0 6.0]])
+    ;; seed * (4 + 3*x0 + 2*x1 + x2), used as two initializers
+    ;; and captured in the transition.
+    (check! c [x 2.0] [28.0])
+    (check! (update c :program fw/jvp) [x 2.0 ones 1.0] [28.0 26.0])
+    (check! (update c :program rev/vjp) [x 2.0 1.0] [28.0 [6.0 4.0 2.0] 14.0])
+    (is (= [2.0 [] 1.0]
+           (ir/interpret (rev/vjp (:program (stage #'captured 0))) [[] 2.0 1.0])))
+    (is (= :missing-rule (decline #(stage #'discarded 3))))))
+
+(deftest composition
+  (let [x [1.0 2.0 3.0] ones [1.0 1.0 1.0]
+        c (stage #'chain 3) f (stage #'forked 3) s (stage #'scaled 3)]
+    (is (= 2 (count (:regions c))))
+    (check! c [x ones] [29.0])
+    (check! (update c :program fw/jvp) [x ones ones ones] [29.0 36.0])
+    (check! (update c :program rev/vjp) [x ones 1.0] [29.0 [4.0 6.0 8.0] [4.0 6.0 8.0]])
+    (is (= 3 (count (:regions f))))
+    (check! f [x] [[1.0 20.0 126.0]])
+    (check! (update f :program rev/vjp) [x ones] [[1.0 20.0 126.0] [30.0 72.0 138.0]])
+    (check! s [x 2.0] [[8.0 16.0 24.0]])
+    (check! (update s :program rev/vjp) [x 2.0 ones] [[8.0 16.0 24.0] [14.0 14.0 14.0] 6.0])))
 
 (deftest cpu
   (let [x [1.0 -2.0 0.5] y [0.0 1.0 0.5] ones [1.0 1.0 1.0]

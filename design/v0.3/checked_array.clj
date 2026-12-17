@@ -5,7 +5,8 @@
             [raster.compiler.core.method-entry :as me]
             [raster.compiler.core.inference :as inf]
             [raster.compiler.ir.ordered :as ir]
-            [raster.numeric :as n]))
+            [raster.numeric :as n]
+            [raster.compiler.core.tc-extensions :as tc]))
 
 (defn- slot [i] (symbol (str "s" i)))
 
@@ -23,58 +24,111 @@
                                 (ad/admit! false :control)))) bindings)
                 (if scan? [result result] [result])))))
 
-(defn- ordered [kind extent inputs ports init lambda]
-  (let [array {:kind :tensor :shape [extent] :dtype :double
-               :representation {:kind :plain} :effects #{}}
-        results (case kind :map '[rows] :reduce '[final] :scan '[final rows])
+(defn- tensor [shape]
+  {:kind :tensor :shape shape :dtype :double :effects #{} :representation {:kind :plain}})
+
+(defn- bind [env binding id]
+  (let [key (:atom binding)]
+    (ad/admit! (and (= :binding (:op binding)) (instance? clojure.lang.Atom key)
+                    (not (contains? env key))) :binder)
+    (assoc env key {:binding binding :id id})))
+
+(defn- local [env node]
+  (let [id (:id (get env (:atom node)))]
+    (ad/admit! (and (= :local (:op node)) id) :unbound)
+    id))
+
+(defn- compile-step [program scan?]
+  (ad/admit! (every? #{'double} (:tags program)) :scalar-type)
+  (let [{:keys [region sites]} (f/specialize program)
+        ops (update-vals sites
+                         (fn [{:keys [var entry]}]
+                           (case (n/double-operation var entry)
+                             :add 'raster.numeric/+ :multiply 'raster.numeric/*
+                             (ad/admit! false :missing-rule))))]
+    {:region region :checks (mapv f/selection-check (vals sites))
+     :lambda (transition region ops scan?)}))
+
+(defn- append-region
+  [state env {step :body :keys [elements kind carry]}]
+  (let [{:keys [extent values equations]} @state
+        shape #(:shape (values %))
+        ports (mapv #(local env (get-in % [:init :args 0])) elements)
+        params (into (if carry [carry] []) elements)
+        program (f/import-open-body params step nil (comp :binding env))
+        scalars (mapv (comp :id env) (:captures program))
+        init (when carry
+               (let [node (:init carry)]
+                 (case (:op node)
+                   :const (do (ad/admit! (double? (:val node)) :initial) (:val node))
+                   :local (local env node)
+                   (ad/admit! false :initial))))
+        _ (ad/admit! (and (= (boolean carry) (not= kind :map))
+                          (every? #(= [extent] (shape %)) ports)
+                          (every? #(= [] (shape %)) scalars)
+                          (or (not (symbol? init)) (= [] (shape init)))) :operands)
+        {:keys [region checks lambda]} (compile-step program (= :scan kind))
+        i (count equations)
+        id (symbol (str "e" i))
+        row (symbol (str "row" i))
+        final (symbol (str "end" i))
+        results (case kind :map [row] :reduce [final] :scan [final row])
         attrs (cond-> {:index 'i :extent extent}
-                (not= kind :map) (assoc :identities [init] :accumulators [(first (second lambda))]
-                                  :order :left :dtypes [:double]))
-        values (cond-> (zipmap (into inputs results) (repeat array))
-                 (not= kind :map) (assoc-in ['final :shape] []))]
-    (ir/validate!
-     (list 'soac-program {:inputs inputs :values values :effects #{}
-                          :equations {'step {:effects #{} :aliases {}}}}
-           [(list '= 'step results (list (symbol (name kind)) attrs ports [] lambda))]
-           [(peek results)]))))
+                carry (assoc :identities [init] :accumulators [(first (second lambda))]
+                             :order :left :dtypes [:double]))
+        equation (list '= id results (list (symbol (name kind)) attrs ports scalars lambda))]
+    (vswap! state (fn [s]
+                    (-> s
+                        (update :checks into checks)
+                        (update :regions conj region)
+                        (update :equations conj equation)
+                        (cond-> carry (assoc-in [:values final] (tensor []))
+                                (not= kind :reduce) (assoc-in [:values row] (tensor [extent]))))))
+    (peek results)))
+
+(defn- expression [state env node]
+  ;; The checker owns each expansion. Its generated loops are opaque here.
+  (if-let [region (tc/array-region node)]
+    (append-region state env region)
+    (case (:op node)
+      :local (local env node)
+      :do (do (ad/admit! (empty? (:statements node)) :statements)
+              (expression state env (:ret node)))
+      :let (let [_ (ad/admit! (not (::tc/array-region node)) :region-shape)
+                 scope (reduce (fn [scope b]
+                                 (bind scope b (expression state scope (:init b))))
+                               env (:bindings node))]
+             (expression state scope (:body node)))
+      (ad/admit! false :array-expression))))
 
 (defn stage
-  "Stage a single backing method at a known, common input length. The
-  checked combinator binds element slots by identity, including permutations."
+  "Stage checked array operations and sequential lexical bindings at a
+  common extent. Scalar arguments and fold results are rank-zero ports."
   [source extent]
   (let [owner (f/lineage source)
         _ (ad/admit! (me/source-entry-current? owner) :stale-source)
         ast (f/checked source)
         [{:keys [params body]}] (:methods ast)
-        {step :body :keys [elements kind carry]}
-        (get-in body [:ret :raster.compiler.core.tc-extensions/array-region])
-        init (:init carry)
+        tags (mapv inf/checked-node-tag params)
+        _ (ad/admit! (and (nat-int? extent) (= :fn (:op ast)) (= 1 (count (:methods ast)))
+                          (not (:variadic? ast)) (some #{'doubles} tags)
+                          (every? #{'doubles 'double} tags) (= tags (:tags owner))) :array-signature)
         inputs (mapv #(symbol (str "a" %)) (range (count params)))
-        env (zipmap (map :atom params) inputs)
-        ports (mapv #(get env (get-in % [:init :args 0 :atom])) elements)
-        scalar-params (into (if carry [carry] []) elements)]
-    (ad/admit! (and (nat-int? extent) (= 1 (count (:methods ast)))
-                    (= :do (:op body)) (empty? (:statements body)) step
-                    (seq params) (= (count inputs) (count ports)) (= (set inputs) (set ports))
-                    (every? #(= 'doubles (inf/checked-node-tag %)) params)
-                    (= (vec (repeat (count params) 'doubles)) (:tags owner))
-                    (= (if (= kind :reduce) 'double 'doubles) (:return-tag owner))
-                    (or (= kind :map) (and (= :const (:op init)) (double? (:val init)))))
-               :array-signature)
-    (let [program (f/import-body scalar-params step nil)
-          _ (ad/admit! (every? #{'double} (:tags program)) :scalar-type)
-          {:keys [region sites]} (f/specialize program)
-          ops (update-vals sites
-                           (fn [{:keys [var entry]}]
-                             (case (n/double-operation var entry)
-                               :add 'raster.numeric/+ :multiply 'raster.numeric/*
-                               (ad/admit! false :missing-rule))))
-          checks (mapv f/selection-check (vals sites))
-          guard! (fn []
-                   (ad/admit! (me/source-entry-current? owner) :stale-source)
-                   (ad/admit! (f/current-lookups? source) :stale-lookup)
-                   (doseq [check checks] (check [0.0 0.0])))]
-      (guard!)
-      {:guard! guard! :region region
-       :program (ordered kind extent inputs ports (:val init)
-                         (transition region ops (= kind :scan)))})))
+        env (reduce (fn [e [p id]] (bind e p id)) {} (map vector params inputs))
+        state (volatile! {:extent extent :regions [] :equations [] :checks []
+                          :values (zipmap inputs (map #(tensor (if (= 'double %) [] [extent])) tags))})
+        result (expression state env body)
+        {:keys [regions equations values checks]} @state
+        _ (ad/admit! (and (seq equations) (not (some #{result} inputs))
+                          (= (if (empty? (:shape (values result))) 'double 'doubles)
+                             (:return-tag owner))) :array-result)
+        facts {:inputs inputs :values values :effects #{}
+               :equations (zipmap (map second equations) (repeat {:effects #{} :aliases {}}))}
+        program (ir/validate! (list 'soac-program facts equations [result]))
+        guard! (fn []
+                 (ad/admit! (me/source-entry-current? owner) :stale-source)
+                 (ad/admit! (f/current-lookups? source) :stale-lookup)
+                 (doseq [check checks] (check [0.0 0.0])))]
+    (guard!)
+    (cond-> {:guard! guard! :regions regions :program program}
+      (= 1 (count regions)) (assoc :region (first regions)))))
