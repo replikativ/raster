@@ -86,6 +86,15 @@
                             outs (reductions + 0 (map widths outs)))))
       id)))
 
+(defn tree-geometry
+  "Count workgroups and local storage for a checked rectangular tile."
+  [{:keys [width lanes tile]} groups]
+  (let [[rows cols] (or tile [1 lanes])
+        blocks (quot (+ lanes cols -1) cols)
+        items (*' blocks (quot (+ groups rows -1) rows))]
+    {:rows rows :cols cols :blocks blocks :items items
+     :local-bytes (* 4 width rows cols)}))
+
 (defn- schedule [{:keys [nodes inputs outs widths live fused users dtype]}
                  {:keys [feedback factored? parallel? reduction sum-policy] :or {sum-policy :ordered feedback {} factored? false parallel? false}}]
   (let [input? (set inputs) output? (set outs) indices (j/index-limits nodes)
@@ -103,11 +112,16 @@
     ;; Ordered unless the caller separately permits permutation and regrouping.
     (ad/admit! (#{:ordered :unordered} sum-policy) :sum-policy)
     (when (some? reduction)
-      (let [{:keys [width lanes]} reduction]
+      (let [{:keys [width lanes tile]} reduction]
         (ad/admit! (and (= sum-policy :unordered) parallel? (= dtype :float)
-                        (map? reduction) (= #{:width :lanes} (set (keys reduction)))
+                        (map? reduction) (every? #{:width :lanes :tile} (keys reduction))
                         (#{32 64 128} width) (pos-int? lanes) (<= lanes 32)
-                        (pos-int? groups) (<= (*' width groups) Integer/MAX_VALUE)
+                        (pos-int? groups) (empty? indices)
+                        (or (not (contains? reduction :tile))
+                            (and (vector? tile) (= 2 (count tile)) (every? pos-int? tile)
+                                 (<= (first tile) groups) (<= (second tile) lanes)
+                                 (<= (apply *' tile) 64)))
+                        (<= (*' width (:items (tree-geometry reduction groups))) Integer/MAX_VALUE)
                         (every? #(<= (*' lanes %) Integer/MAX_VALUE) widths))
                    :reduction)))
     (when parallel?
@@ -115,7 +129,10 @@
                       (= op :scatter) stride (zero? (mod length (* groups stride)))) :parallel-domain))
     {:reduction reduction :sum-policy sum-policy
      :feedback feedback :factored? factored? :parallel? parallel?
-     :segments segments :direct direct :work-items (if parallel? groups 1) :material material}))
+     :segments segments :direct direct :material material
+     :work-items (cond reduction (:items (tree-geometry reduction groups))
+                       parallel? groups
+                       :else 1)}))
 
 (defn- lifetimes [{:keys [operands widths outs material parallel?]} _]
   {:intervals (if parallel? [] (flow/intervals operands outs widths material))})

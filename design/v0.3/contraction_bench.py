@@ -88,21 +88,29 @@ def bench(weights, directory, lib, batches):
             cl.enqueue_copy(queue, output, dst).wait()
             np.testing.assert_array_equal(output.view('u4'), ref.view('u4'))
             timings[tile] = float(np.median(times[8:]))
-        tree = directory / f"tree-{n}.cl"
         unordered = {}
-        if tree.exists():
+        transposed = upload(x.T.copy())
+        for label in ("tree", "stripe", "tile"):
+            tree = directory / f"{label}-{n}.cl"
+            if not tree.exists():
+                continue
+            groups, width = map(int, tree.with_suffix(".launch").read_text().split())
+            bound = groups * width
             fn = cl.Program(ctx, tree.read_text()).build().joint_step
-            transposed = upload(x.T.copy())
             times = []
             for _ in range(39):
-                event = fn(queue, (m*64,), (64,), transposed, kernels[1][1], dst,
-                           np.int32(1), np.int32(m*64))
+                event = fn(queue, (bound,), (width,), transposed, kernels[1][1], dst,
+                           np.int32(1), np.int32(bound))
                 event.wait()
                 times.append((event.profile.end - event.profile.start) / 1000)
             cl.enqueue_copy(queue, output, dst).wait()
             np.testing.assert_allclose(output, ref, atol=1e-4, rtol=1e-4)
-            unordered = dict(tree_us=float(np.median(times[8:])),
-                             tree_error=float(np.max(np.abs(output - ref))))
+            if label == "stripe":
+                stripe = output.copy()
+            elif label == "tile":
+                np.testing.assert_array_equal(output.view("u4"), stripe.view("u4"))
+            unordered[label + "_us"] = float(np.median(times[8:]))
+            unordered[label + "_error"] = float(np.max(np.abs(output - ref)))
         result, cuda_us = blas_call(lib, weights, x)
         err = np.max(np.abs(result - ref))
         np.testing.assert_allclose(result, ref, atol=1e-4, rtol=1e-4)

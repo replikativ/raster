@@ -13,8 +13,8 @@ Each group receives a contiguous run from each period. The existing ordered
 schedule assigns one worker to each result and batch lane. Storage may be
 transposed without changing summation order.
 
-The optional [OpenCL reduction](joint_plan.clj) assigns one workgroup to
-each result. Each thread walks a stripe of its group's runs, evaluates the
+The optional [OpenCL reduction](joint_plan.clj) defaults to one workgroup
+per result across all lanes. Each thread walks a stripe of its group's runs, evaluates the
 same fused scalar expression for each lane, then combines its partials in
 a local-memory tree. Threads with no elements contribute zero and participate
 in every barrier. This both reorders and reassociates terms. A caller must
@@ -27,10 +27,25 @@ no bound for another program.
 The low-level schedule option `:reduction {:width 64 :lanes 3}` specializes
 a plan to three lanes. The launch bound counts work items, including the
 threads within each workgroup. The runner checks the batch, device group
-limits and local memory (4 × width × lanes bytes). This path accepts FP32
+limits and local memory. This path accepts FP32
 and widths 32, 64 and 128. Larger batches than 32 require another schedule.
 The ordinary C backend declines the tree. Tests include a non-matrix sum
 with repeated periods and a partial stripe.
+
+Adding `:tile [r c]` covers r projection groups and c batch lanes per
+workgroup. The default is [1 lanes]. The grid has ceil(groups/r) ×
+ceil(lanes/c) workgroups. Each uses 4 × width × r × c bytes of local
+memory. The experimental limit is 64 cells per tile. Ragged tiles mask
+the scalar expression and final store. All threads reach each barrier.
+Dynamic index planes are excluded because their validation requires a
+lane before the workgroup enters the tree.
+
+For i = (qG + g)S + k, 0 ≤ k < S and 0 ≤ g < G, gathering by i mod S
+can use k directly, and gathering by floor(i/S) mod G can use g.
+The emitter propagates this coordinate through pointwise operations.
+Reindexing drops the fact, including in nested gathers. This exposes
+common loads across the unrolled rectangle to the device compiler.
+The argument applies to any complete projected sum.
 
 ## Physical inputs
 
@@ -93,9 +108,30 @@ cuBLAS across these inputs. Repacking 32-row weight tiles on CPU took
 about 9 ms for query and 55 ms for down in these runs. The benefit at
 batch one needs many uses to pay for that conversion.
 
-The wide-batch gap is the next target. Each workgroup still computes
-one output row, so reuse across rows depends on caches. Compare a
-two-dimensional tile that shares activations across rows and weights
-across a bounded subset of lanes. Measure register pressure, spills,
-memory traffic and repacking amortization before choosing a schedule.
-Keep the ordered option available independently of that search.
+## Rectangular tiles
+
+A second run on the same GPU compares the default width-64 tree against
+an untiled width-32 control and a width-32 tree with 8 × 8 tiles. The
+benchmark reads the launch geometry from the compiler. Tile results had
+identical FP32 bits to the width-32 control on all four workloads.
+The two widths may differ since they group terms differently.
+
+| Projection | Batch | Tree 64 µs | Tree 32 µs | Tiled 32 µs | cuBLAS µs |
+|---|---:|---:|---:|---:|---:|
+| Query | 8 | 141 | 106 | 80 | 54 |
+| Query | 32 | 431 | 375 | 173 | 55 |
+| Down | 8 | 523 | 343 | 253 | 157 |
+| Down | 32 | 1995 | 1795 | 586 | 171 |
+
+Before coordinate simplification the same 8 × 8 tile took 309 and
+1199 µs at batch 32. At batch 8 it was slower than its untiled
+control for both matrices. A schedule search must account for emitted
+index arithmetic as well as tile shape. These separate runs cannot
+attribute changes to specific hardware counters.
+
+Keep width 64 as a candidate for narrow batches. At batches 1 and 3
+the untiled width-32 kernel was slower on both projections. Next
+measure register pressure, local traffic and spills, and compare
+larger cooperative tiles with a mixed-precision matrix instruction
+path under a separate input precision contract. General FP32 activations
+cannot silently be rounded to BF16.

@@ -711,3 +711,30 @@
     (is (= :transpose (cases/decline #(jp/plan g (assoc opts :transposes {1 [3 3]})))))
     (resident/with-shared! p [weights]
       (fn [run!] (is (= [14.0 32.0 50.0 68.0] (vec (run! [x] (float-array 4) 1 1))))))))
+
+(deftest rectangular-projection-tiles
+  ;; Three groups, three lanes, two periods. The inner gather sees a
+  ;; different coordinate, even though its modulus equals the stripe length.
+  (let [domain (j/projection 5 3 30)
+        g (j/extend-graph {:dtype :float :nodes []}
+                          (fn [emit]
+                            (let [x (emit :input [] 5)
+                                  y (emit :input [] 3)
+                                  slow (emit :gather [x] (j/projection 1 5 10))
+                                  a (emit :gather [slow] (j/projection 3 10 30))
+                                  b (emit :gather [y] domain)]
+                              [(emit :scatter [(emit :add [a b] nil)] domain)])))
+        opts {:parallel? true :sum-policy :unordered :reduction {:width 32 :lanes 3 :tile [2 2]}}
+        p (jp/plan g opts)
+        data (float-array (range 24))
+        out (float-array 9)
+        expected (for [group (range 3) lane (range 3)]
+                   (float (reduce + (for [i (range 30) :when (= group (mod (quot i 5) 3))]
+                                      (+ (* 3 (mod (quot i 3) 5)) 15 (* 3 group) (* 2 lane))))))]
+    (is (= 4 (:work-items p)))
+    (doseq [tile [nil 2 [2] [0 1] [1 4] [4 1] [1 1 1] [2 1.5]]]
+      (is (= :reduction (cases/decline #(jp/plan g (assoc-in opts [:reduction :tile] tile))))))
+    (with-redefs [ocl/selected-device-info (constantly {:max-work-group-size 32 :local-mem-bytes 511})]
+      (is (= :launch (cases/decline #(runner/with-kernel p identity)))))
+    (runner/with-kernel p (fn [launch] (launch [data] out 1 3)))
+    (is (= expected (vec out)))))

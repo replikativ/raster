@@ -62,8 +62,14 @@
 (defn- loop! [n body]
   (println (str "for(int i=0;i<" n ";++i){ " body " }")))
 
-(defn- address [id {:keys [stride groups indices]} ix]
-  (if indices (str "idx" id "[" ix "]") (str "((" ix "/" stride ")%" groups ")")))
+(defn- address [id {:keys [stride groups indices]} ix domain]
+  ;; At the original projection coordinate i=(q*G+g)*S+k, k in [0,S).
+  ;; Only pointwise edges preserve that fact. A new index drops it.
+  (cond
+    indices (str "idx" id "[" ix "]")
+    (and (= stride 1) (= groups (:stride domain))) "((int)k)"
+    (and (= stride (:stride domain)) (= groups (:groups domain))) "g"
+    :else (str "((" ix "/" stride ")%" groups ")")))
 
 (defn- scatter! [ctype factored? id {:keys [length stride groups] :as attr} dst value]
   ;; If the domain is a whole number of periods, enumerate it in exactly
@@ -78,7 +84,7 @@
                     "int i=(q*" groups "+g)*" stride "+k;"
                     "acc+=" value ";}"
                     (dst "g") "=acc;}"))
-      (loop! length (str (dst (address id attr "i")) "+=" value ";")))))
+      (loop! length (str (dst (address id attr "i" nil)) "+=" value ";")))))
 
 (defn- fold! [ctype [_ {:keys [inputs]} [equation]] sources dst emit-locals!]
   (let [[_ _ _ [_ {:keys [extent identities order]} arrays captures lambda]] equation
@@ -102,25 +108,42 @@
     (println "}")))
 
 (defn- emit-tree!
-  "One workgroup per projection group. Each thread visits a striped subset
-  of the summed domain. The same fused scalar expression serves both paths."
-  [{:keys [width lanes]} {:keys [stride length groups]} value]
-  (println (str "int j=get_local_id(0), g=get_group_id(0);
-float acc[" lanes "]={0};
-__local float partial[" lanes "][" width "];
+  "One workgroup per rectangle of projection groups and batch lanes.
+  Mask only the edges. Every thread must reach every tree barrier."
+  [{:keys [width lanes] :as tree} {:keys [stride length groups]} value]
+  (let [{:keys [rows cols blocks]} (passes/tree-geometry tree groups)
+        cells (* rows cols)
+        guard (when (or (pos? (rem groups rows)) (pos? (rem lanes cols)))
+                (str "if(g<" groups " && lane<" lanes ") "))]
+    (println (str "int j=get_local_id(0), id=get_group_id(0);
+int g0=id/" blocks "*" rows ", l0=id%" blocks "*" cols ";
+float acc[" cells "]={0};
+__local float partial[" cells "][" width "];
 for(int q=0;q<" (quot length (* groups stride)) ";++q){
 #pragma unroll 4
 for(size_t k=j;k<" stride ";k+=" width "){
-  int i=(q*" groups "+g)*" stride "+k;
   #pragma unroll
-  for(int lane=0;lane<" lanes ";++lane) acc[lane]+=" value ";
+  for(int a=0;a<" rows ";++a){
+    int g=g0+a;
+    #pragma unroll
+    for(int b=0;b<" cols ";++b){
+      int lane=l0+b;
+      " guard "{
+        int i=(q*" groups "+g)*" stride "+k;
+        acc[a*" cols "+b]+=" value ";
+      }
+    }
+  }
 }}
-for(int b=0;b<" lanes ";++b) partial[b][j]=acc[b];
+for(int b=0;b<" cells ";++b) partial[b][j]=acc[b];
 for(int w=" (quot width 2) ";w>0;w/=2){
   barrier(CLK_LOCAL_MEM_FENCE);
-  if(j<w) for(int b=0;b<" lanes ";++b) partial[b][j]+=partial[b][j+w];
+  if(j<w) for(int b=0;b<" cells ";++b) partial[b][j]+=partial[b][j+w];
 }
-if(j==0) for(int b=0;b<" lanes ";++b) out[g*" lanes "+b]=partial[b][0];")))
+if(j==0) for(int b=0;b<" cells ";++b){
+  int g=g0+b/" cols ", lane=l0+b%" cols ";
+  " guard "out[g*" lanes "+lane]=partial[b][0];
+}"))))
 
 (defn- body! [target {:keys [nodes locations widths outs feedback factored? parallel? live fused owners slots buffers intervals segments direct checkpoint-bytes dtype] :as p}]
   (let [ctype (name dtype)
@@ -132,32 +155,36 @@ if(j==0) for(int b=0;b<" lanes ";++b) out[g*" lanes "+b]=partial[b][0];")))
         input (fn [id ix]
                 (let [[k offset] (at id)]
                   (storage/load-expr target p k offset ix)))]
-    (letfn [(expression [id ix]
-              (cond
-                (contains? feedback id) (state id ix)
-                (contains? at id) (input id ix)
-                (owners id) (local id)
-                (fused id) (rhs id ix)
-                :else (temp id ix)))
+    (letfn [(expression
+              ([id ix] (expression id ix nil))
+              ([id ix domain]
+                (cond
+                  (contains? feedback id) (state id ix)
+                  (contains? at id) (input id ix)
+                  (owners id) (local id)
+                  (fused id) (rhs id ix domain)
+                  :else (temp id ix))))
             (segment! [id dst]
               (let [[_ args sub] (nodes id)
                     scalar (set (j/scalar-ports sub))
                     sources (mapv #(expression %2 (if (scalar %1) "0" "i")) (range) args)]
                 (segments/emit! sub (segments id) sources dst)))
-            (rhs [id ix]
-              (let [[op [x y z] attr] (nodes id)]
-                (case op
-                  (:add :multiply) (str "(" (expression x ix) (if (= op :add) "+" "*")
-                                        (expression y ix) ")")
-                  :select (choose (expression x ix) (expression y ix) (expression z ix))
-                  :constant (literal (:value attr))
-                  :shift (let [left? (= attr :left)
-                               edge (if left? 0 (dec (widths x)))
-                               prev (str "((" ix ")" (if left? "-1" "+1") ")")]
-                           (str "((" ix ")==" edge "?" (expression y "0") ":" (expression x prev) ")"))
-                  :slice (expression x (str "(" (:offset attr) "+" ix ")"))
-                  :indexed-gather (expression x (str "((int)" (expression y ix) ")"))
-                  :gather (expression x (address id attr ix)))))]
+            (rhs
+              ([id ix] (rhs id ix nil))
+              ([id ix domain]
+                (let [[op [x y z] attr] (nodes id)]
+                  (case op
+                    (:add :multiply) (str "(" (expression x ix domain) (if (= op :add) "+" "*")
+                                          (expression y ix domain) ")")
+                    :select (choose (expression x ix domain) (expression y ix domain) (expression z ix domain))
+                    :constant (literal (:value attr))
+                    :shift (let [left? (= attr :left)
+                                 edge (if left? 0 (dec (widths x)))
+                                 prev (str "((" ix ")" (if left? "-1" "+1") ")")]
+                             (str "((" ix ")==" edge "?" (expression y "0") ":" (expression x prev) ")"))
+                    :slice (expression x (str "(" (:offset attr) "+" ix ")"))
+                    :indexed-gather (expression x (str "((int)" (expression y ix) ")"))
+                    :gather (expression x (address id attr ix domain))))))]
       ;; Raw kernel callers can bypass host packing. Guard conversion
       ;; and indirect memory access before any output or feedback writes.
       (doseq [[id limit] (sort (j/index-limits nodes))]
@@ -168,12 +195,12 @@ if(j==0) for(int b=0;b<" lanes ";++b) out[g*" lanes "+b]=partial[b][0];")))
       (if parallel?
         (let [[_ [src] {:keys [length stride groups] :as domain}] (nodes (first outs))]
           (if-let [tree (:reduction p)]
-            (emit-tree! tree domain (expression src "i"))
+            (emit-tree! tree domain (expression src "i" domain))
             (println (str ctype " acc=0;"
                         "for(int q=0;q<" (quot length (* groups stride)) ";++q)"
                         "for(int k=0;k<" stride ";++k){"
                         "int i=(q*" groups "+g)*" stride "+k;"
-                        "acc+=" (expression src "i") ";}"
+                        "acc+=" (expression src "i" domain) ";}"
                         "out[g*n+lane]=acc;"))))
         (do
           (when (pos? checkpoint-bytes)

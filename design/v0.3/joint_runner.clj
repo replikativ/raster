@@ -1,6 +1,6 @@
 (ns joint-runner
   "Fresh-process device harness for checked array programs."
-  (:require [joint-storage :as storage] [joint-plan :as jp] [joint :as j] [checked-ad :as ad]
+  (:require [joint-storage :as storage] [joint-plan :as jp] [joint-passes :as passes] [joint :as j] [checked-ad :as ad]
             [raster.compiler.backend.cpu.codegen :as cpu]
             [raster.compiler.passes.workgroup :as tree]
             [raster.compiler.ir.kernel-abi :as abi]
@@ -66,7 +66,7 @@
         reduction (:reduction plan)
         _ (when reduction
             (ad/admit! (and (<= (:width reduction) width)
-                            (<= (* 4 (:width reduction) (:lanes reduction))
+                            (<= (:local-bytes (passes/tree-geometry reduction (:out-size plan)))
                                 (or local-bytes tree/local-budget))) :launch))
         width (or (:width reduction) (min 64 width))
         arena (ocl/make-kernel-arena!)
