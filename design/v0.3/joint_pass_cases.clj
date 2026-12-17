@@ -222,11 +222,12 @@
           '[total squares row total])))
 
 (defn- check-tree [p width batch]
-  (let [expected (mapv #(tree/interpret p % :reassociate width) batch)
-        actual (wg/execute! p :reassociate width batch)
+  (doseq [multi? [false true]]
+   (let [expected (mapv #(tree/interpret p % :reassociate width) batch)
+        actual (wg/execute! p :reassociate width batch multi?)
         bits #(mapv (fn [x] (Double/doubleToLongBits x)) (flatten %))]
     (is (= (mapv #(mapv vector? %) expected) (mapv #(mapv vector? %) actual)))
-    (is (= (bits expected) (bits actual)))))
+    (is (= (bits expected) (bits actual))))))
 
 (deftest cooperative-loops
   (doseq [[width n order] [[3 1 :left] [7 6 :right] [32 32 :right] [64 65 :left]
@@ -409,3 +410,33 @@
         plan (jp/plan g)]
     (is (pos? (:scratch plan)))
     (is (< (count (jp/source plan :c)) 5000))))
+
+(deftest scheduled-workspace-and-mixed-carries
+  (let [n 50
+        [tag facts [[_ id _ [_ attrs]]]] (scan-program n :right)
+        facts (assoc-in facts [:values 'product] (get-in facts [:values 'total]))
+        attr (assoc attrs :identities '[start 0.5] :accumulators '[a b] :dtypes [:double :double])
+        f '(lambda [a b x] (region [(let-value s :double (raster.numeric/+ a x))
+                                    (let-value p :double (raster.numeric/* b x))]
+                                   [s p a p]))
+        p (list tag facts [(list '= id '[total product row squares] (list 'scan attr '[x] [] f))]
+                '[squares total product row])
+        device {:max-work-group-size 7}
+        trials (:candidates (wg/candidates p :reassociate device 2 1887))]
+    (is (= [0 1888] (mapv :workspace-bytes trials)))
+    (is (= [nil :workspace] (mapv :declined trials)))
+    (is (empty? (:candidates (wg/candidates p :ordered device 2 1888))))
+    (check-tree p 7 [[(vec (take n (cycle [1.5 0.5 -1.0]))) 3.0]
+                     [(vec (repeat n -0.0)) -0.0]])))
+
+(deftest wide-tuples-get-a-legal-trial
+  (let [[tag facts [[_ id _ [_ attrs]]]] (scan-program 10 :left)
+        names (mapv #(symbol (str "a" %)) (range 33))
+        attr (assoc attrs :accumulators names :identities (vec (repeat 33 0.0))
+                    :dtypes (vec (repeat 33 :double)))
+        f (list 'lambda (conj names 'x)
+                (list 'region [] (mapv #(list 'raster.numeric/+ % 'x) names)))
+        facts (assoc facts :values (merge (select-keys (:values facts) '[x start])
+                                          (zipmap names (repeat (get-in facts [:values 'total])))))
+        p (list tag facts [(list '= id names (list 'scan attr '[x] [] f))] names)]
+    (is (= [31] (:widths (wg/trials p :reassociate {:name "NVIDIA H100" :max-work-group-size 128}))))))

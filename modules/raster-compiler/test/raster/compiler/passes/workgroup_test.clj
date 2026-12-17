@@ -35,3 +35,11 @@
     (is (every? #(= Long/MIN_VALUE (Double/doubleToRawLongBits %))
                 (flatten (tree/interpret p args :reassociate 3)))))
   (is (= :dependent-carry (:reason (tree/plan (apply list (assoc (vec (fixtures/example 3)) 3 '[total prior])) :reassociate 4)))))
+
+(deftest multi-group-storage
+  (let [p (prefix 50 :right)
+        s (tree/multi-group-plan p :reassociate 7)]
+    (is (= [:tiles :carry :inject] (:stages s)))
+    (is (= 8 (:tiles s)))
+    (is (= (* 8 (+ 50 9)) (:workspace-bytes s)))
+    (is (= :ordered (:reason (tree/multi-group-plan p :ordered 7))))))

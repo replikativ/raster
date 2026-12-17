@@ -253,6 +253,45 @@ experimental emitter's 8,192-double cap. This is a capacity calculation.
 The native tests use smaller sizes and check both directions, literal
 and dynamic boundaries, signed zero and a non-invertible update.
 
+For feedback an exported shifted view must observe the old boundary.
+Materialize that output before the first state write. Only shifts whose
+source is a slice of a packed fold qualify as views, which also prevents
+recursive duplication of shared shifts during source generation.
+
+### Bounded checkpoint replay
+
+The [checkpoint planner](../../modules/raster-compiler/src/raster/compiler/passes/checkpoint.clj)
+consumes checked ordered IR after differentiation. The initial fragment
+admits two opposite, equal-extent FP64 scans. The second may consume the
+first scan's terminal scalars and private history planes. The region
+language guarantees determinism and immutable inputs. A history that
+also escapes as output is outside this schedule.
+
+For n steps, k forward carries, r distinct history planes and uniform
+segment size b, the required private array capacity in doubles is
+
+```
+k * floor((n - 1) / b) + r * b
+```
+
+The initial tuple already exists. For each constant quotient interval,
+only its smallest b can minimize capacity. The planner checks those
+candidates and reports the minimum on a budget refusal. The
+[experimental emitter](joint_segments.clj) writes results directly,
+saves carries at segment boundaries and replays each segment once in
+original traversal order. The reverse loop consumes the local rows in
+the opposite order. Both targets reuse the ordinary region emitter.
+Scalar locals, compiler spills, borrowed inputs and output buffers sit
+outside this budget. A 4,097-step scalar product needs 64 checkpoints
+and 64 local rows, or 1,024 bytes. Full private history takes 32,776
+bytes. The direct schedule is explicit in the experiment.
+
+```clojure
+(require '[joint-segments :as segments]
+         '[raster.compiler.passes.reverse :as reverse-ad])
+(segments/plan (reverse-ad/vjp program) 1024)
+```
+
 The experimental [lowering](joint_soac.clj) maps a fold to one closed
 equation and a packed vector of final carries followed by emitted rows. The [emitter](joint_plan.clj)
 uses generated C names and snapshots all next values before the commit.
@@ -448,8 +487,8 @@ the incoming or computed carry. The fused prefix loss fails this test
 because its loss accumulator reads the updated prefix. Separate independent
 primal and tangent sums qualify. The initial tuple is applied exactly once.
 
-The [OpenCL experiment](workgroup_probe.clj) assigns one whole group to
-each problem. A group traverses tiles sequentially, with adjacent pair
+The [OpenCL experiment](workgroup_probe.clj) can assign one group to
+each problem. That group traverses tiles sequentially, with adjacent pair
 trees for reductions and Hillis–Steele prefixes for scans. Right scans
 reverse traversal and retain original output indices. Each stage separates
 reads and writes with full-group barriers. Tail lanes skip invalid accesses
@@ -457,13 +496,40 @@ and arithmetic, never the barriers. There is no padding with an FP identity.
 A V2 exclusive row has length n and the final carry is separate. The
 public scan-exclusive adapter still needs to assemble its n+1 result.
 
+The alternative assigns one group per contiguous tile. A reduction
+writes one partial per carry and tile. A second kernel combines these
+in traversal order, starting at the given initial tuple. A scan writes
+tile-local inclusive prefixes instead. The second kernel uses the last
+valid entry in each tile to compute its successor's initial tuple. A third
+kernel injects those carries, recovers exclusive rows at tile boundaries
+and projects terminal outputs. Temporary buffers stay on the device.
+The middle kernel is deliberately serial per problem to match the
+single-group tree exactly, including right scans and partial tiles.
+
+`workgroup-probe/explore!` checks each candidate against the tree
+interpreter at its own width. It ranks accepted schedules by median
+time for the supplied batch. Measurements include a host wait after
+each launch. The workspace limit covers intermediate global buffers
+for the batch, separate from per-group local storage. A width capped
+by tuple storage and device group size keeps wide tuples eligible.
+
 Run `design/v0.3/check-joint trees` to compare median resident OpenCL calls
-after warmup. One RTX 3080 Ti run on a single squared loss at width 128
-measured 511 versus 350 µs for 608 terms, 4,251 versus 688 µs for 65,537
-and 15,402 versus 2,318 µs for 262,144. The baseline assigns one work-item
-to the problem. Inputs are exactly representable dyadics. Other inputs
-can give different answers under reassociation. Launch overhead is included,
-compilation and staging are excluded. No claim of optimal width follows.
+after warmup. The RTX 3080 Ti with driver 620.73.04 gave these medians
+in microseconds for a single FP64 squared loss. Each cooperative column
+uses the faster of widths 32 and 128 for that row.
+
+| Terms | Ordered | One group | Multiple groups | Winning width |
+| ---: | ---: | ---: | ---: | ---: |
+| 608 | 1,007 | 495 | 991 | 32 |
+| 65,537 | 4,857 | 1,037 | 715 | 32 |
+| 262,144 | 15,553 | 2,871 | 1,077 | 128 |
+
+The baseline assigns one work-item to the problem. Inputs are exactly
+representable dyadics. Other inputs can give different answers under
+reassociation. Launch overhead is included, compilation and staging are
+excluded. Timings vary across runs. An earlier run overlapping tests
+measured 427 µs for the largest multi-group case. The 128-lane choice
+uses 16 KiB for 2,048 partials. No claim of optimal width follows.
 
 The experimental limits are 2–128 lanes and 8 KiB declared local storage.
 The probe checks the selected device's FP64 extension and group-size limit.
@@ -479,14 +545,13 @@ The standalone compiler and the ordered runner have no catalogue dependency.
 The driver still enforces kernel-specific limits and actual local memory.
 A production selector needs those queries plus measured results keyed
 by device, driver, numerical policy, problem shape and generated kernel.
-Multiple cooperating groups per problem, automated cost selection and
-general affine composition remain open.
+The experiment installs no persistent winner. General affine composition
+and integration with automatic graph scheduling remain open.
 
 ### Remaining migration gates from the inherited compiler review
 
-* When no exact history is available, full carry tapes can still exceed
-  the budget. Segmenting a scan and replaying from sparse checkpoints
-  remains open. Any replay must preserve strict evaluation order.
+* Extend checkpoint placement to scan pairs inside larger graphs. Preserve
+  externally visible histories and avoid replay across effect boundaries.
 * Exercise the old [scalar capture tests](../../test/raster/ad/normalized_scalar_capture_test.clj)
   and [indexed scan tests](../../test/raster/ad/scan_gather_test.clj) before
   replacing inherited AD. The FP64 fragment now covers scalar captures and
@@ -496,6 +561,10 @@ general affine composition remain open.
   Native code guards indirect access even for callers bypassing the checked
   packer. Raw invalid launches have no defined output. Native integer
   buffers, Float coverage, log and division are still needed for parity.
+* Explicit gather transposition sums by increasing row index. A gather
+  inside an inherited left-scan pullback accumulates in descending order.
+  For terms [1e20, -1e20, 1] these give 1 and 0 respectively. Lifting
+  such a read to an outer gather must preserve its order or decline.
 * A structural proof of independent associative updates does not grant
   permission to reorder elements. The current tree uses contiguous ranges.
   Any future strided reduction must separately justify permutation.

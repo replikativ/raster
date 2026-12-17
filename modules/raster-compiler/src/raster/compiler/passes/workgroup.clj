@@ -53,6 +53,8 @@
        :initial identities :operators (mapv :op updates) :outputs outputs
        :element (list 'lambda params (list 'region @locals (mapv :element updates)))})))
 
+(def local-budget 8192)
+
 (defn plan
   "The caller supplies numerical policy independently of the proposed
   tile size. A sequential result preserves the original V2 program."
@@ -65,7 +67,7 @@
           local (* 8 width (count operators))
           scan? (some #(not= :final (first %)) outputs)]
       (require! (pos? extent) :empty)
-      (require! (<= local 8192) :local-storage)
+      (require! (<= local local-budget) :local-storage)
       (assoc facts :kind (if scan? :scan :reduce) :width width :local-bytes local
              :offsets (vec (take-while #(< % width) (iterate #(* 2 %) 1)))))
     (catch clojure.lang.ExceptionInfo e
@@ -111,3 +113,18 @@
                   :inclusive (rows history i)
                   :exclusive (rows (into [init] (pop history)) i)))
               outputs)))))
+
+(defn multi-group-plan
+  "Each group computes one contiguous tile. The carry pass uses the same
+  left fold over tile results as the single-group plan. A scan also needs
+  carry injection. Workspace counts FP64 elements per problem."
+  [program policy width]
+  (let [{:keys [kind operators extent] :as p} (plan program policy width)]
+    (if (= kind :sequential) p
+      (let [tiles (inc (quot (dec extent) width))
+            scan? (= :scan kind)
+            partials (*' (count operators) (if scan? extent tiles))
+            carries (if scan? (*' (count operators) (inc tiles)) 0)]
+        (assoc p :tiles tiles :partials partials :carries carries
+               :workspace-bytes (*' 8 (+' partials carries))
+               :stages (if scan? [:tiles :carry :inject] [:tiles :carry]))))))
