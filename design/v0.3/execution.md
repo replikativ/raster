@@ -71,7 +71,7 @@ part of any executable cache identity. The schedule alone is insufficient.
 
 [training_plan.clj](training_plan.clj) describes the six-command projection
 step. [training_cpu.clj](training_cpu.clj) interprets it with finite BF16
-inputs and wide reference sums. [training_device.clj](training_device.clj)
+inputs and wide reference sums. [command_device.clj](command_device.clj)
 checks each implementation's ordered ports and storage extent before
 binding. Both GPU providers use whole, independently allocated buffers
 and two fixed placements. They share one reserve, submit, wait and publish
@@ -97,7 +97,7 @@ submission. A native graph is optional and requires the 64-bit driver ABI.
 
 D2 checks the concrete input leases, write spans, allocation generations
 and capacities atomically with reservation. The scalar forked cache case
-exercises publication and failure rules only. Real attention, page tables,
+exercises publication and failure rules only. Dynamic page tables,
 asynchronous overlap and distributed transfers remain separate integration
 gates. For multiple queues, require explicit producer events and a join
 over every terminal command. A last-launch event suffices only when every
@@ -123,3 +123,47 @@ construction or snapshot download. On one RTX 3080 Ti, final-window
 submission in the reverse pass took 109 µs native, 275 µs batched and
 209 µs ordered. Corresponding full intervals were 698, 841 and 675 µs.
 Warmup materially affected results. Keep ordered submission as the default.
+
+## Resident prefill and decode experiment
+
+[The KV schedule](kv_plan.clj) and [device fixture](kv_device.clj) use the
+same checked bindings, lease owner and queue adapters as training. Every
+append produces an immutable packed FP32 KV chunk per layer. Attention
+consumes the corresponding prefix chunks and the causal part of the new
+chunk. Each output channel computes online softmax with a running maximum.
+The resulting implementation favors inspectability over score reuse.
+
+The experiment follows pretrained-rstr's continuation semantics. Prefill
+checks the cached prefix and projects only the missing suffix through the
+penultimate prompt token. Decode appends the pending final token. A fork
+retains all prefix leases. New chunks are private, so even a short shared
+prefix needs no copy. The caller selects a free block of the exact size.
+The entire append has one completion boundary. The single caller publishes
+all new KV leases and token IDs together after success. An ambiguous wait
+requires a drain before the affected block can be reclaimed. Optional
+diagnostic output reads follow publication. A diagnostic failure therefore
+does not authorize a retry.
+
+Run each provider separately under the same environment as training.
+
+```sh
+design/v0.3/check-kv opencl
+design/v0.3/check-kv cuda
+```
+
+[The differential test](kv_cases.clj) supplies two layers of deterministic
+projected Q/K/V and compares every diagnostic attention row with a full
+FP64 softmax over the causal history. It exercises a prefix hit, mismatch,
+diverging routes, a busy block, an injected wait failure, page reuse and
+an append without download. Each route has one head per layer. The fixture
+does not run model projections, feed the output of one layer into another,
+or implement pretrained-rstr's allocator.
+
+The physical realization uses one whole buffer per chunk per layer and
+specializes and records each append afresh. Compilation work and argument
+count grow with route length. This is a correctness reference for short
+routes. For reusable recordings, separate fixed pool geometry from a
+versioned route input. Derive both route bytes and the precise reservation
+set from one checked mapping, keep that version immutable through completion,
+and test stale mappings, partial shared pages and reallocation. A pool
+pointer alone provides no evidence about the pages touched by a kernel.
