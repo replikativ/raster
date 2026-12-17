@@ -112,13 +112,17 @@
         attempts (cond-> full (some :program regions) (into (attempt :replay regions)))]
     (assoc (peek attempts) :attempts attempts :regions (vec (keep :ids regions)))))
 
-(defn- placed [program budget]
+(defn placed
+  "Bind physical input encodings by logical SSA name after arithmetic and
+  private scratch planning. Encoded loads need no temporary array."
+  [program budget encodings]
   (let [{:keys [plan failure]} (inspect-storage program budget)]
-    (or plan (throw (ex-info "Delayed phase declined" failure)))))
+    (when-not plan (throw (ex-info "Placement declined" failure)))
+    (jp/bind-inputs plan (:inputs (second program)) encodings)))
 
-(defn- delayed-plan [{:keys [forward backward borrowed retained saved mode]} budget]
+(defn- delayed-plan [{:keys [forward backward borrowed retained saved mode]} budget encodings]
   (ad/admit! backward :no-gradient)
-  (let [layout (jp/delayed-layout (placed forward budget) (placed backward budget)
+  (let [layout (jp/delayed-layout (placed forward budget encodings) (placed backward budget {})
                                   (:inputs (second forward)) (last forward)
                                   (vec (concat borrowed retained saved)))]
     (assoc layout :mode mode :borrowed borrowed :retained retained :saved saved)))
@@ -129,11 +133,12 @@
   [program {:keys [resident-budget-bytes array-budget-bytes] :as options
             :or {resident-budget-bytes Long/MAX_VALUE array-budget-bytes passes/array-limit}}]
   (ad/admit! (and (nat-int? resident-budget-bytes) (nat-int? array-budget-bytes)
-                  (every? #{:wrt :resident-budget-bytes :array-budget-bytes} (keys options))) :budget)
+                  (every? #{:wrt :resident-budget-bytes :array-budget-bytes :input-encodings} (keys options))) :budget)
   (loop [plans (rev/delayed-options program (select-keys options [:wrt])) attempts []]
     (let [choice (first plans)
           attempt (try
-                    (let [p (delayed-plan choice (min array-budget-bytes passes/array-limit))]
+                    (let [p (delayed-plan choice (min array-budget-bytes passes/array-limit)
+                                          (:input-encodings options {}))]
                       (if (<= (:resident-bytes p) resident-budget-bytes)
                         {:plan p}
                         {:declined :resident-budget :required (:resident-bytes p)

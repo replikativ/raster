@@ -42,8 +42,50 @@ before and after differentiation.
 The checked signature determines precision. The derivative request selects
 only x. The delayed pullback borrows w alone, 12 bytes for three Float values.
 Freezing a parameter for differentiation still requires it to stay live.
-The test decodes one half-precision row on the host before invoking the
-program. Packed inputs and in-kernel decoding remain [migration gates](weights.md).
+The [binding pass](joint_passes.clj) can also bind an encoded stream to a
+logical Float input. Inspect the three-element projection above with F16
+storage using the compiler experiment below.
+
+```clojure
+(def split (backend/delayed p {:wrt ['a0] :input-encodings {'a1 :f16}
+                               :resident-budget-bytes 6}))
+(select-keys split [:borrowed :leased-bytes :resident-bytes])
+;; {:borrowed [a1], :leased-bytes 6, :resident-bytes 6}
+(:stream-bytes (:forward split))  ;; [16 6]
+(:stream-bytes (:backward split)) ;; [6 4]
+(plan/source (:backward split) :c)
+```
+
+The names above refer to SSA input ports in the compiler harness. A future
+loader should supply the encoding from validated tensor metadata. The
+projection method stays unchanged. With plain inputs the three weights
+share an allocation with x and seed. Only 12 bytes are leased but the
+entire 28-byte root stays resident. With a separate F16 stream only six
+bytes stay resident. Both plans output FP32. No gradient is requested for
+the encoded data. AD acts on decoded logical values.
+
+The [physical layout](joint_storage.clj) specifies planes in C argument
+order. Each logical stream contains one or more planes. Pass each plane
+as a separate pointer, then the output pointer, step count and lane count.
+Every plane is element-major with contiguous lanes. The caller must provide
+the declared extents multiplied by the lane count, native byte order,
+non-overlapping output and unchanged borrowed inputs through the last use.
+
+| Input encoding | Physical input per lane | Load into FP32 |
+|---|---|---|
+| `:plain` | ordinary inputs packed in port order | direct |
+| `:f16` | binary16 words | exact expansion |
+| `:bf16` | bfloat16 words | shift into the high bits |
+| `:q8-signed-32` | signed bytes followed by a separate Float scale plane | code times scale at floor(index / 32) |
+
+Each encoded input has a dedicated stream. The generated expression reads
+the planes at the consumer, including in the delayed pullback. For 64
+weights the signed Q8 training layout needs 64 code bytes and eight scale
+bytes. Widths must be multiples of 32. No activation quantization or
+integer dot substitution occurs. GGML Q8_0 has a different scale format.
+The harness exercises native C in a subprocess. Automatic checkpoint
+binding, device execution, runtime buffer validation and versioned leases
+for encoded planes remain [migration gates](weights.md).
 
 Validation enforces one floating precision across ports, fold seeds, local
 bindings and literals. Long index arrays are separate. The C harness declines

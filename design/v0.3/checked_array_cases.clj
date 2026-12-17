@@ -47,25 +47,37 @@
     (when-not (zero? exit) (throw (ex-info err {:exit exit})))
     out))
 
-(defn native [p xs]
-  ;; Test-only single-lane ABI. Run the AOT artifact in a separate process.
+(defn run-c [source]
   (let [file (java.io.File/createTempFile "raster-array" ".out")
-        path (.getAbsolutePath file)
-        input (vec (flatten xs))
-        ctype (name (:dtype p))
-        source (str "#include <stdio.h>\n" (plan/source p :c)
-                    "int main(void){" ctype " x[]={" (str/join "," (map #(Double/toHexString %) input))
-                    "}, y[" (:out-size p) "]; joint_step(x,y,1,1);"
-                    "for(int i=0;i<" (:out-size p) ";++i) printf(\"%a\\n\",y[i]);}")]
-    (is (= (:in-size p) (count input)))
+        path (.getAbsolutePath file)]
     (try
       (command (or (System/getenv "RASTER_CC") "cc") "-O2" "-ffp-contract=off"
                "-x" "c" "-" "-o" path :in source)
-      (mapv (fn [s]
-              (let [x (case s "inf" ##Inf "-inf" ##-Inf (Double/parseDouble s))]
-                (ir/literal (:dtype p) x)))
-            (str/split-lines (command path)))
+      (command path)
       (finally (.delete file)))))
+
+(defn native-streams [p streams]
+  ;; Plane buffers in physical ABI order, one lane.
+  (let [planes (vec (mapcat identity (:stream-planes p)))
+        _ (is (= (mapv :elements planes) (mapv count streams)))
+        ctype (name (:dtype p))
+        variables (mapv #(str "x" %) (range (count streams)))
+        declarations (map (fn [id {:keys [ctype]} xs]
+                            (str ctype " " id "[]={"
+                                 (str/join "," (if (#{"float" "double"} ctype)
+                                                 (map #(Double/toHexString %) xs) xs))
+                                 "};"))
+                          variables planes streams)
+        source (str "#include <stdio.h>\n" (plan/source p :c)
+                    "int main(void){" (apply str declarations)
+                    ctype " y[" (:out-size p) "]; joint_step(" (str/join "," variables) ",y,1,1);"
+                    "for(int i=0;i<" (:out-size p) ";++i) printf(\"%a\\n\",y[i]);}")]
+    (mapv (fn [s]
+            (let [x (case s "inf" ##Inf "-inf" ##-Inf (Double/parseDouble s))]
+              (ir/literal (:dtype p) x)))
+          (str/split-lines (run-c source)))))
+
+(defn native [p xs] (native-streams p [(vec (flatten xs))]))
 
 (defn check! [{:keys [program guard!]} args expected]
   (guard!)
@@ -114,6 +126,90 @@
     (let [layout (backend/delayed p {:wrt ['a0]})]
       (is (= 12 (:leased-bytes layout)))
       (is (= ['a1] (:borrowed layout))))))
+
+(deftest encoded-projection
+  (let [p (:program (stage #'projection 3))
+        x [1 2 3] plain (conj x 0)
+        pull (rev/vjp p {:wrt ['a0]})]
+    (doseq [[fmt words] [[:f16 [0x3800 0xbc00 0x4000]]
+                         [:bf16 [0x3f00 0xbf80 0x4000]]]
+            :let [opts {:input-encodings {'a1 fmt} :wrt ['a0]}
+                  {:keys [forward backward resident-bytes leased-bytes roots]}
+                  (backend/delayed p (assoc opts :resident-budget-bytes 6))
+                  dense (backend/placed p 65536 {})
+                  joint (backend/placed pull 65536 {'a1 fmt})]]
+      (is (= [:plain fmt] (:stream-encodings forward)))
+      (is (= [16 6] (:stream-bytes forward)))
+      (is (= (:array-bytes dense) (:array-bytes forward)))
+      (is (= [[:input 1] :seed] roots))
+      (is (= [6 4] (:stream-bytes backward)))
+      (is (= 6 resident-bytes leased-bytes))
+      (is (= [4.5] (native-streams forward [plain words])))
+      (is (= [1.0 -2.0 4.0] (native-streams backward [words [2]])))
+      (is (= [4.5 1.0 -2.0 4.0] (native-streams joint [(conj plain 2) words])))
+      (is (= :resident-budget (decline #(backend/delayed p (assoc opts :resident-budget-bytes 5)))))
+      (is (= :stale-plan (decline #(plan/source (assoc forward :stream-bytes [16 12]) :c)))))
+    (doseq [invalid [{'unknown :f16} {'a1 :q8}]]
+      (is (= :input-encoding (decline #(backend/placed p 65536 invalid)))))
+    (is (= :input-encoding (decline #(backend/placed (:program (stage #'chain 3)) 65536 {'a0 :f16}))))
+    ;; Independent encodings of the same raw word, with no plain stream.
+    (let [all (backend/placed p 65536 {'a0 :f16 'a1 :bf16 'a2 :f16})]
+      (is (= [0.0234375] (native-streams all [(repeat 3 0x3c00) (repeat 3 0x3c00) [0]]))))))
+
+(deftest signed-weight-planes
+  (let [p (:program (stage #'projection 64))
+        enc {'a1 :q8-signed-32}
+        opts {:input-encodings enc :wrt ['a0] :resident-budget-bytes 72}
+        {:keys [forward backward resident-bytes leased-bytes]} (backend/delayed p opts)
+        x (mapv float (range 64))
+        codes (vec (take 64 (cycle [-127 -1 0 2 127])))
+        scales (mapv float [0.125 0.03125])
+        w (mapv #(float (* %1 (scales (quot %2 32)))) codes (range))
+        z (float 0)
+        expected (ir/interpret p [x w z])]
+    (is (= 72 resident-bytes leased-bytes))
+    (is (= [260 72] (:stream-bytes forward)))
+    (is (= [72 4] (:stream-bytes backward)))
+    (is (= [:codes :scales] (mapv :role (first (:stream-planes backward)))))
+    (is (= (:array-bytes (backend/placed p 65536 {})) (:array-bytes forward)))
+    (is (= expected (native-streams forward [(conj x z) codes scales])))
+    (is (= w (native-streams backward [codes scales [1]])))
+    (is (= :resident-budget (decline #(backend/delayed p (assoc opts :resident-budget-bytes 71)))))
+    (doseq [n [31 33]]
+      (is (= :block-alignment (decline #(backend/placed (:program (stage #'projection n)) 65536 enc)))))
+    ;; The scale index is per block within a lane. Adjacent lanes have
+    ;; different codes, scales and seeds even when they read the same row.
+    (let [src (str "#include <stdio.h>\n" (plan/source backward :c)
+                   "int main(void){
+                    int8_t codes[128]; float scales[]={2,3,5,7}, seed[]={11,13}, dx[128];
+                    for(int i=0;i<128;++i) codes[i]=(i%2 ? 1 : -1);
+                    joint_step(codes,scales,seed,dx,1,2);
+                    for(int i=0;i<128;++i)
+                      if(dx[i]!=(i%2 ? 13 : -11)*scales[2*(i/64)+i%2]) return 1;
+                    puts(\"ok\");}")]
+      (is (= "ok\n" (run-c src))))))
+
+(deftest all-storage-words
+  (let [p (:program (stage #'projection 1))
+        plan (backend/placed p 65536 {'a0 :f16 'a1 :bf16})
+        src (str "#include <stdio.h>\n" (plan/source plan :c)
+                 "int main(void){for(int i=0;i<65536;i++){
+                    float x=raster_f16(i), y=raster_bf16(i);
+                    uint32_t a,b; memcpy(&a,&x,4); memcpy(&b,&y,4);
+                    printf(\"%u %u\\n\",a,b);
+                  }}")
+        words (str/split-lines (run-c src))
+        match? (fn [x bits]
+                 (let [y (Float/intBitsToFloat (unchecked-int bits))]
+                   (= (Float/floatToIntBits x) (Float/floatToIntBits y))))]
+    (is (= 65536 (count words)))
+    (is (empty? (take 4 (keep-indexed
+                         (fn [i line]
+                           (let [[a b] (map parse-long (str/split line #" "))]
+                             (when-not (and (match? (Float/float16ToFloat (unchecked-short i)) a)
+                                            (match? (Float/intBitsToFloat (unchecked-int (bit-shift-left i 16))) b))
+                               i)))
+                         words))))))
 
 (deftest fp32-rounding
   (let [p (:program (stage #'projection 3))

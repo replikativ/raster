@@ -1,7 +1,7 @@
 (ns joint-plan
   "Schedule pure array equations. The same plan feeds host C and OpenCL."
   (:require [joint-region :refer [literal choose step!]] [joint-segments :as segments]
-            [clojure.string :as str] [joint :as j] [joint-passes :as passes] [checked-ad :as ad]))
+            [clojure.string :as str] [joint-storage :as storage] [joint :as j] [joint-passes :as passes] [checked-ad :as ad]))
 
 (def verify-storage! passes/verify-storage!)
 
@@ -9,30 +9,40 @@
   ([g] (plan g {}))
   ([g opts] (passes/run g opts nil)))
 
+(defn bind-inputs [p input-ids encodings]
+  (passes/rebind p (storage/input-layout p input-ids encodings)))
+
 (defn delayed-layout
-  "Map logical ports to packed planes. Bind only the first occurrence of
-  a retained value. Holes still contribute to the device address stride."
+  "Project forward allocations onto backward ports. A live plane keeps its
+  whole root resident, including holes. Leases count only referenced planes."
   [forward backward input-ids output-ids dependencies]
-  (ad/admit! (= (j/element-bytes forward) (j/element-bytes backward)) :precision)
+  (ad/admit! (and (= (:dtype forward) (:dtype backward))
+                  (= (count input-ids) (count (:inputs forward)))
+                  (= (count output-ids) (count (:outs forward)))
+                  (< (count dependencies) (count (:inputs backward)))) :physical-layout)
   (let [refs (zipmap dependencies (:inputs backward))
+        dtype (:dtype forward)
         widths (:widths forward)
-        planes (fn [ids slots refs]
-                 (first (reduce (fn [[out remaining] [id slot]]
-                                  [(conj out [(remaining id) (widths slot)]) (dissoc remaining id)])
-                                [[] refs] (map vector ids slots))))
-        args (planes input-ids (:inputs forward) refs)
-        results (planes output-ids (:outs forward) (reduce dissoc refs input-ids))
+        names (zipmap (:inputs forward) input-ids)
+        inputs (mapv (fn [k encoding stream]
+                       [(if (zero? k) :input [:input k]) encoding
+                        (mapv (fn [[slot w]] [(refs (names slot)) w]) stream)])
+                     (range) (:stream-encodings forward) (:streams forward))
+        results (first (reduce (fn [[out remaining] [id slot]]
+                                 [(conj out [(remaining id) (widths slot)]) (dissoc remaining id)])
+                               [[] (reduce dissoc refs input-ids)]
+                               (map vector output-ids (:outs forward))))
         seeds (mapv #(vector % ((:widths backward) %))
                     (subvec (:inputs backward) (count dependencies)))
-        bound (filterv #(some first (second %)) [[:input args] [:saved results] [:seed seeds]])
-        streams (mapv second bound)]
-    (ad/admit! (and (= (count input-ids) (count (:inputs forward)))
-                    (= (count output-ids) (count (:outs forward)))
-                    (= :seed (ffirst (rseq bound)))) :physical-layout)
-    {:forward forward :backward (plan backward (assoc backward :streams streams))
-     :roots (mapv first bound)
-     :resident-bytes (*' (j/element-bytes forward) (reduce + (map second (mapcat identity (pop streams)))))
-     :leased-bytes (*' (j/element-bytes forward) (reduce + (map second (filter first (mapcat identity (pop streams))))))}))
+        bound (filterv #(some first (last %))
+                       (conj inputs [:saved :plain results] [:seed :plain seeds]))
+        b (passes/rebind backward {:streams (mapv last bound)
+                                   :stream-encodings (mapv second bound)})
+        leases (for [[_ encoding stream] (pop bound) [slot w] stream :when slot]
+                 (storage/stream-bytes (storage/planes dtype encoding w)))]
+    {:forward forward :backward b :roots (mapv first bound)
+     :resident-bytes (reduce +' (pop (:stream-bytes b)))
+     :leased-bytes (reduce +' 0 leases)}))
 
 (defn delayed [{:keys [primal residuals] :as bundle}]
   (let [[_ backward] (j/split bundle)
@@ -91,7 +101,9 @@
         local #(str "element" %)
         state #(str "s" %1 "[" %2 "]")
         temp #(str "b" (slots %1) "[" %2 "]")
-        input (fn [id ix] (let [[k offset] (at id)] (str "a" k "[(" offset "+" ix ")*n+lane]")))]
+        input (fn [id ix]
+                (let [[k offset] (at id)]
+                  (storage/load-expr ((:stream-encodings p) k) k offset ix)))]
     (letfn [(expression [id ix]
               (cond
                 (contains? feedback id) (state id ix)
@@ -184,8 +196,8 @@
     (ad/admit! (= proposal p) :stale-plan)
     (passes/admit-source! p)
     (with-out-str
-      (let [params (str/join (for [i (range (count (:streams p)))]
-                               (str (when (= target :opencl) "__global ") "const " ctype " *a" i ",")))]
+      (storage/emit-decoders! (:stream-encodings p))
+      (let [params (str/join (map-indexed #(storage/parameters %1 %2 target) (:stream-planes p)))]
         (case target
           :opencl (println (str "#pragma OPENCL EXTENSION cl_khr_fp64 : enable
 #pragma OPENCL FP_CONTRACT OFF

@@ -6,7 +6,7 @@
             [raster.compiler.passes.checkpoint :as cp]
             [raster.compiler.dataflow :as flow]
             [raster.compiler.storage :as scratch]
-            [joint :as j] [checked-ad :as ad]))
+            [joint-storage :as storage] [joint :as j] [checked-ad :as ad]))
 
 (def array-limit 65536)
 
@@ -143,9 +143,24 @@
     (assoc a :reuse? reuse? :scratch scratch :state state
            :checkpoint-bytes checkpoint-bytes :array-budget-bytes array-budget-bytes :array-bytes required)))
 
-(defn- bindings [{:keys [widths inputs outs] :as p} {:keys [streams]}]
-  (assoc (layout p streams) :in-size (reduce + (map widths inputs))
-         :out-size (reduce + (map widths outs))))
+(defn- bindings [{:keys [dtype widths inputs outs] :as p} {:keys [streams stream-encodings]}]
+  (let [{:keys [sizes] :as bound} (layout p streams)
+        encodings (or stream-encodings (vec (repeat (count sizes) :plain)))]
+    (ad/admit! (and (vector? encodings) (= (count sizes) (count encodings))) :input-encoding)
+    (doseq [[encoding stream] (map vector encodings (:streams bound))]
+      (when (not= :plain encoding)
+        (ad/admit! (= 1 (count stream)) :encoded-stream)))
+    (let [planes (mapv #(storage/planes dtype %1 %2) encodings sizes)]
+      (assoc bound :in-size (reduce + (map widths inputs))
+             :out-size (reduce + (map widths outs))
+             :stream-encodings encodings :stream-planes planes
+             :stream-bytes (mapv storage/stream-bytes planes)))))
+
+(defn rebind
+  "Rerun just the terminal binding pass on a scheduled plan. The emitter
+  independently checks the complete proposal before generating code."
+  [p opts]
+  (merge p (bindings p opts)))
 
 (defn- stage [pass from to reads options provides f]
   {:pass pass :from from :to to :reads reads :options options :provides provides :run f})
@@ -163,8 +178,8 @@
           [] [:intervals] lifetimes)
    (stage :allocate :intervals :storage [:dtype :intervals :widths :feedback :segments :operands :outs :material :parallel?] [:reuse? :array-budget-bytes]
           [:slots :buffers :reuse? :scratch :state :checkpoint-bytes :array-budget-bytes :array-bytes] storage)
-   (stage :bind :storage :invocation [:inputs :widths :outs] [:streams]
-          [:locations :streams :sizes :in-size :out-size] bindings)])
+   (stage :bind :storage :invocation [:dtype :inputs :widths :outs] [:streams :stream-encodings]
+          [:locations :streams :stream-encodings :stream-planes :stream-bytes :sizes :in-size :out-size] bindings)])
 
 (def ^:private planner (pass/pipeline :equations [:nodes :outs :dtype] stages))
 
