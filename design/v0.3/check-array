@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+exec clojure -Srepro -J-Xmx2200m -J-Xss8m -J-XX:ActiveProcessorCount=4 \
+  -Sdeps '{:paths ["."] :deps {local/core {:local/root "../../modules/raster-core"}
+                               local/compiler {:local/root "../../modules/raster-compiler"}}}' \
+  -M checked_array_cases.clj

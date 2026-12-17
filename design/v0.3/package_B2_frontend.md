@@ -4,6 +4,10 @@ Implements [spec §4 R3, R4, R9 and §5.1a](spec_03.md) in the existing
 `raster-0.3` design worktree. B2 is an experiment. B1 release gates and
 line budgets remain open. The historical science extraction is B3.
 
+The [checked array experiment](checked-array.md) now connects ordinary
+functional methods to V1, ordered AD and native CPU execution on the
+isolated classpath. Public integration remains open.
+
 **Scope.** Ledger rows for `core`, `compiler.core.{inference,walker,dispatch,
 types,tc-extensions,method-entry}`, the new `frontend` and `resolved`
 namespaces, and a test-only JVM consumer. Reuse the checker adapter and

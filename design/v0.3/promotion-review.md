@@ -7,6 +7,10 @@ a checked failure path, independent semantic tests and an isolated classpath.
 An application qualifies for migration only after it runs through the public
 entry point on those modules.
 
+The [checked array experiment](checked-array.md) now connects ordinary
+functional methods to V1, ordered AD and native CPU execution on the
+isolated classpath. Public integration remains open.
+
 ## Where the rebuild stands
 
 | Phase | Evidence | Open gate |

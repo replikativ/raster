@@ -438,89 +438,71 @@
 ;; into TC-checkable equivalents so TC can verify types through them.
 ;; ================================================================
 
-(defn- broadcast-tc-expansion
-  "Rewrite (broadcast [x y ...] body) into a TC-checkable let+dotimes form.
-  Semantics: element-wise map over input arrays, return new array."
-  [bindings body]
-  (let [first-arr (first bindings)
-        idx-sym   '__tc_i
-        out-sym   '__tc_out]
-    `(let [~out-sym (raster.arrays/alloc-like ~first-arr
-                                              (raster.arrays/alength ~first-arr))]
-       (dotimes [~idx-sym (raster.arrays/alength ~first-arr)]
-         (let [~@(mapcat (fn [sym] [sym `(raster.arrays/aget ~sym ~idx-sym)])
-                         bindings)]
-           (raster.arrays/aset ~out-sym ~idx-sym ~body)))
-       ~out-sym)))
+(defn- array-expansion
+  "The element bindings and transition are shared by all three operators."
+  [kind [acc init] bindings body]
+  (let [xs (first bindings)
+        i (gensym "idx")
+        out (gensym "out")
+        n (gensym "length")
+        step (gensym "step")
+        store? (not= kind :reduce)]
+    `(let [~n (raster.arrays/alength ~xs)
+           ~@(when store? [out `(raster.arrays/alloc-like ~xs ~n)])]
+       (loop [~i 0 ~@(when acc [acc init])]
+         (if (< ~i ~n)
+           (let [~@(mapcat (fn [x] [x `(raster.arrays/aget ~x ~i)]) bindings)
+                 ~step ~body]
+             ~@(when store? [`(raster.arrays/aset ~out ~i ~step)])
+             (recur (inc ~i) ~@(when acc [step])))
+           ~(if store? out acc))))))
+
+(defn- check-array [kind expr expected opts]
+  (let [[_ & args] (:form expr)
+        [carry arrays body] (if (= kind :map) (cons nil args) args)
+        form (array-expansion kind carry arrays body)
+        check-expr (::cljc-chk/check-expr opts)
+        checked (-> form (ana2/unanalyzed (:env expr) opts)
+                    (ana2/inherit-top-level expr) (check-expr expected opts))]
+    ;; Only the exact, unsliced form has this interpretation. The checker
+    ;; owns the expansion. Consumers get lexical binders, never source names.
+    (if (and (= (count args) (if carry 3 2)) (vector? arrays) (seq arrays)
+             (every? simple-symbol? arrays) (= (count arrays) (count (distinct arrays)))
+             (or (= kind :map) (and (vector? carry) (= 2 (count carry))
+                                    (simple-symbol? (first carry)))))
+      (let [loop-node (get-in checked [:body :ret])
+            step (get-in loop-node [:body :ret :then])
+            bs (:bindings step)]
+        (if (and (= :loop (:op loop-node)) (= :let (:op step))
+                 (= (inc (count arrays)) (count bs)))
+          (assoc checked ::array-region
+                 {:kind kind :elements (vec (butlast bs)) :body (:init (last bs))
+                  :carry (second (:bindings loop-node))})
+          checked))
+      checked)))
 
 (defuspecial defuspecial__broadcast
   "Type rule for raster.core/broadcast"
-  [{[_ bindings body] :form :keys [env] :as expr} expected opts]
-  (let [check-expr (::cljc-chk/check-expr opts)
-        rewritten  (broadcast-tc-expansion bindings body)]
-    (-> rewritten
-        (ana2/unanalyzed env opts)
-        (ana2/inherit-top-level expr)
-        (check-expr expected opts))))
+  [expr expected opts]
+  (check-array :map expr expected opts))
 
 (unan/install-defuspecial
  'raster.core/broadcast
  'raster.compiler.core.tc-extensions/defuspecial__broadcast)
 
-(defn- reduce!-tc-expansion
-  "Rewrite (reduce! [acc init] [x y ...] body) into TC-checkable form.
-  Semantics: fold over arrays, accumulating scalar result."
-  [[acc-sym init] bindings body]
-  (let [first-arr (first bindings)
-        idx-sym   '__tc_i]
-    `(let [~acc-sym ~init]
-       (dotimes [~idx-sym (raster.arrays/alength ~first-arr)]
-         (let [~@(mapcat (fn [sym] [sym `(raster.arrays/aget ~sym ~idx-sym)])
-                         bindings)
-               ~acc-sym ~body]
-           nil))
-       ~acc-sym)))
-
 (defuspecial defuspecial__reduce!
   "Type rule for raster.core/reduce!"
-  [{[_ acc-binding bindings body] :form :keys [env] :as expr} expected opts]
-  (let [check-expr (::cljc-chk/check-expr opts)
-        rewritten  (reduce!-tc-expansion acc-binding bindings body)]
-    (-> rewritten
-        (ana2/unanalyzed env opts)
-        (ana2/inherit-top-level expr)
-        (check-expr expected opts))))
+  [expr expected opts]
+  (check-array :reduce expr expected opts))
 
 (unan/install-defuspecial
  'raster.core/reduce!
  'raster.compiler.core.tc-extensions/defuspecial__reduce!)
 
-(defn- scan-tc-expansion
-  "Rewrite (scan [acc init] [x ...] body) into TC-checkable form.
-  Semantics: prefix scan, returns array of accumulated values."
-  [[acc-sym init] bindings body]
-  (let [first-arr (first bindings)
-        idx-sym   '__tc_i
-        out-sym   '__tc_out]
-    `(let [~out-sym (raster.arrays/alloc-like ~first-arr
-                                              (raster.arrays/alength ~first-arr))
-           ~acc-sym ~init]
-       (dotimes [~idx-sym (raster.arrays/alength ~first-arr)]
-         (let [~@(mapcat (fn [sym] [sym `(raster.arrays/aget ~sym ~idx-sym)])
-                         bindings)
-               ~acc-sym ~body]
-           (raster.arrays/aset ~out-sym ~idx-sym ~acc-sym)))
-       ~out-sym)))
-
 (defuspecial defuspecial__scan
   "Type rule for raster.core/scan"
-  [{[_ acc-binding bindings body] :form :keys [env] :as expr} expected opts]
-  (let [check-expr (::cljc-chk/check-expr opts)
-        rewritten  (scan-tc-expansion acc-binding bindings body)]
-    (-> rewritten
-        (ana2/unanalyzed env opts)
-        (ana2/inherit-top-level expr)
-        (check-expr expected opts))))
+  [expr expected opts]
+  (check-array :scan expr expected opts))
 
 (unan/install-defuspecial
  'raster.core/scan

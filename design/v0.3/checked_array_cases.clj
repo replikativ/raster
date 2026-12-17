@@ -1,0 +1,122 @@
+(ns checked-array-cases
+  (:require [clojure.test :refer [deftest is run-tests]]
+            [clojure.java.shell :refer [sh]] [clojure.string :as str]
+            [raster.core :as r :refer [broadcast reduce! scan]]
+            [raster.numeric :as n :refer [+] :rename {+ combine}] [raster.par]
+            [raster.compiler.ir.ordered :as ir]
+            [raster.compiler.passes.forward :as fw] [raster.compiler.passes.reverse :as rev]
+            [checked-frontend :as frontend] [checked-array :as bridge]
+            [joint-ordered :as backend] [joint-plan :as plan]))
+
+(r/deftm squares [xs :- (Array double) ys :- (Array double)] :- (Array double)
+  (broadcast [ys xs] (let [z (n/+ xs ys)] (n/* z z))))
+(r/deftm loss [xs :- (Array double) ys :- (Array double)] :- Double
+  (reduce! [a 0.0] [xs ys] (let [z (n/+ xs ys)] (n/+ a (n/* z z)))))
+(r/deftm history [xs :- (Array double)] :- (Array double)
+  (scan [a 0.5] [xs] (n/+ (n/* a a) xs)))
+(r/deftm terminal [xs :- (Array double)] :- Double
+  (reduce! [a 0.5] [xs] (n/+ (n/* a a) xs)))
+(r/deftm renamed [x :- Double y :- Double] :- Double (combine x y))
+(r/deftm unsupported [xs :- (Array double)] :- (Array double)
+  (broadcast [xs] (n/- xs xs)))
+
+(defn stage [v n] (bridge/stage (r/resolve-deftm-var v) n))
+(defn decline [f] (try (f) nil (catch clojure.lang.ExceptionInfo e (:declined (ex-data e)))))
+(defn command [& args]
+  (let [{:keys [exit out err]} (apply sh args)]
+    (when-not (zero? exit) (throw (ex-info err {:exit exit})))
+    out))
+
+(defn native [p xs]
+  ;; Test-only single-lane ABI. Run the AOT artifact in a separate process.
+  (let [file (java.io.File/createTempFile "raster-array" ".out")
+        path (.getAbsolutePath file)
+        input (vec (flatten xs))
+        source (str "#include <stdio.h>\n" (plan/source p :c)
+                    "int main(void){double x[]={" (str/join "," (map #(Double/toHexString %) input))
+                    "}, y[" (:out-size p) "]; joint_step(x,y,1,1);"
+                    "for(int i=0;i<" (:out-size p) ";++i) printf(\"%a\\n\",y[i]);}")]
+    (is (= (:in-size p) (count input)))
+    (try
+      (command (or (System/getenv "RASTER_CC") "cc") "-O2" "-ffp-contract=off"
+               "-x" "c" "-" "-o" path :in source)
+      (mapv #(Double/parseDouble %) (str/split-lines (command path)))
+      (finally (.delete file)))))
+
+(defn check! [{:keys [program guard!]} args expected]
+  (guard!)
+  (is (= expected (ir/interpret program args)))
+  (let [p (:plan (backend/inspect-storage program 65536))]
+    (is (= (mapv #(Double/doubleToLongBits %) (flatten expected))
+           (mapv #(Double/doubleToLongBits %) (native p args))))))
+
+(deftest cpu
+  (let [x [1.0 -2.0 0.5] y [0.0 1.0 0.5] ones [1.0 1.0 1.0]
+        g [2.0 -2.0 2.0]
+        m (stage #'squares 3) l (stage #'loss 3) h (stage #'history 3)]
+    (check! m [x y] [ones])
+    (check! m [x x] [[4.0 16.0 1.0]])
+    (check! l [x y] [3.0])
+    (check! (update l :program fw/jvp) [x y ones ones] [3.0 4.0])
+    (check! (update l :program rev/vjp) [x y 1.0] [3.0 g g])
+    (let [xs [0.25 0.75 0.0] rows [0.5 1.0 1.0]]
+      (check! h [xs] [rows])
+      (check! (update h :program fw/jvp) [xs ones] [rows [1.0 2.0 5.0]])
+      (check! (update h :program rev/vjp) [xs ones] [rows [4.0 3.0 1.0]]))
+    (is (= :stale (with-redefs [n/* identity] (decline (:guard! l)))))
+    (let [v (r/resolve-deftm-var #'loss)]
+      (is (= :stale-source (with-redefs-fn {v identity} #(decline (:guard! l)))))
+      (is (= :stale-source (with-redefs-fn {v identity}
+                             (fn [] (decline #(bridge/stage v 3))))))))
+  (is (= [0.0] (ir/interpret (:program (stage #'loss 0)) [[] []])))
+  (is (= [[]] (ir/interpret (:program (stage #'history 0)) [[]])))
+  (is (= :missing-rule (decline #(stage #'unsupported 3)))))
+
+(deftest checkpoint-transition
+  ;; 0.5 is a fixed point of a*a + 0.25 with carry derivative 1.
+  (let [n 65
+        xs (vec (repeat n 0.25))
+        {:keys [program guard!]} (stage #'terminal n)
+        d (rev/vjp program)
+        full (backend/inspect-storage d 65536)
+        small (backend/inspect-storage d 256)
+        expected (into [0.5] (repeat n 1.0))]
+    (guard!)
+    (is (= :retain (:mode full)))
+    (is (= :replay (:mode small)))
+    (is (<= (get-in small [:plan :array-bytes]) 256))
+    (is (= expected (native (:plan full) [xs 1.0])))
+    (is (= expected (native (:plan small) [xs 1.0])))))
+
+(deftest checked-carries
+  ;; Execute the actual checker expansion, independently of the IR importer.
+  (let [expand (requiring-resolve 'raster.compiler.core.tc-extensions/array-expansion)]
+    (doseq [[op expected empty-value] [[:reduce 13.0 1.0] [:scan [4.0 8.0 13.0] []]
+                                      [:map [3.0 4.0 5.0] []]]]
+      (let [body (if (= :map op) '(+ xs __tc_i __tc_out) '(+ a xs __tc_i __tc_out))
+            form (expand op (when-not (= :map op) '[a 1.0]) '[xs] body)
+            run (eval (list 'fn '[xs __tc_i __tc_out] form))
+            call #(let [v (run (double-array %) 1.0 1.0)] (if (= :reduce op) v (vec v)))]
+        (is (= expected (call [1 2 3])))
+        (is (= empty-value (call [])))))))
+
+(deftest lookup-change
+  (binding [*ns* (the-ns 'checked-array-cases)]
+    (try
+      (ns-unmap *ns* 'combine)
+      (refer 'raster.numeric :only '[*] :rename '{* combine})
+      (is (= :stale-lookup (:declined (frontend/prepare (r/resolve-deftm-var #'renamed)))))
+      (finally
+        (ns-unmap *ns* 'combine)
+        (refer 'raster.numeric :only '[+] :rename '{+ combine})))))
+
+(deftest selected-identity
+  (let [entry (first (filter #(= '[double double] (:tags %))
+                             (get @(::r/dispatch-table (meta #'n/+)) 2)))]
+    (is (= :add (n/double-operation #'n/+ entry)))
+    (doseq [k [:target-fn :typed-target-fn]]
+      (is (nil? (n/double-operation #'n/+ (assoc entry k -)))))))
+
+(let [{:keys [fail error]} (run-tests 'checked-array-cases)]
+  (shutdown-agents)
+  (when (pos? (+ fail error)) (System/exit 1)))
