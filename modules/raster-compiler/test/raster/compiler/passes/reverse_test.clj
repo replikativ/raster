@@ -282,3 +282,16 @@
     (is (empty? (:saved b)))
     (is (empty? (:borrowed b)))
     (is (= [4.0 4.0 16.0 22.0] (delayed b [2.0] [1.0 2.0 1.0])))))
+
+(deftest delayed-replay
+  (doseq [n [0 1 7] order [:left :right]]
+    (let [p (recurrence n order)
+          [keep replay] (r/delayed-options p {})
+          xs (vec (repeat n 0.5))
+          args [xs 0.75 xs]]
+      (is (= [:retain :replay] (mapv :mode [keep replay])))
+      (is (= '[r0 start] (:borrowed replay)))
+      (is (empty? (:saved replay)))
+      (doseq [seeds [[1.0 0.5 xs -2.0] [-2.0 0.0 xs 1.0]]]
+        (is (= (delayed keep args seeds) (delayed replay args seeds))))))
+  (is (= [:retain] (mapv :mode (r/delayed-options (indexed-program 3) {})))))

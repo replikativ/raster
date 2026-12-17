@@ -271,3 +271,29 @@
      {:combined combined :borrowed borrowed :retained retained :saved saved :seeds seeds
       :forward (subprogram facts inputs prefix (into results saved))
       :backward (when (seq gradients) (subprogram facts ports suffix gradients))})))
+
+(defn- replay [program {:keys [forward backward seeds]}]
+  ;; Recompute the dependency slice, stopping at immutable input values.
+  ;; Include all results of a selected equation, even sibling scan rows.
+  (let [[_ {:keys [inputs] :as facts} prefix] forward
+        [_ bf suffix gradients] backward
+        [live body] (reduce (fn [[live body] [_ _ ids :as eq]]
+                              (if (some live ids)
+                                [(into live (ir/operands eq)) (cons eq body)]
+                                [live body]))
+                            [(set (:inputs bf)) suffix] (rseq prefix))
+        borrowed (filterv live inputs)
+        facts (merge-with merge (select-keys facts [:values :equations])
+                          (select-keys bf [:values :equations]))]
+    {:mode :replay :forward program :borrowed borrowed :retained [] :saved [] :seeds seeds
+     :backward (subprogram facts (into borrowed seeds) (vec body) gradients)}))
+
+(defn delayed-options
+  "Produce a retained boundary first. Only construct a replay alternative
+  on demand for closed, effect-free ordered IR. Replay reruns the required
+  forward equations for each seed and can change the borrowed input set."
+  [program options]
+  (let [{:keys [backward retained saved] :as split} (linearize program options)]
+    (cons (assoc (dissoc split :combined) :mode :retain)
+          (when (and backward (or (seq retained) (seq saved)))
+            (lazy-seq (list (replay program split)))))))

@@ -103,3 +103,14 @@
       (let [d (r/vjp p {:wrt '[start]})]
         (is (= (ir/interpret d (conj args 1.0))
                (ir/interpret (fusion/fuse d) (conj args 1.0))))))))
+
+(deftest terminal-only-scan
+  (doseq [n [0 1 65] order [:left :right]]
+    (let [[tag facts [step]] (chain n order order 0.0 '[a])
+          p (list tag (-> facts (update :values select-keys '[x start a y])
+                          (update :equations select-keys '[s0])) [step] '[a])
+          {:keys [program removed]} (fusion/inspect p)
+          args [(vec (repeat n 0.25)) -0.0]]
+      (is (= '[y] removed))
+      (is (= (bits (ir/interpret p args)) (bits (ir/interpret program args))))
+      (is (= program (fusion/fuse program))))))

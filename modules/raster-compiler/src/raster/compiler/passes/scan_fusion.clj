@@ -76,17 +76,25 @@
 
 (defn- rewrite [[tag facts body outputs :as program] {:keys [owners groups decisions]}]
   (let [visible (boundary body outputs owners)
+        ;; Even a singleton scan can lose private emissions when a
+        ;; delayed schedule moves its history into the pullback. Keep
+        ;; partially visible tuples intact for shifted carry views.
+        rewrite? (fn [i group]
+                   (let [[_ _ ids [kind attrs]] (body i)
+                         rows (drop (count (:identities attrs)) ids)]
+                     (or (next group)
+                         (and (= 'scan kind) (seq rows) (not-any? visible rows)))))
         fused (mapv (fn [[i group]]
-                      (if (next group) (compose (mapv body group) visible) (body i)))
+                      (if (rewrite? i group) (compose (mapv body group) visible) (body i)))
                     groups)
         retained (into (set (:inputs facts)) (mapcat #(nth % 2)) fused)
         removed (vec (remove retained (mapcat #(nth % 2) body)))
         equations (into {} (for [[i group] groups
                                  :let [id (second (body i))]]
-                             [id (if (next group) {:effects #{} :aliases {}}
+                             [id (if (rewrite? i group) {:effects #{} :aliases {}}
                                      (get-in facts [:equations id]))]))
         next-facts (assoc facts :equations equations :values (select-keys (:values facts) retained))]
-    {:program (if (= (count body) (count fused)) program
+    {:program (if (and (empty? removed) (= (count body) (count fused))) program
                   (ir/validate! (list tag next-facts fused outputs)))
      :decisions decisions :removed removed}))
 
