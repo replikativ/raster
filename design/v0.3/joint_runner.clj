@@ -44,6 +44,19 @@
         f (cpu/load-kernel so "joint_step" 2 2 :void {:pointer-access [:read :write]})]
     #(f data out (int steps) (int n))))
 
+(defn upload-compatible? [{:keys [bytes dtype]} x]
+  (cond
+    (instance? java.lang.foreign.MemorySegment x)
+    (= bytes (.byteSize ^java.lang.foreign.MemorySegment x))
+    (= dtype :byte) (and (instance? byte/1 x) (= bytes (alength ^bytes x)))
+    (= dtype :float) (and (instance? float/1 x) (= bytes (* 4 (alength ^floats x))))))
+
+(defn- valid-input? [n arr {:keys [bytes shared? dtype] :as plane}]
+  (if (ocl/device-buffer? arr)
+    (and shared? (= dtype (:dtype arr)) (= bytes (:byte-size arr)) (ocl/assert-buffer-live! arr) true)
+    (and (not (instance? java.lang.foreign.MemorySegment arr))
+         (upload-compatible? (assoc plane :bytes (*' bytes (if shared? 1 n))) arr))))
+
 (defn with-kernel [plan f]
   (let [{:keys [width groups]} (tree/limits-1d (ocl/selected-device-info))
         dtype (:dtype plan)
@@ -71,12 +84,7 @@
                                (= (count inputs) (count planes))
                                (instance? float/1 out) (= (alength ^floats out) (*' n (:out-size plan)))
                                (every? true?
-                                       (map (fn [arr {:keys [bytes shared? dtype]}]
-                                              (and (not (identical? out arr))
-                                                   (case dtype :byte (instance? byte/1 arr)
-                                                               :float (instance? float/1 arr))
-                                                   (= (*' bytes (if shared? 1 n))
-                                                      (.byteSize (java.lang.foreign.MemorySegment/ofArray arr)))))
+                                       (map #(and (not (identical? out %1)) (valid-input? n %1 %2))
                                             inputs planes))) :buffers))
              (ocl/invoke-registered-kernel name inputs out [steps] (int bound)))))
       (finally (ocl/close-kernel-arena! arena)))))

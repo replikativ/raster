@@ -59,8 +59,18 @@
       (aset-float base i (unchecked-float (+ (aget base i) (aget delta i)))))
     base))
 
-(defn device-check! [{:keys [shape segment] :as w} x lanes]
-  ;; Exercise the row-parallel base contraction independently from CPU LoRA.
+(defn inputs [cols lanes salt]
+  (float-array (map #(float (/ (- (mod (+ (* 13 %) salt) 31) 15) 16.0)) (range (* cols lanes)))))
+
+(defn- median-ms [call]
+  (dotimes [_ 3] (call))
+  (let [times (repeatedly 15 #(let [start (System/nanoTime)]
+                               (call)
+                               (- (System/nanoTime) start)))]
+    (/ (nth (sort times) 7) 1e6)))
+
+(defn device-check! [{:keys [shape segment] :as w}]
+  ;; Compare identical row-parallel kernels with staged and resident weights.
   (let [[rows cols] shape
         graph (j/extend-graph {:dtype :float :nodes []}
                               (fn [emit]
@@ -70,17 +80,30 @@
         p (plan/plan graph {:streams [[[0 cols]] [[1 (* rows cols)]]]
                             :stream-encodings [:plain (encoding w)]
                             :shared-streams #{1} :parallel? true})
-        run (requiring-resolve 'joint-runner/with-kernel)
+        staged (requiring-resolve 'joint-runner/with-kernel)
+        resident (requiring-resolve 'joint-resident/with-shared!)
+        examples (mapv (fn [[lanes salt]]
+                         (let [x (inputs cols lanes salt)]
+                           [lanes x (ProjectionOracle/apply segment (:dtype w) rows cols x lanes)]))
+                       [[1 0] [3 0] [1 7]])
+        measure (fn [launch]
+                  (mapv (fn [[lanes x expected]]
+                          (let [output (float-array (* rows lanes))
+                                elapsed (median-ms #(launch x output lanes))]
+                            (is (java.util.Arrays/equals ^floats expected ^floats output))
+                            elapsed))
+                        examples))
+        held (resident p [segment]
+                       (fn [run!] (measure (fn [x out n] (run! [x] out 1 n)))))
         data (.toArray ^MemorySegment segment (if (= :plain (encoding w))
                                                 ValueLayout/JAVA_FLOAT ValueLayout/JAVA_BYTE))
-        output (float-array (* rows lanes))
-        expected (ProjectionOracle/apply segment (:dtype w) rows cols x lanes)]
+        copied (staged p (fn [launch]
+                           (is (thrown? Exception (launch [(inputs cols 1 0) (byte-array 1)]
+                                                         (float-array rows) 1 1)))
+                           (measure (fn [x out n] (launch [x data] out 1 n)))))]
     (is (zero? (:array-bytes p)))
-    (run p (fn [launch]
-             (is (thrown? Exception (launch [x (byte-array 1)] output 1 lanes)))
-             (launch [x data] output 1 lanes)))
-    (is (java.util.Arrays/equals ^floats expected ^floats output))
-    (println :opencl-base lanes (select-keys ((requiring-resolve 'raster.gpu.ocl-runtime/selected-device-info)) [:name]))))
+    (println :opencl-base (select-keys ((requiring-resolve 'raster.gpu.ocl-runtime/selected-device-info)) [:name])
+             {:lanes (mapv first examples) :resident-ms held :staged-ms copied})))
 
 (defn exercise [base-file base-name adapter-file a-name b-name]
   (with-open [arena (Arena/ofConfined)]
@@ -94,16 +117,15 @@
       (is (every? #(<= % (max rows (first (:shape (second weights))))) (map second (:buffers p))))
       (println (select-keys w [:dtype :shape :offset :bytes])
                (select-keys p [:stream-bytes :array-bytes]))
+      (when (= "1" (System/getenv "RASTER_CHECK_OPENCL")) (device-check! w))
       (doseq [lanes [1 3]]
-        (let [x (float-array (map #(float (/ (- (mod (* 13 %) 31) 15) 16.0)) (range (* cols lanes))))
+        (let [x (inputs cols lanes 0)
               input (.allocateFrom arena ValueLayout/JAVA_FLOAT x)
               output (.allocate arena (* 4 lanes rows) 4)
               buffers (into [input] (map :segment weights))
               expected (reference weights x lanes)]
           (when-not (= (storage/allocated-bytes p lanes) (mapv #(.byteSize ^MemorySegment %) buffers))
             (throw (ex-info "Buffer extent mismatch" {})))
-          (when (= "1" (System/getenv "RASTER_CHECK_OPENCL"))
-            (device-check! w x lanes))
           (.invokeWithArguments ^java.lang.invoke.MethodHandle f
                                 ^java.util.List (conj buffers output (int 1) (int lanes)))
           (is (java.util.Arrays/equals ^floats expected ^floats (.toArray output ValueLayout/JAVA_FLOAT))))))))

@@ -615,3 +615,60 @@
           (is (= :buffers (cases/decline #(launch [x] out 1 2))))
           (launch (into [x] planes) out 1 2)))
       (is (= [-16.0 32.0 64.0 -128.0] (vec out))))))
+
+(defn- q8-projection []
+  (let [g (j/extend-graph {:dtype :float :nodes []}
+                          (fn [emit]
+                            (let [x (emit :input [] 32)
+                                  w (emit :input [] 64)]
+                              [(j/matvec emit 2 32 w x)])))]
+    (jp/plan g {:streams [[[0 32]] [[1 64]]] :shared-streams #{1}
+                :stream-encodings [:plain :q8-signed-32] :parallel? true})))
+
+(deftest immutable-shared-planes
+  (let [p (q8-projection)
+        codes (byte-array (repeat 64 -2))
+        scales (float-array [0.25 -1])
+        x (float-array (repeat 32 1))
+        out (float-array 2)
+        upload ocl/upload-range!
+        transfers (atom [])
+        escaped (atom nil)]
+    (is (= :buffers (cases/decline #(resident/with-shared! p [codes (float-array 1)] identity))))
+    (with-redefs [ocl/upload-range! (fn [buf src spec]
+                                      (swap! transfers conj (:byte-size buf))
+                                      (upload buf src spec))]
+      (resident/with-shared! p [codes scales]
+        (fn [run!]
+          (reset! escaped run!)
+          (is (= :closed @(future (cases/decline #(run! [x] out 1 1)))))
+          (is (= [-16.0 64.0] (vec (run! [x] out 1 1))))
+          (java.util.Arrays/fill codes (byte 1))
+          (java.util.Arrays/fill scales (float 2))
+          (java.util.Arrays/fill x (float -2))
+          (is (= [32.0 -128.0] (vec (run! [x] out 1 1))))))
+      (is (= [64 8] @transfers))
+      (is (= :closed (cases/decline #(@escaped [x] out 1 1))))
+      (resident/with-shared! p [codes scales]
+        (fn [run!] (is (= [-128.0 -128.0] (vec (run! [x] out 1 1))))))
+      (is (= [64 8 64 8] @transfers)))))
+
+(deftest shared-failure-cleanup
+  (doseq [phase [:allocate :upload :submit :callback] drained? [true false]]
+    (let [events (atom [])
+          p (q8-projection)
+          fail #(throw (ex-info "injected failure" {}))]
+      (with-redefs [runner/with-kernel (fn [_ f] (f (fn [& _] (fail))))
+                    ocl/make-buffer (fn [_ dtype] (when (and (= phase :allocate) (= dtype :float)) (fail)) dtype)
+                    ocl/upload-range! (fn [id _ _] (when (and (= phase :upload) (= id :float)) (fail)))
+                    ocl/synchronize-async! (fn [] (swap! events conj :drain) (when-not drained? (fail)))
+                    ocl/free-buffer! #(swap! events conj %)]
+        (is (thrown? Exception
+                     (resident/with-shared! p [(byte-array 64) (float-array 2)]
+                       (fn [run!] (if (= phase :callback) (fail) (run! [nil] nil 1 1))))))
+        (is (= (case phase
+                 :allocate [:byte]
+                 :upload (if drained? [:drain :float :byte] [:drain :byte])
+                 :submit (if drained? [:drain :float :byte] [:drain])
+                 :callback [:float :byte])
+               @events))))))

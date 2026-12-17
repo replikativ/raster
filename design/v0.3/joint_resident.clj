@@ -1,8 +1,86 @@
 (ns joint-resident
-  "Delayed device pullbacks. Only the executor owns the OpenCL buffers."
-  (:require [joint-plan :as jp] [joint-ordered :as ordered]
+  "Shared inputs and delayed device pullbacks. Only the executor owns the OpenCL buffers."
+  (:require [joint-storage :as storage] [joint-plan :as jp] [joint-ordered :as ordered]
             [joint-runner :as runner] [checked-ad :as ad]
             [raster.gpu.ocl-runtime :as ocl] [d2.owner :as memory]))
+
+(defn- invoke! [owner reads writes f]
+  (let [tokens (try
+                 (memory/invoke! owner reads writes (constantly nil)
+                                 (fn [_] (f)) (constantly :success))
+                 (catch clojure.lang.ExceptionInfo e
+                   ;; Only a confirmed drain permits retiring ambiguous work.
+                   (when-let [op (:op (ex-data e))]
+                     (try (ocl/synchronize-async!)
+                          (memory/signal! owner op :failed)
+                          (catch Throwable drain (.addSuppressed e drain))))
+                   (throw e)))]
+    (ad/admit! tokens :resource-conflict)
+    tokens))
+
+(defn- upload! [owner id {:keys [bytes dtype]} src]
+  (let [elements (quot bytes (case dtype :byte 1 :float 4))
+        buffer (ocl/make-buffer elements dtype)]
+    (try
+      [buffer (first (invoke! owner [] [[id [0 bytes]]]
+                              #(ocl/upload-range! buffer src {:elements elements})))]
+      (catch Throwable e
+        (when (memory/close! owner id)
+          (try (ocl/free-buffer! buffer) (catch Throwable close (.addSuppressed e close))))
+        (throw e)))))
+
+(defn- with-uploads [owner planes sources f]
+  ;; Acquire in ABI order. Every successful acquisition gets a finally
+  ;; before attempting the next plane, including a Q8 scale buffer.
+  (letfn [(step [i buffers leases]
+            (if (= i (count planes))
+              (f buffers leases)
+              (let [[buffer lease] (upload! owner i (planes i) (sources i))]
+                (try
+                  (step (inc i) (conj buffers buffer) (conj leases lease))
+                  (finally
+                    (memory/release! owner lease)
+                    (when (memory/close! owner i) (ocl/free-buffer! buffer)))))))]
+    (step 0 [] [])))
+
+(defn- scoped-call [call f]
+  ;; Clear the capability during use and at scope exit. Even an escaped
+  ;; handle cannot retain the underlying buffers or kernel after close.
+  (let [thread (Thread/currentThread)
+        current (volatile! call)
+        run! (fn [inputs out steps n]
+               (ad/admit! (and (identical? thread (Thread/currentThread)) @current) :closed)
+               (let [invoke @current]
+                 (vreset! current nil)
+                 (invoke inputs out steps n)
+                 (vreset! current invoke)
+                 out))]
+    (try (f run!) (finally (vreset! current nil)))))
+
+(defn with-shared!
+  "Upload the immutable shared planes once from raw segments or typed arrays.
+  The synchronous callback gets (run! lane-inputs out steps lanes). It is
+  confined to the caller thread and expires on return or failed submission."
+  [plan sources f]
+  (let [planes (storage/device-planes plan)
+        shared (filterv :shared? planes)
+        positions (group-by #(get-in planes [% :shared?]) (range (count planes)))
+        slots (positions false [])]
+    (ad/admit! (and (= :float (:dtype plan)) (seq shared)
+                    (vector? sources) (= (count shared) (count sources))
+                    (every? true? (map runner/upload-compatible? shared sources))) :buffers)
+    (runner/with-kernel plan
+      (fn [launch]
+        (let [owner (memory/owner (zipmap (range) (map :bytes shared)))]
+          (with-uploads owner shared sources
+            (fn [buffers leases]
+              (let [base (mapv (zipmap (positions true) buffers) (range (count planes)))]
+                (scoped-call
+                 (fn [inputs out steps n]
+                   (ad/admit! (= (count slots) (count inputs)) :buffers)
+                   (let [args (reduce-kv #(assoc %1 %3 (nth inputs %2)) base slots)]
+                     (invoke! owner leases [] #(launch args out steps n))))
+                 f)))))))))
 
 (defn- ranges [stream n]
   (let [sizes (mapv #(* 8 n (second %)) stream)]
@@ -34,18 +112,7 @@
             (perform! [reads writes f]
               (let [held @leases
                     _ (ad/admit! (every? #(seq (held %)) reads) :stale-lease)
-                    tokens (try
-                             (memory/invoke! owner (vec (mapcat held reads)) (mapv span writes)
-                                             (constantly nil) (fn [_] (f)) (constantly :success))
-                             (catch clojure.lang.ExceptionInfo e
-                               ;; Only a confirmed drain permits retiring an
-                               ;; ambiguous write. Never publish its contents.
-                               (when-let [op (:op (ex-data e))]
-                                 (try (ocl/synchronize-async!)
-                                      (memory/signal! owner op :failed)
-                                      (catch Throwable drain (.addSuppressed e drain))))
-                               (throw e)))]
-                (ad/admit! tokens :resource-conflict)
+                    tokens (invoke! owner (vec (mapcat held reads)) (mapv span writes) f)]
                 (swap! leases into (zipmap writes (map vector tokens)))))
             (download [id plan]
               (let [outs (if (and public-count (= :saved id))

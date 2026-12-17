@@ -5,8 +5,9 @@ inherited stack. The [isolated checked array experiment](checked-array.md#fp32-a
 supports ordered Float and Double arithmetic separately. Its CPU projection consumes
 F16, BF16 and signed Q8 training rows directly in the forward and backward
 passes. The [downstream checks](downstream.md) add a mapped CPU
-projection with LoRA and staged OpenCL base projection. Canonical GGML
-blocks, resident device bindings and full model tests remain open.
+projection with LoRA and an OpenCL base projection with scoped resident
+weights. Canonical GGML blocks, asynchronous execution and full model
+tests remain open.
 
 ## Contracts to establish during C1–C3
 

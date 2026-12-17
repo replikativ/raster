@@ -86,13 +86,13 @@ weights the signed Q8 training layout needs 64 code bytes and eight scale
 bytes. Widths must be multiples of 32. No activation quantization or
 integer dot substitution occurs. GGML Q8_0 has a different scale format.
 The [downstream checks](downstream.md) exercise shared streams on mapped
-CPU inputs and staged OpenCL inputs. Automatic model loading, resident
-versioned leases and full training remain [migration gates](weights.md).
+CPU inputs and both staged and resident OpenCL weights. Automatic model
+loading, asynchronous retirement and full training remain [migration gates](weights.md).
 
 Validation enforces one floating precision across ports, fold seeds, local
 bindings and literals. Long index arrays are separate. The C harness declines
-indexed FP32 programs until it has an integer stream. The resident executor and workgroup tree
-scheduling remain FP64. The staged OpenCL runner also accepts FP32. The ordered interpreter rounds each FP32
+indexed FP32 programs until it has an integer stream. The delayed device pullback and workgroup tree
+scheduling remain FP64. FP32 supports scoped shared weights. The ordered interpreter rounds each FP32
 operation. Compile generated C with contraction disabled and without fast math.
 The cases cover cancellation, overflow, subnormals, negative zero, a product
 that exposes contraction, a broadcast feeding a scan and segmented replay.
