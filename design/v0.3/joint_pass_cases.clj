@@ -4,7 +4,7 @@
             [raster.compiler.passes.workgroup :as tree] [workgroup-probe :as wg]
             [raster.compiler.passes.scan-fusion :as scans]
             [raster.compiler.ir.ordered :as ordered] [raster.compiler.passes.forward :as forward]
-            [joint :as j] [joint-runner :as runner] [joint-cases :as cases] [joint-plan :as jp]
+            [joint :as j] [joint-runner :as runner] [joint-cases :as cases] [joint-plan :as jp] [joint-segments :as segments]
             [joint-passes :as passes] [joint-soac :as bridge] [joint-probe :as probe]
             [ordered-probe :as ordered-probe] [joint-examples :as ex] [joint-tower :as tower]))
 
@@ -391,3 +391,21 @@
         plan (jp/plan g {:feedback (zipmap (:inputs g) (:outs g))})]
     (is (= :visible ((:decisions plan) (second (:outs g)))))
     (cases/devices plan [[[1.0] [2.0 3.0 4.0]]] 2 [[[20.0] [10.0 11.0 14.0]]])))
+
+(deftest segmented-product
+  (doseq [order [:left :right] n [1 13 4097]]
+    (let [[tag facts body] (product-history n order 'start)
+          d (reverse-ad/vjp (list tag facts body '[total]))
+          plan (segments/plan d 1024)
+          xs (vec (take n (cycle [1.25 -0.8 -1.0 1.0])))
+          lanes [[xs 1.25 -0.5] [(assoc xs (quot n 2) 0.0) -0.75 1.0]]
+          pack #(mapv (fn [x] (if (vector? x) x [x])) %)]
+      (is (<= (:array-bytes plan) 1024))
+      (is (= :stale-plan (cases/decline #(segments/source (update plan :block inc) :c "joint_step"))))
+      (cases/devices plan (mapv pack lanes) 1 (mapv #(pack (ordered/interpret d %)) lanes)))))
+
+(deftest shared-shift-source-size
+  (let [g (j/program [1] (fn [emit [x]] [(nth (iterate #(emit :shift [% %] :left) x) 16)]))
+        plan (jp/plan g)]
+    (is (pos? (:scratch plan)))
+    (is (< (count (jp/source plan :c)) 5000))))

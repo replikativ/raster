@@ -1,6 +1,6 @@
 (ns joint-runner
   "Fresh-process device harness for checked array programs."
-  (:require [joint-plan :as jp] [joint :as j] [checked-ad :as ad]
+  (:require [joint-plan :as jp] [joint-segments :as segments] [joint :as j] [checked-ad :as ad]
             [raster.compiler.backend.cpu.codegen :as cpu]
             [raster.compiler.ir.kernel-abi :as abi]
             [raster.gpu.ocl-runtime :as ocl]))
@@ -37,7 +37,7 @@
 
 (defn native-call [{:keys [plan n steps data out] :as batch}]
   (validate! batch)
-  (let [so (cpu/compile-source! (jp/source plan :c))
+  (let [so (cpu/compile-source! (if (= :segmented (:kind plan)) (segments/source plan :c "joint_step") (jp/source plan :c)))
         f (cpu/load-kernel so "joint_step" 2 2 :void {:pointer-access [:read :write]})]
     #(f data out (int steps) (int n))))
 
@@ -46,7 +46,7 @@
         name (str "joint_step_" (clojure.lang.RT/nextID))]
     (try
       (ocl/register-kernel!
-       name {:kernel-name name :source (jp/source plan :opencl name) :dtype :double
+       name {:kernel-name name :source (if (= :segmented (:kind plan)) (segments/source plan :opencl name) (jp/source plan :opencl name)) :dtype :double
              :target :opencl-c :workgroup-size 64
              :attributes {:compilation {:language-standard "CL1.2" :extensions #{"cl_khr_fp64"}}}
              :abi (into (mapv #(abi/slot (symbol (str "a" %)) :input :double)

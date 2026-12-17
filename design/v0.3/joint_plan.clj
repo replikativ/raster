@@ -49,24 +49,38 @@
                     (dst "g") "=acc;}"))
       (loop! length (str (dst (address id attr "i")) "+=" value ";")))))
 
-(defn- literal [x]
+(defn literal [x]
   (ad/admit! (Double/isFinite x) :constant)
   (Double/toHexString x))
 
 (defn- choose [flag yes no] (str "((" flag ")!=0.0?(" yes "):(" no "))"))
 
-(defn- fold! [[_ {:keys [inputs]} [equation]] sources dst emit-locals!]
-  (let [[_ _ _ [_ {:keys [extent identities order]} arrays captures lambda]] equation
-        ids (range (count identities))
-        names (mapv #(str "carry" %) ids)
-        env (zipmap inputs sources)
-        operands (into names (map env (into arrays captures)))
+(defn step!
+  "Emit one simultaneous transition. Store each emission before the carry commit."
+  [lambda names operands store!]
+  (let [ids (range (count names))
         serial (volatile! -1)
         bind (fn [expr]
                (let [v (str "tmp" (vswap! serial inc))]
                  (println (str "double " v "=" expr ";"))
                  v))
         binary (fn [op x y] (bind (str x op y)))]
+    (let [next-values (ordered/region lambda operands
+                                      {:plus (partial binary "+") :times (partial binary "*")
+                                       :select #(bind (choose %1 %2 %3)) :constant literal})
+          k (count ids)]
+      (doseq [[row value] (map-indexed vector (drop k next-values))]
+        (store! row value))
+      ;; Snapshot even a bare carry reference before updating any carry.
+      (doseq [i ids] (println (str "double next" i "=" (next-values i) ";")))
+      (doseq [i ids] (println (str (names i) "=next" i ";"))))))
+
+(defn- fold! [[_ {:keys [inputs]} [equation]] sources dst emit-locals!]
+  (let [[_ _ _ [_ {:keys [extent identities order]} arrays captures lambda]] equation
+        ids (range (count identities))
+        names (mapv #(str "carry" %) ids)
+        env (zipmap inputs sources)
+        operands (into names (map env (into arrays captures)))]
     (println "{")
     (doseq [i ids]
       (let [x (identities i)]
@@ -75,15 +89,9 @@
                (str "for(int i=" (dec extent) ";i>=0;--i){")
                (str "for(int i=0;i<" extent ";++i){")))
     (emit-locals!)
-    (let [next-values (ordered/region lambda operands
-                                      {:plus (partial binary "+") :times (partial binary "*")
-                                       :select #(bind (choose %1 %2 %3)) :constant literal})
-          k (count ids)]
-      (doseq [[row value] (map-indexed vector (drop k next-values))]
-        (println (str (dst (str (+ k (* row extent)) "+i")) "=" value ";")))
-      ;; Snapshot even a bare carry reference before updating any carry.
-      (doseq [i ids] (println (str "double next" i "=" (next-values i) ";")))
-      (doseq [i ids] (println (str (names i) "=next" i ";"))))
+    (step! lambda names operands
+           (fn [row value]
+             (println (str (dst (str (+ (count ids) (* row extent)) "+i")) "=" value ";"))))
     (println "}")
     (doseq [i ids] (println (str (dst i) "=" (names i) ";")))
     (println "}")))

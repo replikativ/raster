@@ -22,6 +22,9 @@
                                         #(and (not (seeds %)) (#{:add :multiply} (first (nodes %))))
                                         #(= :fold (first (nodes %))))
                  {})
+        packed? (fn [id]
+                  (let [[op [source]] (nodes id)]
+                    (and (= :slice op) (= :fold (first (nodes source))))))
         decision (fn [id]
                    (cond
                      (not (live id)) :dead
@@ -29,9 +32,10 @@
                      ;; A read-only plane needs no copy even for visible
                      ;; outputs. Liveness keeps the packed owner through exit.
                      ;; A shifted boundary can depend on previous feedback state.
-                     (and fuse? (= :shift (first (nodes id))) (not (contains? writes id))) :view
-                     (and fuse? (= :slice (first (nodes id)))
-                          (= :fold (first (nodes (first (second (nodes id))))))) :view
+                     ;; Only the packed history is safe to expand repeatedly.
+                     (and fuse? (= :shift (first (nodes id))) (not (contains? writes id))
+                          (packed? (first (second (nodes id))))) :view
+                     (and fuse? (packed? id)) :view
                      (results id) :visible
                      (not fuse?) :disabled
                      (owners id) :iteration-local
