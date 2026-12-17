@@ -1,6 +1,6 @@
 (ns joint-runner
   "Fresh-process device harness for checked array programs."
-  (:require [joint-plan :as jp] [joint :as j] [checked-ad :as ad]
+  (:require [joint-storage :as storage] [joint-plan :as jp] [joint :as j] [checked-ad :as ad]
             [raster.compiler.backend.cpu.codegen :as cpu]
             [raster.compiler.passes.workgroup :as tree]
             [raster.compiler.ir.kernel-abi :as abi]
@@ -46,24 +46,38 @@
 
 (defn with-kernel [plan f]
   (let [{:keys [width groups]} (tree/limits-1d (ocl/selected-device-info))
-        _ (ad/admit! (and width (contains? (:extensions (ocl/execution-device-info)) "cl_khr_fp64")) :launch)
+        dtype (:dtype plan)
+        extensions (if (= dtype :double) #{"cl_khr_fp64"} #{})
+        planes (storage/device-planes plan)
+        _ (ad/admit! (and width (every? (:extensions (ocl/execution-device-info)) extensions)) :launch)
         width (min 64 width)
         arena (ocl/make-kernel-arena!)
         name (str "joint_step_" (clojure.lang.RT/nextID))]
     (try
       (ocl/register-kernel!
-       name {:kernel-name name :source (jp/source plan :opencl name) :dtype :double
+       name {:kernel-name name :source (jp/source plan :opencl name) :dtype dtype
              :target :opencl-c :workgroup-size width
-             :attributes {:compilation {:language-standard "CL1.2" :extensions #{"cl_khr_fp64"}}}
-             :abi (into (mapv #(abi/slot (symbol (str "a" %)) :input :double)
-                              (range (count (:streams plan))))
-                        [(abi/slot 'out :output :double :role :result)
+             :attributes {:compilation {:language-standard "CL1.2" :extensions extensions}}
+             :abi (into (mapv #(abi/slot (:name %) :input (:dtype %)) planes)
+                        [(abi/slot 'out :output dtype :role :result)
                          (abi/slot 'steps :scalar :int)
                          (abi/slot 'n :scalar :int :role :bound)])} arena)
       (f (fn launch [inputs out steps n]
            (let [bound (* n (:work-items plan))]
              (ad/admit! (and (<= 1 bound Integer/MAX_VALUE)
                              (or (nil? groups) (<= bound (*' groups width)))) :launch)
+             (when (= dtype :float)
+               (ad/admit! (and (pos-int? n) (pos-int? steps)
+                               (= (count inputs) (count planes))
+                               (instance? float/1 out) (= (alength ^floats out) (*' n (:out-size plan)))
+                               (every? true?
+                                       (map (fn [arr {:keys [bytes shared? dtype]}]
+                                              (and (not (identical? out arr))
+                                                   (case dtype :byte (instance? byte/1 arr)
+                                                               :float (instance? float/1 arr))
+                                                   (= (*' bytes (if shared? 1 n))
+                                                      (.byteSize (java.lang.foreign.MemorySegment/ofArray arr)))))
+                                            inputs planes))) :buffers))
              (ocl/invoke-registered-kernel name inputs out [steps] (int bound)))))
       (finally (ocl/close-kernel-arena! arena)))))
 

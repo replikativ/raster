@@ -37,41 +37,71 @@
 
 (defn- pointer [k role] (str "a" k (when (= :scales role) "_scales")))
 
+(defn device-planes [{:keys [stream-planes shared-streams]}]
+  ;; The inherited OpenCL ABI has no unsigned word. Bind half and bfloat
+  ;; storage as bytes, independent of native half arithmetic support.
+  (vec (mapcat (fn [k planes]
+                 (for [{:keys [role ctype bytes]} planes]
+                   {:name (symbol (pointer k role)) :bytes bytes :shared? (contains? shared-streams k)
+                    :dtype (case ctype "double" :double "float" :float ("int8_t" "uint16_t") :byte)}))
+               (range) stream-planes)))
+
 (defn parameters [k planes target]
   (apply str (for [{:keys [ctype role]} planes]
-               (str (when (= target :opencl) "__global ") "const " ctype " *" (pointer k role) ","))))
+               (str (if (= target :opencl)
+                      (str "__global const " (case ctype ("int8_t" "uint16_t") "char" ctype))
+                      (str "const " ctype))
+                    " *" (pointer k role) ","))))
 
-(defn load-expr [encoding k offset ix]
+(defn allocated-bytes
+  "Count a shared allocation once and lane-major allocations per lane."
+  [{:keys [stream-bytes shared-streams]} lanes]
+  (ad/admit! (pos-int? lanes) :batch)
+  (mapv (fn [k n] (if (shared-streams k) n (*' n lanes))) (range) stream-bytes))
+
+(defn load-expr [target encoding k offset ix shared?]
   (let [pos (str "(" offset "+" ix ")")
-        load-at (fn [role idx] (str (pointer k role) "[(" idx ")*n+lane]"))
-        data (load-at :data pos)]
+        address (fn [idx] (str "(" idx ")" (when-not shared? "*n+lane")))
+        load-at (fn [role idx] (str (pointer k role) "[" (address idx) "]"))
+        data (if (and (= target :opencl) (#{:f16 :bf16} encoding))
+               (str "raster_word(" (pointer k :data) "," (address pos) ")")
+               (load-at :data pos))]
     (case encoding
       :plain data
       :f16 (str "raster_f16(" data ")")
       :bf16 (str "raster_bf16(" data ")")
       :q8-signed-32 (str "((float)" (load-at :codes pos) "*" (load-at :scales (str pos "/32")) ")"))))
 
-(defn emit-decoders! [encodings]
+(defn emit-decoders! [target encodings]
   ;; Native-endian words. memcpy preserves bits without type punning. Each
   ;; nonzero subnormal is an exactly representable multiple of 2^-24.
   (let [used (set encodings)]
-    (when (used :q8-signed-32) (println "#include <stdint.h>"))
+    (when (and (= target :c) (used :q8-signed-32)) (println "#include <stdint.h>"))
     (when (some used [:f16 :bf16])
-      (println "#include <stdint.h>
+      (if (= target :opencl)
+        (println "typedef uint raster_uint;
+typedef ushort raster_word_t;
+static inline float raster_bits(uint u){return as_float(u);}
+static inline ushort raster_word(__global const char *p, size_t i){
+  return (ushort)((uchar)p[2*i] | ((uint)(uchar)p[2*i+1] << 8));
+}")
+        (println "#include <stdint.h>
+typedef uint32_t raster_uint;
+typedef uint16_t raster_word_t;
 #include <string.h>
 #include <float.h>
 _Static_assert(sizeof(float)==4 && FLT_RADIX==2 && FLT_MANT_DIG==24 && FLT_MAX_EXP==128, \"binary32 required\");
 static inline float raster_bits(uint32_t u){
   float f; memcpy(&f, &u, sizeof f); return f;
-}"))
+}")))
     (when (used :bf16)
-      (println "static inline float raster_bf16(uint16_t h){
-  return raster_bits((uint32_t)h << 16);
+      (println "static inline float raster_bf16(raster_word_t h){
+  return raster_bits((raster_uint)h << 16);
 }"))
     (when (used :f16)
-      (println "static inline float raster_f16(uint16_t h){
-  uint32_t s = ((uint32_t)h & 0x8000u) << 16;
-  uint32_t e = (h >> 10) & 31u, m = h & 1023u;
+      (println "static inline float raster_f16(raster_word_t h){
+  raster_uint s = ((raster_uint)h & 0x8000u) << 16;
+  raster_uint e = (h >> 10) & 31u, m = h & 1023u;
   if(e == 0) return (s ? -0x1p-24f : 0x1p-24f) * (float)m;
   return raster_bits(s | ((e == 31u ? 255u : e + 112u) << 23) | (m << 13));
 }"))))

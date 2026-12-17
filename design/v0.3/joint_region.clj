@@ -6,7 +6,7 @@
   (ad/admit! (Double/isFinite x) :constant)
   (if (instance? Float x) (str (Float/toHexString x) "f") (Double/toHexString x)))
 
-(defn choose [flag yes no] (str "((" flag ")!=0.0?(" yes "):(" no "))"))
+(defn choose [flag yes no] (str "((" flag ")!=0?(" yes "):(" no "))"))
 
 (defn step!
   "Emit one simultaneous transition. Store each emission before the carry commit."

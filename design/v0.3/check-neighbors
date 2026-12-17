@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Run the downstream suites against this checkout and sibling sources.
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+raster="$PWD"
+umap="${UMAP_RSTR:-$raster/../umap-rstr}"
+evoc="${EVOC_RSTR:-$raster/../evoc-rstr}"
+for dir in "$umap" "$evoc"; do
+  test -d "$dir/test" || { echo "Missing $dir/test" >&2; exit 1; }
+done
+args=(-Xmx3g -Xss8m -XX:ActiveProcessorCount=4 --enable-native-access=ALL-UNNAMED --add-modules=jdk.incubator.vector)
+if [[ -n "${RASTER_OPENBLAS:-}" ]]; then args+=("-Draster.openblas.path=$RASTER_OPENBLAS"); fi
+cp=$(clojure -Srepro -Sdeps '{:paths ["src" "modules/raster-core/src" "modules/raster-compiler/src"]}' -Spath)
+exec java "${args[@]}" -cp "$evoc/src:$evoc/test:$evoc/test/resources:$umap/src:$umap/test:$cp" clojure.main -e '
+(require (quote clojure.test))
+(let [nses (quote [umap-test umap.devirt-test umap.spectral-test evoc.clustering-test evoc.gold-test])]
+  (apply require nses)
+  (let [{:keys [fail error]} (apply clojure.test/run-tests nses)]
+    (shutdown-agents)
+    (System/exit (+ fail error))))'

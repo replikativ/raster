@@ -1,5 +1,5 @@
 (ns joint
-  "Closed FP64 array experiment. Slot IDs are topological indices. Array
+  "Closed floating array experiment. Slot IDs are topological indices. Array
   shapes are concrete widths. No method lookup or user callbacks at execution."
   (:refer-clojure :exclude [derive])
   (:require [raster.compiler.ir.ordered :as ordered]
@@ -42,7 +42,7 @@
     (when (= dtype :float)
       ;; Packed index streams currently use the floating ABI. A Float
       ;; cannot represent all valid indices.
-      (ad/admit! (#{:input :fold :segment :shift :add :multiply :constant :select :slice :gather} op)
+      (ad/admit! (#{:input :fold :segment :shift :add :multiply :constant :select :slice :gather :scatter} op)
                  :precision))
     (let [[a b] (mapv widths xs)]
       (case op

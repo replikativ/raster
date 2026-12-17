@@ -4,8 +4,9 @@ These are migration requirements for C1–D5. The evidence below runs on the
 inherited stack. The [isolated checked array experiment](checked-array.md#fp32-and-frozen-inputs)
 supports ordered Float and Double arithmetic separately. Its CPU projection consumes
 F16, BF16 and signed Q8 training rows directly in the forward and backward
-passes. The loader, canonical GGML blocks, device bindings and full model
-tests remain open.
+passes. The [downstream checks](downstream.md) add a mapped CPU
+projection with LoRA and staged OpenCL base projection. Canonical GGML
+blocks, resident device bindings and full model tests remain open.
 
 ## Contracts to establish during C1–C3
 

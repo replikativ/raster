@@ -36,7 +36,11 @@
                     (subvec (:inputs backward) (count dependencies)))
         bound (filterv #(some first (last %))
                        (conj inputs [:saved :plain results] [:seed :plain seeds]))
-        b (passes/rebind backward {:streams (mapv last bound)
+        shared (into #{} (keep-indexed
+                          (fn [i [root]]
+                            (let [k (cond (= root :input) 0 (vector? root) (second root))]
+                              (when ((:shared-streams forward) k) i))) bound))
+        b (passes/rebind backward {:streams (mapv last bound) :shared-streams shared
                                    :stream-encodings (mapv second bound)})
         leases (for [[_ encoding stream] (pop bound) [slot w] stream :when slot]
                  (storage/stream-bytes (storage/planes dtype encoding w)))]
@@ -58,15 +62,15 @@
 (defn- address [id {:keys [stride groups indices]} ix]
   (if indices (str "idx" id "[" ix "]") (str "((" ix "/" stride ")%" groups ")")))
 
-(defn- scatter! [factored? id {:keys [length stride groups] :as attr} dst value]
+(defn- scatter! [ctype factored? id {:keys [length stride groups] :as attr} dst value]
   ;; If the domain is a whole number of periods, enumerate it in exactly
   ;; the original order. The middle counter is the projected index.
   (let [period (when stride (* stride groups))]
-    (loop! groups (str (dst "i") "=0.0;"))
+    (loop! groups (str (dst "i") "=0;"))
     (if (and factored? period (zero? (mod length period)))
       (println (str "for(int q=0;q<" (quot length period) ";++q)"
                     "for(int g=0;g<" groups ";++g){"
-                    "double acc=" (dst "g") ";"
+                    ctype " acc=" (dst "g") ";"
                     "for(int k=0;k<" stride ";++k){"
                     "int i=(q*" groups "+g)*" stride "+k;"
                     "acc+=" value ";}"
@@ -94,7 +98,7 @@
     (doseq [i ids] (println (str (dst i) "=" (names i) ";")))
     (println "}")))
 
-(defn- body! [{:keys [nodes locations widths outs feedback factored? parallel? live fused owners slots buffers intervals segments direct checkpoint-bytes dtype] :as p}]
+(defn- body! [target {:keys [nodes locations widths outs feedback factored? parallel? live fused owners slots buffers intervals segments direct checkpoint-bytes dtype] :as p}]
   (let [ctype (name dtype)
         at locations
         locals (group-by owners (sort (keys owners)))
@@ -103,7 +107,7 @@
         temp #(str "b" (slots %1) "[" %2 "]")
         input (fn [id ix]
                 (let [[k offset] (at id)]
-                  (storage/load-expr ((:stream-encodings p) k) k offset ix)))]
+                  (storage/load-expr target ((:stream-encodings p) k) k offset ix ((:shared-streams p) k))))]
     (letfn [(expression [id ix]
               (cond
                 (contains? feedback id) (state id ix)
@@ -139,7 +143,7 @@
         (println (str "const int idx" id "[]={" (str/join "," idx) "};")))
       (if parallel?
         (let [[_ [src] {:keys [length stride groups]}] (nodes (first outs))]
-          (println (str "double acc=0.0;"
+          (println (str ctype " acc=0;"
                         "for(int q=0;q<" (quot length (* groups stride)) ";++q)"
                         "for(int k=0;k<" stride ";++k){"
                         "int i=(q*" groups "+g)*" stride "+k;"
@@ -170,7 +174,7 @@
                 (loop! (widths index)
                        (str (temp id (str "(int)" (expression index "i"))) "+="
                             (expression x "i") ";")))
-              :scatter (scatter! factored? id attr #(temp id %) (expression x "i"))
+              :scatter (scatter! ctype factored? id attr #(temp id %) (expression x "i"))
               :scan
               (let [ix (if (= attr :prefix) "i" (str "(" (dec w) "-i)"))]
                 (println "{double carry=0.0;")
@@ -192,23 +196,22 @@
   ;; from a proposed schedule without checking the data dependencies.
   (let [p (plan proposal proposal)
         ctype (name (:dtype p))]
-    (ad/admit! (or (= :c target) (= :double (:dtype p))) :precision)
     (ad/admit! (= proposal p) :stale-plan)
     (passes/admit-source! p)
     (with-out-str
-      (storage/emit-decoders! (:stream-encodings p))
+      (storage/emit-decoders! target (:stream-encodings p))
       (let [params (str/join (map-indexed #(storage/parameters %1 %2 target) (:stream-planes p)))]
         (case target
-          :opencl (println (str "#pragma OPENCL EXTENSION cl_khr_fp64 : enable
-#pragma OPENCL FP_CONTRACT OFF
-__kernel void " entry "(" params "__global double *out,int steps,int n){
+          :opencl (println (str (when (= :double (:dtype p)) "#pragma OPENCL EXTENSION cl_khr_fp64 : enable\n")
+                                "#pragma OPENCL FP_CONTRACT OFF
+__kernel void " entry "(" params "__global " ctype " *out,int steps,int n){
 size_t lane=get_global_id(0); if(lane>=(size_t)n)return;"
                                 (when (:parallel? p)
                                   (str "n/=" (:work-items p) "; int g=lane/n; lane%=n;"))))
           :c (println (str "void joint_step(" params ctype " *out,int steps,int n){
 " (when (:parallel? p) (str "for(int g=0;g<" (:work-items p) ";++g)"))
                            "for(int lane=0;lane<n;++lane){"))))
-      (body! p)
+      (body! target p)
       (println (if (= target :c) "}}" "}")))))
 
 

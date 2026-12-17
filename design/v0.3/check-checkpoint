@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+pretrained="${PRETRAINED_RSTR:-../../../pretrained-rstr}"
+test -f "$pretrained/src/pretrained/safetensors/mapped.clj" || {
+  echo "Set PRETRAINED_RSTR to a checkout with pretrained.safetensors.mapped" >&2
+  exit 1
+}
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+javac -d "$tmp" ProjectionOracle.java
+if [[ "${RASTER_CHECK_OPENCL:-0}" = 1 ]]; then
+  cp=$(cd ../.. && clojure -Srepro -Sdeps '{:paths ["src" "modules/raster-core/src" "modules/raster-compiler/src" "design/v0.3"]}' -Spath |
+    tr ':' '\n' | while read -r path; do realpath -m "$path"; done | paste -sd:)
+else
+  cp=$(clojure -Srepro -Sdeps '{:paths ["."] :deps {local/core {:local/root "../../modules/raster-core"}
+                     local/compiler {:local/root "../../modules/raster-compiler"}
+                     org.clojure/data.json {:mvn/version "2.5.1"}}}' -Spath)
+fi
+java --add-modules=jdk.incubator.vector -Xmx3g -Xss8m -XX:ActiveProcessorCount=4 --enable-native-access=ALL-UNNAMED \
+     -cp "$tmp:$cp:$pretrained/src" clojure.main checkpoint_cases.clj "$tmp" "$@"

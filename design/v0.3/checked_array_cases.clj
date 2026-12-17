@@ -118,7 +118,7 @@
         (is (= result values))
         (is (= :float (:dtype plan)))
         (is (= (fp-bits result) (fp-bits (native plan inputs))))
-        (is (= :precision (decline #(plan/source plan :opencl))))))
+        (is (str/includes? (plan/source plan :opencl) "__global float *out"))))
     (is (= :arguments (decline #(ir/interpret p [x w 0.0]))))
     (is (= :precision (decline #(ir/validate! (list 'soac-program
                                                    (assoc-in (second p) [:values 'a1 :dtype] :double)

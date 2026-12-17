@@ -67,7 +67,9 @@ the encoded data. AD acts on decoded logical values.
 The [physical layout](joint_storage.clj) specifies planes in C argument
 order. Each logical stream contains one or more planes. Pass each plane
 as a separate pointer, then the output pointer, step count and lane count.
-Every plane is element-major with contiguous lanes. The caller must provide
+Ordinary planes are element-major with contiguous lanes. A shared stream
+stores one copy across lanes. Use joint-storage/allocated-bytes to obtain
+the physical sizes for a concrete batch. The caller must provide
 the declared extents multiplied by the lane count, native byte order,
 non-overlapping output and unchanged borrowed inputs through the last use.
 
@@ -83,14 +85,14 @@ the planes at the consumer, including in the delayed pullback. For 64
 weights the signed Q8 training layout needs 64 code bytes and eight scale
 bytes. Widths must be multiples of 32. No activation quantization or
 integer dot substitution occurs. GGML Q8_0 has a different scale format.
-The harness exercises native C in a subprocess. Automatic checkpoint
-binding, device execution, runtime buffer validation and versioned leases
-for encoded planes remain [migration gates](weights.md).
+The [downstream checks](downstream.md) exercise shared streams on mapped
+CPU inputs and staged OpenCL inputs. Automatic model loading, resident
+versioned leases and full training remain [migration gates](weights.md).
 
 Validation enforces one floating precision across ports, fold seeds, local
 bindings and literals. Long index arrays are separate. The C harness declines
-indexed FP32 programs until it has an integer stream. The device runner and
-workgroup scheduling remain FP64. The ordered interpreter rounds each FP32
+indexed FP32 programs until it has an integer stream. The resident executor and workgroup tree
+scheduling remain FP64. The staged OpenCL runner also accepts FP32. The ordered interpreter rounds each FP32
 operation. Compile generated C with contraction disabled and without fast math.
 The cases cover cancellation, overflow, subnormals, negative zero, a product
 that exposes contraction, a broadcast feeding a scan and segmented replay.

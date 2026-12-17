@@ -594,3 +594,24 @@
         (is (= [[:free 1] :drain] (take 2 @events)))
         (is (= (if drain? #{[:free 2] [:free 3] [:free 4]} #{})
                (set (drop 2 @events))))))))
+
+(deftest shared-device-planes
+  (let [g (j/extend-graph {:dtype :float :nodes []}
+                          (fn [emit]
+                            (let [x (emit :input [] 32)
+                                  w (emit :input [] 64)]
+                              [(j/matvec emit 2 32 w x)])))
+        opts {:streams [[[0 32]] [[1 64]]] :shared-streams #{1} :parallel? true}
+        x (float-array (take 64 (cycle [1 -2])))
+        out (float-array 4)]
+    (is (= :shared-streams (cases/decline #(jp/plan g (assoc opts :shared-streams #{2})))))
+    (doseq [[fmt planes] [[:q8-signed-32 [(byte-array (repeat 64 -2)) (float-array [0.25 -1])]]
+                          [:f16 [(byte-array (concat (take 64 (cycle [0 -72])) (take 64 (cycle [0 64]))))]]
+                          [:bf16 [(byte-array (concat (take 64 (cycle [0 -65])) (take 64 (cycle [0 64]))))]]]
+            :let [p (jp/plan g (assoc opts :stream-encodings [:plain fmt]))]]
+      (java.util.Arrays/fill out Float/NaN)
+      (runner/with-kernel p
+        (fn [launch]
+          (is (= :buffers (cases/decline #(launch [x] out 1 2))))
+          (launch (into [x] planes) out 1 2)))
+      (is (= [-16.0 32.0 64.0 -128.0] (vec out))))))
