@@ -107,8 +107,8 @@ The standalone [Pattern dialect and interpreter](../../modules/raster-compiler/s
 own the first V2 fragment. Program facts name immutable FP64 scalars and vectors with
 concrete extents. The validator checks ordered SSA bindings, region scope,
 plain tensors, effect and alias declarations, arity and shapes. Regions
-contain binary FP64 addition and multiplication, double literals, parameter references and
-ordered scalar locals. There is no method lookup in this IR. The frontend
+contain binary FP64 addition and multiplication, double literals, parameter
+references, ordered scalar locals and a pure scalar select. There is no method lookup in this IR. The frontend
 must already have resolved the numerical operations.
 
 * A map computes one row of a tuple per index. A scalar region computes
@@ -158,6 +158,19 @@ order. Inactive inputs receive shape-correct zeros.
    final carry cotangents, read row seeds at the original indices, and
    propagate the resulting initial cotangents to dynamic initial values.
    On an empty domain the carry cotangents pass through unchanged.
+
+The set of possibly active results is an upper bound. At a loop boundary
+an unobserved terminal state has no cotangent, even when an earlier
+iteration needs one. Substituting a numeric zero can evaluate zero times
+infinity and contaminate an observed derivative. For unconditional regions
+with fixed carry demand, the compiler can represent activity statically.
+Where demand varies, it threads explicit presence flags (currently encoded
+as FP64 zeros and ones) through the backward scan and preceding equations.
+The scalar `select` operation chooses a value by a nonzero flag. It is
+pure and eager, so discarded arithmetic may still execute. Its derivative
+follows only the selected operand. Presence flags cost extra storage when
+needed. A supplied zero seed remains present, including for IEEE exceptional
+arithmetic. The cooperative planner declines conditional regions.
 
 This retains the old reverse pass's exact checkpoint requirement. Each
 saved carry costs one FP64 value per iteration. Scalar intermediates are
@@ -404,3 +417,19 @@ The probe checks the selected device's FP64 extension and group-size limit.
 Kernel-specific resource limits remain subject to driver acceptance.
 Multiple cooperating groups per problem, automated cost selection and
 general affine composition remain open.
+
+### Remaining migration gates from the inherited compiler review
+
+* Preserve [inclusive checkpoint reuse](../../src/raster/ad/reverse.clj#L3878).
+  The current transpose can reuse a row exposing the incoming state.
+  An exact outgoing state also suffices with a shifted read and initial
+  boundary value. Reverse the shift for right scans. Check representation
+  and keep the row alive until the last reverse read.
+* Exercise the old [scalar capture tests](../../test/raster/ad/normalized_scalar_capture_test.clj)
+  and [indexed scan tests](../../test/raster/ad/scan_gather_test.clj) before
+  replacing inherited AD. They require active-input selection, immutable
+  scalar captures, Float/Double coverage and scatter-add for repeated
+  gather indices. These are important for hierarchical likelihoods.
+* A structural proof of independent associative updates does not grant
+  permission to reorder elements. The current tree uses contiguous ranges.
+  Any future strided reduction must separately justify permutation.

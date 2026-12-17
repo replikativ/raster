@@ -7,6 +7,7 @@
   (terminals [sym symbol?] [m map?] [z double?])
   (Scalar [s :enforce]
           ?sym ?z
+          (select ?s:flag ?s:yes ?s:no)
           (raster.numeric/+ ?s:a ?s:b)
           (raster.numeric/* ?s:a ?s:b))
   (Local [d :enforce] (let-value ?sym :double ?s))
@@ -99,6 +100,8 @@
       (require! (and (seq outs) (every? bound outs)) :outputs :program))
     program))
 
+(defn select-value [flag yes no] (if (zero? flag) no yes))
+
 (defn region
   "Evaluate a checked region with the supplied scalar algebra. Locals
   evaluate once in order. All results see the same incoming carry."
@@ -107,9 +110,11 @@
             (cond (symbol? x) (get env x)
                   (double? x) ((get algebra :constant identity) x)
                   :else
-                  (let [[op a b] x]
-                    ((case op raster.numeric/+ plus raster.numeric/* times)
-                     (term env a) (term env b)))))]
+                  (let [[op a b c] x]
+                    (case op
+                      select ((get algebra :select select-value) (term env a) (term env b) (term env c))
+                      ((case op raster.numeric/+ plus raster.numeric/* times)
+                       (term env a) (term env b))))))]
     (let [env (reduce (fn [env [_ name _ expr]] (assoc env name (term env expr)))
                       (zipmap params args) locals)]
       (mapv #(term env %) results))))

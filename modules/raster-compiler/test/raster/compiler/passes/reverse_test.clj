@@ -98,3 +98,31 @@
         d (r/vjp p)]
     (is (= eq (second (nth d 2))))
     (is (= [20.0 [3.0 5.0 7.0]] (ir/interpret d [[1.0 2.0 3.0] 1.0])))))
+
+(defn product-history [order expose-final? mapped?]
+  (let [v (fixture/tensor [2]) s (fixture/tensor [])
+        inputs (if mapped? '[z] '[x])
+        factor (if mapped? 'x '(raster.numeric/* x x))
+        body (list 'lambda '[t x] (list 'region [] [(list 'raster.numeric/* 't factor) 't]))
+        eq (list '= 'step '[final y]
+                 (list 'scan {:index 'i :extent 2 :order order :accumulators '[t]
+                              :identities '[start] :dtypes [:double]} inputs [] body))
+        square '(= square [z] (map {:index i :extent 2} [x] []
+                                    (lambda [x] (region [] [(raster.numeric/* x x)]))))
+        equations (if mapped? [square eq] [eq])]
+    (list 'soac-program
+          {:inputs '[x start] :effects #{}
+           :values (cond-> {'x v 'start s 'final s 'y v} mapped? (assoc 'z v))
+           :equations (zipmap (map second equations) (repeat {:effects #{} :aliases {}}))}
+          equations (if expose-final? '[y final] '[y]))))
+
+(deftest absent-is-not-numeric-zero
+  (doseq [order [:left :right] mapped? [true false]]
+    (let [orient #(if (= order :left) % (vec (reverse %)))
+          args [(orient [2.0 1e200]) 1.0 [1.0 1.0]]
+          evaluate (fn [exposed?]
+                     (ir/interpret (r/vjp (product-history order exposed? mapped?))
+                                   (cond-> args exposed? (conj 0.0))))]
+      (is (= [(orient [1.0 4.0]) (orient [4.0 0.0]) 5.0] (evaluate false)))
+      ;; An explicitly supplied zero cotangent still multiplies infinity.
+      (is (Double/isNaN (last (evaluate true)))))))

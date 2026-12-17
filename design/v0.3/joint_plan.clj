@@ -53,6 +53,8 @@
   (ad/admit! (Double/isFinite x) :constant)
   (Double/toHexString x))
 
+(defn- choose [flag yes no] (str "((" flag ")!=0.0?(" yes "):(" no "))"))
+
 (defn- fold! [[_ {:keys [inputs]} [equation]] sources dst emit-locals!]
   (let [[_ _ _ [_ {:keys [extent identities order]} arrays _ lambda]] equation
         ids (range (count identities))
@@ -60,10 +62,11 @@
         env (zipmap inputs sources)
         operands (into names (map env arrays))
         serial (volatile! -1)
-        binary (fn [op x y]
-                 (let [v (str "tmp" (vswap! serial inc))]
-                   (println (str "double " v "=" x op y ";"))
-                   v))]
+        bind (fn [expr]
+               (let [v (str "tmp" (vswap! serial inc))]
+                 (println (str "double " v "=" expr ";"))
+                 v))
+        binary (fn [op x y] (bind (str x op y)))]
     (println "{")
     (doseq [i ids]
       (let [x (identities i)]
@@ -74,7 +77,7 @@
     (emit-locals!)
     (let [next-values (ordered/region lambda operands
                                       {:plus (partial binary "+") :times (partial binary "*")
-                                       :constant literal})
+                                       :select #(bind (choose %1 %2 %3)) :constant literal})
           k (count ids)]
       (doseq [[row value] (map-indexed vector (drop k next-values))]
         (println (str (dst (str (+ k (* row extent)) "+i")) "=" value ";")))
@@ -100,10 +103,11 @@
                 (fused id) (rhs id ix)
                 :else (temp id ix)))
             (rhs [id ix]
-              (let [[op [x y] attr] (nodes id)]
+              (let [[op [x y z] attr] (nodes id)]
                 (case op
                   (:add :multiply) (str "(" (expression x ix) (if (= op :add) "+" "*")
                                         (expression y ix) ")")
+                  :select (choose (expression x ix) (expression y ix) (expression z ix))
                   :constant (literal (:value attr))
                   :slice (expression x (str "(" (:offset attr) "+" ix ")"))
                   :gather (expression x (address id attr ix)))))]

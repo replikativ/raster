@@ -30,7 +30,8 @@
                      :else (let [id (symbol (str "v" (count @locals)))]
                              (vswap! locals conj (list 'let-value id :double (list op x y)))
                              id)))
-          algebra {:plus (partial binary 'raster.numeric/+)
+          algebra {:select (fn [& _] (require! false :conditional))
+                   :plus (partial binary 'raster.numeric/+)
                    :times (partial binary 'raster.numeric/*)}
           env (reduce (fn [env [_ _ ids [_ _ args _ f]]]
                         (into env (zipmap ids (ir/region f (mapv env args) algebra))))

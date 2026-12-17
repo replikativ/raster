@@ -40,6 +40,8 @@
       (case op
         :input (do (ad/admit! (empty? xs) :arity) (extent! attr))
         (:add :multiply) (do (ad/admit! (and (= 2 (count xs)) (= a b) (nil? attr)) :binary) a)
+        :select (do (ad/admit! (and (= 3 (count xs)) (apply = (map widths xs)) (nil? attr))
+                                :select) a)
         :constant (do (ad/admit! (and (empty? xs) (map? attr) (= #{:length :value} (set (keys attr)))
                                        (double? (:value attr))
                                        (Double/isFinite (:value attr))) :constant)
@@ -123,7 +125,7 @@
          (fn [[live rows] id [op xs attr]]
            (let [edges (case op
                          :input []
-                         (:fold :slice :constant) (ad/admit! false :differentiate-before-lowering)
+                         (:fold :slice :constant :select) (ad/admit! false :differentiate-before-lowering)
                          (:add :multiply) (ad/edges op xs live #(vector :read %))
                          (when (live (first xs)) [[(first xs) [op attr]]]))]
              (if (seq edges)
@@ -179,6 +181,7 @@
 (defn- evaluate [{:keys [plus times zero]} [op xs a] values]
   (let [[x y] (mapv values xs)]
     (case op
+      :select (apply mapv ordered/select-value (map values xs))
       :constant (vec (repeat (:length a) (:value a)))
       :slice (subvec x (:offset a) (+ (:offset a) (:length a)))
       :fold (let [args (reduce #(update %1 %2 first) (mapv values xs) (scalar-ports a))]

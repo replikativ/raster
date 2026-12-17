@@ -9,13 +9,16 @@
         fresh (fn [] (loop [] (let [id (symbol (str "s" (vswap! counter inc)))]
                                 (if (= index id) (recur) id))))
         locals (volatile! [])
-        bind (fn [op a b]
+        bind (fn [op & args]
                (let [name (fresh)]
-                 (vswap! locals conj (list 'let-value name :double (list op a b)))
+                 (vswap! locals conj (list 'let-value name :double (apply list op args)))
                  name))
         add (partial bind 'raster.numeric/+)
         mul (partial bind 'raster.numeric/*)
-        algebra {:constant (fn [x] [x 0.0])
+        choose (partial bind 'select)
+        algebra {:select (fn [[flag _] [a da] [b db]]
+                           [(choose flag a b) (choose flag da db)])
+                 :constant (fn [x] [x 0.0])
                  :plus (fn [[x dx] [y dy]] [(add x y) (add dx dy)])
                  :times (fn [[x dx] [y dy]]
                           [(mul x y) (add (mul dx y) (mul x dy))])}

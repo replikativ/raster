@@ -242,3 +242,17 @@
   (is (= :dependent-carry
          (:reason (tree/plan (scans/fuse (ordered-probe/prefix-loss 4)) :reassociate 4))))
   (is (thrown? Exception (wg/execute! (scan-program 4 :left) :ordered 4 []))))
+
+(deftest absent-seed-on-device
+  ;; The final state overflows. Only the incoming states are observed.
+  (let [[tag facts [[_ id _ [_ attrs arrays]]] _] (ordered-probe/prefix-loss 2)
+        facts (-> facts
+                  (update :values select-keys '[x start total row])
+                  (update :equations select-keys [id]))
+        f '(lambda [a x] (region [] [(raster.numeric/* a (raster.numeric/* x x)) a]))
+        p (list tag facts [(list '= id '[total row] (list 'scan attrs arrays [] f))] '[row])
+        graph (bridge/lower (reverse-ad/vjp p))
+        args [[2.0 1e200] [1.0] [1.0 1.0]]
+        expected [[1.0 4.0] [4.0 0.0] [5.0]]]
+    (is (= expected (j/run graph args)))
+    (cases/devices (jp/plan graph) [args] 1 [expected])))

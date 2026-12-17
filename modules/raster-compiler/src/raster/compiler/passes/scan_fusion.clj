@@ -45,11 +45,11 @@
         fresh (let [n (volatile! -1)] (fn [] (symbol (str "s" (vswap! n inc)))))
         params (mapv (fn [_] (fresh)) arrays)
         locals (volatile! [])
-        bind (fn [op a b]
+        bind (fn [op & args]
                (let [x (fresh)]
-                 (vswap! locals conj (list 'let-value x :double (list op a b)))
+                 (vswap! locals conj (list 'let-value x :double (apply list op args)))
                  x))
-        algebra {:plus (partial bind 'raster.numeric/+)
+        algebra {:select (partial bind 'select) :plus (partial bind 'raster.numeric/+)
                  :times (partial bind 'raster.numeric/*)}
         step (fn [state [_ _ ids [_ attrs inputs _ lambda]]]
                (let [init (:identities attrs)

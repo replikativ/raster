@@ -74,7 +74,8 @@
     (j/program
      (mapv #(j/width (values %)) inputs)
      (fn [emit ids]
-       (let [algebra {:plus #(emit :add [%1 %2] nil) :times #(emit :multiply [%1 %2] nil)}
+       (let [algebra {:select #(emit :select [%1 %2 %3] nil)
+                      :plus #(emit :add [%1 %2] nil) :times #(emit :multiply [%1 %2] nil)}
              bind (fn [env [_ _ results [kind attrs arrays _ lambda] :as equation]]
                     (let [ids (case kind
                                 (map scalar)

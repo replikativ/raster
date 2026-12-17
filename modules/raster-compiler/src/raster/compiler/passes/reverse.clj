@@ -8,9 +8,9 @@
 (defn- slice
   "Keep only bindings reaching the requested results, in evaluation order."
   [locals results]
-  (reduce (fn [[needed kept] [_ id _ [_ a b] :as binding]]
+  (reduce (fn [[needed kept] [_ id _ [_ & args] :as binding]]
             (if (needed id)
-              [(conj needed a b) (conj kept binding)]
+              [(into needed args) (conj kept binding)]
               [needed kept]))
           [(set results) ()] (rseq locals)))
 
@@ -23,39 +23,71 @@
           more (into active (filter #(needed (params %))) (range k))]
       (if (= active more) active (recur more)))))
 
-(defn- pull-region [lambda k live]
+(defn- add-bars
+  "A cotangent is [value] when present, or [value presence] otherwise.
+  Never use numerical addition with zero as a substitute for absence."
+  [bind [a ma] [b mb]]
+  (let [sum (bind 'raster.numeric/+ a b)
+        both (if mb (bind 'select mb sum a) sum)
+        value (if ma (bind 'select ma both b) both)]
+    (if (and ma mb) [value (bind 'select ma 1.0 mb)] [value])))
+
+(defn- varying?
+  "An unchanged set of live carries after one step is a fixed point
+  for an unconditional region. Otherwise carry explicit presence bits."
+  [primal params results k live optional]
+  (or (seq optional)
+      (some #(= 'select (first (last %))) primal)
+      (let [[needed] (slice primal (map results live))]
+        (some #(not= (contains? live %) (contains? needed (params %))) (range k)))))
+
+(defn- transpose-binding [bind contribute env [_ id _ [op x y z]]]
+  (if-let [[dz mask :as bar] (env id)]
+    (let [scale (fn [v] (assoc bar 0 (bind 'raster.numeric/* dz v)))]
+      (case op
+        raster.numeric/+ (-> env (contribute x bar) (contribute y bar))
+        raster.numeric/* (-> env (contribute x (scale y)) (contribute y (scale x)))
+        select (-> env
+                   (contribute y [dz (bind 'select x (or mask 1.0) 0.0)])
+                   (contribute z [dz (bind 'select x 0.0 (or mask 1.0))]))))
+    env))
+
+(defn- pull-region [lambda k live optional]
   (let [params (names "p" (count (second lambda)))
         locals (volatile! [])
-        bind (fn [op x y]
+        bind (fn [op & args]
                (let [id (symbol (str "v" (count @locals)))]
-                 (vswap! locals conj (list 'let-value id :double (list op x y)))
+                 (vswap! locals conj (list 'let-value id :double (apply list op args)))
                  id))
-        times (partial bind 'raster.numeric/*)
-        plus (partial bind 'raster.numeric/+)
-        results (ir/region lambda params {:plus plus :times times})
-        seeds (names "d" (count results))
-        contribute (fn [env x dz]
-                     (if (symbol? x)
-                       (assoc env x (if-let [old (env x)] (plus old dz) dz))
-                       env))
-        ;; Snapshot the primal spine before appending adjoint bindings.
+        results (ir/region lambda params {:plus (partial bind 'raster.numeric/+)
+                                          :times (partial bind 'raster.numeric/*)
+                                          :select (partial bind 'select)})
         primal @locals
         active (active-results primal params results k live)
+        guarded? (boolean (varying? primal params results k live optional))
+        seeds (mapv (fn [i name]
+                      (cond-> [name]
+                        (or (and guarded? (< i k)) (optional i))
+                        (conj (symbol (str "m" i)))))
+                    (range) (names "d" (count results)))
+        contribute (fn [env x bar]
+                     (if (symbol? x)
+                       (assoc env x (if-let [old (env x)] (add-bars bind old bar) bar))
+                       env))
         initial (reduce (fn [env i] (contribute env (results i) (seeds i))) {} (sort active))
-        adjoints (reduce (fn [env [_ id _ [op x y]]]
-                           (if-let [dz (env id)]
-                             (case op
-                               raster.numeric/+ (-> env (contribute x dz) (contribute y dz))
-                               raster.numeric/* (-> env (contribute x (times dz y))
-                                                    (contribute y (times dz x))))
-                             env))
-                         initial (rseq primal))
-        outputs (mapv #(get adjoints % 0.0) params)
+        adjoints (reduce (partial transpose-binding bind contribute) initial (rseq primal))
+        emit (fn [x]
+               (let [[v mask] (get adjoints x [0.0 0.0])]
+                 (cond (not guarded?) [v]
+                       mask [(bind 'select mask v 0.0) mask]
+                       :else [v 1.0])))
+        outputs (into [] (mapcat emit) params)
         [needed kept] (slice @locals outputs)
         reads (vec (keep-indexed #(when (needed %2) %1) params))
         row-seeds (filterv active (range k (count seeds)))
-        arguments (into (subvec seeds 0 k) (map seeds row-seeds))]
-    {:reads reads :accumulators (subvec seeds 0 k) :row-seeds row-seeds
+        accs (vec (mapcat identity (take k seeds)))
+        arguments (into accs (mapcat seeds) row-seeds)]
+    {:reads reads :accumulators accs :row-seeds row-seeds :guarded? guarded?
      :active-params (set (keep-indexed #(when (contains? adjoints %2) %1) params))
      :lambda (list 'lambda (into arguments (map params reads)) (list 'region (vec kept) outputs))}))
 
@@ -65,9 +97,20 @@
             (list 'scan attrs arrays []
                   (list 'lambda params (list 'region locals (into row (map params ports))))))))
 
-(defn- pointwise [shape args result]
-  (list (if (seq shape) 'map 'scalar) {:index 'i :extent (or (first shape) 1)}
-        args [] (list 'lambda (names "x" (count args)) (list 'region [] [result]))))
+(defn- pointwise [emit! shape a b]
+  (let [args (into a b)
+        params (names "x" (count args))
+        outputs (if (seq args)
+                  (add-bars list (take (count a) params) (drop (count a) params))
+                  [0.0])]
+    (emit! (repeat (count outputs) shape)
+           (list (if (seq shape) 'map 'scalar) {:index 'i :extent (or (first shape) 1)}
+                 args [] (list 'lambda params (list 'region [] outputs))))))
+
+(defn- initial-bar [guarded? bar]
+  (if guarded?
+    (case (count bar) 0 [0.0 0.0] 1 [(first bar) 1.0] bar)
+    [(or (first bar) 0.0)]))
 
 (defn vjp
   "Return a checked joint program. Inputs are primals then one seed per
@@ -96,17 +139,20 @@
                (when (symbol? x)
                  (let [dims (shape x)
                        total (if-let [old (@bars x)]
-                               (first (emit! [dims] (pointwise dims [old dx] '(raster.numeric/+ x0 x1))))
+                               (pointwise emit! dims old dx)
                                dx)]
                    (vswap! bars assoc x total))))
-        bar (fn [x] (or (@bars x) (first (emit! [(shape x)] (pointwise (shape x) [] 0.0)))))]
-    (doseq [[x seed] (map vector outs seeds)] (add! x seed))
+        bar (fn [x] (first (or (@bars x) (pointwise emit! (shape x) [] []))))]
+    (doseq [[x seed] (map vector outs seeds)] (add! x [seed]))
     (letfn [(transpose [[_ _ results [kind attrs arrays _ f] :as equation]]
               (if-not (some @bars results) equation
                 (let [{:keys [extent identities order]} attrs
                       k (count identities)
                       live (set (keep-indexed #(when (@bars %2) %1) results))
-                      {:keys [reads accumulators lambda row-seeds active-params]} (pull-region f k live)
+                      optional (set (filter #(= 2 (count (@bars (results %)))) live))
+                      {:keys [reads accumulators lambda row-seeds active-params guarded?]}
+                      (pull-region f k live optional)
+                      stride (if guarded? 2 1)
                       saved (vec (take-while #(< % k) reads))
                       ;; An existing scan row may already expose the exact
                       ;; incoming carry. Reuse only that lexical reference.
@@ -116,20 +162,20 @@
                       extra (mapv (fn [_] (value! [extent])) missing)
                       lookup (merge existing (zipmap (map params missing) extra))
                       tape (mapv #(lookup (params %)) saved)
-                      initial (mapv #(get @bars % 0.0) (take k results))
-                      ports (into (mapv #(@bars (results %)) row-seeds)
+                      initial (into [] (mapcat #(initial-bar guarded? (@bars %))) (take k results))
+                      ports (into (vec (mapcat #(@bars (results %)) row-seeds))
                                   (concat tape (map #(arrays (- % k)) (drop (count saved) reads))))
                       op (if (zero? k) kind 'scan)
                       attrs (cond-> {:index 'i :extent extent}
                               (pos? k) (assoc :order (if (= order :left) :right :left)
                                               :identities initial :accumulators accumulators
-                                              :dtypes (:dtypes attrs)))
-                      shapes (concat (repeat k []) (map shape arrays))
+                                              :dtypes (vec (repeat (count initial) :double))))
+                      shapes (mapcat #(repeat stride %) (concat (repeat k []) (map shape arrays)))
                       gradients (when (seq shapes)
                                   (emit! shapes (list op attrs ports [] lambda)))]
-                  (doseq [[i x dx] (map vector (range) (concat identities arrays) gradients)
+                  (doseq [[i x dx] (map vector (range) (concat identities arrays) (partition stride gradients))
                           :when (or (active-params i) (and (< i k) (live i)))]
-                    (add! x dx))
+                    (add! x (vec dx)))
                   (save-carries equation missing extra))))]
       (let [forward (reverse (mapv transpose (rseq body)))
             outputs (into outs (map bar inputs))
