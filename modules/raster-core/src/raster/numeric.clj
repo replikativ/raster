@@ -31,12 +31,20 @@
 (defn- redispatch [op x y] (op x y))
 
 ;; ================================================================
+;; Keep primitive semantics attached to the exact methods that establish
+;; them. A later overload, even with identical tags, is a different method.
+(defn- double-method [v]
+  (let [entry (first (filter #(= '[double double] (:tags %))
+                             (get @(:raster.core/dispatch-table (meta v)) 2)))]
+    (select-keys entry [:target-fn :typed-target-fn])))
+
 ;; Polymorphic addition
 ;; ================================================================
 
 (deftm + "Add two numbers. Dispatches on argument types with promotion fallback."
   [x :- Long, y :- Long] :- Long (clojure.core/+ x y))
 (deftm + [x :- Double, y :- Double] :- Double (clojure.core/+ x y))
+(def ^:private double-sum (double-method #'+))
 (deftm + [x :- Float, y :- Float] :- Float (float (clojure.core/+ x y)))
 (deftm + [x :- Integer, y :- Integer] :- Integer (unchecked-add-int x y))
 (deftm + [x :- Number, y :- Number] :- Number
@@ -75,6 +83,16 @@
 (deftm * "Multiply two numbers. Dispatches on argument types with promotion fallback."
   [x :- Long, y :- Long] :- Long (clojure.core/* x y))
 (deftm * [x :- Double, y :- Double] :- Double (clojure.core/* x y))
+(def ^:private double-product (double-method #'*))
+
+(defn ^:no-doc double-operation [v entry]
+  (let [op (cond (identical? v #'+) :add (identical? v #'*) :multiply)
+        expected (case op :add double-sum :multiply double-product nil)]
+    (when (and (:target-fn expected)
+               (identical? (:target-fn expected) (:target-fn entry))
+               (identical? (:typed-target-fn expected) (:typed-target-fn entry)))
+      op)))
+
 (deftm * [x :- Float, y :- Float] :- Float (float (clojure.core/* x y)))
 (deftm * [x :- Integer, y :- Integer] :- Integer (unchecked-multiply-int x y))
 ;; Signed byte products widen before accumulation. Keep their result width

@@ -946,6 +946,14 @@
         (swap! walked-body-registry assoc body-registry-key
                {:walked-body (when walked-body (vec walked-body))
                 :walked-body-typed (when walked-body-typed (vec walked-body-typed))
+                ;; A later checker may see different refers or aliases in
+                ;; this very namespace. Collect only resolved source names.
+                ;; This is conservative for lexical shadows, never dispatch.
+                :lookups (into {} (keep (fn [x]
+                                          (when (symbol? x)
+                                            (when-let [v (ns-resolve *ns* x)]
+                                              (when (var? v) [x v])))))
+                               (tree-seq coll? seq body))
                 :source-body (vec body)})
         `(do
        ;; IFn backward-compat path (boxed). When the bytecode JIT is enabled,
@@ -978,23 +986,26 @@
                           ::deftm-annotations '~(vec annotations)
                           ::deftm-source-ns '~(symbol (str *ns*))
                           ::deftm-source-body (:source-body reg#)
+                          ::deftm-lookups (:lookups reg#)
                           ::deftm-walked-body (:walked-body reg#)
                           ::deftm-walked-body-typed (:walked-body-typed reg#)
                           :raster.compiler/host-only
                           ~(boolean (:raster.compiler/host-only (meta fn-name)))))
            ~(when ret-tag
               `(alter-meta! (var ~mangled) assoc ::return-tag '~ret-tag))
-           ~(when-not generate-typed?
-              `(let [reg# (walked-body-for ~body-registry-key)
-                     source# (var ~mangled)
-                     lineage# (me/capture-source-entry
-                               source# {:params '~params :tags '~tags
-                                        :annotations '~annotations
-                                        :return-tag '~(or ret-tag 'Object)
-                                        :source-body (:source-body reg#)
-                                        :source-ns *ns* :typed-interface nil
-                                        :clojure-body (:walked-body reg#)})]
-                 (alter-meta! source# assoc ::clojure-source-entry lineage#)))
+           ;; Freeze source correspondence at definition, before any later
+           ;; checker or JIT can observe a rebound root under the same name.
+           (let [reg# (walked-body-for ~body-registry-key)
+                 source# (var ~mangled)
+                 lineage# (me/capture-source-entry
+                           source# {:params '~params :tags '~tags
+                                    :annotations '~annotations
+                                    :return-tag '~(or ret-tag 'Object)
+                                    :source-body (:source-body reg#)
+                                    :source-ns *ns* :typed-interface '~typed-iface-name
+                                    :clojure-body (when-not ~generate-typed? (:walked-body reg#))})]
+             (alter-meta! source# assoc ~(if generate-typed? ::typed-source-entry ::clojure-source-entry)
+                          lineage#))
            ~(when (seq fn-param-checks)
               `(alter-meta! (var ~mangled) assoc ::has-fn-params true))
            ~@(when generate-typed?

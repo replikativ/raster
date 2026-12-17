@@ -3,7 +3,6 @@
   source parser, control-flow interpreter or production derivative registry."
   (:require [checked-frontend :as b]
             [checked-linear :as lin]
-            [raster.core :as r]
             [raster.compiler.core.method-entry :as me]
             [raster.compiler.core.resolved :as ir]
             [raster.numeric :as n]))
@@ -11,14 +10,6 @@
 (defn admit! [ok reason]
   (when-not ok (throw (ex-info "Outside checked AD experiment" {:declined reason}))))
 
-;; Witnesses for this experiment only. Capture exact methods in a fresh JVM.
-(defn- witness [v]
-  (let [entry (first (filter #(= '[double double] (:tags %))
-                             (get @(::r/dispatch-table (meta v)) 2)))]
-    (admit! (:target-fn entry) :missing-method)
-    [v (:target-fn entry)]))
-
-(def ^:private rules {(witness #'n/+) :add (witness #'n/*) :multiply})
 (def ^:private control
   (set (for [[name params] [["inc" [Long/TYPE]] ["lt" [Long/TYPE Long/TYPE]]]]
          (.getMethod clojure.lang.Numbers name (into-array Class params)))))
@@ -27,7 +18,7 @@
   (cond guard :guard
         (control method) :passive
         (#{'[double float] '[float double]} conversion) :convert
-        :else (or (rules [var (:target-fn entry)]) (admit! false :missing-rule))))
+        :else (or (n/double-operation var entry) (admit! false :missing-rule))))
 
 (defrecord Active [id value])
 (defn- active? [x] (instance? Active x))

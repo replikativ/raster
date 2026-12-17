@@ -23,10 +23,16 @@
                              :origin (select-keys (:env node) [:line :column])}
                       (= :static-call (:op node)) (assoc :host (host-evidence node)))))))
 
+(defn current-lookups? [v]
+  (let [m (meta v) lookups (::core/deftm-lookups m)]
+    (and (map? lookups)
+         (every? (fn [[sym target]] (identical? target (ns-resolve (:ns m) sym))) lookups))))
+
 (defn checked [v]
   (let [m (meta v)]
     (require! (and (::core/deftm m) (seq (::core/deftm-source-body m))
                    (some some? (::core/deftm-annotations m))) :source nil)
+    (require! (current-lookups? v) :stale-lookup nil)
     (let [r (inf/check-method-form (:name m) (::core/deftm-params m)
                                    (::core/deftm-annotations m) (::core/deftm-source-body m)
                                    (:ns m))]
@@ -62,11 +68,10 @@
                 :static-signature n)
       m)))
 
-(defn import-region [ast]
-  (require! (and (= :fn (:op ast)) (= 1 (count (:methods ast)))
-                 (not (:variadic? ast))) :method ast)
-  (let [{:keys [params body loop-id]} (first (:methods ast))
-        tags (volatile! [])
+(defn import-body
+  "Import checked lexical binders and a body from a method or array region."
+  [params body loop-id]
+  (let [tags (volatile! [])
         sites (volatile! {})]
     (letfn [(id! [node]
               (let [i (count @tags)]
@@ -131,8 +136,14 @@
                 {:bindings @out :exit (if (vector? result) result [:return result])}))]
       (let [env (reduce (fn [e p] (bind e p (id! p))) {} params)
             region {:params (mapv #(get env (:atom %)) params) :body (block env body loop-id)}]
-        (require! (= (set (keys @sites)) (ir/validate! region)) :sites ast)
+        (require! (= (set (keys @sites)) (ir/validate! region)) :sites body)
         {:region region :tags @tags :sites @sites}))))
+
+(defn import-region [ast]
+  (require! (and (= :fn (:op ast)) (= 1 (count (:methods ast)))
+                 (not (:variadic? ast))) :method ast)
+  (let [{:keys [params body loop-id]} (first (:methods ast))]
+    (import-body params body loop-id)))
 
 (defn- conversion-site [from to arg result]
   ;; Admit an exact declared conversion only. In particular, do not
@@ -287,14 +298,9 @@
                   (eval (list 'fn [(mapv targets ids)] (list 'fn locals body))))]
     (factory (mapv (comp site-target sites) ids))))
 
-(defn- lineage [v]
-  (let [m (meta v)
-        impl (ns-resolve (:ns m) (symbol (str (:name m) "-impl")))
-        iface (:tag (meta impl))]
-    (me/capture-source-entry
-     v {:params (::core/deftm-params m) :tags (::core/deftm-tags m)
-        :annotations (::core/deftm-annotations m) :source-body (::core/deftm-source-body m)
-        :source-ns (:ns m) :typed-interface iface :return-tag (::core/return-tag m)})))
+(defn lineage [v]
+  (let [m (meta v)]
+    (or (::core/typed-source-entry m) (::core/clojure-source-entry m))))
 
 (defn- rewrite-block
   "Total traversal of validated V1 slots and sites. The replacement operation
