@@ -60,6 +60,18 @@ once per search and shares the launch calculation with the device harness.
 The catalogue adapter supplies hints only. Emission and invocation still
 recheck against the program and the selected device.
 
+On a private array budget refusal the ordered planner can retry a shared
+addition or multiplication of immutable inputs. It reuses the lowered graph,
+records the retry under the same retention or replay mode and keeps the
+failed attempt for inspection. This is a bounded search. Inspection shares
+the graph size, index count, private array and finite loop literal checks
+with C-family emission. It does not guarantee driver acceptance.
+
+The one-dimensional workgroup planner intersects supplied per-axis and
+total width limits, checks the group count against the grid and accounts
+for local memory separately from global workspace. Missing limits remain
+unknown. See the [promotion review](promotion-review.md) for runtime gaps.
+
 ## What is implemented
 
 The [seven passes](joint_passes.clj) currently cover planning between the

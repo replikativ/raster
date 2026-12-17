@@ -1,4 +1,7 @@
-# Raster 0.3 — handoff (state as of 2026-12-15)
+# Raster 0.3 — handoff (state as of 2026-12-16)
+
+Read the [promotion review](promotion-review.md) for current module boundaries,
+review findings and the next end-to-end acceptance test.
 
 Current direction is [spec v2](spec_03.md), [B1 status](package_B1_core.md)
 and [B2 checked frontend](package_B2_frontend.md). The original baseline
