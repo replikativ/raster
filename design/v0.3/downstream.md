@@ -47,6 +47,9 @@ is 49,216 bytes per lane. The row-parallel GPU plan needs zero private
 array bytes. These are compiler counts, excluding driver allocations,
 register spills and staging.
 
+For device-event timings, numerical policy and a cuBLAS comparison see
+[projected sum scheduling](contractions.md).
+
 ### Warm OpenCL projection
 
 The [resident scope](joint_resident.clj) uses the existing interval owner.

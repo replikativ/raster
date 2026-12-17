@@ -59,9 +59,35 @@
   (ad/admit! (pos-int? lanes) :batch)
   (mapv (fn [k n] (if (shared-streams k) n (*' n lanes))) (range) stream-bytes))
 
-(defn load-expr [target encoding k offset ix shared?]
-  (let [pos (str "(" offset "+" ix ")")
-        address (fn [idx] (str "(" idx ")" (when-not shared? "*n+lane")))
+(defn validate-transposes! [transposes shared streams encodings sizes lanes]
+  ;; A fixed-size, single-plane stream can be a sequence of contiguous
+  ;; [rows,cols] tiles. Physical order is [tile,col,row] within each tile.
+  (ad/admit! (map? transposes) :transpose)
+  (doseq [[k shape] transposes]
+    (ad/admit! (and (nat-int? k) (< k (count sizes)) (or (shared k) lanes)
+                    (= 1 (count (streams k)))
+                    (not= :q8-signed-32 (encodings k))
+                    (vector? shape) (= 2 (count shape)) (every? pos-int? shape)
+                    (zero? (rem (*' (sizes k) (if (shared k) 1 lanes)) (reduce *' shape)))) :transpose)))
+
+(defn- transpose-index [idx [rows cols]]
+  (let [tile (* rows cols)]
+    (str "((" idx "/" tile ")*" tile "+(" idx "%" cols ")*" rows "+(" idx "/" cols ")%" rows ")")))
+
+(defn load-expr [target {:keys [stream-encodings shared-streams transposes reduction sizes]} k offset ix]
+  (let [encoding (stream-encodings k)
+        shared? (shared-streams k)
+        pos (str "(" offset "+" ix ")")
+        address (fn [idx]
+                  (let [logical (str "((" idx ")" (when-not shared? "*n+lane") ")")
+                        tile (transposes k)]
+                    (cond
+                      (nil? tile) logical
+                      ;; Swapping the entire [element,lane] stream gives
+                      ;; contiguous lane vectors without division or modulo.
+                      (and (not shared?) (= tile [(sizes k) (:lanes reduction)]))
+                      (str "(lane*" (sizes k) "+(" idx "))")
+                      :else (transpose-index logical tile))))
         load-at (fn [role idx] (str (pointer k role) "[" (address idx) "]"))
         data (if (and (= target :opencl) (#{:f16 :bf16} encoding))
                (str "raster_word(" (pointer k :data) "," (address pos) ")")

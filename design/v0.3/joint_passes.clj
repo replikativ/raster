@@ -86,8 +86,8 @@
                             outs (reductions + 0 (map widths outs)))))
       id)))
 
-(defn- schedule [{:keys [nodes inputs outs widths live fused users]}
-                 {:keys [feedback factored? parallel?] :or {feedback {} factored? false parallel? false}}]
+(defn- schedule [{:keys [nodes inputs outs widths live fused users dtype]}
+                 {:keys [feedback factored? parallel? reduction sum-policy] :or {sum-policy :ordered feedback {} factored? false parallel? false}}]
   (let [input? (set inputs) output? (set outs) indices (j/index-limits nodes)
         _ (ad/admit! (and (seq inputs) (map? feedback)
                           (every? (fn [[i o]] (and (input? i) (not (indices i)) (output? o) (not (input? o))
@@ -100,12 +100,21 @@
         direct (when (and (seq segments) (empty? feedback))
                  (direct-segment nodes users outs widths fused))
         material (vec (remove (conj (into fused inputs) direct) (sort live)))]
-    ;; Independent groups may change relative order. Terms inside one
-    ;; group must visit the same indices in the same order.
+    ;; Ordered unless the caller separately permits permutation and regrouping.
+    (ad/admit! (#{:ordered :unordered} sum-policy) :sum-policy)
+    (when (some? reduction)
+      (let [{:keys [width lanes]} reduction]
+        (ad/admit! (and (= sum-policy :unordered) parallel? (= dtype :float)
+                        (map? reduction) (= #{:width :lanes} (set (keys reduction)))
+                        (#{32 64 128} width) (pos-int? lanes) (<= lanes 32)
+                        (pos-int? groups) (<= (*' width groups) Integer/MAX_VALUE)
+                        (every? #(<= (*' lanes %) Integer/MAX_VALUE) widths))
+                   :reduction)))
     (when parallel?
       (ad/admit! (and (empty? feedback) (= 1 (count outs)) (= outs material)
                       (= op :scatter) stride (zero? (mod length (* groups stride)))) :parallel-domain))
-    {:feedback feedback :factored? factored? :parallel? parallel?
+    {:reduction reduction :sum-policy sum-policy
+     :feedback feedback :factored? factored? :parallel? parallel?
      :segments segments :direct direct :work-items (if parallel? groups 1) :material material}))
 
 (defn- lifetimes [{:keys [operands widths outs material parallel?]} _]
@@ -143,7 +152,7 @@
     (assoc a :reuse? reuse? :scratch scratch :state state
            :checkpoint-bytes checkpoint-bytes :array-budget-bytes array-budget-bytes :array-bytes required)))
 
-(defn- bindings [{:keys [dtype widths inputs outs] :as p} {:keys [streams stream-encodings shared-streams] :or {shared-streams #{}}}]
+(defn- bindings [{:keys [dtype widths inputs outs] :as p} {:keys [streams stream-encodings shared-streams transposes] :or {shared-streams #{} transposes {}}}]
   (let [{:keys [sizes] :as bound} (layout p streams)
         encodings (or stream-encodings (vec (repeat (count sizes) :plain)))]
     (ad/admit! (and (vector? encodings) (= (count sizes) (count encodings))) :input-encoding)
@@ -154,10 +163,11 @@
     (doseq [[encoding stream] (map vector encodings (:streams bound))]
       (when (not= :plain encoding)
         (ad/admit! (= 1 (count stream)) :encoded-stream)))
+    (storage/validate-transposes! transposes shared-streams (:streams bound) encodings sizes (get-in p [:reduction :lanes]))
     (let [planes (mapv #(storage/planes dtype %1 %2) encodings sizes)]
       (assoc bound :in-size (reduce + (map widths inputs))
              :out-size (reduce + (map widths outs))
-             :shared-streams shared-streams :stream-encodings encodings :stream-planes planes
+             :shared-streams shared-streams :transposes transposes :stream-encodings encodings :stream-planes planes
              :stream-bytes (mapv storage/stream-bytes planes)))))
 
 (defn rebind
@@ -175,15 +185,15 @@
    (stage :uses :typed :indexed [:nodes :outs] [] [:operands :live :users] uses)
    (stage :fusion :indexed :placed [:nodes :outs :live :users] [:fuse? :rematerialize? :feedback]
           [:fuse? :rematerialize? :decisions :owners :fused] fusion)
-   (stage :schedule :placed :scheduled [:nodes :inputs :outs :widths :live :fused :users]
-          [:feedback :factored? :parallel?]
-          [:feedback :factored? :parallel? :work-items :material :segments :direct] schedule)
+   (stage :schedule :placed :scheduled [:nodes :inputs :outs :widths :live :fused :users :dtype]
+          [:feedback :factored? :parallel? :reduction :sum-policy]
+          [:feedback :factored? :parallel? :reduction :sum-policy :work-items :material :segments :direct] schedule)
    (stage :lifetimes :scheduled :intervals [:operands :widths :outs :material :parallel?]
           [] [:intervals] lifetimes)
    (stage :allocate :intervals :storage [:dtype :intervals :widths :feedback :segments :operands :outs :material :parallel?] [:reuse? :array-budget-bytes]
           [:slots :buffers :reuse? :scratch :state :checkpoint-bytes :array-budget-bytes :array-bytes] storage)
-   (stage :bind :storage :invocation [:dtype :inputs :widths :outs] [:streams :stream-encodings :shared-streams]
-          [:locations :streams :shared-streams :stream-encodings :stream-planes :stream-bytes :sizes :in-size :out-size] bindings)])
+   (stage :bind :storage :invocation [:dtype :inputs :widths :outs :reduction] [:streams :stream-encodings :shared-streams :transposes]
+          [:locations :streams :shared-streams :transposes :stream-encodings :stream-planes :stream-bytes :sizes :in-size :out-size] bindings)])
 
 (def ^:private planner (pass/pipeline :equations [:nodes :outs :dtype] stages))
 

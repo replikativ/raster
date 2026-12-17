@@ -36,11 +36,14 @@
                     (subvec (:inputs backward) (count dependencies)))
         bound (filterv #(some first (last %))
                        (conj inputs [:saved :plain results] [:seed :plain seeds]))
-        shared (into #{} (keep-indexed
-                          (fn [i [root]]
-                            (let [k (cond (= root :input) 0 (vector? root) (second root))]
-                              (when ((:shared-streams forward) k) i))) bound))
-        b (passes/rebind backward {:streams (mapv last bound) :shared-streams shared
+        borrowed (into {} (keep-indexed
+                            (fn [i [root]]
+                              (let [k (cond (= root :input) 0 (vector? root) (second root))]
+                                (when ((:shared-streams forward) k) [k i]))) bound))
+        transposes (into {} (for [[k tile] (:transposes forward) :when (borrowed k)]
+                              [(borrowed k) tile]))
+        b (passes/rebind backward {:streams (mapv last bound) :shared-streams (set (vals borrowed))
+                                   :transposes transposes
                                    :stream-encodings (mapv second bound)})
         leases (for [[_ encoding stream] (pop bound) [slot w] stream :when slot]
                  (storage/stream-bytes (storage/planes dtype encoding w)))]
@@ -98,6 +101,27 @@
     (doseq [i ids] (println (str (dst i) "=" (names i) ";")))
     (println "}")))
 
+(defn- emit-tree!
+  "One workgroup per projection group. Each thread visits a striped subset
+  of the summed domain. The same fused scalar expression serves both paths."
+  [{:keys [width lanes]} {:keys [stride length groups]} value]
+  (println (str "int j=get_local_id(0), g=get_group_id(0);
+float acc[" lanes "]={0};
+__local float partial[" lanes "][" width "];
+for(int q=0;q<" (quot length (* groups stride)) ";++q){
+#pragma unroll 4
+for(size_t k=j;k<" stride ";k+=" width "){
+  int i=(q*" groups "+g)*" stride "+k;
+  #pragma unroll
+  for(int lane=0;lane<" lanes ";++lane) acc[lane]+=" value ";
+}}
+for(int b=0;b<" lanes ";++b) partial[b][j]=acc[b];
+for(int w=" (quot width 2) ";w>0;w/=2){
+  barrier(CLK_LOCAL_MEM_FENCE);
+  if(j<w) for(int b=0;b<" lanes ";++b) partial[b][j]+=partial[b][j+w];
+}
+if(j==0) for(int b=0;b<" lanes ";++b) out[g*" lanes "+b]=partial[b][0];")))
+
 (defn- body! [target {:keys [nodes locations widths outs feedback factored? parallel? live fused owners slots buffers intervals segments direct checkpoint-bytes dtype] :as p}]
   (let [ctype (name dtype)
         at locations
@@ -107,7 +131,7 @@
         temp #(str "b" (slots %1) "[" %2 "]")
         input (fn [id ix]
                 (let [[k offset] (at id)]
-                  (storage/load-expr target ((:stream-encodings p) k) k offset ix ((:shared-streams p) k))))]
+                  (storage/load-expr target p k offset ix)))]
     (letfn [(expression [id ix]
               (cond
                 (contains? feedback id) (state id ix)
@@ -142,13 +166,15 @@
       (doseq [id (sort live) :let [idx (:indices (last (nodes id)))] :when idx]
         (println (str "const int idx" id "[]={" (str/join "," idx) "};")))
       (if parallel?
-        (let [[_ [src] {:keys [length stride groups]}] (nodes (first outs))]
-          (println (str ctype " acc=0;"
+        (let [[_ [src] {:keys [length stride groups] :as domain}] (nodes (first outs))]
+          (if-let [tree (:reduction p)]
+            (emit-tree! tree domain (expression src "i"))
+            (println (str ctype " acc=0;"
                         "for(int q=0;q<" (quot length (* groups stride)) ";++q)"
                         "for(int k=0;k<" stride ";++k){"
                         "int i=(q*" groups "+g)*" stride "+k;"
                         "acc+=" (expression src "i") ";}"
-                        "out[g*n+lane]=acc;")))
+                        "out[g*n+lane]=acc;"))))
         (do
           (when (pos? checkpoint-bytes)
             (println (str ctype " checkpoints[" (quot checkpoint-bytes (j/element-bytes p)) "];")))
@@ -197,17 +223,23 @@
   (let [p (plan proposal proposal)
         ctype (name (:dtype p))]
     (ad/admit! (= proposal p) :stale-plan)
+    (ad/admit! (or (nil? (:reduction p)) (= target :opencl)) :reduction-target)
     (passes/admit-source! p)
     (with-out-str
       (storage/emit-decoders! target (:stream-encodings p))
       (let [params (str/join (map-indexed #(storage/parameters %1 %2 target) (:stream-planes p)))]
         (case target
           :opencl (println (str (when (= :double (:dtype p)) "#pragma OPENCL EXTENSION cl_khr_fp64 : enable\n")
-                                "#pragma OPENCL FP_CONTRACT OFF
-__kernel void " entry "(" params "__global " ctype " *out,int steps,int n){
-size_t lane=get_global_id(0); if(lane>=(size_t)n)return;"
-                                (when (:parallel? p)
-                                  (str "n/=" (:work-items p) "; int g=lane/n; lane%=n;"))))
+                                "#pragma OPENCL FP_CONTRACT OFF\n"
+                                (when-let [w (get-in p [:reduction :width])]
+                                  (str "__attribute__((reqd_work_group_size(" w ",1,1)))\n"))
+                                "__kernel void " entry "(" params "__global " ctype " *out,int steps,int n){\n"
+                                (if-let [{:keys [width lanes]} (:reduction p)]
+                                  (str "if(n!=" (* width (:work-items p)) " || get_group_id(0)>="
+                                       (:work-items p) ")return; n=" lanes ";")
+                                  (str "size_t lane=get_global_id(0); if(lane>=(size_t)n)return;"
+                                       (when (:parallel? p)
+                                         (str "n/=" (:work-items p) "; int g=lane/n; lane%=n;"))))))
           :c (println (str "void joint_step(" params ctype " *out,int steps,int n){
 " (when (:parallel? p) (str "for(int g=0;g<" (:work-items p) ";++g)"))
                            "for(int lane=0;lane<n;++lane){"))))

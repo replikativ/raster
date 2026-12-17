@@ -672,3 +672,42 @@
                  :submit (if drained? [:drain :float :byte] [:drain])
                  :callback [:float :byte])
                @events))))))
+
+(deftest parallel-reduction-policy
+  ;; A non-matrix scatter with two periods and a tail in every group.
+  (let [g (j/extend-graph {:dtype :float :nodes []}
+                          (fn [emit]
+                            [(emit :scatter [(emit :input [] 210)] (j/projection 35 3 210))]))
+        opts {:parallel? true :sum-policy :unordered
+              :reduction {:width 32 :lanes 2} :transposes {0 [210 2]}}
+        p (jp/plan g opts)
+        x (float-array (concat (range 210) (range 210 420)))
+        out (float-array 6)
+        expected (for [g (range 3) lane (range 2)]
+                   (float (reduce + (for [i (range 210) :when (= g (mod (quot i 35) 3))]
+                                      (+ i (* 210 lane))))))]
+    (is (= :reduction (cases/decline #(jp/plan g (dissoc opts :sum-policy)))))
+    (is (= :reduction (cases/decline #(jp/plan g (assoc-in opts [:reduction :width] 31)))))
+    (is (= :reduction-target (cases/decline #(jp/source p :c))))
+    (is (= :transpose (cases/decline #(jp/plan g (assoc opts :transposes {0 [17 2]})))))
+    (is (= :transpose (cases/decline #(jp/plan g (dissoc opts :reduction)))))
+    (runner/with-kernel p
+      (fn [launch]
+        (is (= :batch (cases/decline #(launch [x] out 1 1))))
+        (launch [x] out 1 2)))
+    (is (= expected (vec out)))))
+
+(deftest shared-tile-layout
+  (let [g (j/extend-graph {:dtype :float :nodes []}
+                          (fn [emit]
+                            (let [x (emit :input [] 3)
+                                  w (emit :input [] 12)]
+                              [(j/matvec emit 4 3 w x)])))
+        opts {:streams [[[0 3]] [[1 12]]] :shared-streams #{1}
+              :parallel? true :transposes {1 [2 3]}}
+        x (float-array [1 2 3])
+        weights (float-array [1 4 2 5 3 6 7 10 8 11 9 12])
+        p (jp/plan g opts)]
+    (is (= :transpose (cases/decline #(jp/plan g (assoc opts :transposes {1 [3 3]})))))
+    (resident/with-shared! p [weights]
+      (fn [run!] (is (= [14.0 32.0 50.0 68.0] (vec (run! [x] (float-array 4) 1 1))))))))

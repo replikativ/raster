@@ -58,12 +58,17 @@
          (upload-compatible? (assoc plane :bytes (*' bytes (if shared? 1 n))) arr))))
 
 (defn with-kernel [plan f]
-  (let [{:keys [width groups]} (tree/limits-1d (ocl/selected-device-info))
+  (let [{:keys [width groups local-bytes]} (tree/limits-1d (ocl/selected-device-info))
         dtype (:dtype plan)
         extensions (if (= dtype :double) #{"cl_khr_fp64"} #{})
         planes (storage/device-planes plan)
         _ (ad/admit! (and width (every? (:extensions (ocl/execution-device-info)) extensions)) :launch)
-        width (min 64 width)
+        reduction (:reduction plan)
+        _ (when reduction
+            (ad/admit! (and (<= (:width reduction) width)
+                            (<= (* 4 (:width reduction) (:lanes reduction))
+                                (or local-bytes tree/local-budget))) :launch))
+        width (or (:width reduction) (min 64 width))
         arena (ocl/make-kernel-arena!)
         name (str "joint_step_" (clojure.lang.RT/nextID))]
     (try
@@ -76,7 +81,8 @@
                          (abi/slot 'steps :scalar :int)
                          (abi/slot 'n :scalar :int :role :bound)])} arena)
       (f (fn launch [inputs out steps n]
-           (let [bound (* n (:work-items plan))]
+           (when reduction (ad/admit! (= n (:lanes reduction)) :batch))
+           (let [bound (* (if reduction width n) (:work-items plan))]
              (ad/admit! (and (<= 1 bound Integer/MAX_VALUE)
                              (or (nil? groups) (<= bound (*' groups width)))) :launch)
              (when (= dtype :float)
