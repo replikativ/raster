@@ -251,14 +251,15 @@ python design/v0.3/warp_cases.py --generated --adapter "$BASE_FILE" "$W_NAME" "$
    plane calculation supplies byte counts. Output lanes are contiguous.
    For W[M,K] and X[N,K] the domain is [N,M,K], with strides [0,K,1],
    [K,0,1] and [1,N,0] respectively for W, X and Y. Operand order can vary.
-3. [CUDA admission and scheduling](contraction_cuda.clj) require these
-   strides, complete fragments, two BF16 inputs and explicit authorization
+3. [CUDA admission and scheduling](contraction_cuda.clj) require dense
+   strides, two BF16 inputs and explicit authorization
    of unordered summation and BF16 MMA with FP32 accumulation. The
    benchmark opts into this arithmetic. Neither BF16 storage nor permission
    to reorder alone is sufficient. No bound on rounding error is implied.
    Device limits constrain row tiles, warps, grid and shared memory.
    Preference order is fixed for now. An unsupported plan returns a
-   structured refusal via exception. There is no automatic rerouting yet.
+   structured refusal via exception. The harness also offers the limited
+   scalar fallback described below.
 4. The emitter traverses the scheduled fragments to generate vector loads,
    paired MMA instructions, shared stores and a block reduction. It only
    consumes a freshly constructed plan. The handwritten reference and
@@ -292,7 +293,7 @@ The cuBLAS column is the paired measurement for the generated candidate.
 | Down | 16 | 142.3 | 141.6 | 159.3 |
 | Down | 32 | 152.4 | 155.8 | 150.1 |
 
-The CUDA emitter covers one dense layout family. The recovered digit
+These initial measurements cover one dense layout family. The recovered digit
 representation also describes other aligned projections, including
 multiple reduction axes, but those do not automatically admit MMA.
 The device measurements exclude compilation and use resident buffers.
@@ -300,3 +301,81 @@ They establish neither a general performance advantage nor training
 throughput. Before integrating with a resident runtime, derive the port
 bindings from its actual storage and precision contracts and validate
 the compiled candidate against those bindings at submission.
+
+## Seeded pullbacks on resident CUDA buffers
+
+For a bilinear sum the pullback for either operand exchanges its access
+strides with the output strides and replaces it in the product with a
+seed. Every zero stride of the new result denotes a summed axis. The
+rule in [joint-contraction](joint_contraction.clj) acts on the bound IR,
+so a shared weight receives a sum over lanes while individual activation
+gradients keep the lane index. [Tests](contraction_cases.clj) compare
+against the independent per-example reverse transform in joint/derive,
+including both lane-major and interleaved activations.
+
+With W[M,K], X[N,K] and seed S[M,N], the three results are W Xᵀ,
+Sᵀ W and S X. The instance uses BF16 operands and an explicit BF16
+seed. Outputs are FP32. This models the real bilinear pullback computed
+under the requested arithmetic. No gradient is defined for a cast or
+quantizer. Converting an upstream FP32 cotangent to BF16 would require
+a separate policy and operation.
+
+### Layouts and fallback
+
+The scheduler recovers the row, column and reduction axes from strides.
+The target admits one reduction axis and dense inputs in either
+orientation. It tiles both output dimensions. If only the opposite
+orientation fits a 16 × 8 fragment it exchanges the operands inside the
+kernel and reverses the store coordinates. A transposed load uses
+warp-wide movmatrix instructions. With a 32-element tile each thread
+loads four packed pairs together. The resulting permutation is undone
+during the final shared-memory read. No full transposed buffer is needed.
+
+K must be a multiple of eight for vector loads. A final partial
+32-element stripe substitutes zero for missing vectors on both sides.
+The masks protect loads only. Every lane executes the same matrix
+instructions. The planner bounds warp count by the number of stripes.
+For incompatible fragment dimensions or resource limits, compile-best
+can use one thread per result with explicit FP32 multiply and add.
+The scalar route still checks grid limits and requires the same authorized
+BF16 family. Invalid precision, layouts and missing policy remain refusals.
+The strict plan and compile-graph entry points still decline unsupported
+tiles. Public dispatch remains unchanged.
+
+### Reproduction and results
+
+```sh
+design/v0.3/emit-contractions --check
+python design/v0.3/warp_pull.py --batches 1 7 8 16 24 32 40 64
+python design/v0.3/warp_pull.py --weights "$BASE_FILE" model.language_model.layers.0.self_attn.q_proj.weight
+python design/v0.3/warp_pull.py --weights "$BASE_FILE" model.language_model.layers.0.mlp.down_proj.weight
+```
+
+[The device harness](warp_pull.py) allocates W, X and S once per
+comparison and binds each generated kernel to those device addresses.
+The three launches share one CUDA stream. Two input and seed values
+are checked against GPU FP64 matrix products. Each launch is then timed
+separately against torch.mm with BF16 inputs, equivalent transpose views
+and FP32 output using the paired graph replay protocol above. These
+medians in microseconds are from one run per matrix on the RTX 3080 Ti.
+The comparison library here is PyTorch, distinct from the direct cuBLAS
+measurements above.
+
+| Projection | Batch | Forward / Torch | Input gradient / Torch | Weight gradient / Torch |
+|---|---:|---:|---:|---:|
+| Query | 8 | 39.8 / 59.4 | 42.6 / 44.8 | 75.9 / 76.7 |
+| Query | 32 | 42.4 / 43.6 | 47.5 / 41.3 | 77.0 / 76.4 |
+| Down | 8 | 140.8 / 155.6 | 161.2 / 144.3 | 274.6 / 285.9 |
+| Down | 32 | 158.0 / 150.4 | 219.8 / 167.7 | 275.7 / 283.2 |
+
+The batch-32 down input gradient initially took 1046 µs with scalar
+strided loads. Register transposition and changing the tile reduced
+it to 367 µs. Wider loads brought it to about 220 µs. The batch-8
+down weight gradient took 470 µs with the scalar fallback and 275 µs
+with a masked stripe. These are separate trials without traffic counters.
+
+The Python harness owns the allocations and synchronizes before module
+unload. Launch handles are valid only on their original stream inside
+the scope. Raster's native resource owner, asynchronous retirement,
+cross-stream dependency tracking, optimizer updates and automatic AD
+pipeline selection remain outside this experiment.

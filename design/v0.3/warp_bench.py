@@ -6,6 +6,7 @@ import json
 import subprocess
 import tempfile
 from pathlib import Path
+from typing import NamedTuple
 
 from cuda.bindings import driver as cu, nvrtc
 import numpy as np
@@ -41,7 +42,23 @@ def admit(w, x, rows, warps, unroll):
         raise ValueError("Unsupported tile, shape, index range or shared memory footprint")
 
 
-def generate(m, k, batches):
+class Artifact(NamedTuple):
+    body: bytes
+    launch: tuple
+    shape: tuple
+    transpose: tuple
+    ports: tuple
+    route: str
+
+
+def read_artifact(path, stem):
+    fields = (path / f"{stem}.launch").read_text().split()
+    numbers = tuple(map(int, fields[:8]))
+    return Artifact((path / f"{stem}.cu").read_bytes(), numbers[:3], numbers[3:6],
+                    numbers[6:], tuple(fields[8:10]), fields[10])
+
+
+def generate(m, k, batches, pull=False):
     device = torch.cuda.current_device()
     major, minor = torch.cuda.get_device_capability()
 
@@ -54,10 +71,16 @@ def generate(m, k, batches):
     with tempfile.TemporaryDirectory() as folder:
         path = Path(folder)
         subprocess.run([Path(__file__).resolve().with_name("emit-contractions"), "--cuda", folder,
-                        *map(str, [m, k, *limits, *batches])], check=True)
-        return {n: ((m, k, n), (path / f"{n}.cu").read_bytes(),
-                    tuple(map(int, (path / f"{n}.launch").read_text().split())))
-                for n in batches}
+                        *(["--pull"] if pull else []), *map(str, [m, k, *limits, *batches])],
+                       check=True)
+        results = {n: read_artifact(path, n) for n in batches}
+        if any(a.ports != ("1", "0") or a.shape != (m, n, k) for n, a in results.items()):
+            raise ValueError("Unexpected projection ABI")
+        if pull:
+            for n in batches:
+                for port in ("0", "1"):
+                    results[n, port] = read_artifact(path, f"{n}-d{port}")
+        return results
 
 
 @contextmanager
@@ -76,8 +99,11 @@ def kernel(w, x, rows=None, warps=None, unroll=None, *, artifact=None):
         body = Path(__file__).with_name("warp_dot.cu").read_bytes()
         blocks, threads, shared = m // rows, warps * 32, rows * n * warps * 4
     else:
-        shape, body, (blocks, threads, shared) = artifact
-        if shape != (m, k, n) or k != x.size(1):
+        m, n, k = artifact.shape
+        blocks, threads, shared = artifact.launch
+        body = artifact.body
+        if any(t.shape != ((k, rows) if transposed else (rows, k))
+               for t, rows, transposed in zip((w, x), (m, n), artifact.transpose, strict=True)):
             raise ValueError("Mismatched compiled shape")
     source = Path(__file__).with_name("mma.cuh").read_bytes() + body
     p = checked(nvrtc.nvrtcCreateProgram(source, b"warp_dot.cu", 0, [], []))
@@ -101,13 +127,18 @@ def kernel(w, x, rows=None, warps=None, unroll=None, *, artifact=None):
             raise ValueError("Compiled resources exceed plan or kernel limit")
         y = torch.empty((m, n), device="cuda", dtype=torch.float32)
         args = ((w.data_ptr(), x.data_ptr(), y.data_ptr()), (ct.c_void_p,) * 3)
-        stream = cu.CUstream(torch.cuda.current_stream().cuda_stream)
+        owner = torch.cuda.current_stream()
+        stream = cu.CUstream(owner.cuda_stream)
+        active = True
 
         def launch():
+            if not active or torch.cuda.current_stream() != owner:
+                raise RuntimeError("CUDA launch outside its live stream scope")
             checked(cu.cuLaunchKernel(fn, blocks, 1, 1, threads, 1, 1, 0, stream, args, 0))
 
         yield launch, y, stats
     finally:
+        active = False
         torch.cuda.synchronize()
         checked(cu.cuModuleUnload(module))
 
@@ -169,7 +200,7 @@ def compare(weights, batches, lib, sweep, generated):
                     errors.append(float(np.max(np.abs(a - ref))))
                 if cfg == (16, 4, 2):
                     baseline = y.cpu().numpy()
-                if not cfg and artifacts[n][2][:2] == (m // 16, 128):
+                if not cfg and artifacts[n].launch[:2] == (m // 16, 128) and artifacts[n].route == "mma":
                     np.testing.assert_array_equal(baseline.view("u4"), y.cpu().numpy().view("u4"))
                 print(json.dumps(dict(shape=[m, k, n], config=cfg or "generated", us=us, blas_us=blas_us,
                                       errors=errors, **stats)), flush=True)

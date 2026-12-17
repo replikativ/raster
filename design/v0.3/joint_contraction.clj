@@ -63,3 +63,17 @@
         (update :reduce #(mapv inc %))
         (update :result #(into [1] (map (partial *' lanes) %)))
         (assoc :operands (mapv bind-one operands)))))
+
+(defn pullback
+  "Transpose a bound bilinear map. A zero stride on the active input
+  becomes a reduction, including the lane axis of shared parameters.
+  This is the formal real-valued pullback, before numerical lowering."
+  [{:keys [operands result extents dtype] :as ir} port seed-encoding]
+  (let [[active other] (sort-by #(not= port (:port %)) operands)
+        strides (:strides active)
+        size (reduce *' (map #(if (zero? %1) 1 %2) result extents))]
+    (admit! (= port (:port active)) :active-inputs)
+    (assoc ir :result strides
+           :reduce (vec (keep-indexed #(when (zero? %2) %1) strides))
+           :operands [other {:port :seed :encoding seed-encoding :strides result
+                             :planes (storage/planes dtype seed-encoding size)}])))

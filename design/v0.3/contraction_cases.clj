@@ -45,10 +45,10 @@
     (is (= :arithmetic (reject (assoc req :arithmetic {:sum-policy :unordered}))))
     (is (= :arithmetic (reject (assoc-in req [:arithmetic :sum-policy] :ordered))))
     (is (= :precision (reject (assoc-in req [:ports 0 :encoding] :plain))))
-    (is (= :strides (reject (assoc-in req [:ports 0 :layout] :interleaved))))
+    (is (= [false true] (get-in (cuda/plan g (assoc-in req [:ports 0 :layout] :interleaved)) [:schedule :transpose])))
     (is (= :strides (reject (assoc-in req [:ports 1 :layout] :lane-major))))
     (is (= :device (reject (assoc-in req [:device :sm] 75))))
-    (is (= :resources (reject (assoc-in req [:device :max-shared] 1535))))
+    (is (= :resources (reject (assoc-in req [:device :max-shared] 511))))
     (is (= :resources (reject (assoc-in req [:device :max-grid] 1))))
     (is (= :fragment (reject (assoc req :lanes 17))))
     (is (= :fragment (decline #(cuda/plan (projection 48 161) req))))
@@ -70,6 +70,67 @@
     (is (= (range k)
            (sort (for [w (range warps) start (range (* stripe-elements w) k stripe-step)
                        i (range stripe-elements)] (+ start i)))))))
+
+(defn evaluate [{:keys [extents result operands]} env]
+  (let [coords (coordinates extents)
+        size (inc (index (mapv dec extents) result))]
+    (reduce (fn [out ds]
+              (update out (index ds result) +
+                      (apply * (for [{:keys [port strides]} operands]
+                                 ((env port) (index ds strides))))))
+            (vec (repeat size 0.0)) coords)))
+
+(deftest seeded-transpose
+  ;; Compare with the independent, per-lane reverse pass. Only the weight
+  ;; is shared, so only its cotangents must be added across lanes.
+  (doseq [m [2 3] k [3 5] n [1 2 7] layout [:lane-major :interleaved]]
+    (let [graph (dissoc (projection m k) :dtype)
+          pull (:joint (j/derive graph [0 1] :pull))
+          data (fn [count] (mapv #(double (- (mod % 11) 4)) (range count)))
+          w (data (* m k)) x (data (* n k)) seed (data (* m n))
+          env {0 x 1 w :seed seed}
+          ir (c/bind-batch (c/recover graph) n {0 {:layout layout :encoding :plain}
+                                                1 {:layout :shared :encoding :plain}})
+          lane (fn [xs width i]
+                 (mapv #(xs (if (= layout :lane-major) (+ (* width i) %) (+ i (* n %))))
+                       (range width)))
+          results (for [i (range n)]
+                    (j/run pull [(lane x k i) w (mapv #(seed (+ (* n %) i)) (range m))]))
+          pack (fn [rows order]
+                 (vec (mapcat identity (if (= order :lane-major) rows (apply mapv vector rows)))))]
+      (is (= (pack (map first results) :interleaved) (evaluate ir env)))
+      (is (= (pack (map second results) layout) (evaluate (c/pullback ir 0 :plain) env)))
+      (is (= (apply mapv + (map last results)) (evaluate (c/pullback ir 1 :plain) env))))))
+
+(deftest pullback-scheduling
+  (let [g (projection 64 96)
+        req (request device 32)
+        pull #(assoc req :pull {:port % :seed-encoding :bf16})
+        plan #(:schedule (cuda/compile-best g %))]
+    (is (= [32 96 64] (:shape (plan (pull 0)))))
+    (is (= [64 96 32] (:shape (plan (pull 1)))))
+    (is (= [true true] (:transpose (plan (pull 0)))))
+    (is (:swap? (plan (assoc (pull 0) :lanes 8))))
+    (is (= 1 (:warps (plan (pull 1)))))
+    (is (= [false true] (:transpose (plan (pull 1)))))
+    (is (= :fragment (:fallback (plan (assoc (pull 1) :lanes 7)))))
+    (is (= :resources (:fallback (plan (assoc-in req [:device :max-shared] 100)))))
+    (is (= :precision (decline #(plan (assoc-in (pull 0) [:pull :seed-encoding] :plain)))))
+    (is (= :precision (decline #(plan (assoc-in (pull 1) [:ports 1 :encoding] :q8-signed-32)))))
+    (doseq [n [8 16 24 40 56 72]]
+      (let [{:keys [padded-k warps stripe-step fallback]} (plan (assoc (pull 1) :lanes n))]
+        (is (nil? fallback))
+        (is (<= n padded-k (+ n 31)))
+        (is (= (range n)
+               (sort (for [w (range warps) start (range (* 32 w) padded-k stripe-step)
+                           item (range 32) :when (< (+ start item) n)]
+                       (+ start item)))))))
+    (is (= :request (decline #(plan (dissoc (pull 1) :arithmetic)))))
+    (is (= :active-inputs (decline #(plan (pull 2)))))
+    (doseq [n [8 24 32 40 64 96]]
+      (let [{:keys [blocks rows cols fragments]} (plan (assoc req :lanes n))]
+        (is (= (* 64 n) (* blocks rows cols)))
+        (is (= (* rows cols) (* 128 (count (distinct fragments)))))))))
 
 (let [result (run-tests 'contraction-cases)]
   (shutdown-agents)
