@@ -39,7 +39,7 @@
   "Two row ports returning the same SSA name can share a physical
   plane. Carries have distinct initial values. Keep literals separate
   too, since numeric equality would conflate signed zeros."
-  [[_ id ids [kind attrs arrays _ [_ params [_ locals body]]] :as equation]]
+  [[_ id ids [kind attrs arrays captures [_ params [_ locals body]]] :as equation]]
   (let [k (count (:identities attrs))
         keys (mapv (fn [i x] (if (and (>= i k) (symbol? x)) x i)) (range) body)
         order (vec (distinct keys))
@@ -48,13 +48,13 @@
       [equation projection]
       (let [positions (mapv (zipmap keys (range)) order)
             lambda (list 'lambda params (list 'region locals (mapv body positions)))]
-        [(list '= id (mapv ids positions) (list kind attrs arrays [] lambda)) projection]))))
+        [(list '= id (mapv ids positions) (list kind attrs arrays captures lambda)) projection]))))
 
 (defn- lower-fold [emit env facts source]
   ;; Keep a closed V2 equation as the loop body. The temporary backend
   ;; represents a tuple of final carries as one packed scratch value.
-  (let [[[_ id results [_ attrs arrays] :as equation] projection] (pack-rows source)
-        inputs (vec (distinct (concat arrays (filter symbol? (:identities attrs)))))
+  (let [[[_ id results [_ attrs arrays captures] :as equation] projection] (pack-rows source)
+        inputs (vec (distinct (concat arrays captures (filter symbol? (:identities attrs)))))
         sub (list 'soac-program
                   {:inputs inputs :effects #{}
                    :values (select-keys (:values facts) (into inputs results))
@@ -76,10 +76,14 @@
      (fn [emit ids]
        (let [algebra {:select #(emit :select [%1 %2 %3] nil)
                       :plus #(emit :add [%1 %2] nil) :times #(emit :multiply [%1 %2] nil)}
-             bind (fn [env [_ _ results [kind attrs arrays _ lambda] :as equation]]
+             bind (fn [env [_ _ results [kind attrs arrays captures lambda] :as equation]]
                     (let [ids (case kind
                                 (map scalar)
-                                (ordered/region lambda (mapv env arrays)
+                                (ordered/region lambda
+                                                (into (mapv env arrays)
+                                                      (map #(emit :gather [(env %)]
+                                                                  (j/projection 1 1 (:extent attrs))))
+                                                      captures)
                                                 (assoc algebra :constant
                                                        #(emit :constant [] {:length (:extent attrs) :value %})))
                                 (reduce scan) (lower-fold emit env facts equation))]

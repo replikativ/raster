@@ -11,7 +11,7 @@
   participate in exactly one binary combine with a carry-free element.
   Keep the element calculation in the original scalar language."
   [[_ {:keys [inputs values]} body outs]]
-  (let [[_ _ results [kind attrs arrays _ lambda]] (peek body)
+  (let [[_ _ results [kind attrs arrays captures lambda]] (peek body)
         {:keys [extent identities order]} attrs
         k (count identities)
         maps (vec (butlast body))]
@@ -33,10 +33,10 @@
           algebra {:select (fn [& _] (require! false :conditional))
                    :plus (partial binary 'raster.numeric/+)
                    :times (partial binary 'raster.numeric/*)}
-          env (reduce (fn [env [_ _ ids [_ _ args _ f]]]
-                        (into env (zipmap ids (ir/region f (mapv env args) algebra))))
+          env (reduce (fn [env [_ _ ids [_ _ args scalars f]]]
+                        (into env (zipmap ids (ir/region f (mapv env (into args scalars)) algebra))))
                       (zipmap inputs params) maps)
-          row (ir/region lambda (into carry (map env arrays)) algebra)
+          row (ir/region lambda (into carry (map env (into arrays captures))) algebra)
           updates (subvec row 0 k)
           _ (require! (= (range k) (map :next updates)) :dependent-carry)
           outputs (mapv (fn [id]

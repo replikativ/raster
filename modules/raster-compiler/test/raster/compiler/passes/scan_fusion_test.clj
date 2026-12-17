@@ -86,3 +86,20 @@
         result #(last (ir/interpret % [[3.0] [1e20] [-1e20] [1.0]]))]
     (is (= [0.0] (result (r/vjp program))))
     (is (= [0.0] (result (fusion/fuse (r/vjp program)))))))
+
+(deftest capture-availability
+  (doseq [capture '[start a] n [0 4]]
+    (let [[tag facts [producer _ fold] outs] (chain n :left :left 0.0 '[b])
+          consumer (list '= 'm '[z]
+                         (list 'map {:index 'i :extent n} '[y] [capture capture]
+                               '(lambda [x u v]
+                                  (region [] [(raster.numeric/+ u (raster.numeric/* x v))]))))
+          p (list tag facts [producer consumer fold] outs)
+          args [(mapv double (range n)) 0.5]
+          {:keys [program decisions]} (fusion/inspect p)]
+      ;; A final carry is available only once its producing loop ends.
+      (is (= (if (= capture 'a) :capture :compose) (:reason (second decisions))))
+      (is (= (ir/interpret p args) (ir/interpret program args)))
+      (let [d (r/vjp p {:wrt '[start]})]
+        (is (= (ir/interpret d (conj args 1.0))
+               (ir/interpret (fusion/fuse d) (conj args 1.0))))))))

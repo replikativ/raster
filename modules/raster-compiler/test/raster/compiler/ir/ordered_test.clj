@@ -52,7 +52,7 @@
              [:fold (replace-op 1 #(assoc-in % [1 :order] :tree))]
              [:fold (replace-op 1 #(assoc-in % [1 :accumulators] '[b a]))]
              [:domain (replace-op 1 #(assoc-in % [1 :algebra] [{}]))]
-             [:grammar (replace-op 0 #(assoc % 3 '[t0]))]
+             [:capture (replace-op 0 #(assoc % 3 '[t0]))]
              [:grammar (region '(lambda [x] (region [] [(clojure.core/+ x x)])))]
              [:unbound (region '(lambda [x] (region [] [y])))]
              [:unbound (region '(lambda [x] (region [(let-value z :double z)] [z])))]

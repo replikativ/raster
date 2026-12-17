@@ -52,7 +52,7 @@
                    (contribute z [dz (bind 'select x 0.0 (or mask 1.0))]))))
     env))
 
-(defn- pull-region [lambda k live optional]
+(defn- pull-region [lambda k live optional elements captures]
   (let [params (names "p" (count (second lambda)))
         locals (volatile! [])
         bind (fn [op & args]
@@ -64,7 +64,9 @@
                                           :select (partial bind 'select)})
         primal @locals
         active (active-results primal params results k live)
-        guarded? (boolean (varying? primal params results k live optional))
+        ;; A captured scalar has no contribution before the first row,
+        ;; including when the loop is empty.
+        guarded? (boolean (or (seq captures) (varying? primal params results k live optional)))
         seeds (mapv (fn [i name]
                       (cond-> [name]
                         (or (and guarded? (< i k)) (optional i))
@@ -76,25 +78,31 @@
                        env))
         initial (reduce (fn [env i] (contribute env (results i) (seeds i))) {} (sort active))
         adjoints (reduce (partial transpose-binding bind contribute) initial (rseq primal))
-        emit (fn [x]
-               (let [[v mask] (get adjoints x [0.0 0.0])]
+        sums (mapv vector (names "c" (count captures)) (names "b" (count captures)))
+        bars (reduce (fn [env [i prior]]
+                       (let [x (params i)]
+                         (assoc env x (if-let [dx (env x)] (add-bars bind prior dx) prior))))
+                     adjoints (map vector captures sums))
+        emit (fn [i]
+               (let [[v mask] (get bars (params i) [0.0 0.0])]
                  (cond (not guarded?) [v]
                        mask [(bind 'select mask v 0.0) mask]
                        :else [v 1.0])))
-        outputs (into [] (mapcat emit) params)
+        ports (vec (concat (range k) captures elements))
+        outputs (into [] (mapcat emit) ports)
         [needed kept] (slice @locals outputs)
         reads (vec (keep-indexed #(when (needed %2) %1) params))
         row-seeds (filterv active (range k (count seeds)))
-        accs (vec (mapcat identity (take k seeds)))
+        accs (vec (mapcat identity (concat (take k seeds) sums)))
         arguments (into accs (mapcat seeds) row-seeds)]
-    {:reads reads :accumulators accs :row-seeds row-seeds :guarded? guarded?
+    {:ports ports :reads reads :accumulators accs :row-seeds row-seeds :guarded? guarded?
      :active-params (set (keep-indexed #(when (contains? adjoints %2) %1) params))
      :lambda (list 'lambda (into arguments (map params reads)) (list 'region (vec kept) outputs))}))
 
-(defn- save-carries [[_ id results [_ attrs arrays _ [_ params [_ locals row]]] :as eq] ports ids]
+(defn- save-carries [[_ id results [_ attrs arrays captures [_ params [_ locals row]]] :as eq] ports ids]
   (if (empty? ports) eq
       (list '= id (into results ids)
-            (list 'scan attrs arrays []
+            (list 'scan attrs arrays captures
                   (list 'lambda params (list 'region locals (into row (map params ports))))))))
 
 (defn- pointwise [emit! shape a b]
@@ -112,11 +120,17 @@
     (case (count bar) 0 [0.0 0.0] 1 [(first bar) 1.0] bar)
     [(or (first bar) 0.0)]))
 
-(defn vjp
-  "Return a checked joint program. Inputs are primals then one seed per
-  output position. Outputs are primals then cotangents in input order."
-  [program]
-  (let [[_ {:keys [values inputs]} body outs] (ir/validate! program)
+(defn- influenced
+  "Conservative equation-level activity. Passive operands may still be
+  primal reads, but never require adjoint storage."
+  [body wrt]
+  (reduce (fn [active [_ _ ids [_ attrs arrays captures]]]
+            (if (some active (concat (:identities attrs) arrays captures))
+              (into active ids) active))
+          (set wrt) body))
+
+(defn- joint [[_ {:keys [values inputs]} body outs] wrt]
+  (let [active (influenced body wrt)
         reserved (into (set (keys values)) (map second body))
         counter (volatile! -1)
         fresh (fn [] (loop [] (let [x (symbol (str "r" (vswap! counter inc)))]
@@ -136,7 +150,7 @@
                   ids))
         bars (volatile! {})
         add! (fn [x dx]
-               (when (symbol? x)
+               (when (active x)
                  (let [dims (shape x)
                        total (if-let [old (@bars x)]
                                (pointwise emit! dims old dx)
@@ -144,14 +158,19 @@
                    (vswap! bars assoc x total))))
         bar (fn [x] (first (or (@bars x) (pointwise emit! (shape x) [] []))))]
     (doseq [[x seed] (map vector outs seeds)] (add! x [seed]))
-    (letfn [(transpose [[_ _ results [kind attrs arrays _ f] :as equation]]
+    (letfn [(transpose [[_ _ results [kind attrs arrays captures f] :as equation]]
               (if-not (some @bars results) equation
                 (let [{:keys [extent identities order]} attrs
                       k (count identities)
                       live (set (keep-indexed #(when (@bars %2) %1) results))
                       optional (set (filter #(= 2 (count (@bars (results %)))) live))
-                      {:keys [reads accumulators lambda row-seeds active-params guarded?]}
-                      (pull-region f k live optional)
+                      operands (vec (concat identities arrays captures))
+                      split (+ k (count arrays))
+                      requested (fn [lo hi] (filterv #(active (operands %)) (range lo hi)))
+                      elements (requested k split)
+                      scalars (requested split (count operands))
+                      {:keys [ports reads accumulators lambda row-seeds active-params guarded?]}
+                      (pull-region f k live optional elements scalars)
                       stride (if guarded? 2 1)
                       saved (vec (take-while #(< % k) reads))
                       ;; An existing scan row may already expose the exact
@@ -162,24 +181,40 @@
                       extra (mapv (fn [_] (value! [extent])) missing)
                       lookup (merge existing (zipmap (map params missing) extra))
                       tape (mapv #(lookup (params %)) saved)
-                      initial (into [] (mapcat #(initial-bar guarded? (@bars %))) (take k results))
-                      ports (into (vec (mapcat #(@bars (results %)) row-seeds))
-                                  (concat tape (map #(arrays (- % k)) (drop (count saved) reads))))
-                      op (if (zero? k) kind 'scan)
+                      initial (into (vec (mapcat #(initial-bar guarded? (@bars %)) (take k results)))
+                                    (repeat (* stride (count scalars)) 0.0))
+                      [rows constants] (split-with #(< % split) (drop (count saved) reads))
+                      sources (vec (concat (mapcat #(@bars (results %)) row-seeds)
+                                           tape (map operands rows)))
+                      op (if (seq initial) 'scan kind)
                       attrs (cond-> {:index 'i :extent extent}
-                              (pos? k) (assoc :order (if (= order :left) :right :left)
-                                              :identities initial :accumulators accumulators
-                                              :dtypes (vec (repeat (count initial) :double))))
-                      shapes (mapcat #(repeat stride %) (concat (repeat k []) (map shape arrays)))
+                              (seq initial) (assoc :order (if (= order :left) :right :left)
+                                                   :identities initial :accumulators accumulators
+                                                   :dtypes (vec (repeat (count initial) :double))))
+                      shapes (concat (repeat (count initial) [])
+                                     (mapcat #(repeat stride (shape (operands %))) elements))
                       gradients (when (seq shapes)
-                                  (emit! shapes (list op attrs ports [] lambda)))]
-                  (doseq [[i x dx] (map vector (range) (concat identities arrays) (partition stride gradients))
+                                  (emit! shapes (list op attrs sources (mapv operands constants) lambda)))]
+                  (doseq [[i dx] (map vector ports (partition stride gradients))
                           :when (or (active-params i) (and (< i k) (live i)))]
-                    (add! x (vec dx)))
+                    (add! (operands i) (vec dx)))
                   (save-carries equation missing extra))))]
       (let [forward (reverse (mapv transpose (rseq body)))
-            outputs (into outs (map bar inputs))
+            outputs (into outs (map bar wrt))
             equations (into (vec forward) @reverse-body)
             facts {:values @types :inputs (into inputs seeds) :effects #{}
                    :equations (zipmap (map second equations) (repeat {:effects #{} :aliases {}}))}]
         (ir/validate! (list 'soac-program facts equations outputs))))))
+
+(defn vjp
+  "Inputs are primals then one seed per output position. Results are
+  primals then cotangents in :wrt order (defaults to all inputs)."
+  ([program] (vjp program {}))
+  ([program options]
+   (let [[_ {:keys [inputs]}] (ir/validate! program)
+         wrt (get options :wrt inputs)]
+     (when-not (and (map? options) (every? #{:wrt} (keys options))
+                    (vector? wrt) (= (count wrt) (count (set wrt)))
+                    (every? (set inputs) wrt))
+       (throw (ex-info "Expected distinct input names in :wrt" {:declined :wrt})))
+     (joint program wrt))))

@@ -256,3 +256,33 @@
         expected [[1.0 4.0] [4.0 0.0] [5.0]]]
     (is (= expected (j/run graph args)))
     (cases/devices (jp/plan graph) [args] 1 [expected])))
+
+(deftest scalar-capture-targets
+  ;; Scale and offset before reduction, with scale used a second time
+  ;; inside the loop. Only model parameters are active.
+  (let [n 65
+        [tag facts [[_ _ _ [_ attrs]]]] (ordered-probe/prefix-loss n)
+        facts (-> facts
+                  (assoc :inputs '[x start offset])
+                  (assoc-in [:values 'offset] (get-in facts [:values 'start]))
+                  (update :values select-keys '[x start offset row total])
+                  (update :equations select-keys '[square sum]))
+        p (list tag facts
+                [(list '= 'square '[row]
+                       (list 'map {:index 'i :extent n} '[x] '[start offset]
+                             '(lambda [x s b] (region [] [(raster.numeric/+ (raster.numeric/* x s) b)]))))
+                 (list '= 'sum '[total]
+                       (list 'reduce attrs '[row] '[start]
+                             '(lambda [a y s] (region [] [(raster.numeric/+ a (raster.numeric/* y s))]))))]
+                '[total])
+        args [(vec (repeat n 2.0)) 0.5 0.25]
+        planes (fn [vs] (mapv #(if (vector? %) % [%]) vs))
+        d (reverse-ad/vjp p {:wrt '[offset start]})
+        joint (conj args 1.0)]
+    (is (= [(+ 0.5 (* n 0.625)) (* n 0.5) (+ 1.0 (* n 2.25))]
+           (ordered/interpret d joint)))
+    (check-tree p 32 [args (assoc args 1 -0.5)])
+    (doseq [[program xs] [[p args] [d joint] [(forward/jvp p) (into args args)]]
+            fuse? [true false]]
+      (let [plan (jp/plan (bridge/lower program) {:fuse? fuse?})]
+        (cases/devices plan [(planes xs)] 1 [(planes (ordered/interpret program xs))])))))

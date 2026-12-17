@@ -126,3 +126,58 @@
       (is (= [(orient [1.0 4.0]) (orient [4.0 0.0]) 5.0] (evaluate false)))
       ;; An explicitly supplied zero cotangent still multiplies infinity.
       (is (Double/isNaN (last (evaluate true)))))))
+
+(defn- captured [n order]
+  (let [scalar (fixture/tensor []) array (fixture/tensor [n])]
+    (list 'soac-program
+          {:inputs '[obs rate bias] :effects #{}
+           :values {'obs array 'rate scalar 'bias scalar 'total scalar 'ys array}
+           :equations {'step {:effects #{} :aliases {}}}}
+          [(list '= 'step '[total ys]
+                 (list 'scan {:index 'i :extent n :order order :accumulators '[a]
+                              :identities '[bias] :dtypes [:double]}
+                       '[obs] '[rate bias rate]
+                       '(lambda [a x r b r2]
+                          (region [(let-value u :double (raster.numeric/+ x b))]
+                                  [(raster.numeric/+ (raster.numeric/* a r) u)
+                                   (raster.numeric/* u r2)]))))]
+          '[total ys])))
+
+(deftest selective-capture-transpose
+  (doseq [n [0 1 2 7] order [:left :right]]
+    (let [p (captured n order)
+          xs (mapv double (range n))
+          args [xs 0.75 0.25]
+          dir [(vec (repeat n 0.0)) 0.25 -0.5]
+          seeds [1.0 xs]
+          joint (into args seeds)
+          d (r/vjp p {:wrt '[bias rate]})
+          [total ys db dr] (ir/interpret d joint)
+          objective #(dot (ir/interpret p (shift args dir %)) seeds)
+          fd (/ (- (objective 1e-5) (objective -1e-5)) 2e-5)
+          pull (dot [dr db] (rest dir))]
+      (is (= [total ys] (ir/interpret (r/vjp p {:wrt []}) joint)))
+      (is (= [dr db] (take-last 2 (ir/interpret (r/vjp p) joint))))
+      (is (= pull (dot seeds (drop 2 (ir/interpret (f/jvp p) (into args dir))))))
+      (is (< (abs (- pull fd)) 1e-7))
+      ;; One checkpoint for the nonlinear carry. No broadcast tape for
+      ;; scalar inputs and no observation cotangent or mask planes.
+      (is (= 3 (count (nth (first (nth d 2)) 2))))
+      (is (every? #(empty? (get-in (second d) [:values % :shape]))
+                  (mapcat #(nth % 2) (rest (nth d 2)))))))
+  (doseq [opts [{:wrt '[missing]} {:wrt '[rate rate]} {:wrt nil} {:wtr '[rate]}]]
+    (is (thrown? Exception (r/vjp (captured 2 :left) opts)))))
+
+(deftest capture-contribution-order
+  ;; An initial numeric zero would lose the sign of a lone -0.0.
+  (doseq [[n xs expected] [[0 [] 0.0] [1 [-0.0] -0.0] [3 [1e20 -1e20 1.0] 1.0]]]
+    (let [a (fixture/tensor [n]) s (fixture/tensor [])
+          p (list 'soac-program
+                  {:inputs '[x scale] :values {'x a 'scale s 'y a} :effects #{}
+                   :equations {'m {:effects #{} :aliases {}}}}
+                  [(list '= 'm '[y] (list 'map {:index 'i :extent n} '[x] '[scale]
+                                          '(lambda [x s] (region [] [(raster.numeric/* x s)]))))]
+                  '[y])
+          d (r/vjp p {:wrt '[scale]})
+          [_ ds] (ir/interpret d [xs 2.0 (vec (repeat n 1.0))])]
+      (is (= (Double/doubleToRawLongBits expected) (Double/doubleToRawLongBits ds))))))

@@ -1,6 +1,6 @@
 (ns raster.compiler.ir.ordered
   "Closed FP64 fragment of TypedSOAC. Pointwise regions and bidirectional scans.
-  Immutable tensors, no captures, alias promises or implicit effect roots."
+  Immutable tensors with explicit rank-zero captures, no alias promises or implicit effect roots."
   (:require [pattern.nanopass.dialect :as dialect :refer [def-dialect]]))
 
 (def-dialect OrderedSOAC
@@ -15,9 +15,9 @@
   (Lambda [l :enforce] (lambda [(?:* ?sym:parameter)] ?r))
   (Operation [o :enforce]
              (scalar ?m [(?:* ?sym:array)] [] ?l)
-             (scan ?m [(?:* ?sym:array)] [] ?l)
-             (map ?m [(?:* ?sym:array)] [] ?l)
-             (reduce ?m [(?:* ?sym:array)] [] ?l))
+             (scan ?m [(?:* ?sym:array)] [(?:* ?sym:capture)] ?l)
+             (map ?m [(?:* ?sym:array)] [(?:* ?sym:capture)] ?l)
+             (reduce ?m [(?:* ?sym:array)] [(?:* ?sym:capture)] ?l))
   (Equation [q :enforce] (= ?sym [(?:+ ?sym:result)] ?o))
   (Program [p :enforce] (soac-program ?m [(?:* q)] [(?:* ?sym:output)]))
   (entry Program))
@@ -50,7 +50,7 @@
       (doseq [x results] (scope! bound x)))))
 
 (defn- check-equation! [{:keys [values equations]} bound
-                         [_ id results [kind attrs arrays _ lambda]]]
+                         [_ id results [kind attrs arrays captures lambda]]]
   (let [{:keys [index extent accumulators identities dtypes order]} attrs
         fold? (#{'reduce 'scan} kind)
         scalar? (= 'scalar kind)
@@ -81,7 +81,8 @@
     (require! (every? #(and (bound %) (= shape (:shape (values %)))) arrays) :operand id)
     (require! (= (mapv #(if (< % n) [] shape) (range (count results)))
                  (mapv #(:shape (values %)) results)) :shape id)
-    (check-region! lambda index (+ n (count arrays)) (count results) id)
+    (require! (every? #(and (bound %) (= [] (:shape (values %)))) captures) :capture id)
+    (check-region! lambda index (+ n (count arrays) (count captures)) (count results) id)
     (into bound results)))
 
 (defn validate!
@@ -119,9 +120,10 @@
                       (zipmap params args) locals)]
       (mapv #(term env %) results))))
 
-(defn- execute [algebra env [_ _ results [kind attrs arrays _ lambda]]]
+(defn- execute [algebra env [_ _ results [kind attrs arrays captures lambda]]]
   (let [{:keys [extent identities order]} attrs
-        sources (mapv env arrays)]
+        sources (mapv env arrays)
+        constants (mapv env captures)]
     (if (= 'scalar kind)
       (into env (zipmap results (region lambda sources algebra)))
       (let [initial (mapv #(if (symbol? %) (env %) %) identities)
@@ -130,7 +132,7 @@
             blank (vec (repeat extent nil))
             step (fn [[carry rows] i]
                    (let [args (into carry (map #(% i)) sources)
-                         row (region lambda args algebra)]
+                         row (region lambda (into args constants) algebra)]
                      [(subvec row 0 k)
                       (mapv #(assoc %1 i %2) rows (subvec row k))]))
             [final rows] (reduce step [initial (vec (repeat (- (count results) k) blank))] indices)]

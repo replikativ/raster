@@ -10,7 +10,7 @@
   before the loop starts, including when the domain is empty."
   [body]
   (reduce-kv
-   (fn [{:keys [owners] :as plan} i [_ id results [kind attrs arrays]]]
+   (fn [{:keys [owners] :as plan} i [_ id results [kind attrs arrays captures]]]
      (let [source (reduce max -1 (keep owners arrays))
            [_ _ _ [producer domain]] (get body source)
            reason (cond
@@ -19,6 +19,7 @@
                     (not= (:extent attrs) (:extent domain)) :extent
                     (and (:order attrs) (not= (:order attrs) (:order domain))) :direction
                     (some #(>= (get owners % -1) source) (:identities attrs)) :initial-state
+                    (some #(>= (get owners % -1) source) captures) :capture
                     :else :compose)
            anchor (if (= :compose reason) source i)]
        (-> plan
@@ -42,8 +43,10 @@
         results (mapcat #(nth % 2) members)
         internal (set results)
         arrays (vec (distinct (remove internal (mapcat #(nth (last %) 2) members))))
+        captures (vec (distinct (mapcat #(nth (last %) 3) members)))
+        ports (into arrays captures)
         fresh (let [n (volatile! -1)] (fn [] (symbol (str "s" (vswap! n inc)))))
-        params (mapv (fn [_] (fresh)) arrays)
+        params (mapv (fn [_] (fresh)) ports)
         locals (volatile! [])
         bind (fn [op & args]
                (let [x (fresh)]
@@ -51,11 +54,11 @@
                  x))
         algebra {:select (partial bind 'select) :plus (partial bind 'raster.numeric/+)
                  :times (partial bind 'raster.numeric/*)}
-        step (fn [state [_ _ ids [_ attrs inputs _ lambda]]]
+        step (fn [state [_ _ ids [_ attrs inputs scalars lambda]]]
                (let [init (:identities attrs)
                      k (count init)
                      carries (mapv (fn [_] (fresh)) init)
-                     args (into carries (map (:env state)) inputs)
+                     args (into carries (map (:env state)) (into inputs scalars))
                      row (ir/region lambda args algebra)]
                  (-> state
                      (update :env into (zipmap ids row))
@@ -64,12 +67,12 @@
                      (update :final into (take k ids))
                      (update :rows into (filter visible) (drop k ids)))))
         {:keys [env initial accs final rows]}
-        (reduce step {:env (zipmap arrays params) :initial [] :accs [] :final [] :rows []} members)
+        (reduce step {:env (zipmap ports params) :initial [] :accs [] :final [] :rows []} members)
         ids (into final rows)
         attrs {:index 'i :extent (:extent domain) :order (:order domain)
                :accumulators accs :identities initial :dtypes (vec (repeat (count accs) :double))}
         lambda (list 'lambda (into accs params) (list 'region @locals (mapv env ids)))]
-    (list '= id ids (list 'scan attrs arrays [] lambda))))
+    (list '= id ids (list 'scan attrs arrays captures lambda))))
 
 (defn- rewrite [[tag facts body outputs :as program] {:keys [owners groups decisions]}]
   (let [visible (boundary body outputs owners)

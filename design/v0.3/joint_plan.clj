@@ -56,11 +56,11 @@
 (defn- choose [flag yes no] (str "((" flag ")!=0.0?(" yes "):(" no "))"))
 
 (defn- fold! [[_ {:keys [inputs]} [equation]] sources dst emit-locals!]
-  (let [[_ _ _ [_ {:keys [extent identities order]} arrays _ lambda]] equation
+  (let [[_ _ _ [_ {:keys [extent identities order]} arrays captures lambda]] equation
         ids (range (count identities))
         names (mapv #(str "carry" %) ids)
         env (zipmap inputs sources)
-        operands (into names (map env arrays))
+        operands (into names (map env (into arrays captures)))
         serial (volatile! -1)
         bind (fn [expr]
                (let [v (str "tmp" (vswap! serial inc))]

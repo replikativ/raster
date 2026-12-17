@@ -114,6 +114,11 @@ must already have resolved the numerical operations.
 * A map computes one row of a tuple per index. A scalar region computes
   one tuple of rank-zero values. This keeps a scalar seed distinct from
   an array of length one, even when both occupy one backend slot.
+* Maps, reductions and scans declare immutable scalar captures in their
+  fourth field. Lambda arguments are incoming carries, row elements and
+  captured scalars, in that order. Every capture must be an earlier
+  rank-zero value. A consumer of a scan's terminal value cannot fuse
+  into that scan. A captured parameter needs no per-row checkpoint.
 * A reduce with `:order :left` visits indices in increasing order. Each
   transition reads the same incoming tuple, then replaces all carries
   together. On an empty domain it returns its initial tuple unchanged.
@@ -142,9 +147,20 @@ is evaluated by the pass.
 The [reverse pass](../../modules/raster-compiler/src/raster/compiler/passes/reverse.clj)
 takes the same program and produces another checked program. Its input
 ports are the primal inputs followed by a seed for each output position.
-It returns the primal outputs followed by a cotangent for each input.
-Contributions to a repeated value accumulate in deterministic occurrence
-order. Inactive inputs receive shape-correct zeros.
+By default the results are primal outputs followed by one cotangent per
+input. For example, `(vjp p {:wrt '[scale offset]})` requests only the
+two named gradients in that order. A forward pass marks equations that
+may depend on the selected inputs. Passive observations remain available
+as coefficients without requiring observation cotangent arrays. Requested
+inputs with no contribution receive shape-correct zeros.
+
+A captured scalar's cotangent is a reverse-loop carry. Each occurrence
+accumulates separately, in reverse traversal order for scans and folds
+and increasing index order for maps. The carry starts absent, preserving
+a lone negative zero. Repeated ports combine in occurrence order after
+the loop. This keeps accumulation in the same language as the primal
+and allows further differentiation. Activity is conservative across the
+results of a single equation. It does not minimize all carry storage.
 
 1. Trace the region once symbolically into scalar SSA. Close the live
    output set over incoming carry dependencies until it stops growing.
@@ -427,9 +443,9 @@ general affine composition remain open.
   and keep the row alive until the last reverse read.
 * Exercise the old [scalar capture tests](../../test/raster/ad/normalized_scalar_capture_test.clj)
   and [indexed scan tests](../../test/raster/ad/scan_gather_test.clj) before
-  replacing inherited AD. They require active-input selection, immutable
-  scalar captures, Float/Double coverage and scatter-add for repeated
-  gather indices. These are important for hierarchical likelihoods.
+  replacing inherited AD. The FP64 fragment now covers scalar captures and
+  active input selection. Float coverage and scatter-add for repeated
+  gather indices remain open. These are important for hierarchical likelihoods.
 * A structural proof of independent associative updates does not grant
   permission to reorder elements. The current tree uses contiguous ranges.
   Any future strided reduction must separately justify permutation.

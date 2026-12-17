@@ -3,7 +3,7 @@
   input. Input and output ports are primals followed by tangents."
   (:require [raster.compiler.ir.ordered :as ir]))
 
-(defn- lift-region [lambda carry-count index]
+(defn- lift-region [lambda carry-count array-count index]
   ;; Rebind the entire lexical scope. Never derive a name from a user name.
   (let [counter (volatile! -1)
         fresh (fn [] (loop [] (let [id (symbol (str "s" (vswap! counter inc)))]
@@ -25,7 +25,8 @@
         pairs (mapv (fn [_] [(fresh) (fresh)]) (second lambda))
         flatten-ports (fn [xs] (into (mapv first xs) (map second xs)))
         carries (flatten-ports (take carry-count pairs))
-        parameters (into carries (flatten-ports (drop carry-count pairs)))
+        [elements captures] (split-at array-count (drop carry-count pairs))
+        parameters (into (into carries (flatten-ports elements)) (flatten-ports captures))
         values (ir/region lambda pairs algebra)
         outputs (into (flatten-ports (take carry-count values))
                       (flatten-ports (drop carry-count values)))]
@@ -37,15 +38,15 @@
         available (remove (set names) (map #(symbol (str "t" %)) (range)))
         tangent (zipmap names available)
         both (fn [ids] (into ids (map tangent ids)))
-        lift (fn [[_ id results [kind attrs arrays _ lambda]]]
+        lift (fn [[_ id results [kind attrs arrays captures lambda]]]
                (let [n (count (:accumulators attrs))
-                     [accs f] (lift-region lambda n (:index attrs))
+                     [accs f] (lift-region lambda n (count arrays) (:index attrs))
                      attributes (cond-> attrs
                                   (pos? n) (assoc :accumulators accs)
                                   (pos? n) (update :identities into (map #(get tangent % 0.0) (:identities attrs)))
                                   (pos? n) (update :dtypes into (repeat n :double)))]
                  (list '= id (into (both (subvec results 0 n)) (both (subvec results n)))
-                       (list kind attributes (both arrays) [] f))))
+                       (list kind attributes (both arrays) (both captures) f))))
         ;; Transformation evidence from a prior optimizer belongs to its
         ;; original equations. Publish only facts justified by this pass.
         fresh-facts {:inputs (both inputs) :effects #{}
