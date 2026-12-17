@@ -77,3 +77,19 @@
            :reduce (vec (keep-indexed #(when (zero? %2) %1) strides))
            :operands [other {:port :seed :encoding seed-encoding :strides result
                              :planes (storage/planes dtype seed-encoding size)}])))
+
+(defn bf16-matrix [{:keys [extents operands result dtype] axes :reduce}]
+  (admit! (and (= dtype :float) (every? #(= :bf16 (:encoding %)) operands)) :precision)
+  (admit! (and (= 3 (count extents)) (= 1 (count axes))) :axes)
+  (let [r (first axes)
+        [j i] (sort-by result (remove #{r} (range 3)))
+        [m n k] (mapv extents [i j r])
+        side (fn [outer inner extent]
+               (let [arg (first (filter #(zero? (get-in % [:strides inner])) operands))
+                     strides (when arg (mapv (:strides arg) [outer r]))]
+                 (admit! (or (= [k 1] strides) (= [1 extent] strides)) :strides)
+                 {:port (:port arg) :transposed? (not= [k 1] strides)}))]
+    (admit! (= [n 1 0] (mapv result [i j r])) :strides)
+    (admit! (<= (max (*' m k) (*' n k) (*' m n)) Integer/MAX_VALUE) :index-range)
+    (let [args [(side i j m) (side j i n)]]
+      {:ports (mapv :port args) :transpose (mapv :transposed? args) :shape [m n k]})))

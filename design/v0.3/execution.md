@@ -71,10 +71,25 @@ part of any executable cache identity. The schedule alone is insufficient.
 
 [training_plan.clj](training_plan.clj) describes the six-command projection
 step. [training_cpu.clj](training_cpu.clj) interprets it with finite BF16
-inputs and wide reference sums. [cuda_training.clj](cuda_training.clj)
+inputs and wide reference sums. [training_device.clj](training_device.clj)
 checks each implementation's ordered ports and storage extent before
-binding. CUDA uses whole, independently allocated buffers and two fixed
-placements. The native executable serializes all commands in program order.
+binding. Both GPU providers use whole, independently allocated buffers
+and two fixed placements. They share one reserve, submit, wait and publish
+loop. The training fixture owns the two-way weight rotation and snapshot
+policy. Neither belongs in the portable planner.
+
+[joint_contraction.clj](joint_contraction.clj) derives matrix axes, port
+order and transposition for both providers from the forward or pullback
+equation. [opencl_training.clj](opencl_training.clj) lowers each output
+element to a scalar FP32 reduction over BF16 inputs on a little-endian
+device. It caps local width at 64 and the device limit. The in-order
+queue records a single completion event on the final launch. A dedicated
+test exercises 31 updates with three initial uploads, two recordings and
+no snapshot downloads. Each step still waits on the host. This baseline
+makes no claim about tiling, peak throughput or vendor portability.
+
+[cuda_training.clj](cuda_training.clj) selects the CUDA lowering.
+The native executable serializes all commands in program order.
 Its final event covers both the input gradient and the independent weight
 update. Graph destruction retires submissions before the executable, graph,
 prepared calls and context lease. Per-command profiling remains on ordered
@@ -83,17 +98,19 @@ submission. A native graph is optional and requires the 64-bit driver ABI.
 D2 checks the concrete input leases, write spans, allocation generations
 and capacities atomically with reservation. The scalar forked cache case
 exercises publication and failure rules only. Real attention, page tables,
-OpenCL queue lowering, asynchronous overlap and distributed transfers remain
-separate integration gates. For OpenCL, first run the same template with
-one in-order queue. For multiple queues, require explicit producer events
-and a join over every terminal command. Neither path needs CUDA graph APIs.
+asynchronous overlap and distributed transfers remain separate integration
+gates. For multiple queues, require explicit producer events and a join
+over every terminal command. A last-launch event suffices only when every
+other command is ordered before it.
 
 Run from the repository root with JDK 25. The first two commands are CPU only.
+The OpenCL test requires an available OpenCL device and driver.
 The last two need CUDA and NVRTC with CUDA_HOME set.
 
 ```sh
 clojure -Srepro -Sdeps '{:paths ["design/v0.3"]}' -M design/v0.3/command_cases.clj
 clojure -J-Xmx1g -Srepro -Sdeps '{:paths ["verified" "design/v0.3"]}' -M -m d2.owner-test
+design/v0.3/check-opencl-training
 design/v0.3/check-cuda-training
 design/v0.3/check-cuda-training --probe
 ```

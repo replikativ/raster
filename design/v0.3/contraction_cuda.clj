@@ -5,22 +5,6 @@
 (def mma-policy
   {:sum-policy :unordered :product :mma-bf16-f32 :accumulator :float})
 
-(defn- matrix [{:keys [extents operands result dtype] axes :reduce}]
-  (admit! (and (= dtype :float) (every? #(= :bf16 (:encoding %)) operands)) :precision)
-  (admit! (and (= 3 (count extents)) (= 1 (count axes))) :axes)
-  (let [r (first axes)
-        [j i] (sort-by result (remove #{r} (range 3)))
-        [m n k] (mapv extents [i j r])
-        side (fn [outer inner extent]
-               (let [arg (first (filter #(zero? (get-in % [:strides inner])) operands))
-                     strides (when arg (mapv (:strides arg) [outer r]))]
-                 (admit! (or (= [k 1] strides) (= [1 extent] strides)) :strides)
-                 {:port (:port arg) :transposed? (not= [k 1] strides)}))]
-    (admit! (= [n 1 0] (mapv result [i j r])) :strides)
-    (admit! (<= (max (*' m k) (*' n k) (*' m n)) Integer/MAX_VALUE) :index-range)
-    (let [args [(side i j m) (side j i n)]]
-      {:ports (mapv :port args) :transpose (mapv :transposed? args) :shape [m n k]})))
-
 (defn- tile [{[m n k] :shape :as matrix}
              {:keys [sm warp-size max-threads max-shared max-grid]}]
   (admit! (and (every? pos-int? [sm warp-size max-threads max-shared max-grid])
@@ -58,7 +42,7 @@
     (admit! (every? #(= :bf16 (:encoding %)) (vals ports)) :precision))
   (let [ir (cond-> (c/bind-batch (c/recover graph) lanes ports)
              pull (c/pullback (:port pull) (:seed-encoding pull)))]
-    {:ir ir :arithmetic arithmetic :matrix (matrix ir)}))
+    {:ir ir :arithmetic arithmetic :matrix (c/bf16-matrix ir)}))
 
 (defn plan [graph request]
   (let [{:keys [matrix] :as a} (analyze graph request)]

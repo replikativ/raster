@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+exec clojure -Srepro -J--enable-native-access=ALL-UNNAMED -J--add-modules=jdk.incubator.vector \
+  -J-Xss8m -J-Xmx3500m -J-XX:ActiveProcessorCount=4 \
+  -Sdeps '{:paths ["src" "modules/raster-core/src" "modules/raster-compiler/src" "design/v0.3"]}' \
+  -M design/v0.3/opencl_training_cases.clj "$@"

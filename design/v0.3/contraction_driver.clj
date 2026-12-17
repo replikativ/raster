@@ -8,7 +8,7 @@
       device {:sm sm :warp-size warp :max-threads threads :max-shared shared :max-grid grid}
       graph (projection m k)]
   (doseq [n batches port (if pull? [nil 0 1] [nil])]
-    (let [req (cond-> (request device n) port (assoc :pull {:port port :seed-encoding :bf16}))
+    (let [req (cond-> (request device n cuda/mma-policy) port (assoc :pull {:port port :seed-encoding :bf16}))
           {:keys [source schedule] :as compiled} (cuda/compile-best graph req)
           {:keys [blocks threads shared-bytes ports shape transpose fallback]} schedule
           stem (str n (when port (str "-d" port)))

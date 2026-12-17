@@ -35,7 +35,7 @@
 
 (deftest contracts
   (let [g (projection 48 160)
-        req (request device 24)
+        req (request device 24 cuda/mma-policy)
         p (cuda/plan g req)
         reject (fn [r] (decline #(cuda/plan g r)))]
     (is (= [24 48 160] (get-in p [:ir :extents])))
@@ -60,7 +60,7 @@
 
 (deftest coverage
   (doseq [m [64 128] k [32 160 384] n [8 24 32] threads [32 64 128] grid [2 4 8]
-          :let [req (request (assoc device :max-threads threads :max-grid grid) n)
+          :let [req (request (assoc device :max-threads threads :max-grid grid) n cuda/mma-policy)
                 {:keys [blocks rows warps fragments shared-bytes stripe-elements stripe-step]}
                 (:schedule (cuda/plan (projection m k) req))]]
     (is (= m (* blocks rows)))
@@ -104,7 +104,7 @@
 
 (deftest pullback-scheduling
   (let [g (projection 64 96)
-        req (request device 32)
+        req (request device 32 cuda/mma-policy)
         pull #(assoc req :pull {:port % :seed-encoding :bf16})
         plan #(:schedule (cuda/compile-best g %))]
     (is (= [32 96 64] (:shape (plan (pull 0)))))
