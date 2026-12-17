@@ -6,7 +6,7 @@ review findings and the next end-to-end acceptance test. Carry the
 resident quantized projections and adapter training.
 
 The [checked array experiment](checked-array.md) now connects ordinary
-functional methods to V1, ordered AD and native CPU execution on the
+homogeneous Float and Double methods to V1, ordered AD and native CPU execution on the
 isolated classpath. [Delayed gradients on OpenCL](resident-model.md#delayed-ordered-gradients-on-opencl)
 exercise ownership and replay with the inherited driver. Public integration remains open.
 

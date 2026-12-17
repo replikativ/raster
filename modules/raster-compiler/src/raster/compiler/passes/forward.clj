@@ -3,7 +3,7 @@
   floating input. Input and output ports are primals followed by tangents."
   (:require [raster.compiler.ir.ordered :as ir]))
 
-(defn- lift-region [lambda carry-count array-count index]
+(defn- lift-region [dtype lambda carry-count array-count index]
   ;; Rebind the entire lexical scope. Never derive a name from a user name.
   (let [counter (volatile! -1)
         fresh (fn [] (loop [] (let [id (symbol (str "s" (vswap! counter inc)))]
@@ -11,14 +11,14 @@
         locals (volatile! [])
         bind (fn [op & args]
                (let [name (fresh)]
-                 (vswap! locals conj (list 'let-value name :double (apply list op args)))
+                 (vswap! locals conj (list 'let-value name dtype (apply list op args)))
                  name))
         add (partial bind 'raster.numeric/+)
         mul (partial bind 'raster.numeric/*)
         choose (partial bind 'select)
         algebra {:select (fn [[flag _] [a da] [b db]]
                            [(choose flag a b) (choose flag da db)])
-                 :constant (fn [x] [x 0.0])
+                 :constant (fn [x] [x (ir/literal dtype 0)])
                  :plus (fn [[x dx] [y dy]] [(add x y) (add dx dy)])
                  :times (fn [[x dx] [y dy]]
                           [(mul x y) (add (mul dx y) (mul x dy))])}
@@ -34,20 +34,21 @@
 
 (defn jvp [program]
   (let [[_ {:keys [inputs values] :as facts} body outs] (ir/validate! program)
+        dtype (ir/precision facts)
         names (concat inputs (mapcat #(nth % 2) body))
         available (remove (set names) (map #(symbol (str "t" %)) (range)))
         real (ir/differentiable-inputs facts)
-        tangent (zipmap (filter #(= :double (:dtype (values %))) names) available)
+        tangent (zipmap (filter #(= dtype (:dtype (values %))) names) available)
         spare (volatile! (remove (set (keys (:equations facts))) (drop (count tangent) available)))
         fresh (fn [] (let [id (first @spare)] (vswap! spare rest) id))
         both (fn [ids] (into ids (map tangent ids)))
         lift-region-op (fn [[_ id results [kind attrs arrays captures lambda]]]
                (let [n (count (:accumulators attrs))
-                     [accs f] (lift-region lambda n (count arrays) (:index attrs))
+                     [accs f] (lift-region dtype lambda n (count arrays) (:index attrs))
                      attributes (cond-> attrs
                                   (pos? n) (assoc :accumulators accs)
-                                  (pos? n) (update :identities into (map #(get tangent % 0.0) (:identities attrs)))
-                                  (pos? n) (update :dtypes into (repeat n :double)))]
+                                  (pos? n) (update :identities into (map #(get tangent % (ir/literal dtype 0)) (:identities attrs)))
+                                  (pos? n) (update :dtypes into (repeat n dtype)))]
                  (list '= id (into (both (subvec results 0 n)) (both (subvec results n)))
                        (list kind attributes (both arrays) (both captures) f))))
         lift (fn [[_ _ results [kind attrs [x indices]] :as eq]]

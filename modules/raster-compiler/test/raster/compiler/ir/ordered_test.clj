@@ -44,7 +44,7 @@
             [[:facts (with-facts (assoc facts :effects #{:io}))]
              [:facts (with-facts (assoc-in facts [:values 'y :ownership] :borrowed))]
              [:facts (with-facts (assoc-in facts [:values 't0 :placement] :device))]
-             [:facts (with-facts (assoc-in facts [:values 'y :dtype] :float))]
+             [:precision (with-facts (assoc-in facts [:values 'y :dtype] :float))]
              [:effect (with-facts (assoc-in facts [:equations 'a :aliases] {'y 't0}))]
              [:shape (with-facts (assoc-in facts [:values 'y :shape] [3]))]
              [:operand (list tag facts [fold eq] outs)]
@@ -59,3 +59,24 @@
              [:shadow (region '(lambda [x] (region [(let-value x :double x)] [x])))]
              [:arity (region '(lambda [x] (region [] [x x])))]]]
       (is (= expected (reason p)) (pr-str p)))))
+
+(deftest precision-boundaries
+  (let [facts {:inputs '[x] :effects #{}
+               :values (zipmap '[x y] (repeat (assoc (tensor [1]) :dtype :float)))
+               :equations {'a {:effects #{} :aliases {}}}}
+        program (fn [tag v]
+                  (list 'soac-program facts
+                        [(list '= 'a '[y]
+                               (list 'map {:index 'i :extent 1} '[x] []
+                                     (list 'lambda '[x]
+                                           (list 'region
+                                                 [(list 'let-value 'z tag (list 'raster.numeric/+ 'x v))]
+                                                 '[(raster.numeric/+ z x)]))))]
+                        '[y]))
+        p (program :float (float 1))]
+    (is (= :local-type (reason (program :double (float 1)))))
+    (is (= :literal (reason (program :float 1.0))))
+    (is (thrown? Exception (ir/interpret p [[1.0]])))
+    (let [out (ffirst (ir/interpret p [[Float/MAX_VALUE]]))]
+      (is (instance? Float out))
+      (is (= Float/POSITIVE_INFINITY out)))))

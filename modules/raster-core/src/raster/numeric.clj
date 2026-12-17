@@ -33,8 +33,8 @@
 ;; ================================================================
 ;; Keep primitive semantics attached to the exact methods that establish
 ;; them. A later overload, even with identical tags, is a different method.
-(defn- double-method [v]
-  (let [entry (first (filter #(= '[double double] (:tags %))
+(defn- binary-method [v tag]
+  (let [entry (first (filter #(= [tag tag] (:tags %))
                              (get @(:raster.core/dispatch-table (meta v)) 2)))]
     (select-keys entry [:target-fn :typed-target-fn])))
 
@@ -44,8 +44,9 @@
 (deftm + "Add two numbers. Dispatches on argument types with promotion fallback."
   [x :- Long, y :- Long] :- Long (clojure.core/+ x y))
 (deftm + [x :- Double, y :- Double] :- Double (clojure.core/+ x y))
-(def ^:private double-sum (double-method #'+))
 (deftm + [x :- Float, y :- Float] :- Float (float (clojure.core/+ x y)))
+(def ^:private float-sum (binary-method #'+ 'float))
+(def ^:private double-sum (binary-method #'+ 'double))
 (deftm + [x :- Integer, y :- Integer] :- Integer (unchecked-add-int x y))
 (deftm + [x :- Number, y :- Number] :- Number
   (if-let [[px py] (promote/promote x y)]
@@ -83,17 +84,23 @@
 (deftm * "Multiply two numbers. Dispatches on argument types with promotion fallback."
   [x :- Long, y :- Long] :- Long (clojure.core/* x y))
 (deftm * [x :- Double, y :- Double] :- Double (clojure.core/* x y))
-(def ^:private double-product (double-method #'*))
+(deftm * [x :- Float, y :- Float] :- Float (float (clojure.core/* x y)))
+(def ^:private float-product (binary-method #'* 'float))
+(def ^:private double-product (binary-method #'* 'double))
 
-(defn ^:no-doc double-operation [v entry]
+(defn ^:no-doc floating-operation [dtype v entry]
   (let [op (cond (identical? v #'+) :add (identical? v #'*) :multiply)
-        expected (case op :add double-sum :multiply double-product nil)]
+        expected (case dtype
+                   :double (case op :add double-sum :multiply double-product nil)
+                   :float (case op :add float-sum :multiply float-product nil))]
     (when (and (:target-fn expected)
                (identical? (:target-fn expected) (:target-fn entry))
                (identical? (:typed-target-fn expected) (:typed-target-fn entry)))
       op)))
 
-(deftm * [x :- Float, y :- Float] :- Float (float (clojure.core/* x y)))
+(defn ^:no-doc double-operation [v entry]
+  (floating-operation :double v entry))
+
 (deftm * [x :- Integer, y :- Integer] :- Integer (unchecked-multiply-int x y))
 ;; Signed byte products widen before accumulation. Keep their result width
 ;; independent of whether a Number fallback or JVM widening would win.

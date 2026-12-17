@@ -10,22 +10,22 @@
 
 (defn- slot [i] (symbol (str "s" i)))
 
-(defn- transition [{:keys [params body]} ops scan?]
+(defn- transition [dtype {:keys [params body]} ops scan?]
   (let [{:keys [bindings exit]} body
         result (slot (second exit))]
     (ad/admit! (= :return (first exit)) :control)
     (list 'lambda (mapv slot params)
           (list 'region
                 (mapv (fn [[id [op arg xs]]]
-                        (list 'let-value (slot id) :double
+                        (list 'let-value (slot id) dtype
                               (case op
                                 :call (apply list (ops arg) (map slot xs))
-                                :const (do (ad/admit! (double? arg) :constant) arg)
+                                :const (do (ad/admit! (ir/real-literal? arg) :constant) arg)
                                 (ad/admit! false :control)))) bindings)
                 (if scan? [result result] [result])))))
 
-(defn- tensor [shape]
-  {:kind :tensor :shape shape :dtype :double :effects #{} :representation {:kind :plain}})
+(defn- tensor [dtype shape]
+  {:kind :tensor :shape shape :dtype dtype :effects #{} :representation {:kind :plain}})
 
 (defn- bind [env binding id]
   (let [key (:atom binding)]
@@ -38,20 +38,20 @@
     (ad/admit! (and (= :local (:op node)) id) :unbound)
     id))
 
-(defn- compile-step [program scan?]
-  (ad/admit! (every? #{'double} (:tags program)) :scalar-type)
+(defn- compile-step [dtype program scan?]
+  (ad/admit! (every? #{(symbol (name dtype))} (:tags program)) :scalar-type)
   (let [{:keys [region sites]} (f/specialize program)
         ops (update-vals sites
                          (fn [{:keys [var entry]}]
-                           (case (n/double-operation var entry)
+                           (case (n/floating-operation dtype var entry)
                              :add 'raster.numeric/+ :multiply 'raster.numeric/*
                              (ad/admit! false :missing-rule))))]
     {:region region :checks (mapv f/selection-check (vals sites))
-     :lambda (transition region ops scan?)}))
+     :lambda (transition dtype region ops scan?)}))
 
 (defn- append-region
   [state env {step :body :keys [elements kind carry]}]
-  (let [{:keys [extent values equations]} @state
+  (let [{:keys [extent values equations dtype]} @state
         shape #(:shape (values %))
         ports (mapv #(local env (get-in % [:init :args 0])) elements)
         params (into (if carry [carry] []) elements)
@@ -60,14 +60,14 @@
         init (when carry
                (let [node (:init carry)]
                  (case (:op node)
-                   :const (do (ad/admit! (double? (:val node)) :initial) (:val node))
+                   :const (do (ad/admit! (ir/real-literal? (:val node)) :initial) (:val node))
                    :local (local env node)
                    (ad/admit! false :initial))))
         _ (ad/admit! (and (= (boolean carry) (not= kind :map))
                           (every? #(= [extent] (shape %)) ports)
                           (every? #(= [] (shape %)) scalars)
                           (or (not (symbol? init)) (= [] (shape init)))) :operands)
-        {:keys [region checks lambda]} (compile-step program (= :scan kind))
+        {:keys [region checks lambda]} (compile-step dtype program (= :scan kind))
         i (count equations)
         id (symbol (str "e" i))
         row (symbol (str "row" i))
@@ -75,15 +75,15 @@
         results (case kind :map [row] :reduce [final] :scan [final row])
         attrs (cond-> {:index 'i :extent extent}
                 carry (assoc :identities [init] :accumulators [(first (second lambda))]
-                             :order :left :dtypes [:double]))
+                             :order :left :dtypes [dtype]))
         equation (list '= id results (list (symbol (name kind)) attrs ports scalars lambda))]
     (vswap! state (fn [s]
                     (-> s
                         (update :checks into checks)
                         (update :regions conj region)
                         (update :equations conj equation)
-                        (cond-> carry (assoc-in [:values final] (tensor []))
-                                (not= kind :reduce) (assoc-in [:values row] (tensor [extent]))))))
+                        (cond-> carry (assoc-in [:values final] (tensor dtype []))
+                                (not= kind :reduce) (assoc-in [:values row] (tensor dtype [extent]))))))
     (peek results)))
 
 (defn- expression [state env node]
@@ -110,17 +110,20 @@
         ast (f/checked source)
         [{:keys [params body]}] (:methods ast)
         tags (mapv inf/checked-node-tag params)
+        [array-tag scalar-tag dtype] (if (some #{'floats} tags)
+                                       ['floats 'float :float]
+                                       ['doubles 'double :double])
         _ (ad/admit! (and (nat-int? extent) (= :fn (:op ast)) (= 1 (count (:methods ast)))
-                          (not (:variadic? ast)) (some #{'doubles} tags)
-                          (every? #{'doubles 'double} tags) (= tags (:tags owner))) :array-signature)
+                          (not (:variadic? ast)) (some #{array-tag} tags)
+                          (every? #{array-tag scalar-tag} tags) (= tags (:tags owner))) :array-signature)
         inputs (mapv #(symbol (str "a" %)) (range (count params)))
         env (reduce (fn [e [p id]] (bind e p id)) {} (map vector params inputs))
-        state (volatile! {:extent extent :regions [] :equations [] :checks []
-                          :values (zipmap inputs (map #(tensor (if (= 'double %) [] [extent])) tags))})
+        state (volatile! {:extent extent :dtype dtype :regions [] :equations [] :checks []
+                          :values (zipmap inputs (map #(tensor dtype (if (= scalar-tag %) [] [extent])) tags))})
         result (expression state env body)
         {:keys [regions equations values checks]} @state
         _ (ad/admit! (and (seq equations) (not (some #{result} inputs))
-                          (= (if (empty? (:shape (values result))) 'double 'doubles)
+                          (= (if (empty? (:shape (values result))) scalar-tag array-tag)
                              (:return-tag owner))) :array-result)
         facts {:inputs inputs :values values :effects #{}
                :equations (zipmap (map second equations) (repeat {:effects #{} :aliases {}}))}
@@ -128,7 +131,7 @@
         guard! (fn []
                  (ad/admit! (me/source-entry-current? owner) :stale-source)
                  (ad/admit! (f/current-lookups? source) :stale-lookup)
-                 (doseq [check checks] (check [0.0 0.0])))]
+                 (doseq [check checks] (check (vec (repeat 2 (ir/literal dtype 0))))))]
     (guard!)
     (cond-> {:guard! guard! :regions regions :program program}
       (= 1 (count regions)) (assoc :region (first regions)))))

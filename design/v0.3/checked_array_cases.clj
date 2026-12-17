@@ -52,15 +52,19 @@
   (let [file (java.io.File/createTempFile "raster-array" ".out")
         path (.getAbsolutePath file)
         input (vec (flatten xs))
+        ctype (name (:dtype p))
         source (str "#include <stdio.h>\n" (plan/source p :c)
-                    "int main(void){double x[]={" (str/join "," (map #(Double/toHexString %) input))
+                    "int main(void){" ctype " x[]={" (str/join "," (map #(Double/toHexString %) input))
                     "}, y[" (:out-size p) "]; joint_step(x,y,1,1);"
                     "for(int i=0;i<" (:out-size p) ";++i) printf(\"%a\\n\",y[i]);}")]
     (is (= (:in-size p) (count input)))
     (try
       (command (or (System/getenv "RASTER_CC") "cc") "-O2" "-ffp-contract=off"
                "-x" "c" "-" "-o" path :in source)
-      (mapv #(Double/parseDouble %) (str/split-lines (command path)))
+      (mapv (fn [s]
+              (let [x (case s "inf" ##Inf "-inf" ##-Inf (Double/parseDouble s))]
+                (ir/literal (:dtype p) x)))
+            (str/split-lines (command path)))
       (finally (.delete file)))))
 
 (defn check! [{:keys [program guard!]} args expected]
@@ -69,6 +73,86 @@
   (let [p (:plan (backend/inspect-storage program 65536))]
     (is (= (mapv #(Double/doubleToLongBits %) (flatten expected))
            (mapv #(Double/doubleToLongBits %) (native p args))))))
+
+(r/deftm projection [x :- (Array float) w :- (Array float) seed :- Float] :- Float
+  (reduce! [a seed] [x w] (n/+ a (n/* x w))))
+
+(r/deftm prefix-squares [xs :- (Array float) seed :- Float] :- (Array float)
+  (let [ys (broadcast [xs] (n/* xs xs))]
+    (scan [a seed] [ys] (n/+ a ys))))
+
+(r/deftm recurrent [xs :- (Array float) seed :- Float] :- Float
+  (reduce! [a seed] [xs] (n/+ (n/* a a) xs)))
+
+(defn fp-bits [xs] (mapv #(Float/floatToIntBits %) (flatten xs)))
+
+(deftest frozen-projection
+  ;; Decode a frozen F16 row on the host. Only x is active in the pullback.
+  (let [p (:program (stage #'projection 3))
+        x (mapv float [1 2 3])
+        w (mapv #(Float/float16ToFloat (unchecked-short %)) [0x3800 0xbc00 0x4000])
+        z (float 0) one (float 1)
+        args [x w z]
+        pull (rev/vjp p {:wrt ['a0]})
+        expected (projection (float-array x) (float-array w) z)]
+    (is (= (float 4.5) expected))
+    (doseq [[program inputs result]
+            [[p args [expected]]
+             [(fw/jvp p) (into args [[one one one] [z z z] z]) [expected (float 1.5)]]
+             [pull (conj args one) [expected w]]]]
+      (let [values (ir/interpret program inputs)
+            plan (:plan (backend/inspect-storage program 65536))]
+        (is (every? #(instance? Float %) (flatten values)))
+        (is (= result values))
+        (is (= :float (:dtype plan)))
+        (is (= (fp-bits result) (fp-bits (native plan inputs))))
+        (is (= :precision (decline #(plan/source plan :opencl))))))
+    (is (= :arguments (decline #(ir/interpret p [x w 0.0]))))
+    (is (= :precision (decline #(ir/validate! (list 'soac-program
+                                                   (assoc-in (second p) [:values 'a1 :dtype] :double)
+                                                   (nth p 2) (last p))))))
+    (let [layout (backend/delayed p {:wrt ['a0]})]
+      (is (= 12 (:leased-bytes layout)))
+      (is (= ['a1] (:borrowed layout))))))
+
+(deftest fp32-rounding
+  (let [p (:program (stage #'projection 3))
+        plan (:plan (backend/inspect-storage p 65536))]
+    (doseq [[x w] [[[16777216 1 -16777216] [1 1 1]]
+                   [[Float/MAX_VALUE 0 0] [2 1 1]]
+                   [[Float/MIN_VALUE 0 0] [1 1 1]]
+                   [[-0.0 -0.0 -0.0] [1 1 1]]
+                   [[-1 1.0000001192092896 0] [1 0.9999999403953552 1]]]
+            :let [args [(mapv float x) (mapv float w) (float -0.0)]
+                  expected (projection (float-array x) (float-array w) (float -0.0))]]
+      (is (= (fp-bits [expected]) (fp-bits (ir/interpret p args))
+             (fp-bits (native plan args)))))))
+
+(deftest fp32-fused-array
+  (let [x (mapv float [1 2 3])
+        seed (float 0)
+        args [x seed]
+        p (:program (stage #'prefix-squares 3))
+        weights (mapv float [1 1 1])
+        expected (vec (prefix-squares (float-array x) seed))]
+    (is (= (mapv float [1 5 14]) expected))
+    (doseq [[program inputs result]
+            [[p args [expected]]
+             [(rev/vjp p) (conj args weights) [expected (mapv float [6 8 6]) (float 3)]]]]
+      (is (= result (ir/interpret program inputs)))
+      (is (= (fp-bits result)
+             (fp-bits (native (:plan (backend/inspect-storage program 65536)) inputs)))))))
+
+(deftest fp32-replay
+  (let [p (rev/vjp (:program (stage #'recurrent 128)) {:wrt ['a0]})
+        args [(vec (repeat 128 (float 0.125))) (float 0.25) (float 1)]
+        full (:plan (backend/inspect-storage p 65536))
+        replay (:plan (backend/inspect-storage p (dec (:array-bytes full))))]
+    (is (pos? (:checkpoint-bytes replay)))
+    (is (< (:array-bytes replay) (:array-bytes full)))
+    (is (= (fp-bits (ir/interpret p args))
+           (fp-bits (native full args))
+           (fp-bits (native replay args))))))
 
 (deftest public-jvm-agreement
   ;; Non-symmetric values expose input permutations and wrong scope links.
@@ -183,11 +267,13 @@
         (refer 'raster.numeric :only '[+] :rename '{+ combine})))))
 
 (deftest selected-identity
-  (let [entry (first (filter #(= '[double double] (:tags %))
-                             (get @(::r/dispatch-table (meta #'n/+)) 2)))]
-    (is (= :add (n/double-operation #'n/+ entry)))
+  (doseq [dtype [:double :float]
+          :let [tag (symbol (name dtype))
+                entry (first (filter #(= [tag tag] (:tags %))
+                                     (get @(::r/dispatch-table (meta #'n/+)) 2)))]]
+    (is (= :add (n/floating-operation dtype #'n/+ entry)))
     (doseq [k [:target-fn :typed-target-fn]]
-      (is (nil? (n/double-operation #'n/+ (assoc entry k -)))))))
+      (is (nil? (n/floating-operation dtype #'n/+ (assoc entry k -)))))))
 
 (let [{:keys [fail error]} (run-tests 'checked-array-cases)]
   (shutdown-agents)

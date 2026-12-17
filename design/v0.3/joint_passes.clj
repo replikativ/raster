@@ -134,11 +134,11 @@
         ;; Each segment completes before the next starts. The emitter
         ;; uses one arena disjoint from persistent slots and feedback.
         checkpoint-bytes (reduce max 0 (map :array-bytes (vals segments)))
-        required (+' checkpoint-bytes (*' 8 (+ scratch state)))]
+        required (+' checkpoint-bytes (*' (j/element-bytes p) (+ scratch state)))]
     (verify-storage! (merge p a))
     (when (and (some? array-budget-bytes)
                (not (and (nat-int? array-budget-bytes) (<= required array-budget-bytes))))
-      (throw (ex-info "Private FP64 arrays exceed the per-lane budget"
+      (throw (ex-info "Private arrays exceed the per-lane budget"
                       {:declined :array-budget :required required :available array-budget-bytes})))
     (assoc a :reuse? reuse? :scratch scratch :state state
            :checkpoint-bytes checkpoint-bytes :array-budget-bytes array-budget-bytes :array-bytes required)))
@@ -151,7 +151,7 @@
   {:pass pass :from from :to to :reads reads :options options :provides provides :run f})
 
 (def ^:private stages
-  [(stage :check :equations :typed [:nodes :outs] [] [:inputs :widths]
+  [(stage :check :equations :typed [:nodes :outs :dtype] [] [:inputs :widths]
           (fn [g _] (select-keys (j/check g) [:inputs :widths])))
    (stage :uses :typed :indexed [:nodes :outs] [] [:operands :live :users] uses)
    (stage :fusion :indexed :placed [:nodes :outs :live :users] [:fuse? :rematerialize? :feedback]
@@ -161,17 +161,17 @@
           [:feedback :factored? :parallel? :work-items :material :segments :direct] schedule)
    (stage :lifetimes :scheduled :intervals [:operands :widths :outs :material :parallel?]
           [] [:intervals] lifetimes)
-   (stage :allocate :intervals :storage [:intervals :widths :feedback :segments :operands :outs :material :parallel?] [:reuse? :array-budget-bytes]
+   (stage :allocate :intervals :storage [:dtype :intervals :widths :feedback :segments :operands :outs :material :parallel?] [:reuse? :array-budget-bytes]
           [:slots :buffers :reuse? :scratch :state :checkpoint-bytes :array-budget-bytes :array-bytes] storage)
    (stage :bind :storage :invocation [:inputs :widths :outs] [:streams]
           [:locations :streams :sizes :in-size :out-size] bindings)])
 
-(def ^:private planner (pass/pipeline :equations [:nodes :outs] stages))
+(def ^:private planner (pass/pipeline :equations [:nodes :outs :dtype] stages))
 
 (defn pipeline [] (pass/describe planner))
 
 (defn run [g opts observe]
-  (pass/run planner {:nodes (:nodes g) :outs (:outs g)} opts observe))
+  (pass/run planner {:dtype (:dtype g :double) :nodes (:nodes g) :outs (:outs g)} opts observe))
 
 (defn inspect
   "Preserve the successful prefix and the failing pass for a declined plan."

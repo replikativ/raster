@@ -62,10 +62,13 @@
   "Lower checked V2 to the experimental array backend."
   [program regions]
   (let [[_ {:keys [inputs values] :as facts} body outputs] program]
-    (j/program
-     (mapv #(j/width (values %)) inputs)
-     (fn [emit ids]
-       (let [algebra {:select #(emit :select [%1 %2 %3] nil)
+    (ad/admit! (or (= :double (ordered/precision facts))
+                   (every? #(= :float (:dtype %)) (vals values))) :precision)
+    (j/extend-graph
+     {:nodes [] :dtype (ordered/precision facts)}
+     (fn [emit]
+       (let [ids (mapv #(emit :input [] (j/width (values %))) inputs)
+             algebra {:select #(emit :select [%1 %2 %3] nil)
                       :plus #(emit :add [%1 %2] nil) :times #(emit :multiply [%1 %2] nil)}
              bind (fn [env [_ _ results [kind attrs arrays captures lambda] :as equation]]
                     (let [ids (case kind

@@ -13,6 +13,7 @@
   "Map logical ports to packed planes. Bind only the first occurrence of
   a retained value. Holes still contribute to the device address stride."
   [forward backward input-ids output-ids dependencies]
+  (ad/admit! (= (j/element-bytes forward) (j/element-bytes backward)) :precision)
   (let [refs (zipmap dependencies (:inputs backward))
         widths (:widths forward)
         planes (fn [ids slots refs]
@@ -30,8 +31,8 @@
                     (= :seed (ffirst (rseq bound)))) :physical-layout)
     {:forward forward :backward (plan backward (assoc backward :streams streams))
      :roots (mapv first bound)
-     :resident-bytes (*' 8 (reduce + (map second (mapcat identity (pop streams)))))
-     :leased-bytes (*' 8 (reduce + (map second (filter first (mapcat identity (pop streams))))))}))
+     :resident-bytes (*' (j/element-bytes forward) (reduce + (map second (mapcat identity (pop streams)))))
+     :leased-bytes (*' (j/element-bytes forward) (reduce + (map second (filter first (mapcat identity (pop streams))))))}))
 
 (defn delayed [{:keys [primal residuals] :as bundle}]
   (let [[_ backward] (j/split bundle)
@@ -62,7 +63,7 @@
                     (dst "g") "=acc;}"))
       (loop! length (str (dst (address id attr "i")) "+=" value ";")))))
 
-(defn- fold! [[_ {:keys [inputs]} [equation]] sources dst emit-locals!]
+(defn- fold! [ctype [_ {:keys [inputs]} [equation]] sources dst emit-locals!]
   (let [[_ _ _ [_ {:keys [extent identities order]} arrays captures lambda]] equation
         ids (range (count identities))
         names (mapv #(str "carry" %) ids)
@@ -71,20 +72,21 @@
     (println "{")
     (doseq [i ids]
       (let [x (identities i)]
-        (println (str "double " (names i) "=" (if (symbol? x) (env x) (literal x)) ";"))))
+        (println (str ctype " " (names i) "=" (if (symbol? x) (env x) (literal x)) ";"))))
     (println (if (= order :right)
                (str "for(int i=" (dec extent) ";i>=0;--i){")
                (str "for(int i=0;i<" extent ";++i){")))
     (emit-locals!)
-    (step! lambda names operands
+    (step! ctype lambda names operands
            (fn [row value]
              (println (str (dst (str (+ (count ids) (* row extent)) "+i")) "=" value ";"))))
     (println "}")
     (doseq [i ids] (println (str (dst i) "=" (names i) ";")))
     (println "}")))
 
-(defn- body! [{:keys [nodes locations widths outs feedback factored? parallel? live fused owners slots buffers intervals segments direct checkpoint-bytes]}]
-  (let [at locations
+(defn- body! [{:keys [nodes locations widths outs feedback factored? parallel? live fused owners slots buffers intervals segments direct checkpoint-bytes dtype] :as p}]
+  (let [ctype (name dtype)
+        at locations
         locals (group-by owners (sort (keys owners)))
         local #(str "element" %)
         state #(str "s" %1 "[" %2 "]")
@@ -133,11 +135,11 @@
                         "out[g*n+lane]=acc;")))
         (do
           (when (pos? checkpoint-bytes)
-            (println (str "double checkpoints[" (quot checkpoint-bytes 8) "];")))
+            (println (str ctype " checkpoints[" (quot checkpoint-bytes (j/element-bytes p)) "];")))
           (doseq [[k [_ size]] (map-indexed vector buffers)]
-            (println (str "double b" k "[" size "];")))
+            (println (str ctype " b" k "[" size "];")))
           (doseq [id (sort (keys feedback))]
-            (println (str "double s" id "[" (widths id) "];"))
+            (println (str ctype " s" id "[" (widths id) "];"))
             (loop! (widths id) (str (state id "i") "=" (input id "i") ";")))
           (println "for(int step=0;step<steps;++step){")
           (doseq [[id _ w] intervals :let [[op [x] attr] (nodes id)]]
@@ -146,10 +148,10 @@
               :fold (let [scalar (set (j/scalar-ports attr))
                           args (second (nodes id))
                           sources (mapv #(expression %2 (if (scalar %1) "0" "i")) (range) args)]
-                      (fold! attr sources #(temp id %)
+                      (fold! ctype attr sources #(temp id %)
                            (fn []
                              (doseq [v (locals id)]
-                               (println (str "double " (local v) "=" (rhs v "i") ";"))))))
+                               (println (str ctype " " (local v) "=" (rhs v "i") ";"))))))
               :indexed-add
               (let [index (second (second (nodes id)))]
                 (loop! w (str (temp id "i") "=0.0;"))
@@ -176,12 +178,14 @@
 (defn- emit-source [proposal target entry]
   ;; Recompute all storage decisions at the boundary. Never accept offsets
   ;; from a proposed schedule without checking the data dependencies.
-  (let [p (plan proposal proposal)]
+  (let [p (plan proposal proposal)
+        ctype (name (:dtype p))]
+    (ad/admit! (or (= :c target) (= :double (:dtype p))) :precision)
     (ad/admit! (= proposal p) :stale-plan)
     (passes/admit-source! p)
     (with-out-str
       (let [params (str/join (for [i (range (count (:streams p)))]
-                               (str (when (= target :opencl) "__global ") "const double *a" i ",")))]
+                               (str (when (= target :opencl) "__global ") "const " ctype " *a" i ",")))]
         (case target
           :opencl (println (str "#pragma OPENCL EXTENSION cl_khr_fp64 : enable
 #pragma OPENCL FP_CONTRACT OFF
@@ -189,7 +193,7 @@ __kernel void " entry "(" params "__global double *out,int steps,int n){
 size_t lane=get_global_id(0); if(lane>=(size_t)n)return;"
                                 (when (:parallel? p)
                                   (str "n/=" (:work-items p) "; int g=lane/n; lane%=n;"))))
-          :c (println (str "void joint_step(" params "double *out,int steps,int n){
+          :c (println (str "void joint_step(" params ctype " *out,int steps,int n){
 " (when (:parallel? p) (str "for(int g=0;g<" (:work-items p) ";++g)"))
                            "for(int lane=0;lane<n;++lane){"))))
       (body! p)

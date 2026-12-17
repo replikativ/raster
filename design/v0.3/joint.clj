@@ -31,11 +31,19 @@
 (defn scalar-ports [[_ {:keys [inputs values]}]]
   (keep-indexed #(when (empty? (:shape (values %2))) %1) inputs))
 
-(defn- infer [widths node]
+(defn element-bytes [{:keys [dtype] :or {dtype :double}}]
+  (ordered/element-bytes dtype))
+
+(defn- infer [dtype widths node]
   (ad/admit! (and (vector? node) (= 3 (count node))) :node)
   (let [[op xs attr] node]
     (ad/admit! (and (vector? xs) (every? #(and (nat-int? %) (< % (count widths))) xs))
                :scope)
+    (when (= dtype :float)
+      ;; Packed index streams currently use the floating ABI. A Float
+      ;; cannot represent all valid indices.
+      (ad/admit! (#{:input :fold :segment :shift :add :multiply :constant :select :slice :gather} op)
+                 :precision))
     (let [[a b] (mapv widths xs)]
       (case op
         :input (do (ad/admit! (empty? xs) :arity) (extent! attr))
@@ -43,7 +51,7 @@
         :select (do (ad/admit! (and (= 3 (count xs)) (apply = (map widths xs)) (nil? attr))
                                 :select) a)
         :constant (do (ad/admit! (and (empty? xs) (map? attr) (= #{:length :value} (set (keys attr)))
-                                       (double? (:value attr))
+                                       (case dtype :double (double? (:value attr)) :float (instance? Float (:value attr)))
                                        (Double/isFinite (:value attr))) :constant)
                       (extent! (:length attr)))
         :slice (let [{:keys [offset length]} attr]
@@ -56,14 +64,15 @@
           (ad/admit! (and (= 2 (count body))
                           (every? #(= 'scan (first (last %))) body)
                           (every? (set (mapcat #(nth % 2) body)) outputs)
-                          (every? #(= :double (:dtype %)) (vals values))
+                          (every? #(= dtype (:dtype %)) (vals values))
                           (= (mapv widths xs) (mapv #(width (values %)) inputs))
                           (every? #(<= (width %) Integer/MAX_VALUE) (vals values))) :segment)
           (extent! (reduce +' (map #(width (values %)) outputs))))
         :fold
         (let [[_ {:keys [inputs values]} body outputs] (ordered/validate! attr)
               [_ _ results [kind attrs]] (first body)]
-          (ad/admit! (and (= 1 (count body)) (#{'reduce 'scan} kind) (= outputs results)
+          (ad/admit! (and (= dtype (ordered/precision (second attr)))
+                          (= 1 (count body)) (#{'reduce 'scan} kind) (= outputs results)
                           (= (mapv widths xs) (mapv #(width (values %)) inputs))
                           (<= (:extent attrs) Integer/MAX_VALUE)
                           (every? #(or (symbol? %) (Double/isFinite %)) (:identities attrs))) :fold)
@@ -98,19 +107,21 @@
     (ad/admit! (every? #(and (double? %) (<= 0.0 %) (< % bound) (== % (long %))) (env i))
                :index)))
 
-(defn check [{:keys [nodes outs]}]
+(defn check [{:keys [nodes outs dtype] :or {dtype :double}}]
   (ad/admit! (and (vector? nodes) (vector? outs) (seq outs)) :graph)
-  (let [widths (reduce #(conj %1 (infer %1 %2)) [] nodes)]
+  (ad/admit! (#{:float :double} dtype) :precision)
+  (let [widths (reduce #(conj %1 (infer dtype %1 %2)) [] nodes)]
     (index-limits nodes)
     (ad/admit! (every? #(and (nat-int? %) (< % (count nodes))) outs) :outputs)
-    {:nodes nodes :outs outs :widths widths
-     :inputs (vec (keep-indexed #(when (= :input (first %2)) %1) nodes))}))
+    (cond-> {:nodes nodes :outs outs :widths widths
+             :inputs (vec (keep-indexed #(when (= :input (first %2)) %1) nodes))}
+      (= dtype :float) (assoc :dtype dtype))))
 
 (defn extend-graph [graph build]
   (let [nodes (volatile! (:nodes graph))
         emit (fn [op xs attr] (let [id (count @nodes)] (vswap! nodes conj [op xs attr]) id))
         outs (build emit)]
-    (check {:nodes @nodes :outs outs})))
+    (check (assoc graph :nodes @nodes :outs outs))))
 
 (defn program [widths build]
   (extend-graph {:nodes []} (fn [emit] (build emit (mapv #(emit :input [] %) widths)))))
@@ -234,8 +245,9 @@
 
 (defn interpret
   "Reference interpretation under a supplied scalar algebra. The native
-  lowering stays FP64 and never receives functions from this interpreter."
+  lowering never receives functions from this FP64 interpreter."
   [graph args {:keys [element?] :as algebra}]
+  (ad/admit! (= :double (:dtype graph :double)) :precision)
   (let [{:keys [nodes outs widths inputs]} (check graph)
         env (zipmap inputs args)]
     (ad/admit! (and (= (count inputs) (count args))

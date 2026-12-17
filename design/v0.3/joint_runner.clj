@@ -7,6 +7,7 @@
             [raster.gpu.ocl-runtime :as ocl]))
 
 (defn batch [{:keys [inputs widths in-size out-size] :as plan} lanes steps]
+  (ad/admit! (= :double (:dtype plan)) :precision)
   (let [n (count lanes)]
     (ad/admit! (and (pos-int? steps) (<= steps Integer/MAX_VALUE)
                     (<= 1 (* n (max in-size out-size)) Integer/MAX_VALUE)) :batch)
@@ -29,6 +30,7 @@
           (range n))))
 
 (defn- validate! [{:keys [plan n steps data out]}]
+  (ad/admit! (= :double (:dtype plan)) :precision)
   (ad/admit! (and (= 1 (count (:streams plan))) (every? some? (map first (first (:streams plan))))
                   (= (:inputs plan) (mapv first (first (:streams plan))))
                   (= [(:in-size plan)] (:sizes plan)) (pos-int? n) (pos-int? steps) (<= steps Integer/MAX_VALUE)

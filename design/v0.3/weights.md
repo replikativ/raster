@@ -1,9 +1,10 @@
 # Precision, checkpoint import and frozen weights
 
 These are migration requirements for C1–D5. The evidence below runs on the
-inherited stack. The isolated checked array experiment currently has ordered
-Double arithmetic. Keep FP32 next and use one frozen linear layer as the first
-consumer that separates storage, arithmetic and differentiation.
+inherited stack. The [isolated checked array experiment](checked-array.md#fp32-and-frozen-inputs)
+supports ordered Float and Double arithmetic separately. The frozen projection
+currently takes host-decoded FP32 weights. The next step is to consume encoded
+storage directly while preserving the same arithmetic and pullback.
 
 ## Contracts to establish during C1–C3
 

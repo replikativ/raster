@@ -226,7 +226,7 @@
         args (or (:dispatch-tags site) (mapv tags arguments))]
     (require! (and table (identical? var (:var owner)) (identical? table (:table owner))
                    (identical? @var (:root owner))) :dispatcher site)
-    (require! (and (<= 1 (count args) 3) (or (:conversion site) (every? '#{double long} args)))
+    (require! (and (<= 1 (count args) 3) (or (:conversion site) (every? '#{float double long} args)))
               :carriers site)
     (let [sig (binding [*ns* (:ns m)] (inf/registered-call-signature (symbol var) args))
           methods (get @table (count args))

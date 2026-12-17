@@ -26,6 +26,33 @@ before and after differentiation.
 (plan/source (:plan placement) :c)
 ```
 
+## FP32 and frozen inputs
+
+```clojure
+(r/deftm projection [x :- (Array float) w :- (Array float) seed :- Float] :- Float
+  (reduce! [a seed] [x w] (n/+ a (n/* x w))))
+
+(def p (:program (stage #'projection 3)))
+(def x (mapv float [1 2 3]))
+(def w (mapv float [0.5 -1 2]))
+(ir/interpret (rev/vjp p {:wrt ['a0]}) [x w (float 0) (float 1)])
+;; [4.5 [0.5 -1.0 2.0]]
+```
+
+The checked signature determines precision. The derivative request selects
+only x. The delayed pullback borrows w alone, 12 bytes for three Float values.
+Freezing a parameter for differentiation still requires it to stay live.
+The test decodes one half-precision row on the host before invoking the
+program. Packed inputs and in-kernel decoding remain [migration gates](weights.md).
+
+Validation enforces one floating precision across ports, fold seeds, local
+bindings and literals. Long index arrays are separate. The C harness declines
+indexed FP32 programs until it has an integer stream. The device runner and
+workgroup scheduling remain FP64. The ordered interpreter rounds each FP32
+operation. Compile generated C with contraction disabled and without fast math.
+The cases cover cancellation, overflow, subnormals, negative zero, a product
+that exposes contraction, a broadcast feeding a scan and segmented replay.
+
 ## Responsibilities
 
 * The TypedClojure extension owns the generated loop and identifies its
@@ -40,7 +67,7 @@ before and after differentiation.
   additional V1 parameters on first use and rank-zero V2 operands. A fold
   seed is a separate dependency even if the body captures the same value.
   The bridge checks the scalar carriers and selected methods. Only the original
-  Double addition and multiplication definitions supply numerical laws.
+  Float and Double addition and multiplication definitions supply numerical laws.
   Replacing either implementation requires fresh evidence.
 * The ordered IR owns array semantics. A scan exposes its emitted rows
   while its final carry remains internal. Forward and reverse passes
@@ -92,8 +119,8 @@ and compiled C. They exercise shared producers, aliases, lexical shadowing,
 scalar captures, repeated uses of the initial carry and empty input. An
 unsupported operation in a discarded initializer still declines staging.
 
-This experimental path accepts equal-length Double arrays at a fixed extent
-and scalar Double arguments. Array results can feed later operations through
+This experimental path accepts equal-length arrays at a fixed extent
+and scalar arguments of the same precision (Float or Double). Array results can feed later operations through
 lexical bindings. A fold may start from a literal, argument or earlier scalar
 result. The method returns one computed value. Slices, nested array operations
 inside scalar steps, mixed precision and arbitrary control flow need separate

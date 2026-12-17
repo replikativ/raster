@@ -38,7 +38,7 @@
   "Rebuild one lexical scope by interpreting the old regions over SSA
   names. All transition results read the incoming tuple. Row uses refer
   to the producer's computed expression, never to its next iteration."
-  [members visible]
+  [dtype members visible]
   (let [[_ id _ [_ domain]] (first members)
         results (mapcat #(nth % 2) members)
         internal (set results)
@@ -50,7 +50,7 @@
         locals (volatile! [])
         bind (fn [op & args]
                (let [x (fresh)]
-                 (vswap! locals conj (list 'let-value x :double (apply list op args)))
+                 (vswap! locals conj (list 'let-value x dtype (apply list op args)))
                  x))
         algebra {:select (partial bind 'select) :plus (partial bind 'raster.numeric/+)
                  :times (partial bind 'raster.numeric/*)}
@@ -70,7 +70,7 @@
         (reduce step {:env (zipmap ports params) :initial [] :accs [] :final [] :rows []} members)
         ids (into final rows)
         attrs {:index 'i :extent (:extent domain) :order (:order domain)
-               :accumulators accs :identities initial :dtypes (vec (repeat (count accs) :double))}
+               :accumulators accs :identities initial :dtypes (vec (repeat (count accs) dtype))}
         lambda (list 'lambda (into accs params) (list 'region @locals (mapv env ids)))]
     (list '= id ids (list 'scan attrs arrays captures lambda))))
 
@@ -85,7 +85,7 @@
                      (or (next group)
                          (and (= 'scan kind) (seq rows) (not-any? visible rows)))))
         fused (mapv (fn [[i group]]
-                      (if (rewrite? i group) (compose (mapv body group) visible) (body i)))
+                      (if (rewrite? i group) (compose (ir/precision facts) (mapv body group) visible) (body i)))
                     groups)
         retained (into (set (:inputs facts)) (mapcat #(nth % 2)) fused)
         removed (vec (remove retained (mapcat #(nth % 2) body)))

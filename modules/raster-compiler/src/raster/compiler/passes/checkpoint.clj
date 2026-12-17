@@ -2,12 +2,12 @@
   "Uniform segmentation for two pure ordered scans sharing a private history."
   (:require [raster.compiler.ir.ordered :as ir]))
 
-(defn- smallest [n carries rows]
+(defn- smallest [n carries rows width]
   ;; For fixed floor((n-1)/block), only the smallest block can win.
   ;; The first checkpoint is already available as the initial tuple.
   (loop [b 1 best nil]
     (let [q (quot (dec n) b)
-          bytes (*' 8 (+' (*' q carries) (*' b rows)))
+          bytes (*' width (+' (*' q carries) (*' b rows)))
           candidate {:block b :checkpoints q :array-bytes bytes}
           best (if (or (nil? best) (< bytes (:array-bytes best))) candidate best)]
       (if (zero? q) best (recur (inc (quot (dec n) q)) best)))))
@@ -19,18 +19,19 @@
         rows (vec (distinct (filter (set (drop k ids)) arrays)))]
     (when (and (= 2 (count body)) (= 'scan op back)
                  (pos-int? n) (= n (:extent b)) (not= (:order a) (:order b))
-                 (every? #(= :double (:dtype %)) (vals values))
+                 (every? #(#{:float :double} (:dtype %)) (vals values))
                  (seq rows) (not-any? (set outputs) rows))
       {:extent n :rows rows :order (:order a) :carries k})))
 
 (defn plan
-  "Only replay deterministic FP64 regions on immutable inputs. The second
+  "Only replay deterministic floating regions on immutable inputs. The second
   traversal may read forward terminal scalars and private row results."
   [program budget]
   (if-let [{:keys [extent rows carries] :as facts} (eligible (ir/validate! program))]
-    (let [s (smallest extent carries (count rows))]
+    (let [width (ir/element-bytes (ir/precision (second program)))
+          s (smallest extent carries (count rows) width)]
       (if (and (nat-int? budget) (<= (:array-bytes s) budget))
-        (assoc (merge facts s) :kind :segmented :full-bytes (*' 8 extent (count rows)))
+        (assoc (merge facts s) :kind :segmented :full-bytes (*' width extent (count rows)))
         {:kind :declined :reason :array-budget :required (:array-bytes s)}))
     {:kind :declined :reason :scan-pair}))
 

@@ -26,11 +26,11 @@
 (defn- add-bars
   "A cotangent is [value] when present, or [value presence] otherwise.
   Never use numerical addition with zero as a substitute for absence."
-  [bind [a ma] [b mb]]
+  [one bind [a ma] [b mb]]
   (let [sum (bind 'raster.numeric/+ a b)
         both (if mb (bind 'select mb sum a) sum)
         value (if ma (bind 'select ma both b) both)]
-    (if (and ma mb) [value (bind 'select ma 1.0 mb)] [value])))
+    (if (and ma mb) [value (bind 'select ma one mb)] [value])))
 
 (defn- varying?
   "An unchanged set of live carries after one step is a fixed point
@@ -41,23 +41,23 @@
       (let [[needed] (slice primal (map results live))]
         (some #(not= (contains? live %) (contains? needed (params %))) (range k)))))
 
-(defn- transpose-binding [bind contribute env [_ id _ [op x y z]]]
+(defn- transpose-binding [zero one bind contribute env [_ id _ [op x y z]]]
   (if-let [[dz mask :as bar] (env id)]
     (let [scale (fn [v] (assoc bar 0 (bind 'raster.numeric/* dz v)))]
       (case op
         raster.numeric/+ (-> env (contribute x bar) (contribute y bar))
         raster.numeric/* (-> env (contribute x (scale y)) (contribute y (scale x)))
         select (-> env
-                   (contribute y [dz (bind 'select x (or mask 1.0) 0.0)])
-                   (contribute z [dz (bind 'select x 0.0 (or mask 1.0))]))))
+                   (contribute y [dz (bind 'select x (or mask one) zero)])
+                   (contribute z [dz (bind 'select x zero (or mask one))]))))
     env))
 
-(defn- pull-region [lambda k live optional elements captures]
+(defn- pull-region [dtype zero one lambda k live optional elements captures]
   (let [params (names "p" (count (second lambda)))
         locals (volatile! [])
         bind (fn [op & args]
                (let [id (symbol (str "v" (count @locals)))]
-                 (vswap! locals conj (list 'let-value id :double (apply list op args)))
+                 (vswap! locals conj (list 'let-value id dtype (apply list op args)))
                  id))
         results (ir/region lambda params {:plus (partial bind 'raster.numeric/+)
                                           :times (partial bind 'raster.numeric/*)
@@ -74,20 +74,20 @@
                     (range) (names "d" (count results)))
         contribute (fn [env x bar]
                      (if (symbol? x)
-                       (assoc env x (if-let [old (env x)] (add-bars bind old bar) bar))
+                       (assoc env x (if-let [old (env x)] (add-bars one bind old bar) bar))
                        env))
         initial (reduce (fn [env i] (contribute env (results i) (seeds i))) {} (sort active))
-        adjoints (reduce (partial transpose-binding bind contribute) initial (rseq primal))
+        adjoints (reduce (partial transpose-binding zero one bind contribute) initial (rseq primal))
         sums (mapv vector (names "c" (count captures)) (names "b" (count captures)))
         bars (reduce (fn [env [i prior]]
                        (let [x (params i)]
-                         (assoc env x (if-let [dx (env x)] (add-bars bind prior dx) prior))))
+                         (assoc env x (if-let [dx (env x)] (add-bars one bind prior dx) prior))))
                      adjoints (map vector captures sums))
         emit (fn [i]
-               (let [[v mask] (get bars (params i) [0.0 0.0])]
+               (let [[v mask] (get bars (params i) [zero zero])]
                  (cond (not guarded?) [v]
-                       mask [(bind 'select mask v 0.0) mask]
-                       :else [v 1.0])))
+                       mask [(bind 'select mask v zero) mask]
+                       :else [v one])))
         ports (vec (concat (range k) captures elements))
         outputs (into [] (mapcat emit) ports)
         [needed kept] (slice @locals outputs)
@@ -105,20 +105,20 @@
             (list 'scan attrs arrays captures
                   (list 'lambda params (list 'region locals (into row (map params ports))))))))
 
-(defn- pointwise [emit! shape a b]
+(defn- pointwise [zero one emit! shape a b]
   (let [args (into a b)
         params (names "x" (count args))
         outputs (if (seq args)
-                  (add-bars list (take (count a) params) (drop (count a) params))
-                  [0.0])]
+                  (add-bars one list (take (count a) params) (drop (count a) params))
+                  [zero])]
     (emit! (repeat (count outputs) shape)
            (list (if (seq shape) 'map 'scalar) {:index 'i :extent (or (first shape) 1)}
                  args [] (list 'lambda params (list 'region [] outputs))))))
 
-(defn- initial-bar [guarded? bar]
+(defn- initial-bar [zero one guarded? bar]
   (if guarded?
-    (case (count bar) 0 [0.0 0.0] 1 [(first bar) 1.0] bar)
-    [(or (first bar) 0.0)]))
+    (case (count bar) 0 [zero zero] 1 [(first bar) one] bar)
+    [(or (first bar) zero)]))
 
 (defn- influenced
   "Conservative equation-level activity. Passive operands may still be
@@ -130,7 +130,10 @@
           (set wrt) body))
 
 (defn- joint [[_ {:keys [values inputs]} body outs] wrt]
-  (let [active (influenced body wrt)
+  (let [dtype (ir/precision {:values values})
+        zero (ir/literal dtype 0)
+        one (ir/literal dtype 1)
+        active (influenced body wrt)
         reserved (into (set (keys values)) (map second body))
         counter (volatile! -1)
         fresh (fn [] (loop [] (let [x (symbol (str "r" (vswap! counter inc)))]
@@ -139,7 +142,7 @@
         shape #(:shape (values %))
         value! (fn [dims]
                  (let [id (fresh)]
-                   (vswap! types assoc id {:kind :tensor :dtype :double :shape dims
+                   (vswap! types assoc id {:kind :tensor :dtype dtype :shape dims
                                            :effects #{} :representation {:kind :plain}})
                    id))
         seeds (mapv #(value! (shape %)) outs)
@@ -153,10 +156,10 @@
                (when (active x)
                  (let [dims (shape x)
                        total (if-let [old (@bars x)]
-                               (pointwise emit! dims old dx)
+                               (pointwise zero one emit! dims old dx)
                                dx)]
                    (vswap! bars assoc x total))))
-        bar (fn [x] (first (or (@bars x) (pointwise emit! (shape x) [] []))))]
+        bar (fn [x] (first (or (@bars x) (pointwise zero one emit! (shape x) [] []))))]
     (doseq [[x seed] (map vector outs seeds)] (add! x [seed]))
     (letfn [(transpose [[_ _ results [kind attrs arrays captures f] :as equation]]
               (cond
@@ -173,7 +176,7 @@
                                    (when gather?
                                      (first (emit! [(shape indices)]
                                                    (list 'map {:index 'i :extent (first (shape indices))}
-                                                         [] [] '(lambda [] (region [] [1.0])))))))]
+                                                         [] [] (list 'lambda [] (list 'region [] [one])))))))]
                   (add! x (mapv apply-op (cond-> [dy] presence (conj presence))))
                   equation)
                 :else
@@ -187,7 +190,7 @@
                       elements (requested k split)
                       scalars (requested split (count operands))
                       {:keys [ports reads accumulators lambda row-seeds active-params guarded?]}
-                      (pull-region f k live optional elements scalars)
+                      (pull-region dtype zero one f k live optional elements scalars)
                       stride (if guarded? 2 1)
                       saved (vec (take-while #(< % k) reads))
                       ;; An existing scan row may already expose the exact
@@ -198,8 +201,8 @@
                       extra (mapv (fn [_] (value! [extent])) missing)
                       lookup (merge existing (zipmap (map params missing) extra))
                       tape (mapv #(lookup (params %)) saved)
-                      initial (into (vec (mapcat #(initial-bar guarded? (@bars %)) (take k results)))
-                                    (repeat (* stride (count scalars)) 0.0))
+                      initial (into (vec (mapcat #(initial-bar zero one guarded? (@bars %)) (take k results)))
+                                    (repeat (* stride (count scalars)) zero))
                       [rows constants] (split-with #(< % split) (drop (count saved) reads))
                       sources (vec (concat (mapcat #(@bars (results %)) row-seeds)
                                            tape (map operands rows)))
@@ -207,7 +210,7 @@
                       attrs (cond-> {:index 'i :extent extent}
                               (seq initial) (assoc :order (if (= order :left) :right :left)
                                                    :identities initial :accumulators accumulators
-                                                   :dtypes (vec (repeat (count initial) :double))))
+                                                   :dtypes (vec (repeat (count initial) dtype))))
                       shapes (concat (repeat (count initial) [])
                                      (mapcat #(repeat stride (shape (operands %))) elements))
                       gradients (when (seq shapes)
