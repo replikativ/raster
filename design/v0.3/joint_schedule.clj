@@ -7,7 +7,7 @@
 
 (defn cooperative [program policy device n budget]
   (let [warp (:warp-size (catalogue/find-gpu-spec (:name device)))]
-    (assoc (tree/candidates program policy (assoc device :preferred-width warp) n budget)
+    (assoc (tree/candidates program policy (update device :preferred-width #(or % warp)) n budget)
            :device (:name device) :catalogue-warp warp)))
 
 (defn inspect

@@ -494,3 +494,28 @@
     (is (= (:ordered strict) (:ordered relaxed)))
     (is (= [16] (get-in relaxed [:cooperative :widths])))
     (is (= [nil :workspace] (mapv :declined (get-in relaxed [:cooperative :candidates]))))))
+
+(deftest inspect-recomputation-and-target-limits
+  (let [p (bridge/export-maps (offset-square))
+        result (:ordered (schedule/inspect p {:array-budget-bytes 32}))
+        args [[1.0 2.0 3.0 4.0] [2.0 -1.0 0.5 -0.5]]]
+    (is (= 2 (count (:attempts result))))
+    (is (= :array-budget (get-in result [:attempts 0 :failure :declined])))
+    (is (= 32 (get-in result [:plan :array-bytes])))
+    (is (:rematerialize? result))
+    (cases/devices (:plan result) [args] 1 [(ordered/interpret p args)]))
+  (let [g (j/program [1] (fn [emit [x]]
+                           [(nth (iterate #(emit :add [% x] nil) x) 256)]))
+        report (schedule/inspect (bridge/export-maps g))]
+    (is (= :budget (get-in report [:ordered :failure :declined])))
+    (is (= :emit (get-in report [:ordered :failure :pass]))))
+  (let [[tag facts [[_ id ids [op attr xs captures]]] outs] (product-history 3 :left 'start)
+        f '(lambda [a x] (region [(let-value v :double (raster.numeric/+ a ##Inf))] [v v]))
+        p (list tag facts [(list '= id ids (list op attr xs captures f))] outs)
+        report (schedule/inspect p {:device {:max-work-group-size 64} :policy :reassociate})]
+    (is (= ##Inf (first (ordered/interpret p [[1.0 2.0 3.0] 1.0]))))
+    (is (= :constant (get-in report [:ordered :failure :declined])))
+    (is (= :constant (get-in report [:cooperative :declined]))))
+  (let [search (schedule/cooperative (ordered-probe/loss 65) :reassociate
+                                     {:preferred-width 8 :max-work-group-size 128} 1 0)]
+    (is (= 8 (first (:widths search))))))

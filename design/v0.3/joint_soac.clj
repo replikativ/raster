@@ -132,13 +132,11 @@
   [program budget]
   (let [fused (scans/fuse program)
         attempt (fn [mode regions]
-                  (assoc (passes/inspect (lower-checked fused regions) {:array-budget-bytes budget})
-                         :mode mode))
+                  (passes/storage-attempts (lower-checked fused regions) budget mode))
         full (attempt :retain nil)
-        regions (when (= :array-budget (get-in full [:failure :declined]))
+        regions (when (= :array-budget (get-in (peek full) [:failure :declined]))
                   (cp/regions fused))
-        replay (when (some :program regions) (attempt :replay regions))
-        attempts (cond-> [full] replay (conj replay))]
+        attempts (cond-> full (some :program regions) (into (attempt :replay regions)))]
     (assoc (peek attempts) :attempts attempts :regions (vec (keep :ids regions)))))
 
 (defn verify-maps

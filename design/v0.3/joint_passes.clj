@@ -1,7 +1,8 @@
 (ns joint-passes
   "Pure passes over immutable equations. Inspection and normal compilation
   run the same pass functions. No runtime, emitter or process-wide registry."
-  (:require [raster.compiler.pass :as pass]
+  (:require [raster.compiler.ir.ordered :as ordered]
+            [raster.compiler.pass :as pass]
             [raster.compiler.passes.checkpoint :as cp]
             [raster.compiler.dataflow :as flow]
             [raster.compiler.storage :as scratch]
@@ -9,9 +10,24 @@
 
 (def array-limit 65536)
 
+(defn admit-source!
+  "Static limits shared by inspection and the C-family source boundary.
+  Validate only emitted operations. Never scan unrelated metadata."
+  [{:keys [nodes array-bytes live]}]
+  (ad/admit! (and (<= (count nodes) 256) (<= array-bytes array-limit)
+                  (<= (reduce + (map #(count (:indices (last (nodes %)))) live)) 4096)) :budget)
+  (doseq [i live
+          :let [[op _ program] (nodes i)]
+          :when (#{:fold :segment} op)]
+    (ad/admit! (ordered/finite-literals? program) :constant)))
+
 (defn- uses [{:keys [nodes outs]} _]
   (let [operands (mapv second nodes)]
     (assoc (flow/index operands outs) :operands operands)))
+
+(defn- recomputable? [nodes id]
+  (let [[op args] (nodes id)]
+    (and (#{:add :multiply} op) (every? #(= :input (first (nodes %))) args))))
 
 (defn- fusion [{:keys [nodes outs live users]} {:keys [fuse? rematerialize? feedback]
                                                         :or {fuse? true rematerialize? false}}]
@@ -45,8 +61,7 @@
                      ;; Recompute only a single arithmetic operation
                      ;; on immutable inputs. No recursive duplication.
                      (and rematerialize? (> (count (users id)) 1)
-                          (#{:add :multiply} (first (nodes id)))
-                          (every? #(= :input (first (nodes %))) (second (nodes id)))) :recompute
+                          (recomputable? nodes id)) :recompute
                      (not= 1 (count (users id))) :shared
                      (#{:add :multiply :gather :indexed-gather :slice :constant} (first (nodes id))) :inline
                      :else :ordered))
@@ -166,7 +181,28 @@
          result (try {:plan (run g opts #(vswap! events conj %))}
                      (catch clojure.lang.ExceptionInfo e
                        (if (:declined (ex-data e)) {:failure (ex-data e)} (throw e))))]
-     (assoc result :stages @events))))
+     (let [report (assoc result :stages @events)]
+       (if-let [p (:plan result)]
+         (try (admit-source! p) report
+              (catch clojure.lang.ExceptionInfo e
+                (if (:declined (ex-data e))
+                  (assoc (dissoc report :plan) :failure (assoc (ex-data e) :pass :emit))
+                  (throw e))))
+         report)))))
+
+(defn storage-attempts
+  "Retry only when the failed placement actually materialized a shared
+  input expression eligible for recomputation. Reuse the lowered graph."
+  [graph budget mode]
+  (let [opts {:array-budget-bytes budget}
+        attempt (assoc (inspect graph opts) :mode mode)
+        decisions (some #(get-in % [:facts :decisions]) (:stages attempt))]
+    (cond-> [attempt]
+      (and (= :array-budget (get-in attempt [:failure :declined]))
+           (some #(and (= :shared (decisions %)) (recomputable? (:nodes graph) %))
+                 (range (count decisions))))
+      (conj (assoc (inspect graph (assoc opts :rematerialize? true))
+                   :mode mode :rematerialize? true)))))
 
 (defn explain-value
   "Explain a slot of a completed plan, including reuse of its physical storage."

@@ -2,6 +2,7 @@
   "Fresh-process device harness for checked array programs."
   (:require [joint-plan :as jp] [joint :as j] [checked-ad :as ad]
             [raster.compiler.backend.cpu.codegen :as cpu]
+            [raster.compiler.passes.workgroup :as tree]
             [raster.compiler.ir.kernel-abi :as abi]
             [raster.gpu.ocl-runtime :as ocl]))
 
@@ -42,12 +43,15 @@
     #(f data out (int steps) (int n))))
 
 (defn with-kernel [plan f]
-  (let [arena (ocl/make-kernel-arena!)
+  (let [{:keys [width groups]} (tree/limits-1d (ocl/selected-device-info))
+        _ (ad/admit! (and width (contains? (:extensions (ocl/execution-device-info)) "cl_khr_fp64")) :launch)
+        width (min 64 width)
+        arena (ocl/make-kernel-arena!)
         name (str "joint_step_" (clojure.lang.RT/nextID))]
     (try
       (ocl/register-kernel!
        name {:kernel-name name :source (jp/source plan :opencl name) :dtype :double
-             :target :opencl-c :workgroup-size 64
+             :target :opencl-c :workgroup-size width
              :attributes {:compilation {:language-standard "CL1.2" :extensions #{"cl_khr_fp64"}}}
              :abi (into (mapv #(abi/slot (symbol (str "a" %)) :input :double)
                               (range (count (:streams plan))))
@@ -56,7 +60,8 @@
                          (abi/slot 'n :scalar :int :role :bound)])} arena)
       (f (fn launch [inputs out steps n]
            (let [bound (* n (:work-items plan))]
-             (ad/admit! (<= 1 bound Integer/MAX_VALUE) :launch)
+             (ad/admit! (and (<= 1 bound Integer/MAX_VALUE)
+                             (or (nil? groups) (<= bound (*' groups width)))) :launch)
              (ocl/invoke-registered-kernel name inputs out [steps] (int bound)))))
       (finally (ocl/close-kernel-arena! arena)))))
 

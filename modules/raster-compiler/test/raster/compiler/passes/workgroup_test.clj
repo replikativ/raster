@@ -54,3 +54,16 @@
     (is (= :ordered (:declined (tree/candidates p :ordered dev 2 2048))))
     (is (= :launch (:declined (tree/launch (tree/plan p :reassociate 16)
                                            dev Integer/MAX_VALUE Long/MAX_VALUE))))))
+
+(deftest observed-axis-and-grid-limits
+  (let [p (prefix 65 :left)
+        device {:max-work-group-size 128 :max-workgroup-size 64
+                :max-block-dimensions [16 1 1] :max-grid-dimensions [4 1 1]
+                :local-mem-bytes 1024 :shared-local-memory 128}
+        search (tree/candidates p :reassociate device 1 4096)]
+    (is (= [16] (:widths search)))
+    (is (= [nil :grid] (mapv :declined (:candidates search))))
+    (is (= :width (:declined (tree/launch (tree/plan p :reassociate 32) device 1 4096))))
+    (is (= :local-storage (:declined (tree/launch (tree/plan p :reassociate 16)
+                                                   (assoc device :shared-local-memory 64) 1 4096))))
+    (is (thrown? Exception (tree/limits-1d (assoc device :max-grid-dimensions [0 1 1]))))))

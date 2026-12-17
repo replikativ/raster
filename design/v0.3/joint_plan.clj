@@ -163,10 +163,9 @@
 (defn- emit-source [proposal target entry]
   ;; Recompute all storage decisions at the boundary. Never accept offsets
   ;; from a proposed schedule without checking the data dependencies.
-  (let [{:keys [nodes array-bytes live] :as p} (plan proposal proposal)]
+  (let [p (plan proposal proposal)]
     (ad/admit! (= proposal p) :stale-plan)
-    (ad/admit! (and (<= (count nodes) 256) (<= array-bytes passes/array-limit)
-                    (<= (reduce + (map #(count (:indices (last (nodes %)))) live)) 4096)) :budget)
+    (passes/admit-source! p)
     (with-out-str
       (let [params (str/join (for [i (range (count (:streams p)))]
                                (str (when (= target :opencl) "__global ") "const double *a" i ",")))]

@@ -1,6 +1,6 @@
 (ns joint-probe
   (:require [joint :as j] [joint-passes :as passes]
-            [joint-examples :as ex] [joint-runner :as runner] [joint-plan :as jp]
+            [joint-examples :as ex] [joint-runner :as runner]
             [raster.gpu.ocl-runtime :as ocl]))
 
 (defn median-us [call]
@@ -34,15 +34,7 @@
   "No driver calls. Declines stay visible alongside accepted proposals."
   [graph options]
   (mapv (fn [[mode opts]]
-          (let [{:keys [plan] :as result} (passes/inspect graph (merge options opts))]
-            (assoc
-             (if-not plan result
-               (try (jp/source plan :c) result
-                    (catch clojure.lang.ExceptionInfo e
-                      (if (= :budget (:declined (ex-data e)))
-                        (assoc (dissoc result :plan) :failure {:pass :emit :declined :budget})
-                        (throw e)))))
-             :mode mode)))
+          (assoc (passes/inspect graph (merge options opts)) :mode mode))
         alternatives))
 
 (defn- reference [plan args steps]

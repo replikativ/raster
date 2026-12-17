@@ -59,6 +59,7 @@
   (ir/validate! program)
   (try
     (require! (= policy :reassociate) :ordered)
+    (require! (ir/finite-literals? program) :constant)
     (let [{:keys [extent outputs] :as facts} (decompose program)]
       (require! (pos? extent) :empty)
       (assoc facts :kind (if (some #(not= :final (first %)) outputs) :scan :reduce)))
@@ -139,12 +140,29 @@
 (defn multi-group-plan [program policy width]
   (split-tiles (plan program policy width)))
 
+(defn limits-1d
+  "Intersect supplied device limits for a one-dimensional launch.
+  Unreported grid and memory limits remain unknown. Only the per-group
+  thread limit is mandatory for proposing experimental widths."
+  [{:keys [max-work-group-size max-workgroup-size max-block-dimensions
+           max-grid-dimensions local-mem-bytes shared-local-memory]}]
+  (let [totals (keep identity [max-work-group-size max-workgroup-size])
+        local (keep identity [local-mem-bytes shared-local-memory])]
+    (doseq [dims [max-block-dimensions max-grid-dimensions] :when (some? dims)]
+      (require! (and (sequential? dims) (= 3 (count dims)) (every? pos-int? dims)) :dimensions))
+    (require! (every? nat-int? local) :local-storage)
+    {:width (when (and (seq totals) (every? pos-int? totals))
+              (reduce min (concat totals (take 1 max-block-dimensions))))
+     :groups (first max-grid-dimensions)
+     :local-bytes (when (seq local) (reduce min local))}))
+
 (defn launch
   "Check target constraints against an already sized tree. Sizes count
   FP64 elements, workspace counts bytes across the entire batch."
   [{:keys [inputs shapes extent outputs tiles partials carries width local-bytes] :as p}
-   {:keys [max-work-group-size local-mem-bytes fp64?]} n budget]
-  (let [sizes (mapv #(if (= :final (first %)) 1 extent) outputs)
+   {:keys [fp64?] :as device} n budget]
+  (let [limits (limits-1d device)
+        sizes (mapv #(if (= :final (first %)) 1 extent) outputs)
         total (reduce +' 0 sizes)
         bound (*' n width (or tiles 1))
         tmp (*' n (or partials 0))
@@ -153,8 +171,9 @@
         reason (cond
                  (false? fp64?) :fp64
                  (empty? inputs) :no-input
-                 (not (and (pos-int? max-work-group-size) (<= width max-work-group-size))) :width
-                 (> local-bytes (or local-mem-bytes local-budget)) :local-storage
+                 (> width (or (:width limits) 0)) :width
+                 (and (:groups limits) (> (*' n (or tiles 1)) (:groups limits))) :grid
+                 (> local-bytes (or (:local-bytes limits) local-budget)) :local-storage
                  (> bytes budget) :workspace
                  (or (not (pos-int? n))
                      (> (max bound tmp sums (*' n total)
@@ -166,9 +185,10 @@
 
 (defn candidates
   "Analyze the region once. A preferred lane count is only a hint."
-  [program policy {:keys [max-work-group-size local-mem-bytes preferred-width] :as device} n budget]
+  [program policy {:keys [preferred-width] :as device} n budget]
   (require! (and (pos-int? n) (nat-int? budget)) :workspace)
   (let [{:keys [reason operators] :as facts} (analyze program policy)
+        {max-work-group-size :width local-mem-bytes :local-bytes} (limits-1d device)
         limit (min local-budget (or local-mem-bytes local-budget))
         cap (when (and operators (pos-int? max-work-group-size))
               (min max-work-group-size (quot limit (* 8 (count operators)))))

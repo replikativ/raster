@@ -123,6 +123,15 @@
       (require! (and (seq outs) (every? #(and (bound %) (= :double (:dtype (values %)))) outs)) :outputs :program))
     program))
 
+(defn finite-literals?
+  "Check numeric literals in executable positions of validated equations.
+  A backend restriction can use this without constraining interpretation."
+  [[_ _ body]]
+  (every? (fn [[_ _ _ [_ attrs _ _ lambda]]]
+            (every? #(or (not (double? %)) (Double/isFinite %))
+                    (tree-seq sequential? seq [(:identities attrs) lambda])))
+          body))
+
 (defn select-value [flag yes no] (if (zero? flag) no yes))
 
 (defn region
