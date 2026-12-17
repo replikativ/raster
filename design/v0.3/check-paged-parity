@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+cp="$(clojure -Srepro -Spath)"
+exec java --enable-native-access=ALL-UNNAMED --add-modules=jdk.incubator.vector \
+  -Xss8m -Xmx1536m -XX:ActiveProcessorCount=2 \
+  -cp "design/v0.3:modules/raster-compiler/src:../pretrained-rstr/src:$cp" \
+  clojure.main -m paged-parity

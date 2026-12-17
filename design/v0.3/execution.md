@@ -167,3 +167,71 @@ versioned route input. Derive both route bytes and the precise reservation
 set from one checked mapping, keep that version immutable through completion,
 and test stale mappings, partial shared pages and reallocation. A pool
 pointer alone provides no evidence about the pages touched by a kernel.
+
+## Paged access specialization
+
+The fixed-chunk experiment above is the numerical reference. The next
+slice lifts the host contract used by pretrained-rstr at 47aaa32.
+[paged_access.clj](paged_access.clj) is pure apart from materializing
+fresh upload arrays. It has no dependency on the decoder or a GPU library.
+
+| Boundary | Responsibility |
+|---|---|
+| Application | Choose active continuations, reserve append slots, perform partial-tail copy-on-write and pin prospective routes |
+| Compiler | Fix page size, batch shape, rows, page table stride and participating slab layouts. Establish the address formulas, causal masking and append-before-attention order |
+| Invocation | Check the pinned batch, derive descriptor contents and byte ranges together, validate allocation generations at reservation |
+| Provider | Keep the descriptor version immutable while queued work can read it. Signal completion covering all layers |
+| Application | Release the prospective lease after completion and commit the batch. Abort pending reservations only when no further device work can touch them |
+
+The current host pass accepts one row per decode lane, or one sequence
+with a fixed multi-row prefill tile. Idle lanes have an empty route and
+slot -1. Logical token t maps to physical token
+`pages[t div page-size] * page-size + t mod page-size`. Absolute positions
+include the start position, while physical offsets are relative to the
+route. Slots must agree with both representations in the reservation.
+Full prefix pages can be shared. A page containing an append must be
+private even if another lane reads a disjoint portion. Only the allocator
+can establish privacy relative to continuations outside the batch.
+
+For each backing slab, the pass scales token intervals by that slab's
+bytes per token. The old prefix is read-only. Newly appended rows are
+exclusive writes throughout the invocation, including subsequent causal
+reads of those rows. This requires a complete overwrite before the first
+read. The pass assumes full causal history, distinct slab roots and a
+provider that honors the declared intervals. It cannot authorize speculative
+loads of padding or unlisted pages. A sliding window would require a
+separate access proof or a conservative full-prefix reservation.
+
+The derived arrays are slots, row offsets, positions, page table, lengths
+and start positions. Materialization rechecks a candidate against the
+supplied snapshot and produces new arrays. Equal metadata does not establish
+a live lease. Keep the allocator lease through completion even when the
+numerical mapping is unchanged. D2 checks the individual backing allocation
+generations and supplied read leases. It does not establish descriptor
+ownership or continuation identity.
+
+### Differential gates
+
+Run from the Raster root with JDK 25. Only the second command needs
+a sibling pretrained-rstr checkout.
+
+```sh
+clojure -Srepro -Sdeps '{:paths ["design/v0.3"]}' -M design/v0.3/paged_access_cases.clj
+design/v0.3/check-paged-parity
+```
+
+[Access checks](paged_access_cases.clj) enumerate physical bytes independently
+for 237 shapes and exercise stale placements, conflicts and uncertain
+completion. [Decoder parity](paged_parity.clj) invokes the actual
+`prefill-range!` and `step-lanes!` paths, intercepts their prospective
+lease and compares all six arrays at the upload boundary. Embedding lookup,
+GPU copies, uploads, execution and downloads are simulated. This exercises
+the allocator's copy decisions, commit and rollback, without testing the
+copied data or decoder numerics.
+
+The next device gate is one fixed recording with stable slab addresses.
+Vary descriptor contents, preserve the exact descriptor version through
+completion and reserve its backing storage alongside the derived indirect
+ranges. Compare outputs against the chunk reference and verify untouched
+sentinel rows. The current whole-buffer command adapter has no such indirect
+access contract. Keep this extension separate from ordinary direct calls.
