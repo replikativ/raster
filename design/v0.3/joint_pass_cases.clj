@@ -383,3 +383,11 @@
     (cases/devices plan [args] 1 [(j/run g args)])
     ;; State counts even when no intermediate arrays survive.
     (is (= :array-budget (cases/decline #(jp/plan g {:feedback {0 3} :array-budget-bytes 64}))))))
+
+(deftest simultaneous-shift-feedback
+  (let [[tag facts body] (scan-program 3 :left)
+        p (list tag (assoc facts :inputs '[start x]) body '[total row])
+        g (bridge/lower p)
+        plan (jp/plan g {:feedback (zipmap (:inputs g) (:outs g))})]
+    (is (= :visible ((:decisions plan) (second (:outs g)))))
+    (cases/devices plan [[[1.0] [2.0 3.0 4.0]]] 2 [[[20.0] [10.0 11.0 14.0]]])))

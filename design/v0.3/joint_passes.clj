@@ -10,9 +10,10 @@
   (let [operands (mapv second nodes)]
     (assoc (flow/index operands outs) :operands operands)))
 
-(defn- fusion [{:keys [nodes outs live users]} {:keys [fuse? rematerialize?]
+(defn- fusion [{:keys [nodes outs live users]} {:keys [fuse? rematerialize? feedback]
                                                         :or {fuse? true rematerialize? false}}]
   (let [results (set outs)
+        writes (when (map? feedback) (set (vals feedback)))
         ;; Initial carries are read once outside the iteration domain.
         seeds (into #{} (mapcat (fn [[op xs attr]]
                                  (when (= op :fold) (map xs (j/scalar-ports attr))))) nodes)
@@ -27,7 +28,8 @@
                      (= :input (first (nodes id))) :input
                      ;; A read-only plane needs no copy even for visible
                      ;; outputs. Liveness keeps the packed owner through exit.
-                     (and fuse? (= :shift (first (nodes id)))) :view
+                     ;; A shifted boundary can depend on previous feedback state.
+                     (and fuse? (= :shift (first (nodes id))) (not (contains? writes id))) :view
                      (and fuse? (= :slice (first (nodes id)))
                           (= :fold (first (nodes (first (second (nodes id))))))) :view
                      (results id) :visible
@@ -104,7 +106,7 @@
   [(stage :check :equations :typed [:nodes :outs] [] [:inputs :widths]
           (fn [g _] (select-keys (j/check g) [:inputs :widths])))
    (stage :uses :typed :indexed [:nodes :outs] [] [:operands :live :users] uses)
-   (stage :fusion :indexed :placed [:nodes :outs :live :users] [:fuse? :rematerialize?]
+   (stage :fusion :indexed :placed [:nodes :outs :live :users] [:fuse? :rematerialize? :feedback]
           [:fuse? :rematerialize? :decisions :owners :fused] fusion)
    (stage :schedule :placed :scheduled [:nodes :inputs :outs :widths :live :fused]
           [:feedback :factored? :parallel?]
