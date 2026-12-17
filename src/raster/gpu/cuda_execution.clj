@@ -23,42 +23,61 @@
   ([state slot expected]
    (cleanup/with-registry-use state (retire-under-lock! slot expected))))
 
+(defn- instantiate! [native! graph-slot exec-slot prepareds]
+  (let [graph (cleanup/acquire-native! graph-slot #(native! :graph-create []))]
+    ;; A chain implements any checked topological order, including independent leaves.
+    (reduce (fn [prev call] (native! :graph-add [graph prev call])) nil prepareds)
+    (cleanup/acquire-native! exec-slot #(native! :graph-instantiate [graph]))))
+
 (defn record-graph!
   ;; Graph adoption belongs to the common session/graph table, not ledger.debts.
   ;; Debt sweeping holds state before owner; graph destruction holds owner before state.
-  [state prepareds {:keys [profile? adopt-cleanup!] :or {profile? false}}]
-  (when-not (and (vector? prepareds) (boolean? profile?))
-    (throw (ex-info "CUDA replay requires ordered prepared calls" {:reason :cuda-graph-order})))
-  (let [slot (atom nil) leases (mapv (fn [_] (cleanup/acquisition-slot)) prepareds)
-        root-slot (cleanup/acquisition-slot)
-        resources (into [{:id :submission :release #(retire! state slot)}]
-                        (map-indexed
-                         (fn [i lease]
-                           {:id [:prepared-use i] :after #{:submission}
-                            :release #(cleanup/release-native!
-                                       lease (fn [v] (cleanup/release! (owner! v))))}) leases))
-        owner (cleanup/owner
-               (conj resources {:id :runtime-root :after (set (map :id resources))
-                                :release #(cleanup/release-native!
-                                           root-slot (fn [v] (cleanup/release! (owner! v))))}))]
-    (cleanup/build!
-     owner
-     #(do
-        ;; Dependency owner admission precedes root locking: prepared destruction drains
-        ;; under the root monitor, so reversing this order could deadlock.
-        (doseq [[lease prepared] (map vector leases prepareds)]
-          (cleanup/acquire-native! lease (fn [] (cleanup/retain-use! (owner! prepared)))))
-        (root/capture-lease! state root-slot)
-        (cleanup/with-registry-use state
-          (root/assert-live! state)
-          (pending/assert-admitted! (:prepared-execution @state))
-          (doseq [prepared prepareds]
-            (when-not (identical? (:raster.gpu.cuda-runtime/context prepared) (:context @state))
-              (throw (ex-info "CUDA replay contains another context generation"
-                              {:reason :runtime-generation-mismatch}))))
-          {:prepareds prepareds :submission-state slot :profile? profile? :state state
-           :context (:context @state)}))
-     adopt-cleanup!)))
+  ([state prepareds opts] (record-graph! state prepareds opts nil))
+  ([state prepareds {:keys [profile? adopt-cleanup! mode] :or {profile? false mode :ordered}} native!]
+   (when-not (and (vector? prepareds) (boolean? profile?)
+                  (or (= mode :ordered)
+                      (and (#{:batch :native} mode) (seq prepareds) (not profile?)
+                           (or (= mode :batch) native!))))
+     (throw (ex-info "CUDA replay requires ordered prepared calls" {:reason :cuda-graph-order})))
+   (let [slot (atom nil) leases (mapv (fn [_] (cleanup/acquisition-slot)) prepareds)
+         root-slot (cleanup/acquisition-slot)
+         graph-slot (cleanup/acquisition-slot)
+         exec-slot (cleanup/acquisition-slot)
+         cleanup-chain (cond-> [{:id :submission :release #(retire! state slot)}]
+                         (= mode :native)
+                         (conj {:id :executable :after #{:submission}
+                                :release #(cleanup/release-native! exec-slot (fn [x] (native! :executable-destroy [x])))}
+                               {:id :graph :after #{:executable}
+                                :release #(cleanup/release-native! graph-slot (fn [x] (native! :graph-destroy [x])))}))
+         resources (into cleanup-chain
+                         (map-indexed
+                          (fn [i lease]
+                            {:id [:prepared-use i] :after #{(:id (peek cleanup-chain))}
+                             :release #(cleanup/release-native!
+                                        lease (fn [v] (cleanup/release! (owner! v))))}) leases))
+         owner (cleanup/owner
+                (conj resources {:id :runtime-root :after (set (map :id resources))
+                                 :release #(cleanup/release-native!
+                                            root-slot (fn [v] (cleanup/release! (owner! v))))}))]
+     (cleanup/build!
+      owner
+      #(do
+         ;; Dependency owner admission precedes root locking: prepared destruction drains
+         ;; under the root monitor, so reversing this order could deadlock.
+         (doseq [[lease prepared] (map vector leases prepareds)]
+           (cleanup/acquire-native! lease (fn [] (cleanup/retain-use! (owner! prepared)))))
+         (root/capture-lease! state root-slot)
+         (cleanup/with-registry-use state
+           (root/assert-live! state)
+           (pending/assert-admitted! (:prepared-execution @state))
+           (doseq [prepared prepareds]
+             (when-not (identical? (:raster.gpu.cuda-runtime/context prepared) (:context @state))
+               (throw (ex-info "CUDA replay contains another context generation"
+                               {:reason :runtime-generation-mismatch}))))
+           {:mode mode :executable (when (= mode :native) (instantiate! native! graph-slot exec-slot prepareds))
+            :prepareds prepareds :submission-state slot :profile? profile? :state state
+            :context (:context @state)}))
+      adopt-cleanup!))))
 
 (defn submit-graph! [state graph native!]
   (when-not (identical? state (:state graph))
@@ -107,11 +126,16 @@
                ;; is recorded again at the end for unprofiled completion, not timing.
                  (when (and (seq events) (not profile?))
                    (enqueue! :event-record [(first events) stream]))
-                 (doseq [[i prepared] (map-indexed vector prepareds)]
-                   (when profile? (enqueue! :event-record [(nth events (* 2 i)) stream]))
-                   (pending/submit! ledger (:pending prepared) stream native! admit!
-                                    :launch [(:function prepared) (:geometry prepared) (:parameters prepared) stream] true)
-                   (when profile? (enqueue! :event-record [(nth events (inc (* 2 i))) stream])))
+                 (if (= :ordered (:mode graph))
+                   (doseq [[i prepared] (map-indexed vector prepareds)]
+                     (when profile? (enqueue! :event-record [(nth events (* 2 i)) stream]))
+                     (pending/submit! ledger (:pending prepared) stream native! admit!
+                                      :launch [(:function prepared) (:geometry prepared) (:parameters prepared) stream] true)
+                     (when profile? (enqueue! :event-record [(nth events (inc (* 2 i))) stream])))
+                   (let [compiled? (= :native (:mode graph))]
+                     (pending/submit-group! ledger (mapv :pending prepareds) stream native! admit!
+                                            (if compiled? :graph-launch :launch-batch)
+                                            [(if compiled? (:executable graph) prepareds) stream] true)))
                  (when (and (seq events) (not profile?))
                    (enqueue! :event-record [(peek events) stream]))
                  (let [token (assoc submission :events events :event (peek events))]

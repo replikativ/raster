@@ -10,7 +10,7 @@
         native! (fn [op args]
                   (swap! calls conj [op args])
                   (when (= op @failure) (throw (ex-info "mock native failure" {:op op})))
-                  (case op :event-create (Object.) :event-query true :event-elapsed 1000 nil))]
+                  (case op (:graph-create :graph-instantiate :graph-add :event-create) (Object.) :event-query true :event-elapsed 1000 nil))]
     (root/initialize! state [] (fn [_] {:context context :stream :stream
                                         :prepared-execution (pending/ledger state)}))
     {:state state :calls calls :failure failure :native! native!
@@ -224,3 +224,33 @@
     (is (= 3 (count (filter #(= :event-destroy (first %)) @calls))))
     (cleanup/release! (::cleanup/owner p))
     (is (zero? (root/lease-count state)))))
+
+(deftest native-replay-ownership
+  (let [{:keys [state native! calls prepared failure]} (fixture)
+        ps (mapv prepared ["a" "b"])
+        record #(execution/record-graph! state ps {:mode :native} native!)]
+    (is (thrown? clojure.lang.ExceptionInfo
+                 (execution/record-graph! state ps {:mode :native :profile? true} native!)))
+    (reset! failure :graph-add)
+    (is (thrown? clojure.lang.ExceptionInfo (record)))
+    (is (= [:graph-create :graph-add :graph-destroy] (mapv first @calls)))
+    (reset! failure nil)
+    (reset! calls [])
+    (let [g (record)]
+      (is (= [:graph-create :graph-add :graph-add :graph-instantiate] (mapv first @calls)))
+      (is (nil? (get-in @calls [1 1 1])))
+      (is (some? (get-in @calls [2 1 1])))
+      (reset! failure :graph-launch)
+      (is (thrown? clojure.lang.ExceptionInfo (execution/submit-graph! state g native!)))
+      (is (= [:event-create :event-record :graph-launch :stream-sync :event-destroy]
+             (mapv first (drop 4 @calls))))
+      (reset! failure nil)
+      (reset! calls [])
+      (execution/submit-graph! state g native!)
+      (is (every? #(deref (:pending? (:pending %))) ps))
+      (is (thrown? clojure.lang.ExceptionInfo (execution/submit-graph! state g native!)))
+      (execution/destroy-graph! g)
+      (is (= [:event-create :event-record :graph-launch :event-record :stream-sync
+              :event-destroy :executable-destroy :graph-destroy] (mapv first @calls)))
+      (doseq [p ps] (cleanup/release! (::cleanup/owner p)))
+      (is (zero? (root/lease-count state))))))

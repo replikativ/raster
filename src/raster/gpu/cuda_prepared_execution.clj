@@ -35,17 +35,22 @@
   (locking (:lock ledger)
     (when @(:pending? binding) (synchronize-under-lock! ledger stream native!))))
 
-(defn submit! [ledger binding stream native! assert-live! operation arguments async?]
+(defn submit-group! [ledger bindings stream native! assert-live! operation arguments async?]
   (locking (:lock ledger)
     (assert-live!)
-    (assert-binding-admitted! ledger binding)
+    (doseq [binding bindings] (assert-binding-admitted! ledger binding))
     ;; Reserve use before enqueue: a throwing driver call does not prove absence of work.
-    (reset! (:pending? binding) true)
-    (swap! (:pending ledger) conj binding)
+    (doseq [binding bindings] (reset! (:pending? binding) true))
+    (swap! (:pending ledger) into bindings)
     (try (native! operation arguments)
-         (catch Throwable failure (reset! (:launch-error binding) failure) (throw failure)))
+         (catch Throwable failure
+           (doseq [binding bindings] (reset! (:launch-error binding) failure))
+           (throw failure)))
     (when-not async? (synchronize-under-lock! ledger stream native!)))
   nil)
+
+(defn submit! [ledger binding stream native! assert-live! operation arguments async?]
+  (submit-group! ledger [binding] stream native! assert-live! operation arguments async?))
 
 (defn retain-debt! [ledger owner]
   (cleanup/retain-owned-entry! (:debts ledger) {::cleanup/owner owner}) nil)

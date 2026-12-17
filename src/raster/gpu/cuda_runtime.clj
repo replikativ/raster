@@ -39,7 +39,8 @@
       ;; Graphs, transfers and prepared calls share the physical stream. A failed
       ;; completion cannot be retried through a different public adapter path.
       (prepared-execution/complete! ledger invoke)
-      (if (and ledger (contains? #{:launch :copy :upload :download :upload-async :download-async
+      (if (and ledger (contains? #{:launch :launch-batch :graph-create :graph-add :graph-instantiate :graph-launch
+                                   :copy :upload :download :upload-async :download-async
                                    :allocate :host-allocate :module-load :module-function
                                    :event-create :event-record :event-query :event-elapsed} operation))
         (locking (:lock ledger)
@@ -296,7 +297,7 @@
   ([prepareds] (record-graph! prepareds {}))
   ([prepareds opts]
    (ensure-init!)
-   (execution/record-graph! state prepareds opts)))
+   (execution/record-graph! state prepareds opts native!)))
 (defn submit-graph! [graph] (execution/submit-graph! state graph native!))
 (defn destroy-graph! [graph] (execution/destroy-graph! graph))
 (defn reset-graph-events! [graph] (execution/reset-graph-events! graph))

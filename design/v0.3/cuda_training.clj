@@ -4,6 +4,8 @@
   (:require [clojure.java.io :as io] [clojure.string :as str]
             [checked-ad :refer [admit!]]
             [contraction-cuda :as cuda] [contraction-fixtures :as fixture]
+            [command-plan :as plan]
+            [training-plan :as training]
             [d2.owner :as memory]
             [raster.compiler.ir.kernel-abi :as abi]
             [raster.compiler.ir.kernel-artifact :as artifact]
@@ -73,13 +75,14 @@ extern \"C\" __global__ void " entry "(" signature "){
         dx (contraction g request 0 :dx)
         dw (contraction g request 1 :dw)
         master (spec :current :float (* m k))]
-    [(pointwise [master] (spec :weight :byte (* m k)) "bf(a[i])")
-     y
-     (pointwise [(:output y) (spec :target :float (* m n))] (spec :seed :byte (* m n))
-                "bf(__fsub_rn(a[i],b[i]))")
-     dx dw
-     (pointwise [master (:output dw)] (assoc master :id :next)
-                (str "__fsub_rn(a[i],__fmul_rn(" rate "f,b[i]))"))]))
+    {:round-bf16 (pointwise [master] (spec :weight :byte (* m k)) "bf(a[i])")
+     :projection y
+     :residual-bf16 (pointwise [(:output y) (spec :target :float (* m n))] (spec :seed :byte (* m n))
+                               "bf(__fsub_rn(a[i],b[i]))")
+     :input-gradient dx
+     :weight-gradient dw
+     :sgd (pointwise [master (:output dw)] (assoc master :id :next)
+                     (str "__fsub_rn(a[i],__fmul_rn(" rate "f,b[i]))"))}))
 
 (defn- with-all [xs acquire release f]
   (letfn [(step [todo held]
@@ -89,40 +92,45 @@ extern \"C\" __global__ void " entry "(" signature "){
               (f held)))]
     (step xs [])))
 
-(defn- layout [stages]
-  ;; Each slot is a separate root. A write is single-assignment within
-  ;; a replay, while reads may consume any earlier output.
-  (let [external #{:current :target :x}
-        bind (fn [slots {:keys [id] :as spec}]
-               (admit! (= spec (get slots id spec)) :binding)
-               (assoc slots id spec))]
-    (reduce (fn [slots {:keys [inputs output]}]
-              (admit! (and (every? #(or (external (:id %)) (slots (:id %))) inputs)
-                           (not (contains? slots (:id output))) (not (external (:id output)))) :flow)
-              (bind (reduce bind slots inputs) output))
-            {} stages)))
+(defn- layout [schedule implementations]
+  (let [{:keys [values commands]} (:program schedule)
+        slots (into {} (for [[id {:keys [dtype elements]}] values]
+                         [id (spec id (if (= dtype :bf16) :byte dtype) elements)]))
+        stages (mapv (fn [{:keys [op reads write]}]
+                       (let [{:keys [inputs output] :as stage} (implementations op)]
+                         (admit! (and (= (mapv slots reads) inputs) (= (slots write) output)) :binding)
+                         stage))
+                     commands)]
+    [slots stages]))
 
-(defn- with-replays [stages buffers f]
+(defn- placements [schedule buffers]
+  (let [roots (update-vals buffers #(vector 0 (:byte-size %)))
+        views (into {} (map (fn [id] [id [id 0]]) (keys buffers)))]
+    (admit! (= (:bytes schedule) (update-vals buffers :byte-size)) :extent)
+    (mapv #(plan/bind (:program schedule) schedule roots %)
+          [views (assoc views :current [:next 0] :next [:current 0])])))
+
+(defn- with-replays [stages buffers bindings mode f]
   (let [arena (cu/make-kernel-arena!)
-        bind (fn [[bufs {:keys [inputs output kernel]}]]
-               (cu/bind-kernel-call
-                (call/make kernel (mapv #(bufs (:id %)) (conj inputs output)))))
-        swapped (assoc buffers :current (:next buffers) :next (:current buffers))]
+        bind (fn [[{:keys [spans]} {:keys [reads write]} {:keys [kernel]}]]
+               (call/make kernel (mapv #(buffers (first (spans %))) (conj reads write))))]
     (try
       (doseq [{:keys [kernel]} stages]
         (cu/register-kernel! (:kernel-name kernel) kernel arena))
-      (with-all (for [bufs [buffers swapped] stage stages] [bufs stage])
-        bind cu/destroy-prepared!
+      (with-all (for [placement bindings
+                      [cmd stage] (map vector (get-in placement [:plan :program :commands]) stages)]
+                  [placement cmd stage])
+        (comp cu/bind-kernel-call bind) cu/destroy-prepared!
         (fn [calls]
           (with-all (partition (count stages) calls)
-            #(cu/record-graph! (vec %)) cu/destroy-graph! f)))
+            #(cu/record-graph! (vec %) {:mode mode}) cu/destroy-graph! f)))
       (finally (cu/close-kernel-arena! arena)))))
 
 (defn- span [buffers id] [id [0 (:byte-size (buffers id))]])
 
-(defn- invoke! [owner reads writes submit await]
+(defn- invoke! [owner reads writes submit await placement]
   (try
-    (or (memory/invoke! owner reads writes (constantly nil) (fn [_] (submit)) await)
+    (or (memory/invoke! owner reads writes (constantly nil) (fn [_] (submit)) await placement)
         (throw (ex-info "Conflicting or stale use" {:writes writes})))
     (catch clojure.lang.ExceptionInfo e
       (when-let [op (:op (ex-data e))]
@@ -132,13 +140,13 @@ extern \"C\" __global__ void " entry "(" signature "){
 
 (defn- upload! [owner buffers id data]
   (first (invoke! owner [] [(span buffers id)]
-                  #(cu/array->buffer! (buffers id) data) (constantly :success))))
+                  #(cu/array->buffer! (buffers id) data) (constantly :success) nil)))
 
 (defn- release! [owner token]
   (admit! (memory/release! owner token) :release))
 
-(defn- replay! [owner buffers graph inputs outputs verify? submit-ns]
-  (let [writes (mapv #(span buffers %) outputs)]
+(defn- replay! [owner graph inputs {:keys [writes] :as placement} verify? submit-ns]
+  (let [outputs (mapv first writes)]
     (zipmap outputs
             (invoke! owner inputs writes
                      #(let [start (System/nanoTime)
@@ -152,31 +160,32 @@ extern \"C\" __global__ void " entry "(" signature "){
                            (admit! (not (memory/close! owner :dx)) :early-close))
                          (cu/await-event! event)
                          :success
-                         (finally (cu/release-event! event))))))))
+                         (finally (cu/release-event! event))))
+                     placement))))
 
 (defn- snapshot [owner buffers leases]
   (let [data (volatile! nil)]
     (invoke! owner (vec (vals leases)) []
              #(vreset! data (into {} (for [id (keys leases)] [id (cu/buffer->array (buffers id))])))
-             (constantly :success))
+             (constantly :success) nil)
     @data))
 
-(defn- run-steps! [stages buffers graphs {:keys [x target current]} steps checkpoints]
+(defn- run-steps! [bindings buffers graphs {:keys [x target current]} steps checkpoints]
   (let [owner (memory/owner (update-vals buffers :byte-size))
         x-token (upload! owner buffers :x x)
-        t-token (upload! owner buffers :target target)
-        outputs (mapv (comp :id :output) (butlast stages))]
+        t-token (upload! owner buffers :target target)]
     (loop [i 0 master (upload! owner buffers :current current) snapshots {} elapsed []]
       (let [start (System/nanoTime)
-            dest (if (even? i) :next :current)
+            {:keys [spans] :as placement} (bindings (mod i 2))
+            dest (first (spans :next))
             verify? (contains? checkpoints (inc i))
             submit-ns (volatile! nil)
-            leases (replay! owner buffers (graphs (mod i 2)) [master x-token t-token]
-                            (conj outputs dest) verify? submit-ns)
+            leases (replay! owner (graphs (mod i 2)) [master x-token t-token]
+                            placement verify? submit-ns)
             elapsed (conj elapsed {:total (- (System/nanoTime) start) :submit @submit-ns})
             snapshots (if verify? (assoc snapshots (inc i) (snapshot owner buffers leases)) snapshots)]
         (release! owner master)
-        (doseq [id outputs] (release! owner (leases id)))
+        (doseq [id (keys leases) :when (not= id dest)] (release! owner (leases id)))
         (when verify?
           (admit! (nil? (memory/reserve! owner [master] [])) :stale-read)
           (admit! (nil? (memory/reserve! owner [] [(span buffers dest)])) :live-weight))
@@ -191,16 +200,18 @@ extern \"C\" __global__ void " entry "(" signature "){
   "Synchronous fixed-batch probe. Return selected post-update snapshots.
   :current and :target are FP32, :x is little-endian BF16 byte storage.
   :replay-ns measures submission and the enclosing reserve-to-publish interval."
-  [m k n rate inputs steps checkpoints]
-  (admit! (and (pos-int? steps) (set? checkpoints)
-               (every? #(and (pos-int? %) (<= % steps)) checkpoints)) :steps)
-  (let [stages (program m k n rate)
-        slots (layout stages)]
-    (admit! (= #{:current :target :x} (set (keys inputs))) :inputs)
-    (doseq [[id data] inputs]
-      (admit! (and (if (= id :x) (instance? byte/1 data) (instance? float/1 data))
-                   (= (alength data) (:elements (slots id)))) :inputs))
-    (with-all (vals slots) #(cu/make-buffer (:elements %) (:dtype %)) cu/free-buffer!
-      (fn [bufs]
-        (let [buffers (zipmap (map :id (vals slots)) bufs)]
-          (with-replays stages buffers #(run-steps! stages buffers % inputs steps checkpoints)))))))
+  ([m k n rate inputs steps checkpoints] (train! m k n rate inputs steps checkpoints :ordered))
+  ([m k n rate inputs steps checkpoints mode]
+   (admit! (and (pos-int? steps) (set? checkpoints)
+                (every? #(and (pos-int? %) (<= % steps)) checkpoints)) :steps)
+   (let [schedule (training/schedule m k n)
+         [slots stages] (layout schedule (program m k n rate))]
+     (admit! (= #{:current :target :x} (set (keys inputs))) :inputs)
+     (doseq [[id data] inputs]
+       (admit! (and (if (= id :x) (instance? byte/1 data) (instance? float/1 data))
+                    (= (alength data) (:elements (slots id)))) :inputs))
+     (with-all (vals slots) #(cu/make-buffer (:elements %) (:dtype %)) cu/free-buffer!
+       (fn [bufs]
+         (let [buffers (zipmap (map :id (vals slots)) bufs)
+               bindings (placements schedule buffers)]
+           (with-replays stages buffers bindings mode #(run-steps! bindings buffers % inputs steps checkpoints))))))))
