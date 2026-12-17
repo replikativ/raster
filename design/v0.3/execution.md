@@ -1,7 +1,8 @@
 # Execution contract for the v0.3 experiments
 
 This refines §5.2 of [the extraction spec](spec_03.md) and the
-[resident](resident-model.md) and [cluster](cluster.md) contracts. The
+[resident](resident-model.md) and [cluster](cluster.md) contracts. Host,
+mapped and persistent memory follow the [external memory contract](external-memory.md). The
 experiments stay outside the published classpath until the package gates
 pass. Keep the following ownership split when extracting them.
 

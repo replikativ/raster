@@ -1,15 +1,25 @@
 (ns b0.resident
   "Finite byte oracle for one executor. Every transition is pure. Nil refuses.
-  Reuse B0 reservations for both retained handles and per-submission accesses."
+  Reuse B0 reservations for both retained handles and per-submission accesses.
+
+  A byte's stamp is its version. An owned write stamps its own ticket. A
+  sealed import stamps [:content id offset]. A copy propagates the stamps it
+  read, so the identity of copied content survives transfers. Any other
+  write produces a fresh ticket. See external-memory.md."
   (:require [b0.model :as m]))
 
+(defn- blank [n] (vec (repeat n nil)))
+
 (defn- fresh [a]
-  (assoc a :bytes (vec (repeat (:size a) nil))))
+  (assoc a :bytes (blank (:size a))))
+
+(defn content-stamps [cid n] (mapv #(vector :content cid %) (range n)))
 
 (defn executor [sizes]
   (let [owner (Object.)]
     {:owner owner :ops {} :next 0
-     :allocations (into {} (map (fn [[id n]] [id (fresh (m/allocation [owner id] n))]) sizes))}))
+     :allocations (into {} (map (fn [[id n]] [id (assoc (fresh (m/allocation [owner id] n)) :origin :owned)])
+                                sizes))}))
 
 (defn allocation-id [ticket] (second (first ticket)))
 
@@ -18,11 +28,43 @@
     (when-let [b (f a)] (assoc-in s [:allocations id] b))))
 
 (defn close [s id] (change s id m/close))
-(defn reopen [s id] (change s id #(some-> % m/reopen fresh)))
+
+(defn reopen
+  "Recycle volatile owned storage. External roots return through attach."
+  [s id]
+  (change s id #(when (= :owned (:origin %)) (some-> % m/reopen fresh))))
+
+(defn attach
+  "Open a root with a declared origin. A new ID may take any origin. A
+  closed ID keeps its origin. Persistent roots keep their visible and
+  durable bytes across close, as an unmapped file keeps its page cache.
+  Only recover drops what was not durable.
+
+    {:kind :owned}                     uninitialized volatile storage
+    {:kind :sealed :content cid}       immutable imported content
+    {:kind :persistent}                writable, tracked durability"
+  [s id n {:keys [kind content]}]
+  (let [old (get-in s [:allocations id])]
+    (when (and (nat-int? n) (#{:owned :sealed :persistent} kind)
+               (or (nil? old)
+                   (and (not (:open? old)) (= n (:size old)) (= kind (:origin old))
+                        (or (not= kind :sealed) (= content (:sealed old)))))
+               (or (not= kind :sealed) (some? content)))
+      (let [base (if old (m/reopen old) (m/allocation [(:owner s) id] n))]
+        (assoc-in s [:allocations id]
+                  (case kind
+                    :owned (-> (fresh base) (assoc :origin :owned) (dissoc :durable :sealed))
+                    :sealed (let [c (content-stamps content n)]
+                              (assoc base :origin :sealed :sealed content :bytes c :durable c))
+                    :persistent (if old
+                                  base
+                                  (assoc base :origin :persistent :bytes (blank n) :durable (blank n)))))))))
 
 (defn- acquire [s id mode span]
   (when-let [a (get-in s [:allocations id])]
-    (when (and (vector? span) (= 2 (count span)))
+    (when (and (vector? span) (= 2 (count span))
+               ;; Sealed content is immutable for the root's lifetime.
+               (not (and (= mode :write) (:sealed a))))
       (when-let [[b ticket] (m/reserve a mode span)]
         [(assoc-in s [:allocations id] b) ticket]))))
 
@@ -46,37 +88,95 @@
 (defn release [s ticket]
   (change s (allocation-id ticket) #(m/step % ticket :release)))
 
+(defn- width [[lo hi]] (- hi lo))
+
 (defn reserve
   "Reserve a group atomically. Reads must name live handles. Each write is a
-  complete overwrite of a contiguous range. No in-place kernels in this slice."
-  [s reads writes]
-  (let [requests (concat (map (fn [t] [(allocation-id t) :read (:span (held s t))]) reads)
-                         (map (fn [[id span]] [id :write span]) writes))]
-    (when (and (seq requests) (every? #(held s %) reads))
-      (loop [state s tickets [] todo (seq requests)]
-        (if-let [[id mode span] (first todo)]
-          (when-let [[next-state t] (acquire state id mode span)]
-            (recur next-state (conj tickets t) (next todo)))
-          (let [op [(:owner s) (:next s)]]
-            [(-> state (assoc-in [:ops op] tickets) (update :next inc)) op]))))))
+  complete overwrite of a contiguous range. A write [id span k] copies the
+  k-th read, which must have the same width. No in-place kernels here."
+  ([s reads writes] (reserve s reads writes {}))
+  ([s reads writes extra]
+   (let [reads (vec reads)
+         requests (concat (map (fn [t] [(allocation-id t) :read (:span (held s t))]) reads)
+                          (map (fn [[id span]] [id :write span]) writes))]
+     (when (and (seq requests) (every? #(held s %) reads)
+                (every? (fn [[_ span k :as w]]
+                          (or (= 2 (count w))
+                              (and (= 3 (count w)) (nat-int? k) (< k (count reads))
+                                   (vector? span) (= 2 (count span))
+                                   (= (width span) (width (:span (held s (reads k))))))))
+                        writes))
+       (loop [state s tickets [] todo (seq requests)]
+         (if-let [[id mode span] (first todo)]
+           (when-let [[next-state t] (acquire state id mode span)]
+             (recur next-state (conj tickets t) (next todo)))
+           (let [op [(:owner s) (:next s)]
+                 copies (into {} (for [[t [_ _ k]] (map vector (drop (count reads) tickets) writes)
+                                       :when k]
+                                   [t (:stamps (held s (reads k)))]))]
+             [(-> state
+                  (assoc-in [:ops op] (merge {:tickets tickets :copies copies} extra))
+                  (update :next inc))
+              op])))))))
 
-(defn- finish [a ticket event]
+(defn persist
+  "Request durability for a leased range of a writable persistent root.
+  Completion evidence (msync, fsync) makes those bytes durable."
+  [s lease]
+  (let [a (get-in s [:allocations (allocation-id lease)])]
+    (when (and (= :persistent (:origin a)) (held s lease))
+      (reserve s [lease] [] {:persist true}))))
+
+(defn- finish [a ticket event copied]
   (let [{:keys [mode span]} (get-in a [:holds ticket])
         terminal? (#{:complete :failed} event)]
     (when-let [next (m/step a ticket (if terminal? :complete event))]
       (if (and terminal? (= :write mode))
         ;; A drained failure may have overwritten any subset. Never restore
         ;; the old stamp or publish a partially initialized result.
-        (let [stamp (when (= event :complete) ticket)]
-          (update next :bytes #(reduce (fn [v i] (assoc v i stamp)) % (apply range span))))
+        (let [stamps (cond (= event :failed) (repeat nil)
+                           copied copied
+                           :else (repeat ticket))]
+          (update next :bytes #(reduce (fn [v [i st]] (assoc v i st)) %
+                                       (map vector (apply range span) stamps))))
         next))))
 
+(defn- reads-done
+  "Evidence that every read of a submitted operation finished, for example
+  a staging copy or a sent message. Writes stay reserved until completion."
+  [s op]
+  (let [{:keys [tickets persist]} (get-in s [:ops op])
+        mode #(get-in s [:allocations (allocation-id %) :holds % :mode])
+        reads (filterv #(= :read (mode %)) tickets)]
+    (when (and (seq reads) (not persist))
+      (when-let [next (reduce (fn [state t]
+                                (or (change state (allocation-id t) #(m/step % t :complete))
+                                    (reduced nil)))
+                              s reads)]
+        (let [left (filterv #(not= :read (mode %)) tickets)]
+          (if (seq left)
+            (assoc-in next [:ops op :tickets] left)
+            (update next :ops dissoc op)))))))
+
 (defn signal [s op event]
-  (when-let [tickets (get-in s [:ops op])]
-    (when-let [next (reduce (fn [state t] (or (change state (allocation-id t) #(finish % t event))
-                                              (reduced nil)))
-                            s tickets)]
-      (if (#{:reject :complete :failed} event) (update next :ops dissoc op) next))))
+  (when-let [{:keys [tickets copies persist]} (get-in s [:ops op])]
+    (if (= event :reads-done)
+      (reads-done s op)
+      (let [spans (mapv #(get-in s [:allocations (allocation-id %) :holds % :span]) tickets)]
+        (when-let [next (reduce (fn [state t]
+                                  (or (change state (allocation-id t) #(finish % t event (copies t)))
+                                      (reduced nil)))
+                                s tickets)]
+          (cond-> next
+            (and persist (= event :complete))
+            (as-> st (reduce (fn [st [t [lo hi]]]
+                               (let [id (allocation-id t)]
+                                 (update-in st [:allocations id :durable]
+                                            #(into (into (subvec % 0 lo)
+                                                         (subvec (get-in st [:allocations id :bytes]) lo hi))
+                                                   (subvec % hi)))))
+                             st (map vector tickets spans)))
+            (#{:reject :complete :failed} event) (update :ops dissoc op)))))))
 
 (defn publish
   "Successful completion and retention of all outputs in one transition.
@@ -90,4 +190,25 @@
                   (if-let [[updated lease] (retain state id span)]
                     [updated (conj leases lease)] (reduced nil))
                   [state leases])))
-            [done []] (get-in s [:ops op]))))
+            [done []] (get-in s [:ops op :tickets]))))
+
+(defn seal
+  "Freeze a fully durable persistent root under an application-supplied
+  content identity, such as a hash. No handle may be outstanding, because
+  every byte receives a new stamp."
+  [s id cid]
+  (let [{:keys [open? holds bytes durable origin]} (get-in s [:allocations id])]
+    (when (and open? (= :persistent origin) (empty? holds) (some? cid)
+               (every? some? bytes) (= bytes durable))
+      (let [c (content-stamps cid (count bytes))]
+        (update-in s [:allocations id] assoc :origin :sealed :sealed cid :bytes c :durable c)))))
+
+(defn recover
+  "Process restart. Every address, handle and operation is gone. Persistent
+  roots keep only durable bytes. Volatile contents are lost."
+  [s]
+  (-> s
+      (assoc :ops {})
+      (update :allocations update-vals
+              (fn [a] (assoc a :holds {} :open? false
+                             :bytes (or (:durable a) (blank (:size a))))))))

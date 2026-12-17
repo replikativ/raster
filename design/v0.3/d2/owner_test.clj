@@ -6,15 +6,31 @@
   (:import [java.util Random]
            [java.util.concurrent CountDownLatch]))
 
+(defn- per-byte
+  "Oracle tickets carry the owner; D2 stamps carry the allocation ID."
+  [stamp]
+  (cond (nil? stamp) nil
+        (= :content (first stamp)) stamp
+        :else (into [(second (first stamp))] (rest stamp))))
+
+(defn- canonical? [runs]
+  ;; No run may continue its predecessor's version.
+  (every? (fn [[[s v] [t w]]]
+            (not= w (if (map? v) (update v :offset + (- t s)) v)))
+          (partition 2 1 runs)))
+
 (defn- compare-state [model owner]
   (let [{:keys [memory leases ops]} @owner]
-    (doseq [[id {:keys [bytes holds generation next open?]}] (:allocations model)]
+    (is (= (set (keys (:allocations model))) (set (keys memory))))
+    (doseq [[id {:keys [bytes holds generation next open? durable origin sealed]}] (:allocations model)]
       (let [{:keys [runs uses] :as a} (memory id)
-            expected (mapv #(when % (subvec % 1)) bytes)
-            actual (mapv #(val (first (rsubseq runs <= %))) (range (count bytes)))
+            actual (mapv #(o/stamp-at runs %) (range (count bytes)))
             facts #(frequencies (map (fn [h] [(:mode h) (:span h)]) (vals %)))]
-        (is (= expected actual))
-        (is (every? (fn [[x y]] (not= x y)) (partition 2 1 (vals runs))))
+        (is (= (mapv per-byte bytes) actual))
+        (is (canonical? runs))
+        (is (= (some->> durable (mapv per-byte))
+               (when (:durable a) (mapv #(o/stamp-at (:durable a) %) (range (count bytes))))))
+        (is (= [origin sealed] [(:origin a) (:sealed a)]))
         (is (= [generation next open?] [(:generation a) (:serial a) (:open? a)]))
         (is (= (facts holds) (facts uses)))))
     (is (= (count leases) (count (filter #(= :lease (:mode %))
@@ -219,6 +235,119 @@
       (is (o/reopen! o :a))
       (is (nil? (o/reserve! o [x] [])))
       (is (nil? (o/retain! o :a [8 16]))))))
+
+(defn- external-trace
+  "Imports, copies with inherited versions, early read retirement,
+  durability, sealing and restart against the oracle."
+  [seed steps]
+  (let [rng (Random. seed)
+        pick #(nth % (.nextInt rng (count %)))
+        n 12
+        span #(let [a (.nextInt rng (inc n)) b (.nextInt rng (inc n))] [(min a b) (max a b)])]
+    (loop [i 0 model (ref/executor {:x n}) owner (o/owner {:x n}) handles {} ops {} restarts 0]
+      (compare-state model owner)
+      (when (< i steps)
+        (let [id (pick [:x :p :s])
+              s (span)
+              h (when (seq handles) (pick (vec (keys handles))))
+              op (when (seq ops) (pick (vec (keys ops))))
+              event (pick [:complete :publish :failed :reject :submit :uncertain :reads-done :reads-done])
+              origin (case id :x {:kind :owned} :p {:kind :persistent}
+                           :s {:kind :sealed :content (pick [:c1 :c2])})
+              action (pick (cond-> [:write :write :retain :close :attach :reopen]
+                             h (into [:copy :copy :release :persist :fork])
+                             op (into (repeat 8 :signal))
+                             true (into [:seal (if (< restarts 3) :recover :close)])))
+              [expected actual]
+              (case action
+                :attach [(ref/attach model id n origin) (o/attach! owner id n origin)]
+                :close [(ref/close model id) (o/close! owner id)]
+                :reopen [(ref/reopen model id) (o/reopen! owner id)]
+                :retain [(ref/retain model id s) (o/retain! owner id s)]
+                :fork [(ref/fork model h) (o/fork! owner (handles h))]
+                :release [(ref/release model h) (o/release! owner (handles h))]
+                :write [(ref/reserve model [] [[id s]]) (o/reserve! owner [] [[id s]])]
+                :copy (let [w (- (second (:span (get-in model [:allocations (ref/allocation-id h) :holds h])
+                                                   [0 0]))
+                                 (first (:span (get-in model [:allocations (ref/allocation-id h) :holds h])
+                                               [0 0])))
+                            lo (.nextInt rng (inc (- n (min n w))))
+                            dst [id [lo (+ lo w)] 0]]
+                        [(ref/reserve model [h] [dst]) (o/reserve! owner [(handles h)] [dst])])
+                :persist [(ref/persist model h) (o/persist! owner (handles h))]
+                :seal [(ref/seal model :p :h) (o/seal! owner :p :h)]
+                :recover [(ref/recover model) ::restart]
+                :signal [(if (= :publish event) (ref/publish model op) (ref/signal model op event))
+                         (o/signal! owner (ops op) event)])]
+          (when-not (or (= ::restart actual) (= (some? expected) (some? actual)))
+            (throw (ex-info "Admission diverged" {:seed seed :i i :action action :event event})))
+          (if (= ::restart actual)
+            (recur (inc i) expected (o/recover owner) {} {} (inc restarts))
+            (let [new (if (vector? expected) (first expected) expected)]
+              (recur (inc i) (or new model) owner
+                     (cond (nil? new) handles
+                           (#{:retain :fork} action) (assoc handles (second expected) actual)
+                           (= :release action) (dissoc handles h)
+                           (and (= :signal action) (= :publish event))
+                           (into handles (map vector (second expected) actual))
+                           :else handles)
+                     (cond (nil? new) ops
+                           (#{:write :copy :persist} action) (assoc ops (second expected) actual)
+                           (and (= action :signal) (not (get-in new [:ops op]))) (dissoc ops op)
+                           :else ops)
+                     restarts))))))))
+
+(deftest external-memory-refinement
+  (doseq [seed (range 24)] (external-trace seed 600)))
+
+(deftest checkpoint-seal-restore
+  ;; Simulator checkpoint: fill, persist, seal, restart, re-import, restore
+  ;; into device memory and check that the content identity survives.
+  (let [m (atom (ref/executor {:dev 8}))
+        o (atom (o/owner {:dev 8}))
+        handles (atom {})
+        step (fn [f g]
+               (let [expected (f @m) actual (g @o)]
+                 (is (= (some? expected) (some? actual)))
+                 (when expected
+                   (reset! m (if (vector? expected) (first expected) expected))
+                   (compare-state @m @o))
+                 [expected actual]))
+        op! (fn [f g]
+              (let [[[_ x] y] (step f g)]
+                (doseq [e [:submit :complete]]
+                  (step #(ref/signal % x e) #(o/signal! % y e)))))
+        lease! (fn [k id span]
+                 (let [[[_ x] y] (step #(ref/retain % id span) #(o/retain! % id span))]
+                   (swap! handles assoc k [x y])))
+        drop! (fn [k] (let [[x y] (@handles k)] (step #(ref/release % x) #(o/release! % y))))]
+    (step #(ref/attach % :ckpt 8 {:kind :persistent}) #(o/attach! % :ckpt 8 {:kind :persistent}))
+    (op! #(ref/reserve % [] [[:ckpt [0 8]]]) #(o/reserve! % [] [[:ckpt [0 8]]]))
+    (step #(ref/seal % :ckpt :h) #(o/seal! % :ckpt :h))
+    (lease! :all :ckpt [0 8])
+    (let [[x y] (@handles :all)]
+      (op! #(ref/persist % x) #(o/persist! % y)))
+    (step #(ref/seal % :ckpt :h) #(o/seal! % :ckpt :h))
+    (drop! :all)
+    (step #(ref/seal % :ckpt :h) #(o/seal! % :ckpt :h))
+    (step #(ref/reserve % [] [[:ckpt [0 1]]]) #(o/reserve! % [] [[:ckpt [0 1]]]))
+    (reset! m (ref/recover @m))
+    (reset! o (o/recover @o))
+    (compare-state @m @o)
+    (step #(ref/attach % :ckpt 8 {:kind :persistent}) #(o/attach! % :ckpt 8 {:kind :persistent}))
+    (step #(ref/attach % :ckpt 8 {:kind :sealed :content :other})
+          #(o/attach! % :ckpt 8 {:kind :sealed :content :other}))
+    (step #(ref/attach % :ckpt 8 {:kind :sealed :content :h}) #(o/attach! % :ckpt 8 {:kind :sealed :content :h}))
+    (step #(ref/reopen % :dev) #(o/reopen! % :dev))
+    (step #(ref/attach % :dev 8 {:kind :owned}) #(o/attach! % :dev 8 {:kind :owned}))
+    (lease! :tail :ckpt [3 8])
+    (let [[x y] (@handles :tail)]
+      ;; Two copies of overlapping sealed content into the same device root.
+      (op! #(ref/reserve % [x] [[:dev [0 5] 0]]) #(o/reserve! % [y] [[:dev [0 5] 0]]))
+      (op! #(ref/reserve % [x] [[:dev [3 8] 0]]) #(o/reserve! % [y] [[:dev [3 8] 0]])))
+    (is (= [[:content :h 3] [:content :h 4] [:content :h 5] [:content :h 3]]
+           (mapv #(o/stamp-at (get-in @@o [:memory :dev :runs]) %) (range 4))))
+    (is (= 2 (count (get-in @@o [:memory :dev :runs]))))))
 
 (defn -main []
   (let [{:keys [fail error]} (run-tests 'd2.owner-test)]

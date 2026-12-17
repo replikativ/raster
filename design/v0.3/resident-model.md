@@ -4,7 +4,9 @@ Extends [B0](numerical-model.md#4-memory-and-locality) for the
 [AD workloads](ad-residency.md). This is a specification and differential
 oracle outside the published classpath. No replacement executor ships here.
 
-The [region extension](resource-semantics.md) models exclusive subranges
+The [external memory contract](external-memory.md) adds sealed and
+persistent roots, copies that carry versions, early read retirement and
+durability. The [region extension](resource-semantics.md) models exclusive subranges
 and read-before-write operations above these transitions. The underlying
 resident and D2 APIs still reject overlapping independent reads and writes.
 

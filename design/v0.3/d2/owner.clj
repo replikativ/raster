@@ -1,12 +1,18 @@
 (ns d2.owner
   "Experimental interval owner. No native calls or callbacks inside transitions.
-  Handles and operation tokens are local capabilities. Nil means refused.")
+  Handles and operation tokens are local capabilities. Nil means refused.
+
+  Runs map a start offset to the version of the bytes from there. A version
+  is nil, an owned write [id generation serial] or imported content
+  {:content cid :offset k}, where byte p of a run starting at s is content
+  offset k + p - s. Copies carry versions to their destination. See
+  external-memory.md and the b0.resident oracle.")
 
 (defn- allocation [size generation]
   (when-not (and (integer? size) (<= 0 size Long/MAX_VALUE))
     (throw (ex-info "Invalid byte capacity" {:size size})))
   {:size size :generation generation :open? true :serial 0
-   :runs (sorted-map 0 nil) :uses {}})
+   :origin :owned :runs (sorted-map 0 nil) :uses {}})
 
 (defn owner [sizes]
   (atom {:memory (update-vals sizes #(allocation % 0)) :ops {} :leases {}}))
@@ -17,26 +23,50 @@
       (when-let [[after result] (transition before)]
         (if (compare-and-set! owner before after) result (recur))))))
 
-(defn- at [runs offset] (val (first (rsubseq runs <= offset))))
+;; Versions
 
-(defn- initialized? [runs [lo hi]]
-  (or (= lo hi)
-      (and (at runs lo) (every? val (subseq runs > lo < hi)))))
+(defn- shift [v d] (if (map? v) (update v :offset + d) v))
 
-(defn- replace-range [{:keys [runs size] :as a} [lo hi] stamp]
-  (if (= lo hi) a
+(defn- value-at [runs p]
+  (let [[s v] (first (rsubseq runs <= p))] (shift v (- p s))))
+
+(defn stamp-at
+  "The version of byte p in the oracle's per-byte notation."
+  [runs p]
+  (let [v (value-at runs p)] (if (map? v) [:content (:content v) (:offset v)] v)))
+
+(defn- pieces
+  "The versions of [lo hi) as offsets relative to lo."
+  [runs [lo hi]]
+  (if (= lo hi) []
+      (into [[0 (value-at runs lo)]] (for [[s v] (subseq runs > lo < hi)] [(- s lo) v]))))
+
+(defn- initialized? [runs span]
+  (every? (comp some? second) (pieces runs span)))
+
+(defn- put
+  "Replace [lo hi) by one version starting at lo. Coalesce continuations."
+  [runs size [lo hi] value]
+  (if (= lo hi) runs
       (let [left (first (rsubseq runs < lo))
-            right (when (< hi size) (at runs hi))
+            right (when (< hi size) (value-at runs hi))
             trimmed (reduce dissoc runs (map key (subseq runs >= lo <= hi)))]
-        (assoc a :runs
-               (cond-> trimmed
-                 (or (nil? left) (not= (val left) stamp)) (assoc lo stamp)
-                 (and (< hi size) (not= stamp right)) (assoc hi right))))))
+        (cond-> trimmed
+          (or (nil? left) (not= (shift (val left) (- lo (key left))) value)) (assoc lo value)
+          (and (< hi size) (not= (shift value (- hi lo)) right)) (assoc hi right)))))
+
+(defn- put-pieces [runs size [lo hi] parts]
+  (reduce (fn [runs [[off v] [next]]]
+            (put runs size [(+ lo off) (+ lo (or next (- hi lo)))] v))
+          runs (map vector parts (concat (rest parts) [nil]))))
+
+;; Uses
 
 (defn- acquire [state token id [lo hi :as span] mode]
-  (let [{:keys [size open? serial generation uses runs]} (get-in state [:memory id])]
+  (let [{:keys [size open? serial generation uses runs sealed]} (get-in state [:memory id])]
     (when (and open? (vector? span) (= 2 (count span))
                (integer? lo) (integer? hi) (<= 0 lo hi size)
+               (not (and (= mode :write) sealed))
                (or (= mode :write) (initialized? runs span))
                (not-any? (fn [{[x y] :span other :mode}]
                            (and (or (= mode :write) (= other :write))
@@ -45,7 +75,7 @@
       (-> state
           (update-in [:memory id :serial] inc')
           (assoc-in [:memory id :uses token]
-                    {:mode mode :span span :stamp [generation serial]})))))
+                    {:mode mode :span span :stamp [id generation serial]})))))
 
 (defn- retain [s id span]
   (let [t (Object.)]
@@ -83,6 +113,8 @@
                        [(-> s (update :leases dissoc lease)
                             (update-in [:memory id :uses] dissoc lease)) true]))))
 
+(defn- width [[lo hi]] (- hi lo))
+
 (defn- matches? [s reads writes expected]
   (or (nil? expected)
       (and (= writes (:writes expected))
@@ -92,54 +124,100 @@
                        (= [generation size] (get-in expected [:roots id]))))
                    (concat (:reads expected) writes)))))
 
+(defn- reserve
+  [s reads writes expected extra]
+  (let [reads (vec reads)
+        requests (into (mapv #(vector :read %) reads) (map #(vector :write %) writes))
+        source (fn [k] (get-in s [:leases (get reads k)]))]
+    (when (and (seq requests) (matches? s reads writes expected)
+               (every? (fn [[_ span k :as w]]
+                         (or (= 2 (count w))
+                             (and (= 3 (count w)) (nat-int? k) (< k (count reads))
+                                  (vector? span) (= 2 (count span)) (source k)
+                                  (= (width span) (width (second (source k)))))))
+                       writes))
+      (loop [state s todo (seq requests) accesses [] copies {}]
+        (if-let [[mode arg] (first todo)]
+          (let [[id span :as view] (if (= mode :read) (get-in s [:leases arg]) arg)
+                t (Object.)]
+            (when (and (vector? view) (<= 2 (count view)))
+              (when-let [next-state (acquire state t id span mode)]
+                (recur next-state (next todo) (conj accesses [id t])
+                       (if-let [k (get arg 2)]
+                         (let [[sid sspan] (source k)]
+                           ;; Capture the source versions at admission.
+                           (assoc copies t (pieces (get-in s [:memory sid :runs]) sspan)))
+                         copies)))))
+          (let [op (Object.)]
+            [(assoc-in state [:ops op] (merge {:phase :reserved :accesses accesses :copies copies} extra))
+             op]))))))
+
 (defn reserve!
-  "Optional fixed placement is checked in the same transaction as admission."
+  "Optional fixed placement is checked in the same transaction as admission.
+  A write [id span k] copies the k-th read and inherits its versions."
   ([o reads writes] (reserve! o reads writes nil))
   ([o reads writes expected]
-   (let [requests (into (mapv #(vector :read %) reads) (map #(vector :write %) writes))]
-     (when (seq requests)
-       (commit! o
-         (fn [s]
-           (when (matches? s reads writes expected)
-             (loop [state s todo (seq requests) accesses []]
-               (if-let [[mode arg] (first todo)]
-                 (let [[id span :as view] (if (= mode :read) (get-in s [:leases arg]) arg)
-                       t (Object.)]
-                   (when (and (vector? view) (= 2 (count view)))
-                     (when-let [next-state (acquire state t id span mode)]
-                       (recur next-state (next todo) (conj accesses [id t])))))
-                 (let [op (Object.)]
-                   [(assoc-in state [:ops op] {:phase :reserved :accesses accesses}) op]))))))))))
+   (commit! o #(reserve % reads writes expected {}))))
 
-(defn- finish [s op accesses event]
+(defn persist!
+  "Request durability of a leased range of a writable persistent root."
+  [o lease]
+  (commit! o (fn [s]
+               (let [[id] (get-in s [:leases lease])]
+                 (when (= :persistent (get-in s [:memory id :origin]))
+                   (reserve s [lease] [] nil {:persist true}))))))
+
+(defn- finish [s op accesses copies persist event]
   (reduce
    (fn [[state outputs] [id t]]
      (let [{:keys [mode span stamp]} (get-in state [:memory id :uses t])
+           {:keys [runs size]} (get-in state [:memory id])
            free (update-in state [:memory id :uses] dissoc t)]
-       (if (or (= mode :read) (= event :reject))
-         [free outputs]
-         (let [written (update-in free [:memory id] replace-range span
-                                  (when-not (= event :failed) stamp))]
+       (cond
+         (= event :reject) [free outputs]
+         (= mode :read)
+         [(cond-> free
+            (and persist (#{:complete :publish} event))
+            (update-in [:memory id :durable] put-pieces size span (pieces runs span)))
+          outputs]
+         :else
+         (let [written (update-in free [:memory id :runs]
+                                  (fn [runs]
+                                    (cond (= event :failed) (put runs size span nil)
+                                          (copies t) (put-pieces runs size span (copies t))
+                                          :else (put runs size span stamp))))]
            (if (= event :publish)
              (let [[held handle] (retain written id span)]
                (if held [held (conj outputs handle)] (reduced nil)))
              [written outputs])))))
    [(update s :ops dissoc op) []] accesses))
 
+(defn- reads-done [s op {:keys [phase accesses persist]}]
+  (let [read? (fn [[id t]] (= :read (get-in s [:memory id :uses t :mode])))
+        reads (filter read? accesses)
+        left (vec (remove read? accesses))]
+    (when (and (#{:pending :unknown} phase) (seq reads) (not persist))
+      [(cond-> (reduce (fn [st [id t]] (update-in st [:memory id :uses] dissoc t)) s reads)
+         (seq left) (assoc-in [:ops op :accesses] left)
+         (empty? left) (update :ops dissoc op))
+       true])))
+
 (defn signal!
   "Only the driver supplies completion evidence. :failed requires a drain.
-  :publish returns owned leases in write order in the same commit."
+  :publish returns owned leases in write order in the same commit.
+  :reads-done retires the reads of a submitted operation early."
   [o op event]
   (commit! o
     (fn [s]
-      (when-let [{:keys [phase accesses]} (get-in s [:ops op])]
+      (when-let [{:keys [phase accesses copies persist] :as entry} (get-in s [:ops op])]
         (case event
           :submit (when (= phase :reserved) [(assoc-in s [:ops op :phase] :pending) true])
           :uncertain (when (#{:reserved :pending} phase)
                        [(assoc-in s [:ops op :phase] :unknown) true])
-          :reject (when (= phase :reserved) (finish s op accesses event))
+          :reads-done (reads-done s op entry)
+          :reject (when (= phase :reserved) (finish s op accesses copies persist event))
           (:complete :publish :failed) (when (#{:pending :unknown} phase)
-                                         (finish s op accesses event))
+                                         (finish s op accesses copies persist event))
           nil)))))
 
 (defn close! [o id]
@@ -147,10 +225,54 @@
                        (when (and open? (empty? uses))
                          [(assoc-in s [:memory id :open?] false) true])))))
 
-(defn reopen! [o id]
-  (commit! o (fn [s] (let [{:keys [open? size generation]} (get-in s [:memory id])]
-                       (when (false? open?)
+(defn reopen!
+  "Recycle volatile owned storage. External roots return through attach!."
+  [o id]
+  (commit! o (fn [s] (let [{:keys [open? size generation origin]} (get-in s [:memory id])]
+                       (when (and (false? open?) (= :owned origin))
                          [(assoc-in s [:memory id] (allocation size (inc' generation))) true])))))
+
+(defn attach!
+  "Open a root with a declared origin, as b0.resident/attach."
+  [o id size {:keys [kind content]}]
+  (commit! o
+    (fn [s]
+      (let [old (get-in s [:memory id])]
+        (when (and (#{:owned :sealed :persistent} kind)
+                   (or (not= kind :sealed) (some? content))
+                   (or (nil? old)
+                       (and (false? (:open? old)) (= size (:size old)) (= kind (:origin old))
+                            (or (not= kind :sealed) (= content (:sealed old))))))
+          (let [base (allocation size (if old (inc' (:generation old)) 0))
+                sealed (sorted-map 0 {:content content :offset 0})]
+            [(assoc-in s [:memory id]
+                       (case kind
+                         :owned base
+                         :sealed (assoc base :origin :sealed :sealed content :runs sealed :durable sealed)
+                         :persistent (if old
+                                       (assoc base :origin :persistent :runs (:runs old) :durable (:durable old))
+                                       (assoc base :origin :persistent :durable (sorted-map 0 nil)))))
+             true]))))))
+
+(defn seal!
+  "Freeze a fully durable persistent root under a content identity."
+  [o id cid]
+  (commit! o
+    (fn [s]
+      (let [{:keys [open? uses runs durable origin size]} (get-in s [:memory id])]
+        (when (and open? (= :persistent origin) (empty? uses) (some? cid)
+                   (initialized? runs [0 size]) (= runs durable))
+          (let [c (sorted-map 0 {:content cid :offset 0})]
+            [(update-in s [:memory id] assoc :origin :sealed :sealed cid :runs c :durable c) true]))))))
+
+(defn recover
+  "A new owner after a process restart. Only durable bytes survive."
+  [o]
+  (atom (-> @o
+            (assoc :ops {} :leases {})
+            (update :memory update-vals
+                    (fn [a] (assoc a :uses {} :open? false
+                                   :runs (or (:durable a) (sorted-map 0 nil))))))))
 
 (defn invoke!
   "Synchronous driver boundary. Preparation cannot touch device contents.
