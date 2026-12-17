@@ -1,6 +1,7 @@
 (ns joint-ordered
   "Ordered IR lowering shared by the isolated CPU path and legacy comparisons."
-  (:require [joint :as j] [checked-ad :as ad]
+  (:require [joint :as j] [joint-plan :as jp]
+            [raster.compiler.passes.reverse :as rev] [checked-ad :as ad]
             [raster.compiler.passes.checkpoint :as cp] [joint-passes :as passes]
             [raster.compiler.passes.scan-fusion :as scans]
             [raster.compiler.ir.ordered :as ordered]))
@@ -107,3 +108,38 @@
                   (cp/regions fused))
         attempts (cond-> full (some :program regions) (into (attempt :replay regions)))]
     (assoc (peek attempts) :attempts attempts :regions (vec (keep :ids regions)))))
+
+(defn- placed [program budget]
+  (let [{:keys [plan failure]} (inspect-storage program budget)]
+    (or plan (throw (ex-info "Delayed phase declined" failure)))))
+
+(defn- delayed-plan [{:keys [forward backward borrowed retained saved mode]} budget]
+  (ad/admit! backward :no-gradient)
+  (let [layout (jp/delayed-layout (placed forward budget) (placed backward budget)
+                                  (:inputs (second forward)) (last forward)
+                                  (vec (concat borrowed retained saved)))]
+    (assoc layout :mode mode :borrowed borrowed :retained retained :saved saved)))
+
+(defn delayed
+  "Per-lane budgets for packed roots surviving until the pullback and
+  private kernel arrays. Retain first. Replay only after a capacity refusal."
+  [program {:keys [resident-budget-bytes array-budget-bytes] :as options
+            :or {resident-budget-bytes Long/MAX_VALUE array-budget-bytes passes/array-limit}}]
+  (ad/admit! (and (nat-int? resident-budget-bytes) (nat-int? array-budget-bytes)
+                  (every? #{:wrt :resident-budget-bytes :array-budget-bytes} (keys options))) :budget)
+  (loop [plans (rev/delayed-options program (select-keys options [:wrt])) attempts []]
+    (let [choice (first plans)
+          attempt (try
+                    (let [p (delayed-plan choice (min array-budget-bytes passes/array-limit))]
+                      (if (<= (:resident-bytes p) resident-budget-bytes)
+                        {:plan p}
+                        {:declined :resident-budget :required (:resident-bytes p)
+                         :available resident-budget-bytes}))
+                    (catch clojure.lang.ExceptionInfo e
+                      (if (= :array-budget (:declined (ex-data e))) (ex-data e) (throw e))))]
+      (if-let [plan (:plan attempt)]
+        (assoc plan :refusals attempts)
+        (let [remaining (next plans)
+              attempts (conj attempts (assoc attempt :mode (:mode choice)))]
+          (if remaining (recur remaining attempts)
+              (throw (ex-info "No delayed schedule fits" (assoc attempt :refusals attempts)))))))))

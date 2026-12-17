@@ -5,7 +5,8 @@ review findings and the next end-to-end acceptance test.
 
 The [checked array experiment](checked-array.md) now connects ordinary
 functional methods to V1, ordered AD and native CPU execution on the
-isolated classpath. Public integration remains open.
+isolated classpath. [Delayed gradients on OpenCL](resident-model.md#delayed-ordered-gradients-on-opencl)
+exercise ownership and replay with the inherited driver. Public integration remains open.
 
 Current direction is [spec v2](spec_03.md), [B1 status](package_B1_core.md)
 and [B2 checked frontend](package_B2_frontend.md). The original baseline

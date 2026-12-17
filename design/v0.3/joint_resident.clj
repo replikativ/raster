@@ -1,61 +1,102 @@
 (ns joint-resident
-  "Delayed device pullbacks. This test owns four distinct root buffers."
-  (:require [joint-plan :as jp] [joint-runner :as runner] [checked-ad :as ad]
+  "Delayed device pullbacks. Only the executor owns the OpenCL buffers."
+  (:require [joint-plan :as jp] [joint-ordered :as ordered]
+            [joint-runner :as runner] [checked-ad :as ad]
             [raster.gpu.ocl-runtime :as ocl] [d2.owner :as memory]))
 
-(defn evaluate!
-  "Each seed array is in plane-major order. No device pointers escape."
-  [bundle lanes seed-arrays]
-  (let [{:keys [forward backward]} (jp/delayed bundle)
-        {:keys [data n]} (runner/batch forward lanes 1)
-        [ni nf ns] (mapv #(* n %) (:sizes backward))
-        ng (* n (:out-size backward))
-        sizes {:input ni :saved nf :seed ns :grad ng}
-        _ (ad/admit! (and (= ni (alength ^doubles data)) (= nf (* n (:out-size forward)))
+(defn- ranges [stream n]
+  (let [sizes (mapv #(* 8 n (second %)) stream)]
+    (into [] (keep (fn [[[slot] offset size]] (when slot [offset (+ offset size)])))
+          (map vector stream (reductions + 0 sizes) sizes))))
+
+(defn- execute!
+  [{:keys [forward backward roots resident-bytes leased-bytes mode public-count]} lanes seed-arrays]
+  (let [{:keys [data n]} (runner/batch forward lanes 1)
+        streams (zipmap roots (:streams backward))
+        sizes {:input (alength ^doubles data) :saved (* n (:out-size forward))
+               :seed (* n (peek (:sizes backward))) :grad (* n (:out-size backward))}
+        _ (ad/admit! (and (= (mapv sizes roots) (mapv #(* n %) (:sizes backward)))
                           (every? #(<= 1 % Integer/MAX_VALUE) (vals sizes))
-                          (every? #(= ns (alength ^doubles %)) seed-arrays)) :physical-layout)
+                          (every? #(and (instance? double/1 %)
+                                        (= (:seed sizes) (alength ^doubles %))) seed-arrays))
+                     :physical-layout)
         owner (memory/owner (update-vals sizes #(* 8 %)))
         span (fn [id] [id [0 (* 8 (sizes id))]])
         buffers (atom {})
         leases (atom {})]
-    (letfn [(perform! [reads writes f]
-              (let [tokens (memory/invoke! owner (mapv @leases reads) (mapv span writes)
-                                           (constantly nil) (fn [_] (f)) (constantly :success))]
+    (letfn [(allocate! [id] (swap! buffers assoc id (ocl/make-buffer (sizes id) :double)))
+            (free! [id]
+              ;; Unknown completion keeps reservations and prevents close.
+              (when (memory/close! owner id)
+                (let [buf (@buffers id)]
+                  (swap! buffers dissoc id)
+                  (ocl/free-buffer! buf))))
+            (perform! [reads writes f]
+              (let [held @leases
+                    _ (ad/admit! (every? #(seq (held %)) reads) :stale-lease)
+                    tokens (try
+                             (memory/invoke! owner (vec (mapcat held reads)) (mapv span writes)
+                                             (constantly nil) (fn [_] (f)) (constantly :success))
+                             (catch clojure.lang.ExceptionInfo e
+                               ;; Only a confirmed drain permits retiring an
+                               ;; ambiguous write. Never publish its contents.
+                               (when-let [op (:op (ex-data e))]
+                                 (try (ocl/synchronize-async!)
+                                      (memory/signal! owner op :failed)
+                                      (catch Throwable drain (.addSuppressed e drain))))
+                               (throw e)))]
                 (ad/admit! tokens :resource-conflict)
-                (swap! leases into (zipmap writes tokens))))
+                (swap! leases into (zipmap writes (map vector tokens)))))
             (download [id plan]
-              (let [out (volatile! nil)]
-                (perform! [id] [] #(vreset! out (ocl/buffer->array (@buffers id))))
-                (runner/unpack {:out @out :n n :plan plan})))
+              (let [outs (if (and public-count (= :saved id))
+                           (subvec (:outs plan) 0 public-count) (:outs plan))
+                    count-out (* n (reduce + (map (:widths plan) outs)))
+                    out (double-array count-out)]
+                (perform! [id] [] #(ocl/download-range! (@buffers id) out {:elements count-out}))
+                (runner/unpack {:out out :n n :plan (assoc plan :outs outs)})))
             (drop! [id]
-              (ad/admit! (memory/release! owner (@leases id)) :release)
-              (swap! leases dissoc id))]
+              (doseq [lease (@leases id)] (ad/admit! (memory/release! owner lease) :release))
+              (swap! leases dissoc id))
+            (keep-planes! [id]
+              (let [spans (ranges (streams id) n)
+                    tokens (memory/narrow! owner (first (@leases id)) spans)]
+                (ad/admit! tokens :stale-lease)
+                (swap! leases assoc id tokens)
+                (when (empty? tokens) (free! id))))]
       (try
-        (doseq [[id size] sizes] (swap! buffers assoc id (ocl/make-buffer size :double)))
-        (let [{:keys [input saved seed grad]} @buffers]
-          (perform! [] [:input] #(ocl/array->buffer! input data))
-          (runner/with-kernel forward
-            (fn [kernel]
-              (perform! [:input] [:saved]
-                        #(kernel [input] saved 1 n))))
-          ;; A new upload must be refused while the old values are borrowed.
-          (doseq [id [:saved :input]]
-            (ad/admit! (nil? (memory/reserve! owner [] [(span id)])) :lease-violation))
+        (doseq [id [:input :saved]] (allocate! id))
+        (perform! [] [:input] #(ocl/array->buffer! (@buffers :input) data))
+        (runner/with-kernel forward
+          (fn [kernel]
+            (perform! [:input] [:saved] #(kernel [(@buffers :input)] (@buffers :saved) 1 n))))
+        (let [values (download :saved forward)]
+          (doseq [id [:input :saved]] (keep-planes! id))
+          (ad/admit! (= (* n resident-bytes) (reduce + (map #(* 8 (sizes %)) (keys @buffers))))
+                     :resident-size)
+          (doseq [id [:seed :grad]] (allocate! id))
           (let [grads
                 (runner/with-kernel backward
                   (fn [kernel]
                     (mapv (fn [xs]
-                            (perform! [] [:seed] #(ocl/array->buffer! seed xs))
-                            (perform! [:input :saved :seed] [:grad]
-                                      #(kernel [input saved seed] grad 1 n))
+                            (perform! [] [:seed] #(ocl/array->buffer! (@buffers :seed) xs))
+                            (perform! roots [:grad] #(kernel (mapv @buffers roots) (@buffers :grad) 1 n))
                             (let [result (download :grad backward)]
                               (drop! :grad)
                               (drop! :seed)
                               result))
                           seed-arrays)))]
-            {:gradients grads :forward (download :saved forward)}))
+            {:gradients grads :forward values :mode mode
+             :resident-bytes (* n resident-bytes) :leased-bytes (* n leased-bytes)}))
         (finally
           (doseq [id (keys @leases)] (drop! id))
-          ;; Unknown completion must leave involved storage quarantined.
-          (doseq [[id buffer] @buffers]
-            (when (memory/close! owner id) (ocl/free-buffer! buffer))))))))
+          (doseq [id (keys @buffers)] (free! id)))))))
+
+(defn evaluate! [bundle lanes seed-arrays]
+  (execute! (jp/delayed bundle) lanes seed-arrays))
+
+(defn evaluate-ordered!
+  "Select a checked schedule before allocation. Return only public primal
+  values. Private saves never become caller-visible results."
+  [program options lanes seed-arrays]
+  (execute! (assoc (ordered/delayed program options) :public-count (count (last program)))
+            lanes seed-arrays))

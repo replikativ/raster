@@ -74,8 +74,9 @@ checked ordered IR. A caller must preserve the values across the split.
 For `chain` only the three sums cross the split. Neither input is needed
 for the derivative. The native test runs the forward program once and feeds
 its saved sums to two backward calls with different seeds. The test transfers
-these values through the host. Physical leases, replay choices across a
-delayed boundary and asynchronous completion remain runtime work.
+these values through the host. The separate [OpenCL test](resident-model.md#delayed-ordered-gradients-on-opencl)
+keeps private saves on device and checks retention and replay under
+independent memory budgets.
 
 ## Evidence and limits
 

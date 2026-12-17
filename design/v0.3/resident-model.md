@@ -133,3 +133,52 @@ not establish recovery of native resources after an unknown driver error.
 Require a cleanup owner, generation-bound plan validation, injected failures
 during native acquisition and teardown, and measured steady-state costs
 before switching any public path.
+
+## Delayed ordered gradients on OpenCL
+
+The [device experiment](joint_resident.clj) accepts an ordered program,
+schedule options, a batch of input planes and one packed array per seed
+invocation. Run `design/v0.3/check-joint test` to exercise it. The
+[checked frontend](checked-array.md) supplies an ordinary composed loss
+in the device suite. The OpenCL runtime still comes from the inherited tree.
+
+The [reverse pass](../../modules/raster-compiler/src/raster/compiler/passes/reverse.clj)
+offers retention first. On a capacity refusal the [planner](joint_ordered.clj)
+can request replay. It follows the backward program's operand dependencies
+through the pure forward equations to the original inputs. Each backward
+invocation reruns that slice. A separate checkpoint pass can segment private
+scan histories within the invocation. Singleton scans with no visible row
+results can omit their row storage. Partially visible tuples keep the row
+relationships used for shifted views.
+
+The planner accounts for two per-lane budgets independently.
+
+* `:resident-budget-bytes` counts whole packed device buffers held across
+  the split. `:leased-bytes` reports the subset protected from writes.
+  Neither counts the peak allocation during forward or backward execution.
+* `:array-budget-bytes` bounds explicit private FP64 arrays within each
+  kernel. Registers, spills and driver allocations need separate measurement.
+
+The executor scales the reported boundary sizes by batch length. After
+downloading just the public result planes, it exchanges each published
+buffer lease for disjoint subranges in one owner transition. This requires
+the original live lease. A stale handle cannot acquire a later version.
+Roots with no live planes are freed before allocating seeds and gradients.
+Private saves stay on the device. Device calls are synchronous and the
+executor owns all buffers. A submission error requires a successful queue
+drain before invalidating writes and freeing storage. If draining itself
+fails, affected buffers stay quarantined. The experiment has no persistent
+recovery service for such a device failure.
+
+The 65-element FP64 product scan test uses two lanes, two seeds and a zero
+factor in one lane. Full retention keeps 1,056 bytes per lane across the
+split. Replay keeps 528 bytes, the original input and initial carry.
+With a 256-byte private budget the backward kernel uses 128 bytes of
+checkpoint arrays. Both gradients agree bitwise with the ordered reference.
+These are layout counts for this test. Replay has an extra computation cost,
+especially when applying many seeds. No speed advantage is assumed.
+
+The next production checks are caller-owned aliases, external mutation,
+asynchronous event retirement, and recovery after a failed drain. The
+owner tests inject pending and uncertain states. Device tests use blocking
+calls and inject failure paths separately.

@@ -9,24 +9,37 @@
   ([g] (plan g {}))
   ([g opts] (passes/run g opts nil)))
 
+(defn delayed-layout
+  "Map logical ports to packed planes. Bind only the first occurrence of
+  a retained value. Holes still contribute to the device address stride."
+  [forward backward input-ids output-ids dependencies]
+  (let [refs (zipmap dependencies (:inputs backward))
+        widths (:widths forward)
+        planes (fn [ids slots refs]
+                 (first (reduce (fn [[out remaining] [id slot]]
+                                  [(conj out [(remaining id) (widths slot)]) (dissoc remaining id)])
+                                [[] refs] (map vector ids slots))))
+        args (planes input-ids (:inputs forward) refs)
+        results (planes output-ids (:outs forward) (reduce dissoc refs input-ids))
+        seeds (mapv #(vector % ((:widths backward) %))
+                    (subvec (:inputs backward) (count dependencies)))
+        bound (filterv #(some first (second %)) [[:input args] [:saved results] [:seed seeds]])
+        streams (mapv second bound)]
+    (ad/admit! (and (= (count input-ids) (count (:inputs forward)))
+                    (= (count output-ids) (count (:outs forward)))
+                    (= :seed (ffirst (rseq bound)))) :physical-layout)
+    {:forward forward :backward (plan backward (assoc backward :streams streams))
+     :roots (mapv first bound)
+     :resident-bytes (*' 8 (reduce + (map second (mapcat identity (pop streams)))))
+     :leased-bytes (*' 8 (reduce + (map second (filter first (mapcat identity (pop streams))))))}))
+
 (defn delayed [{:keys [primal residuals] :as bundle}]
   (let [[_ backward] (j/split bundle)
-        {:keys [inputs widths outs]} primal
+        {:keys [inputs outs]} primal
         saved (vec (remove (set (concat inputs outs)) residuals))
-        forward (plan (assoc primal :outs (into outs saved)))
-        refs (zipmap residuals (:inputs backward))
-        planes (fn [ids] (mapv #(vector (refs %) (widths %)) ids))
-        seeds (subvec (:inputs backward) (count residuals))
-        result-planes (mapv (fn [i id]
-                              [(when (and (not ((set inputs) id))
-                                          (= i (.indexOf ^java.util.List (:outs forward) id)))
-                                 (refs id))
-                               (widths id)])
-                            (range) (:outs forward))
-        streams [(planes inputs) result-planes
-                 (mapv #(vector % ((:widths backward) %)) seeds)]]
-    {:forward forward :backward (plan backward {:streams streams})
-     :borrowed (filterv (set inputs) residuals) :saved saved}))
+        forward (plan (assoc primal :outs (into outs saved)))]
+    (assoc (delayed-layout forward (plan backward) inputs (:outs forward) residuals)
+           :borrowed (filterv (set inputs) residuals) :saved saved)))
 
 (defn- loop! [n body]
   (println (str "for(int i=0;i<" n ";++i){ " body " }")))

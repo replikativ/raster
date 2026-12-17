@@ -52,8 +52,9 @@ for device measurements. Timings depend on the local driver and hardware.
 
 The isolated array path now covers steps 1–3 for the tested FP64 fragment,
 including composed methods and shared intermediates. Step 4 has a logical
-split and a native CPU differential test. Physical ownership and replay
-across the split remain open.
+split, native CPU differential tests and an experimental [OpenCL executor](resident-model.md#delayed-ordered-gradients-on-opencl)
+with versioned leases and replay. External ownership and asynchronous
+event retirement remain open.
 
 1. Start with a user-defined squared loss over two inputs, then a nonlinear
    scan whose reverse pass crosses a memory budget. Use the functional
@@ -70,9 +71,9 @@ across the split remain open.
    Compare delayed and combined derivatives and test stale inputs, uncertain
    completion and teardown against the [resident model](resident-model.md).
 
-Keep one differentiation path when promoting this work. The experimental
-resident adapter still consumes the earlier derivative graph and lacks
-fold, indexed and segmented coverage. For Foerster, also require Float32,
+Keep one differentiation path when promoting this work. The resident experiment
+shares a physical layout between the earlier derivative graph and ordered
+pullbacks. Retire the earlier adapter after application parity tests. For Foerster, also require Float32,
 division, log and ordered repeated-index accumulation. The [migration
 gates](compiler-passes.md#remaining-migration-gates-from-the-inherited-compiler-review)
 record the numerical counterexamples.

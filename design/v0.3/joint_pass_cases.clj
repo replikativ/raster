@@ -1,10 +1,13 @@
 (ns joint-pass-cases
   (:require [clojure.test :refer [deftest is]]
+            [raster.core :as r :refer [broadcast reduce!]] [raster.par] [raster.numeric :as num]
+            [checked-array :as checked] [raster.gpu.ocl-runtime :as ocl]
             [raster.compiler.passes.reverse :as reverse-ad]
             [raster.compiler.passes.workgroup :as tree] [workgroup-probe :as wg] [joint-schedule :as schedule]
             [raster.compiler.passes.scan-fusion :as scans]
             [raster.compiler.ir.ordered :as ordered] [raster.compiler.passes.forward :as forward]
-            [joint :as j] [joint-runner :as runner] [joint-cases :as cases] [joint-plan :as jp]
+            [joint :as j] [joint-resident :as resident] [joint-ordered :as backend]
+            [joint-runner :as runner] [joint-cases :as cases] [joint-plan :as jp]
             [joint-passes :as passes] [joint-soac :as bridge] [joint-probe :as probe]
             [ordered-probe :as ordered-probe] [joint-examples :as ex] [joint-tower :as tower]))
 
@@ -519,3 +522,75 @@
   (let [search (schedule/cooperative (ordered-probe/loss 65) :reassociate
                                      {:preferred-width 8 :max-work-group-size 128} 1 0)]
     (is (= 8 (first (:widths search))))))
+
+(deftest delayed-device-replay
+  (let [n 65
+        [tag facts [eq]] (product-history n :left 'start)
+        p (list tag facts [eq] '[total])
+        xs (vec (take n (cycle [1.25 -0.8 -1.0 1.0])))
+        lanes [[xs [0.75]] [(assoc xs 17 0.0) [-0.5]]]
+        seeds [(double-array [0.5 -2.0]) (double-array [-1.0 3.0])]
+        options {:resident-budget-bytes (* 8 (inc n)) :array-budget-bytes 256}
+        full (resident/evaluate-ordered! p {} lanes seeds)
+        small (resident/evaluate-ordered! p options lanes seeds)
+        combined (reverse-ad/vjp p)
+        expect (mapv (fn [seed]
+                       (mapv (fn [[x [start]] s]
+                               (let [[_ dx ds] (ordered/interpret combined [x start s])]
+                                 [dx [ds]])) lanes seed)) seeds)]
+    (is (= [:retain :replay] (mapv :mode [full small])))
+    (is (= (* 2 8 (inc n)) (:resident-bytes small)))
+    (is (< (:resident-bytes small) (:resident-bytes full)))
+    (is (= (:forward full) (:forward small)
+           (mapv (fn [[x [s]]] [(ordered/interpret p [x s])]) lanes)))
+    (is (= (mapv cases/bits expect) (mapv cases/bits (:gradients full))
+           (mapv cases/bits (:gradients small))))
+    (is (pos? (get-in (backend/delayed p options) [:backward :checkpoint-bytes])))
+    (is (= :resident-budget
+           (cases/decline #(backend/delayed p {:resident-budget-bytes 1}))))))
+
+(r/deftm device-loss [xs :- (Array double) ys :- (Array double)] :- Double
+  (let [zs (broadcast [xs ys] (num/+ xs ys))]
+    (reduce! [a 0.0] [zs] (num/+ a (num/* zs zs)))))
+
+(deftest delayed-device-intermediate
+  (let [{p :program guard! :guard!} (checked/stage (r/resolve-deftm-var #'device-loss) 3)
+        _ (guard!)
+        lanes [[[1.0 2.0 3.0] [1.0 1.0 1.0]]]
+        seeds [(double-array [1.0]) (double-array [-0.5])]
+        result (resident/evaluate-ordered! p {} lanes seeds)]
+    (is (= 32 (:resident-bytes result)))
+    (is (= 24 (:leased-bytes result)))
+    (is (= [[[29.0]]] (:forward result)))
+    (is (= [[[[4.0 6.0 8.0] [4.0 6.0 8.0]]]
+            [[[-2.0 -3.0 -4.0] [-2.0 -3.0 -4.0]]]] (:gradients result)))
+    (is (= :physical-layout
+           (cases/decline #(resident/evaluate-ordered! p {} lanes [(double-array 2)]))))))
+
+(deftest delayed-failure-cleanup
+  ;; Inject a failure after a possible pullback launch. The dead primal
+  ;; input can be freed early. Only a confirmed drain retires the others.
+  (doseq [drain? [true false]]
+    (let [events (atom [])
+          launches (atom 0)
+          alloc (atom 0)]
+      (with-redefs [ocl/make-buffer (fn [_ _] (swap! alloc inc))
+                    ocl/free-buffer! #(swap! events conj [:free %])
+                    ocl/array->buffer! (constantly nil)
+                    ocl/download-range! (constantly nil)
+                    runner/with-kernel
+                    (fn [_ run]
+                      (run (fn [& _]
+                             (when (= 2 (swap! launches inc))
+                               (throw (Exception. "ambiguous submission"))))))
+                    ocl/synchronize-async! (fn []
+                                             (swap! events conj :drain)
+                                             (when-not drain? (throw (Exception. "no evidence"))))]
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"Completion unknown"
+                              (resident/evaluate-ordered!
+                               (ordered-probe/loss 3) {} [[[1.0 2.0 3.0] [0.0 1.0 0.5]]]
+                               [(double-array [1.0])])))
+        (is (= 2 @launches))
+        (is (= [[:free 1] :drain] (take 2 @events)))
+        (is (= (if drain? #{[:free 2] [:free 3] [:free 4]} #{})
+               (set (drop 2 @events))))))))
