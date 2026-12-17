@@ -221,3 +221,82 @@ storage strides and admissible accumulation separately. Derive a tile
 from those facts and target limits, then verify the emitted candidate
 against this probe and the ordinary ordered path under their respective
 contracts. Keep this standalone kernel out of the dispatch table.
+
+## Generated CUDA path
+
+The v0.3 design harness can now lower a checked projected sum directly
+to CUDA. It leaves the public API and the default ordered path unchanged.
+Use the same checkpoint and device as above, plus JDK 25 and Clojure CLI.
+
+```sh
+design/v0.3/emit-contractions --check
+python design/v0.3/warp_bench.py "$BASE_FILE" model.language_model.layers.0.self_attn.q_proj.weight --generated
+python design/v0.3/warp_bench.py "$BASE_FILE" model.language_model.layers.0.mlp.down_proj.weight --generated
+python design/v0.3/warp_cases.py --generated --adapter "$BASE_FILE" "$W_NAME" "$ADAPTER_FILE" "$A_NAME" "$B_NAME"
+```
+
+### Compiler boundaries
+
+1. [Recover](joint_contraction.clj) checks the graph with the existing
+   array checker. It accepts a single scatter of a binary product of two
+   distinct input ports, each optionally gathered once. Every projection
+   floor(i/s) mod g selects digits between the boundaries s and s×g.
+   Sort the union of these boundaries, 1 and the domain length. Adjacent
+   boundaries must divide exactly. Their ratios give the axis extents.
+   Each access retains its selected digits and broadcasts on the others.
+   The axes missing from the result are summed in original lexical order.
+   No source symbols or caller-supplied indices establish those facts.
+2. Batch binding prepends a lane axis and derives physical element strides
+   from shared, lane-major or interleaved input storage. The existing
+   plane calculation supplies byte counts. Output lanes are contiguous.
+   For W[M,K] and X[N,K] the domain is [N,M,K], with strides [0,K,1],
+   [K,0,1] and [1,N,0] respectively for W, X and Y. Operand order can vary.
+3. [CUDA admission and scheduling](contraction_cuda.clj) require these
+   strides, complete fragments, two BF16 inputs and explicit authorization
+   of unordered summation and BF16 MMA with FP32 accumulation. The
+   benchmark opts into this arithmetic. Neither BF16 storage nor permission
+   to reorder alone is sufficient. No bound on rounding error is implied.
+   Device limits constrain row tiles, warps, grid and shared memory.
+   Preference order is fixed for now. An unsupported plan returns a
+   structured refusal via exception. There is no automatic rerouting yet.
+4. The emitter traverses the scheduled fragments to generate vector loads,
+   paired MMA instructions, shared stores and a block reduction. It only
+   consumes a freshly constructed plan. The handwritten reference and
+   generated source share [the inline PTX instruction](mma.cuh). The
+   reference's kernel body is never read by the compiler. The Python
+   harness checks contiguous aligned device buffers, shape and compiled
+   resource limits, then submits the generated launch through CUDA.
+
+Inspect a plan outside the benchmark with an existing absolute output
+directory. After M and K the arguments are SM version, warp size, maximum
+threads, shared bytes, grid X limit and batch sizes. The driver writes
+EDN, CUDA body and launch dimensions per batch. The benchmark obtains
+these limits from the active device and uses a fresh temporary directory.
+
+```sh
+design/v0.3/emit-contractions --cuda "$OUT" 4096 3840 86 32 1024 49152 2147483647 8 16 32
+```
+
+### Generated kernel measurements
+
+One process per projection, same CUDA graph timing protocol as above.
+The reference and generated outputs were bitwise equal in all six cases.
+The cuBLAS column is the paired measurement for the generated candidate.
+
+| Projection | Batch | Handwritten µs | Generated µs | cuBLAS µs |
+|---|---:|---:|---:|---:|
+| Query | 8 | 39.6 | 39.8 | 60.3 |
+| Query | 16 | 40.6 | 40.2 | 59.1 |
+| Query | 32 | 43.1 | 42.7 | 44.0 |
+| Down | 8 | 140.9 | 140.5 | 155.4 |
+| Down | 16 | 142.3 | 141.6 | 159.3 |
+| Down | 32 | 152.4 | 155.8 | 150.1 |
+
+The CUDA emitter covers one dense layout family. The recovered digit
+representation also describes other aligned projections, including
+multiple reduction axes, but those do not automatically admit MMA.
+The device measurements exclude compilation and use resident buffers.
+They establish neither a general performance advantage nor training
+throughput. Before integrating with a resident runtime, derive the port
+bindings from its actual storage and precision contracts and validate
+the compiled candidate against those bindings at submission.

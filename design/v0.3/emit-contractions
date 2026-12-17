@@ -1,7 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")"
+case "${1:-}" in
+  --cuda) script=contraction_driver.clj; shift ;;
+  --check) script=contraction_cases.clj; shift ;;
+  *) script=contraction_sources.clj ;;
+esac
 exec clojure -Srepro -J-Xmx2g -J-Xss8m -J-XX:ActiveProcessorCount=4 \
   -Sdeps '{:paths ["."] :deps {local/core {:local/root "../../modules/raster-core"}
                                local/compiler {:local/root "../../modules/raster-compiler"}}}' \
-  -M contraction_sources.clj "$@"
+  -M "$script" "$@"

@@ -1,16 +1,9 @@
 (ns contraction-sources
-  (:require [joint :as j] [joint-plan :as plan] [clojure.java.io :as io]))
-
-(defn contraction [rows cols]
-  (j/extend-graph {:dtype :float :nodes []}
-                  (fn [emit]
-                    (let [x (emit :input [] cols)
-                          w (emit :input [] (* rows cols))]
-                      [(j/matvec emit rows cols w x)]))))
+  (:require [contraction-fixtures :as fixture] [joint-plan :as plan] [clojure.java.io :as io]))
 
 (let [[dir & args] *command-line-args*
       [rows cols] (map parse-long args)
-      g (contraction rows cols)
+      g (fixture/projection rows cols)
       opts {:parallel? true :streams [[[0 cols]] [[1 (* rows cols)]]]
             :shared-streams #{1} :stream-encodings [:plain :bf16]}
       emit (fn [key options]

@@ -4,10 +4,17 @@ import argparse
 import torch
 from safetensors import safe_open
 
-from warp_bench import admit, kernel
+from warp_bench import admit, generate, kernel
 
 
-def checks():
+def candidate(w, x, generated):
+    if generated:
+        n = x.size(0)
+        return kernel(w, x, artifact=generate(*w.shape, [n])[n])
+    return kernel(w, x, 16, 4, 2)
+
+
+def checks(generated):
     def matrix(m, k):
         return torch.randn(m, k, dtype=torch.bfloat16, device="cuda")
 
@@ -25,7 +32,7 @@ def checks():
     # Includes idle warps, an uneven split of K, and repeated launches.
     for m, k, n in [(16, 32, 8), (48, 160, 24), (256, 1056, 32)]:
         w, b = matrix(m, k), matrix(n, k)
-        with kernel(w, b, 16, 4, 2) as (launch, y, _):
+        with candidate(w, b, generated) as (launch, y, _):
             for _ in range(2):
                 b.normal_()
                 launch()
@@ -33,7 +40,7 @@ def checks():
                                            atol=1e-4, rtol=1e-4)
 
 
-def adapter(base, weight, path, left, right):
+def adapter(generated, base, weight, path, left, right):
     with safe_open(base, framework="pt") as f:
         w = f.get_tensor(weight)
     with safe_open(path, framework="pt") as f:
@@ -42,7 +49,7 @@ def adapter(base, weight, path, left, right):
             or a.size(1) != w.size(1) or b.shape != (w.size(0), a.size(0))):
         raise ValueError("Expected unit-scale FP32 adapter A[rank,K], B[M,rank]")
     x = (torch.randint(-16, 17, (32, w.size(1))) / 16).bfloat16()
-    with kernel(w.cuda(), x.cuda(), 16, 4, 2) as (launch, y, _):
+    with candidate(w.cuda(), x.cuda(), generated) as (launch, y, _):
         launch()
         # Only the frozen projection uses the experimental kernel.
         aa, bb = a.cuda().requires_grad_(), b.cuda().requires_grad_()
@@ -58,9 +65,10 @@ def adapter(base, weight, path, left, right):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--generated", action="store_true")
     parser.add_argument("--adapter", nargs=5, metavar=("BASE", "W", "FILE", "A", "B"))
     args = parser.parse_args()
-    checks()
+    checks(args.generated)
     if args.adapter:
-        adapter(*args.adapter)
+        adapter(args.generated, *args.adapter)
     print("Device checks passed")
