@@ -60,6 +60,11 @@
                           (every? #(or (symbol? %) (Double/isFinite %)) (:identities attrs))) :fold)
           (extent! (reduce + (map #(width (values %)) outputs))))
         :scan (do (ad/admit! (and (= 1 (count xs)) (#{:prefix :suffix} attr)) :scan) a)
+        (:indexed-gather :indexed-add)
+        (let [groups (extent! attr)]
+          (ad/admit! (and (= 2 (count xs)) (= a (if (= op :indexed-gather) groups b)))
+                     :indexed-shape)
+          (if (= op :indexed-gather) b groups))
         (:gather :scatter)
         (let [_ (check-index! attr)
               [from to] ((if (= op :gather) identity reverse) [(:groups attr) (:length attr)])]
@@ -67,9 +72,26 @@
           to)
         (ad/admit! false :operation)))))
 
+(defn index-limits
+  "Each runtime index plane is an immutable input. Check it once against
+  the tightest bound of all uses, even when a result is dead."
+  [nodes]
+  (reduce (fn [bounds [op [_ index] groups]]
+            (if (#{:indexed-gather :indexed-add} op)
+              (do (ad/admit! (= :input (first (nodes index))) :index-source)
+                  (update bounds index (fnil min groups) groups))
+              bounds))
+          {} nodes))
+
+(defn check-indices! [bounds env]
+  (doseq [[i bound] bounds]
+    (ad/admit! (every? #(and (double? %) (<= 0.0 %) (< % bound) (== % (long %))) (env i))
+               :index)))
+
 (defn check [{:keys [nodes outs]}]
   (ad/admit! (and (vector? nodes) (vector? outs) (seq outs)) :graph)
   (let [widths (reduce #(conj %1 (infer %1 %2)) [] nodes)]
+    (index-limits nodes)
     (ad/admit! (every? #(and (nat-int? %) (< % (count nodes))) outs) :outputs)
     {:nodes nodes :outs outs :widths widths
      :inputs (vec (keep-indexed #(when (= :input (first %2)) %1) nodes))}))
@@ -125,7 +147,7 @@
          (fn [[live rows] id [op xs attr]]
            (let [edges (case op
                          :input []
-                         (:fold :slice :constant :select) (ad/admit! false :differentiate-before-lowering)
+                         (:fold :slice :constant :select :indexed-gather :indexed-add) (ad/admit! false :differentiate-before-lowering)
                          (:add :multiply) (ad/edges op xs live #(vector :read %))
                          (when (live (first xs)) [[(first xs) [op attr]]]))]
              (if (seq edges)
@@ -190,6 +212,9 @@
                     (ordered/interpret a args {:plus plus :times times})))
       :add (mapv plus x y)
       :multiply (mapv times x y)
+      :indexed-gather (mapv #(x (long %)) y)
+      :indexed-add (reduce-kv (fn [v i g] (update v (long g) plus (x i)))
+                              (vec (repeat a zero)) y)
       :gather (mapv #(x (group-at a %)) (range (:length a)))
       :scatter (reduce-kv (fn [v i z] (update v (group-at a i) plus z))
                           (vec (repeat (:groups a) zero)) x)
@@ -205,6 +230,7 @@
     (ad/admit! (and (= (count inputs) (count args))
                     (every? #(and (vector? (env %)) (= (widths %) (count (env %)))
                                   (every? element? (env %))) inputs)) :arguments)
+    (check-indices! (index-limits nodes) env)
     (let [values (reduce-kv (fn [vs i node] (conj vs (or (env i) (evaluate algebra node vs)))) [] nodes)]
       (mapv values outs))))
 

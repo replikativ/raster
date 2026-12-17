@@ -1,6 +1,6 @@
 (ns joint-runner
   "Fresh-process device harness for checked array programs."
-  (:require [joint-plan :as jp] [checked-ad :as ad]
+  (:require [joint-plan :as jp] [joint :as j] [checked-ad :as ad]
             [raster.compiler.backend.cpu.codegen :as cpu]
             [raster.compiler.ir.kernel-abi :as abi]
             [raster.gpu.ocl-runtime :as ocl]))
@@ -9,10 +9,12 @@
   (let [n (count lanes)]
     (ad/admit! (and (pos-int? steps) (<= steps Integer/MAX_VALUE)
                     (<= 1 (* n (max in-size out-size)) Integer/MAX_VALUE)) :batch)
-    (let [data (double-array (* n in-size))]
+    (let [data (double-array (* n in-size))
+          limits (j/index-limits (:nodes plan))]
       (doseq [[lane args] (map-indexed vector lanes)]
         (ad/admit! (and (= (mapv widths inputs) (mapv count args))
                         (every? vector? args) (every? double? (mapcat identity args))) :arguments)
+        (j/check-indices! limits (zipmap inputs args))
         (doseq [[i x] (map-indexed vector (mapcat identity args))]
           (aset-double data (+ (* i n) lane) x)))
       {:data data :out (double-array (* n out-size)) :plan plan :steps (int steps) :n (int n)})))

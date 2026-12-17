@@ -159,7 +159,24 @@
         bar (fn [x] (first (or (@bars x) (pointwise emit! (shape x) [] []))))]
     (doseq [[x seed] (map vector outs seeds)] (add! x [seed]))
     (letfn [(transpose [[_ _ results [kind attrs arrays captures f] :as equation]]
-              (if-not (some @bars results) equation
+              (cond
+                (not (some @bars results)) equation
+                (ir/indexed-op? kind)
+                (let [[x indices] arrays
+                      [dy mask] (@bars (first results))
+                      gather? (= kind 'gather)
+                      opposite (if gather? 'scatter-add 'gather)
+                      apply-op (fn [v] (first (emit! [(shape x)] (list opposite attrs [v indices] []))))
+                      ;; Count contributions separately. Unvisited groups
+                      ;; have no adjoint, including before a nonfinite product.
+                      presence (or mask
+                                   (when gather?
+                                     (first (emit! [(shape indices)]
+                                                   (list 'map {:index 'i :extent (first (shape indices))}
+                                                         [] [] '(lambda [] (region [] [1.0])))))))]
+                  (add! x (mapv apply-op (cond-> [dy] presence (conj presence))))
+                  equation)
+                :else
                 (let [{:keys [extent identities order]} attrs
                       k (count identities)
                       live (set (keep-indexed #(when (@bars %2) %1) results))
@@ -208,10 +225,11 @@
 
 (defn vjp
   "Inputs are primals then one seed per output position. Results are
-  primals then cotangents in :wrt order (defaults to all inputs)."
+  primals then cotangents in :wrt order (defaults to floating inputs)."
   ([program] (vjp program {}))
   ([program options]
-   (let [[_ {:keys [inputs]}] (ir/validate! program)
+   (let [[_ facts] (ir/validate! program)
+         inputs (ir/differentiable-inputs facts)
          wrt (get options :wrt inputs)]
      (when-not (and (map? options) (every? #{:wrt} (keys options))
                     (vector? wrt) (= (count wrt) (count (set wrt)))

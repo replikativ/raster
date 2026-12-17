@@ -1,6 +1,6 @@
 (ns raster.compiler.passes.forward
   "Source-to-source JVP on closed ordered TypedSOAC. Differentiate every
-  input. Input and output ports are primals followed by tangents."
+  floating input. Input and output ports are primals followed by tangents."
   (:require [raster.compiler.ir.ordered :as ir]))
 
 (defn- lift-region [lambda carry-count array-count index]
@@ -36,9 +36,12 @@
   (let [[_ {:keys [inputs values] :as facts} body outs] (ir/validate! program)
         names (concat inputs (mapcat #(nth % 2) body))
         available (remove (set names) (map #(symbol (str "t" %)) (range)))
-        tangent (zipmap names available)
+        real (ir/differentiable-inputs facts)
+        tangent (zipmap (filter #(= :double (:dtype (values %))) names) available)
+        spare (volatile! (remove (set (keys (:equations facts))) (drop (count tangent) available)))
+        fresh (fn [] (let [id (first @spare)] (vswap! spare rest) id))
         both (fn [ids] (into ids (map tangent ids)))
-        lift (fn [[_ id results [kind attrs arrays captures lambda]]]
+        lift-region-op (fn [[_ id results [kind attrs arrays captures lambda]]]
                (let [n (count (:accumulators attrs))
                      [accs f] (lift-region lambda n (count arrays) (:index attrs))
                      attributes (cond-> attrs
@@ -47,11 +50,17 @@
                                   (pos? n) (update :dtypes into (repeat n :double)))]
                  (list '= id (into (both (subvec results 0 n)) (both (subvec results n)))
                        (list kind attributes (both arrays) (both captures) f))))
+        lift (fn [[_ _ results [kind attrs [x indices]] :as eq]]
+               (if (ir/indexed-op? kind)
+                 [eq (list '= (fresh) (mapv tangent results)
+                           (list kind attrs [(tangent x) indices] []))]
+                 [(lift-region-op eq)]))
+        equations (into [] (mapcat lift) body)
         ;; Transformation evidence from a prior optimizer belongs to its
         ;; original equations. Publish only facts justified by this pass.
-        fresh-facts {:inputs (both inputs) :effects #{}
-                     :values (into values (for [[id v] values] [(tangent id) v]))
-                     :equations (zipmap (keys (:equations facts))
+        fresh-facts {:inputs (into inputs (map tangent real)) :effects #{}
+                     :values (into values (for [[id t] tangent] [t (values id)]))
+                     :equations (zipmap (map second equations)
                                         (repeat {:effects #{} :aliases {} :provenance {} :attributes {}}))
                      :provenance {} :attributes {} :diagnostics []}]
-    (ir/validate! (list 'soac-program fresh-facts (mapv lift body) (both outs)))))
+    (ir/validate! (list 'soac-program fresh-facts equations (both outs)))))

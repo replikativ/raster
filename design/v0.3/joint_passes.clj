@@ -32,7 +32,7 @@
                      (not fuse?) :disabled
                      (owners id) :iteration-local
                      (not= 1 (count (users id))) :shared
-                     (#{:add :multiply :gather :slice :constant} (first (nodes id))) :inline
+                     (#{:add :multiply :gather :indexed-gather :slice :constant} (first (nodes id))) :inline
                      :else :ordered))
         decisions (mapv decision (range (count nodes)))]
     {:fuse? fuse? :decisions decisions :owners owners
@@ -40,9 +40,9 @@
 
 (defn- schedule [{:keys [nodes inputs outs widths live fused]}
                  {:keys [feedback factored? parallel?] :or {feedback {} factored? false parallel? false}}]
-  (let [input? (set inputs) output? (set outs)
+  (let [input? (set inputs) output? (set outs) indices (j/index-limits nodes)
         _ (ad/admit! (and (seq inputs) (map? feedback)
-                          (every? (fn [[i o]] (and (input? i) (output? o) (not (input? o))
+                          (every? (fn [[i o]] (and (input? i) (not (indices i)) (output? o) (not (input? o))
                                                    (= (widths i) (widths o)))) feedback)) :feedback)
         [op _ {:keys [length groups stride]}] (nodes (first outs))
         material (vec (remove (into fused inputs) (sort live)))]

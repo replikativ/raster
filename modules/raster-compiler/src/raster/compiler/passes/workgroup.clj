@@ -15,7 +15,8 @@
         {:keys [extent identities order]} attrs
         k (count identities)
         maps (vec (butlast body))]
-    (require! (and (#{'scan 'reduce} kind)
+    (require! (and (every? #(= :double (:dtype (values %))) inputs)
+                   (#{'scan 'reduce} kind)
                    (every? #(let [s (:shape (values %))] (or (empty? s) (= [extent] s))) inputs)
                    (every? (fn [[_ _ _ [op a]]] (and (= op 'map) (= extent (:extent a)))) maps)
                    (every? (set results) outs)) :domain)

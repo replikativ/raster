@@ -4,7 +4,7 @@
             [raster.compiler.passes.workgroup :as tree] [workgroup-probe :as wg]
             [raster.compiler.passes.scan-fusion :as scans]
             [raster.compiler.ir.ordered :as ordered] [raster.compiler.passes.forward :as forward]
-            [joint :as j] [joint-cases :as cases] [joint-plan :as jp]
+            [joint :as j] [joint-runner :as runner] [joint-cases :as cases] [joint-plan :as jp]
             [joint-passes :as passes] [joint-soac :as bridge] [joint-probe :as probe]
             [ordered-probe :as ordered-probe] [joint-examples :as ex] [joint-tower :as tower]))
 
@@ -296,3 +296,43 @@
     (is (= [32 128] (:widths (candidates "uncatalogued" 256 :reassociate))))
     (is (empty? (:widths (candidates "NVIDIA H100" nil :reassociate))))
     (is (empty? (:widths (candidates "NVIDIA H100" 128 :ordered))))))
+
+(defn- grouped-loss [n]
+  (let [[tag facts [[_ _ _ [_ attrs]]]] (ordered-probe/prefix-loss n)
+        row (get-in facts [:values 'x])
+        facts (assoc facts :inputs '[alpha group obs beta]
+                     :values {'alpha (assoc row :shape [4]) 'group (assoc row :dtype :long)
+                              'obs row 'beta (assoc row :shape []) 'picked row
+                              'total (assoc row :shape []) 'history row}
+                     :equations (zipmap '[pick step] (repeat {:effects #{} :aliases {}})))]
+    (list tag facts
+          ['(= pick [picked] (gather {:groups 4} [alpha group] []))
+           (list '= 'step '[total history]
+                 (list 'scan (assoc attrs :identities [0.0] :accumulators '[s]) '[picked obs] '[beta]
+                       '(lambda [s a y b]
+                          (region [(let-value r :double (raster.numeric/+ a (raster.numeric/* y b)))
+                                   (let-value t :double (raster.numeric/+ s (raster.numeric/* r r)))]
+                                  [t t]))))]
+          '[total])))
+
+(deftest grouped-runtime-indices
+  (let [p (grouped-loss 5)
+        d (reverse-ad/vjp p {:wrt '[alpha beta]})
+        groups [[2 1 2 1 0] [3 3 3 3 3]]
+        args (mapv #(vector [1.0 2.0 3.0 4.0] % [1.0 2.0 3.0 4.0 5.0] 0.5 1.0) groups)
+        pack (fn [vs] (mapv #(if (vector? %) (mapv double %) [%]) vs))
+        expected (mapv (fn [[alpha group obs beta]]
+                         (let [r (mapv #(+ (alpha %1) (* beta %2)) group obs)]
+                           [(reduce + (map * r r))
+                            (reduce-kv (fn [v i g] (update v g + (* 2.0 (r i))))
+                                       [0.0 0.0 0.0 0.0] group)
+                            (* 2.0 (reduce + (map * r obs)))])) args)
+        graph (bridge/lower d)
+        plan (jp/plan graph)]
+    (is (= expected (mapv #(ordered/interpret d %) args)))
+    (is (= (mapv pack expected) (mapv #(j/run graph (pack %)) args)))
+    (is (some #{:indexed-add} (map first (:nodes graph))))
+    (doseq [fuse? [true false]]
+      (cases/devices (jp/plan graph {:fuse? fuse?}) (mapv pack args) 1 (mapv pack expected)))
+    (doseq [bad [-1.0 4.0 0.25 ##NaN ##Inf]]
+      (is (= :index (cases/decline #(runner/batch plan [(assoc-in (pack (first args)) [1 2] bad)] 1)))))))

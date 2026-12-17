@@ -78,6 +78,9 @@
                       :plus #(emit :add [%1 %2] nil) :times #(emit :multiply [%1 %2] nil)}
              bind (fn [env [_ _ results [kind attrs arrays captures lambda] :as equation]]
                     (let [ids (case kind
+                                (gather scatter-add)
+                                [(emit (if (= kind 'gather) :indexed-gather :indexed-add)
+                                       (mapv env arrays) (:groups attrs))]
                                 (map scalar)
                                 (ordered/region lambda
                                                 (into (mapv env arrays)

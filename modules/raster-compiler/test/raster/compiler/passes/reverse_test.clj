@@ -181,3 +181,55 @@
           d (r/vjp p {:wrt '[scale]})
           [_ ds] (ir/interpret d [xs 2.0 (vec (repeat n 1.0))])]
       (is (= (Double/doubleToRawLongBits expected) (Double/doubleToRawLongBits ds))))))
+
+(defn- indexed-program [n]
+  (let [a (fixture/tensor [4]) b (fixture/tensor [n])]
+    (list 'soac-program
+          {:inputs '[theta group] :effects #{}
+           :values {'theta a 'group (assoc b :dtype :long) 'rows b 'sums a}
+           :equations (zipmap '[pick sum] (repeat {:effects #{} :aliases {}}))}
+          '[(= pick [rows] (gather {:groups 4} [theta group] []))
+            (= sum [sums] (scatter-add {:groups 4} [rows group] []))]
+          '[rows sums])))
+
+(deftest indexed-linear-transpose
+  (doseq [group [[] [0] [2 1 2 2 0] [3 3 3]]]
+    (let [n (count group)
+          p (indexed-program n)
+          theta [1.0 2.0 3.0 4.0]
+          args [theta group]
+          dir [2.0 -3.0 4.0 0.25]
+          seeds [(mapv double (range n)) theta]
+          [rows sums d] (ir/interpret (r/vjp p) (into args seeds))
+          tangent (drop 2 (ir/interpret (f/jvp p) (conj args dir)))]
+      (is (= rows (mapv theta group)))
+      (is (= sums (mapv #(* (get (frequencies group) % 0) (theta %)) (range 4))))
+      (is (= (dot dir d) (dot tangent seeds)))
+      (is (= d (reduce-kv (fn [v i g] (update v g + i (theta g))) [0.0 0.0 0.0 0.0] group)))))
+  (let [p (indexed-program 3)]
+    (is (thrown? Exception (r/vjp p {:wrt '[group]})))
+    (doseq [bad [[0 -1 1] [1 2 4] [1.0 2.0 3.0] [1 2]]]
+      (is (thrown? Exception (ir/interpret p [[1.0 2.0 3.0 4.0] bad]))))))
+
+(deftest indexed-presence-and-order
+  (let [[tag facts [pick]] (indexed-program 3)
+        facts (-> facts
+                  (update :values assoc 'raw (fixture/tensor [4]) 'coef (fixture/tensor [4]))
+                  (update :values dissoc 'sums)
+                  (assoc :inputs '[raw coef group]
+                         :equations (zipmap '[scale pick] (repeat {:effects #{} :aliases {}}))))
+        p (list tag facts
+                ['(= scale [theta] (map {:index i :extent 4} [raw coef] []
+                                        (lambda [a b] (region [] [(raster.numeric/* a b)]))))
+                 pick]
+                '[rows])
+        d (r/vjp p {:wrt '[raw]})
+        args [[1.0 2.0 3.0 4.0] [##Inf 1.0 ##Inf 1.0]]
+        run (fn [index seeds] (last (ir/interpret d (conj args index seeds))))]
+    ;; Only unvisited groups are absent. An explicit zero seed times
+    ;; infinity at a visited group is still NaN.
+    (is (= [0.0 1.0 0.0 0.0] (run [1 1 1] [1e20 -1e20 1.0])))
+    (is (Double/isNaN (first (run [0 1 1] [0.0 0.0 0.0]))))
+    (is (thrown? Exception (ir/validate! (list tag (assoc-in facts [:values 'group :dtype] :double)
+                                               (nth p 2) '[rows]))))
+    (is (thrown? Exception (ir/validate! (list tag facts (nth p 2) '[group]))))))

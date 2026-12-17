@@ -110,7 +110,13 @@
                   :select (choose (expression x ix) (expression y ix) (expression z ix))
                   :constant (literal (:value attr))
                   :slice (expression x (str "(" (:offset attr) "+" ix ")"))
+                  :indexed-gather (expression x (str "((int)" (expression y ix) ")"))
                   :gather (expression x (address id attr ix)))))]
+      ;; Raw kernel callers can bypass host packing. Guard conversion
+      ;; and indirect memory access before any output or feedback writes.
+      (doseq [[id limit] (sort (j/index-limits nodes))]
+        (loop! (widths id) (str "double ix=" (input id "i") ";"
+                                "if(!(ix>=0.0 && ix<" limit " && ix==(int)ix))return;")))
       (doseq [id (sort live) :let [idx (:indices (last (nodes id)))] :when idx]
         (println (str "const int idx" id "[]={" (str/join "," idx) "};")))
       (if parallel?
@@ -137,6 +143,12 @@
                            (fn []
                              (doseq [v (locals id)]
                                (println (str "double " (local v) "=" (rhs v "i") ";"))))))
+              :indexed-add
+              (let [index (second (second (nodes id)))]
+                (loop! w (str (temp id "i") "=0.0;"))
+                (loop! (widths index)
+                       (str (temp id (str "(int)" (expression index "i"))) "+="
+                            (expression x "i") ";")))
               :scatter (scatter! factored? id attr #(temp id %) (expression x "i"))
               :scan
               (let [ix (if (= attr :prefix) "i" (str "(" (dec w) "-i)"))]

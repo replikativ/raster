@@ -105,7 +105,7 @@ at distance two. This measures no generated code. See the script for reproductio
 
 The standalone [Pattern dialect and interpreter](../../modules/raster-compiler/src/raster/compiler/ir/ordered.clj)
 own the first V2 fragment. Program facts name immutable FP64 scalars and vectors with
-concrete extents. The validator checks ordered SSA bindings, region scope,
+concrete extents and discrete rank-one Long index inputs. The validator checks ordered SSA bindings, region scope,
 plain tensors, effect and alias declarations, arity and shapes. Regions
 contain binary FP64 addition and multiplication, double literals, parameter
 references, ordered scalar locals and a pure scalar select. There is no method lookup in this IR. The frontend
@@ -119,6 +119,14 @@ must already have resolved the numerical operations.
   captured scalars, in that order. Every capture must be an earlier
   rank-zero value. A consumer of a scan's terminal value cannot fuse
   into that scan. A captured parameter needs no per-row checkpoint.
+* `(gather {:groups g} [values group] [])` reads a length-g vector at
+  each runtime index. `scatter-add` is its transpose. It initializes
+  all g destinations to positive zero and accumulates in increasing
+  source-index order. Only values are differentiable. Indices must be
+  immutable inputs in [0,g). The interpreter supports empty domains.
+  During transposition of a gather, a second scatter counts present
+  contributions. This distinguishes an unused group from a group that
+  received an explicit zero, even before a nonfinite product.
 * A reduce with `:order :left` visits indices in increasing order. Each
   transition reads the same incoming tuple, then replaces all carries
   together. On an empty domain it returns its initial tuple unchanged.
@@ -455,8 +463,12 @@ general affine composition remain open.
 * Exercise the old [scalar capture tests](../../test/raster/ad/normalized_scalar_capture_test.clj)
   and [indexed scan tests](../../test/raster/ad/scan_gather_test.clj) before
   replacing inherited AD. The FP64 fragment now covers scalar captures and
-  active input selection. Float coverage and scatter-add for repeated
-  gather indices remain open. These are important for hierarchical likelihoods.
+  active input selection and repeated runtime group indices. The grouped
+  loss test uses two group assignments in a single launch. The experimental
+  ABI packs checked indices as exact doubles within signed 32-bit bounds.
+  Native code guards indirect access even for callers bypassing the checked
+  packer. Raw invalid launches have no defined output. Native integer
+  buffers, Float coverage, log and division are still needed for parity.
 * A structural proof of independent associative updates does not grant
   permission to reorder elements. The current tree uses contiguous ranges.
   Any future strided reduction must separately justify permutation.

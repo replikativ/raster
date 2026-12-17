@@ -14,6 +14,8 @@
   (Region [r :enforce] (region [(?:* d)] [(?:+ s)]))
   (Lambda [l :enforce] (lambda [(?:* ?sym:parameter)] ?r))
   (Operation [o :enforce]
+             (gather ?m [?sym:data ?sym:indices] [])
+             (scatter-add ?m [?sym:data ?sym:indices] [])
              (scalar ?m [(?:* ?sym:array)] [] ?l)
              (scan ?m [(?:* ?sym:array)] [(?:* ?sym:capture)] ?l)
              (map ?m [(?:* ?sym:array)] [(?:* ?sym:capture)] ?l)
@@ -29,7 +31,8 @@
 (defn- unique? [xs] (= (count xs) (count (set xs))))
 
 (defn- tensor? [{:keys [kind dtype shape effects representation logical-layout] :as value}]
-  (and (= :tensor kind) (= :double dtype) (vector? shape)
+  (and (= :tensor kind) (vector? shape)
+       (or (= :double dtype) (and (= :long dtype) (= 1 (count shape))))
        (<= (count shape) 1) (every? nat-int? shape)
        (= #{} effects) (= {:kind :plain} representation) (nil? logical-layout)
        (every? #(nil? (get value %)) [:memory-space :placement :sharding :ownership])
@@ -49,8 +52,23 @@
                         (set params) locals)]
       (doseq [x results] (scope! bound x)))))
 
+(defn differentiable-inputs [{:keys [inputs values]}]
+  (filterv #(= :double (:dtype (values %))) inputs))
+
+(defn indexed-op? [op] (boolean (#{'gather 'scatter-add} op)))
+
+(defn- check-indexed! [values bound [_ id results [kind attrs [x indices]]]]
+  (let [groups (:groups attrs)
+        rows (:shape (values indices))
+        [from to] (if (= 'gather kind) [[groups] rows] [rows [groups]])]
+    (require! (and (= #{:groups} (set (keys attrs))) (nat-int? groups)
+                   (= 1 (count results)) (bound indices) (= :long (:dtype (values indices)))
+                   (bound x) (= :double (:dtype (values x)))
+                   (= from (:shape (values x))) (= to (:shape (values (first results)))))
+              :indexed id)))
+
 (defn- check-equation! [{:keys [values equations]} bound
-                         [_ id results [kind attrs arrays captures lambda]]]
+                         [_ id results [kind attrs arrays captures lambda] :as eq]]
   (let [{:keys [index extent accumulators identities dtypes order]} attrs
         fold? (#{'reduce 'scan} kind)
         scalar? (= 'scalar kind)
@@ -58,31 +76,35 @@
         shape (if scalar? [] [extent])
         facts (equations id)]
     (require! (and (= #{} (:effects facts)) (= {} (:aliases facts))) :effect id)
-    (require! (and (symbol? index) (nat-int? extent)
-                   (every? #{:index :extent :attributes :accumulators :identities :dtypes :order}
-                           (keys attrs))
-                   (or (nil? (:attributes attrs))
-                       (= {:stable-array-captures [] :pointwise-storage-inputs []} (:attributes attrs))))
-              :domain id)
-    (when scalar? (require! (= 1 extent) :domain id))
-    (if fold?
-      (require! (and (pos? n) (if (= 'reduce kind)
-                                (and (= :left order) (= n (count results)))
-                                (and (#{:left :right} order) (<= n (count results))))
-                     (vector? accumulators)
-                     (= accumulators (vec (take n (second lambda))))
-                     (vector? identities) (= n (count identities))
-                     (every? #(or (double? %)
-                                  (and (symbol? %) (bound %) (= [] (:shape (values %)))))
-                             identities)
-                     (vector? dtypes) (= dtypes (vec (repeat n :double)))) :fold id)
-      (require! (every? #{:index :extent :attributes} (keys attrs)) :map id))
-    (require! (and (unique? results) (not-any? bound results)) :duplicate id)
-    (require! (every? #(and (bound %) (= shape (:shape (values %)))) arrays) :operand id)
-    (require! (= (mapv #(if (< % n) [] shape) (range (count results)))
-                 (mapv #(:shape (values %)) results)) :shape id)
-    (require! (every? #(and (bound %) (= [] (:shape (values %)))) captures) :capture id)
-    (check-region! lambda index (+ n (count arrays) (count captures)) (count results) id)
+    (require! (and (unique? results) (not-any? bound results)
+                   (every? #(= :double (:dtype (values %))) results)) :duplicate id)
+    (if (indexed-op? kind)
+      (check-indexed! values bound eq)
+      (do
+        (require! (and (symbol? index) (nat-int? extent)
+                       (every? #{:index :extent :attributes :accumulators :identities :dtypes :order}
+                               (keys attrs))
+                       (or (nil? (:attributes attrs))
+                           (= {:stable-array-captures [] :pointwise-storage-inputs []} (:attributes attrs))))
+                  :domain id)
+        (when scalar? (require! (= 1 extent) :domain id))
+        (if fold?
+          (require! (and (pos? n) (if (= 'reduce kind)
+                                    (and (= :left order) (= n (count results)))
+                                    (and (#{:left :right} order) (<= n (count results))))
+                         (vector? accumulators)
+                         (= accumulators (vec (take n (second lambda))))
+                         (vector? identities) (= n (count identities))
+                         (every? #(or (double? %)
+                                      (and (symbol? %) (bound %) (= [] (:shape (values %)))))
+                                 identities)
+                         (vector? dtypes) (= dtypes (vec (repeat n :double)))) :fold id)
+          (require! (every? #{:index :extent :attributes} (keys attrs)) :map id))
+        (require! (every? #(and (bound %) (= :double (:dtype (values %))) (= shape (:shape (values %)))) arrays) :operand id)
+        (require! (= (mapv #(if (< % n) [] shape) (range (count results)))
+                     (mapv #(:shape (values %)) results)) :shape id)
+        (require! (every? #(and (bound %) (= [] (:shape (values %)))) captures) :capture id)
+        (check-region! lambda index (+ n (count arrays) (count captures)) (count results) id)))
     (into bound results)))
 
 (defn validate!
@@ -98,7 +120,7 @@
                    (unique? ids) (= (set ids) (set (keys equations)))) :facts :program)
     (let [bound (reduce (partial check-equation! facts) (set inputs) body)]
       (require! (= bound (set (keys values))) :values :program)
-      (require! (and (seq outs) (every? bound outs)) :outputs :program))
+      (require! (and (seq outs) (every? #(and (bound %) (= :double (:dtype (values %)))) outs)) :outputs :program))
     program))
 
 (defn select-value [flag yes no] (if (zero? flag) no yes))
@@ -124,8 +146,18 @@
   (let [{:keys [extent identities order]} attrs
         sources (mapv env arrays)
         constants (mapv env captures)]
-    (if (= 'scalar kind)
-      (into env (zipmap results (region lambda sources algebra)))
+    (case kind
+      (gather scatter-add)
+      (let [[data indices] sources
+            groups (:groups attrs)
+            zero ((get algebra :constant identity) 0.0)]
+        (require! (every? #(< % groups) indices) :index (second arrays))
+        (assoc env (first results)
+               (if (= kind 'gather)
+                 (mapv data indices)
+                 (reduce-kv (fn [v i g] (update v g (:plus algebra) (data i)))
+                            (vec (repeat groups zero)) indices))))
+      scalar (into env (zipmap results (region lambda sources algebra)))
       (let [initial (mapv #(if (symbol? %) (env %) %) identities)
             k (count initial)
             indices (if (= :right order) (range (dec extent) -1 -1) (range extent))
@@ -150,5 +182,10 @@
   ([program args] (interpret program args {:plus + :times *}))
   ([program args algebra]
    (let [[_ {:keys [inputs values]} body outputs] (validate! program)]
-     (check-arguments! inputs (mapv #(:shape (values %)) inputs) args)
+     (require! (= (count inputs) (count args)) :arguments :program)
+    (doseq [[id arg] (map vector inputs args)
+            :let [{:keys [dtype shape]} (values id)]]
+      (if (= dtype :long)
+        (require! (and (vector? arg) (= shape [(count arg)]) (every? nat-int? arg)) :index id)
+        (check-arguments! [id] [shape] [arg])))
      (mapv (reduce (partial execute algebra) (zipmap inputs args) body) outputs))))
