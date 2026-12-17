@@ -131,15 +131,17 @@
             [final rows] (reduce step [initial (vec (repeat (- (count results) k) blank))] indices)]
         (into env (zipmap results (into (vec final) rows)))))))
 
+(defn check-arguments! [inputs shapes args]
+  (require! (and (= (count inputs) (count shapes) (count args))
+                 (every? (fn [[shape xs]]
+                           (if (empty? shape) (double? xs)
+                               (and (vector? xs) (= [(count xs)] shape) (every? double? xs))))
+                         (map vector shapes args))) :arguments :program))
+
 (defn interpret
   "Arrays are vectors. Scans emit final scalars and rows at original indices."
   ([program args] (interpret program args {:plus + :times *}))
   ([program args algebra]
    (let [[_ {:keys [inputs values]} body outputs] (validate! program)]
-     (require! (and (= (count inputs) (count args))
-                    (every? (fn [[id xs]]
-                              (let [shape (:shape (values id))]
-                                (if (empty? shape) (double? xs)
-                                    (and (vector? xs) (= [(count xs)] shape) (every? double? xs)))))
-                            (map vector inputs args))) :arguments :program)
+     (check-arguments! inputs (mapv #(:shape (values %)) inputs) args)
      (mapv (reduce (partial execute algebra) (zipmap inputs args) body) outputs))))

@@ -1,6 +1,8 @@
 (ns joint-pass-cases
   (:require [clojure.test :refer [deftest is]]
             [raster.compiler.passes.reverse :as reverse-ad]
+            [raster.compiler.passes.workgroup :as tree] [workgroup-probe :as wg]
+            [raster.compiler.passes.scan-fusion :as scans]
             [raster.compiler.ir.ordered :as ordered] [raster.compiler.passes.forward :as forward]
             [joint :as j] [joint-cases :as cases] [joint-plan :as jp]
             [joint-passes :as passes] [joint-soac :as bridge] [joint-probe :as probe]
@@ -208,3 +210,35 @@
     (is (not= neg pos))
     (is (= (cases/bits [expected]) (cases/bits [(j/run graph args)])))
     (cases/devices (jp/plan graph) [args] 1 [expected])))
+
+(defn- scan-program [n order]
+  (let [[tag facts [[_ id _ [_ attrs arrays]]]] (ordered-probe/prefix-loss n)
+        facts (-> facts
+                  (update :values select-keys '[x start total row squares])
+                  (update :equations select-keys [id]))
+        lambda '(lambda [a x] (region [(let-value t :double (raster.numeric/+ a x))] [t a t]))]
+    (list tag facts [(list '= id '[total row squares]
+                           (list 'scan (assoc attrs :order order) arrays [] lambda))]
+          '[total squares row total])))
+
+(defn- check-tree [p width batch]
+  (let [expected (mapv #(tree/interpret p % :reassociate width) batch)
+        actual (wg/execute! p :reassociate width batch)
+        bits #(mapv (fn [x] (Double/doubleToLongBits x)) (flatten %))]
+    (is (= (mapv #(mapv vector? %) expected) (mapv #(mapv vector? %) actual)))
+    (is (= (bits expected) (bits actual)))))
+
+(deftest cooperative-loops
+  (doseq [[width n order] [[3 1 :left] [7 6 :right] [32 32 :right] [64 65 :left]
+                           [64 4097 :right]]]
+    (let [xs (vec (take n (cycle [1e20 1.0 -1e20 1.0])))
+          z (vec (repeat n -0.0))]
+      (check-tree (scan-program n order) width [[xs 1.0] [z -0.0] [xs -0.5]])))
+  (doseq [n [1 63 64 65 608]]
+    (let [plane #(vec (repeat n %))
+          p (forward/jvp (ordered-probe/loss n))]
+      (check-tree p 64 [[(plane 0.5) (plane 0.25) (plane 0.25) (plane 0.5)]
+                        [(mapv #(Math/sin (double %)) (range n)) (plane 0.0) (plane 1.0) (plane 0.0)]])))
+  (is (= :dependent-carry
+         (:reason (tree/plan (scans/fuse (ordered-probe/prefix-loss 4)) :reassociate 4))))
+  (is (thrown? Exception (wg/execute! (scan-program 4 :left) :ordered 4 []))))

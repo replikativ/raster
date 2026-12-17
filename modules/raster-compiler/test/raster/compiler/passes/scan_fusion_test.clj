@@ -66,3 +66,23 @@
               reference (run (transform p))]
           (is (= reference (run (transform (fusion/fuse p)))))
           (is (= reference (run (fusion/fuse (transform p))))))))))
+
+(deftest preserve-ordered-cotangent-contributions
+  ;; Fusion is scheduled after differentiation. Even when primals agree,
+  ;; merging operand ports before VJP can change the order of additions.
+  (let [v (fixture/tensor [1])
+        p '(soac-program
+            {}
+            [(= a [s y] (scan {:index i :extent 1 :order :left :accumulators [t]
+                               :identities [0.0] :dtypes [:double]}
+                              [x] [] (lambda [t x] (region [] [t x]))))
+             (= b [u v w] (map {:index i :extent 1} [y y y] []
+                               (lambda [a b c] (region [] [c b a]))))]
+            [u v w])
+        facts {:inputs '[x] :effects #{}
+               :values (assoc (zipmap '[x y u v w] (repeat v)) 's (fixture/tensor []))
+               :equations (zipmap '[a b] (repeat {:effects #{} :aliases {}}))}
+        program (apply list (assoc (vec p) 1 facts))
+        result #(last (ir/interpret % [[3.0] [1e20] [-1e20] [1.0]]))]
+    (is (= [0.0] (result (r/vjp program))))
+    (is (= [0.0] (result (fusion/fuse (r/vjp program)))))))

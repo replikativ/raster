@@ -363,3 +363,44 @@ The experiment exposes concurrency when there are few problems and many
 outputs. It does not parallelize a scalar sum or establish a general
 speedup. The two optimizer workloads decline the per-group schedule.
 The explorer reports that refusal with the scheduling pass.
+
+### Cooperative trees
+
+The [workgroup planner](../../modules/raster-compiler/src/raster/compiler/passes/workgroup.clj)
+separates structural eligibility from numerical consent. The caller must
+explicitly supply `:reassociate` at each invocation. The reference executor
+otherwise runs the ordered V2 program. No proposed plan can grant itself
+permission. The device probe rejects a decline and leaves the ordinary
+backend available. Run differentiation before fusion and tree scheduling.
+Fusing repeated operands before a transpose can change cotangent addition
+order even when the primal is identical.
+
+The planner symbolically executes pointwise maps and one terminal loop.
+Each carry must be the left operand of its own addition or multiplication
+with a carry-independent term. Trace locals transitively. A scan can emit
+the incoming or computed carry. The fused prefix loss fails this test
+because its loss accumulator reads the updated prefix. Separate independent
+primal and tangent sums qualify. The initial tuple is applied exactly once.
+
+The [OpenCL experiment](workgroup_probe.clj) assigns one whole group to
+each problem. A group traverses tiles sequentially, with adjacent pair
+trees for reductions and Hillis–Steele prefixes for scans. Right scans
+reverse traversal and retain original output indices. Each stage separates
+reads and writes with full-group barriers. Tail lanes skip invalid accesses
+and arithmetic, never the barriers. There is no padding with an FP identity.
+A V2 exclusive row has length n and the final carry is separate. The
+public scan-exclusive adapter still needs to assemble its n+1 result.
+
+Run `design/v0.3/check-joint trees` to compare median resident OpenCL calls
+after warmup. One RTX 3080 Ti run on a single squared loss at width 128
+measured 511 versus 350 µs for 608 terms, 4,251 versus 688 µs for 65,537
+and 15,402 versus 2,318 µs for 262,144. The baseline assigns one work-item
+to the problem. Inputs are exactly representable dyadics. Other inputs
+can give different answers under reassociation. Launch overhead is included,
+compilation and staging are excluded. No claim of optimal width follows.
+
+The experimental limits are 2–128 lanes and 8 KiB declared local storage.
+The probe checks the selected device's FP64 extension and group-size limit.
+Kernel-specific resource limits remain subject to driver acceptance.
+Multiple cooperating groups per problem, automated cost selection and
+general affine composition remain open.

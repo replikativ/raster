@@ -1,0 +1,37 @@
+(ns raster.compiler.passes.workgroup-test
+  (:require [clojure.test :refer [deftest is]]
+            [raster.compiler.ir.ordered :as ir]
+            [raster.compiler.ir.ordered-test :as fixtures]
+            [raster.compiler.passes.workgroup :as tree]))
+
+(defn prefix [n order]
+  (let [v (fixtures/tensor [n]) s (fixtures/tensor [])]
+    (list 'soac-program
+          {:inputs '[x start] :values {'x v 'start s 'sum s 'before v 'after v}
+           :effects #{} :equations {'e {:effects #{} :aliases {}}}}
+          [(list '= 'e '[sum before after]
+                 (list 'scan {:index 'i :extent n :order order :identities '[start]
+                              :accumulators '[a] :dtypes [:double]}
+                       '[x] [] '(lambda [a x] (region [(let-value t :double (raster.numeric/+ a x))]
+                                                      [t a t]))))]
+          '[after sum before sum])))
+
+(deftest tails-and-direction
+  (doseq [w [2 3 8 32] n [0 1 (dec w) w (inc w) (inc (* w w))] order [:left :right]]
+    (let [p (prefix n order)
+          args [(mapv double (range n)) 11.0]]
+      (is (= (ir/interpret p args) (tree/interpret p args :reassociate w)))
+      (is (= (if (zero? n) :sequential :scan) (:kind (tree/plan p :reassociate w)))))))
+
+(deftest contract
+  (let [p (prefix 4 :left) args [[1e20 1.0 -1e20 1.0] 0.0]]
+    (is (= 1.0 (second (tree/interpret p args :ordered 4))))
+    (is (= 0.0 (second (tree/interpret p args :reassociate 4))))
+    (doseq [policy [nil false :ordered {:policy :reassociate}]]
+      (is (= :ordered (:reason (tree/plan p policy 4)))))
+    (doseq [width [1 0 129 2.5]]
+      (is (= :width (:reason (tree/plan p :reassociate width))))))
+  (let [p (prefix 5 :right) args [(vec (repeat 5 -0.0)) -0.0]]
+    (is (every? #(= Long/MIN_VALUE (Double/doubleToRawLongBits %))
+                (flatten (tree/interpret p args :reassociate 3)))))
+  (is (= :dependent-carry (:reason (tree/plan (apply list (assoc (vec (fixtures/example 3)) 3 '[total prior])) :reassociate 4)))))

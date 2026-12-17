@@ -16,8 +16,9 @@ case "${1:-test}" in
   test) code='(require (quote joint-pass-cases))
               (let [r ((resolve (quote clojure.test/run-tests)) (quote joint-cases) (quote joint-pass-cases))]
                 (when (pos? (+ (:fail r) (:error r))) (System/exit 1)))' ;;
+  trees) code='(require (quote workgroup-probe)) ((resolve (quote workgroup-probe/measure)))' ;;
   ordered) code='(require (quote ordered-probe)) ((resolve (quote ordered-probe/measure)))' ;;
   probe) code='(require (quote joint-probe)) ((resolve (quote joint-probe/measure)))' ;;
-  *) echo "usage: $0 [test|probe|ordered|graph|repl]" >&2; exit 2 ;;
+  *) echo "usage: $0 [test|probe|ordered|trees|graph|repl]" >&2; exit 2 ;;
 esac
 exec clojure "${args[@]}" -Sdeps "{$paths}" -M -e "(try $code (finally (shutdown-agents)))"

@@ -68,4 +68,7 @@
            :tests [raster.compiler.passes.reverse-test]}
           {:owner :c1/scan-fusion
            :sources [raster.compiler.passes.scan-fusion]
-           :tests [raster.compiler.passes.scan-fusion-test]}]}]
+           :tests [raster.compiler.passes.scan-fusion-test]}
+          {:owner :c1/workgroup
+           :sources [raster.compiler.passes.workgroup]
+           :tests [raster.compiler.passes.workgroup-test]}]}]
