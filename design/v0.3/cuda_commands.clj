@@ -9,6 +9,7 @@
    :close-kernel-arena! #'cu/close-kernel-arena!
    :destroy-graph! #'cu/destroy-graph!
    :destroy-prepared! #'cu/destroy-prepared!
+   :download-range! #'cu/download-range!
    :free-buffer! #'cu/free-buffer!
    :make-buffer #'cu/make-buffer
    :make-kernel-arena! #'cu/make-kernel-arena!
@@ -16,4 +17,5 @@
    :register-kernel! #'cu/register-kernel!
    :release-event! #'cu/release-event!
    :submit-graph! #'cu/submit-graph!
-   :synchronize-async! #'cu/synchronize-async!})
+   :synchronize-async! #'cu/synchronize-async!
+   :upload-range! #'cu/upload-range!})

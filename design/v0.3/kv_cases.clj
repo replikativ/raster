@@ -6,7 +6,9 @@
 (def layers 2)
 (def d 5)
 (defn- component [l token which i]
-  (float (* 4.0 (Math/sin (+ (* l 11) (* token 7) (* which 3) i)))))
+  ;; Unit amplitude keeps softmax soft. At 4.0 it was nearly an argmax, and
+  ;; dropping the newest row changed only rows with an otherwise empty history.
+  (float (Math/sin (+ (* l 11) (* token 7) (* which 3) i))))
 
 (defn- project [tokens]
   (float-array (for [l (range layers) token tokens which (range 3) i (range d)]

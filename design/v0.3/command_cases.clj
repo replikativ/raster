@@ -67,5 +67,59 @@
       (doseq [token fresh] (memory/release! o token))
       (is (memory/close! o :pool)))))
 
+(def paged
+  ;; Two layers of fixed append and causal attention over persistent pools.
+  {:values {:qkv {:dtype :float :elements 30} :route {:dtype :int :elements 9}
+            :y0 {:dtype :float :elements 5} :y1 {:dtype :float :elements 5}}
+   :inputs [:qkv :route] :exports [:y0 :y1]
+   :pools {:k0 {:dtype :float :elements 40} :v0 {:dtype :float :elements 40}
+           :k1 {:dtype :float :elements 40} :v1 {:dtype :float :elements 40}}
+   :access {:function :paged-causal-append :descriptor :route :pools [:k0 :v0 :k1 :v1]}
+   :commands [{:op :append0 :reads [:qkv :route] :write nil :effects [[:k0 :write] [:v0 :write]]}
+              {:op :attend0 :reads [:qkv :route] :write :y0 :effects [[:k0 :read] [:v0 :read]]}
+              {:op :append1 :reads [:qkv :route] :write nil :effects [[:k1 :write] [:v1 :write]]}
+              {:op :attend1 :reads [:qkv :route] :write :y1 :effects [[:k1 :read] [:v1 :read]]}]})
+
+(deftest pool-effects
+  (let [s (plan/schedule paged)
+        roots (merge {:a [0 220]} (zipmap [:K0 :V0 :K1 :V1] (repeat [3 160])))
+        views {:qkv [:a 0] :route [:a 120] :y0 [:a 160] :y1 [:a 180]
+               :k0 [:K0 0] :v0 [:V0 0] :k1 [:K1 0] :v1 [:V1 0]}
+        churn (assoc paged :commands
+                     [{:op :w :reads [] :write nil :effects [[:k0 :write]]}
+                      {:op :r :reads [] :write :y0 :effects [[:k0 :read]]}
+                      {:op :w :reads [] :write nil :effects [[:k0 :write] [:v0 :write]]}
+                      {:op :r :reads [:y0] :write :y1 :effects [[:k0 :read] [:v0 :read]]}
+                      {:op :w :reads [] :write nil :effects [[:k1 :write] [:v1 :write]]}
+                      {:op :r :reads [] :write :qkv :effects [[:k1 :read]]}]
+                     :inputs [:route] :exports [:y1])]
+    ;; Each attention waits on its own append only. Appends are not sinks.
+    (is (= [[] [0] [] [2]] (:waits s)))
+    (is (= [1 3] (:sinks s)))
+    (is (= [:y0 :y1] (:writes s)))
+    (is (= [[] [0] [1 0] [1 2] [] [4]] (:waits (plan/schedule churn))))
+    (is (= [3 5] (:sinks (plan/schedule churn))))
+    (is (= {:k0 :K0 :v0 :V0 :k1 :K1 :v1 :V1} (:pools (plan/bind paged s roots views))))
+    (is (thrown? Exception (plan/interpret paged s {} {})))
+    (doseq [bad [(assoc-in paged [:commands 0 :effects] [[:k9 :write]])
+                 (assoc-in paged [:commands 0 :effects] [[:k0 :update]])
+                 (assoc-in paged [:commands 0 :effects] [[:k0 :write] [:k0 :write]])
+                 (dissoc paged :pools :access)
+                 (assoc-in paged [:commands 0 :effects] [[:k0 :read] [:v0 :read]])
+                 (update paged :commands (comp vec reverse))
+                 (assoc-in paged [:pools :y0] {:dtype :float :elements 5})
+                 (assoc-in paged [:values :route :dtype] :float)
+                 (assoc-in paged [:access :descriptor] :y0)
+                 (update-in paged [:access :pools] pop)
+                 (update paged :access dissoc :function)
+                 (dissoc paged :access)]]
+      (is (thrown? clojure.lang.ExceptionInfo (plan/schedule bad))))
+    (doseq [[roots views] [[roots (assoc views :k0 [:K0 4])]
+                           [roots (assoc views :v0 [:K0 0])]
+                           [roots (assoc views :y0 [:K1 0])]
+                           [(assoc roots :K0 [0 164]) views]
+                           [roots (dissoc views :v1)]]]
+      (is (thrown? clojure.lang.ExceptionInfo (plan/bind paged s roots views))))))
+
 (let [{:keys [fail error]} (run-tests 'command-cases)]
   (when (pos? (+ fail error)) (System/exit 1)))

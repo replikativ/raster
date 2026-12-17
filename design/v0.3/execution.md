@@ -229,9 +229,123 @@ GPU copies, uploads, execution and downloads are simulated. This exercises
 the allocator's copy decisions, commit and rollback, without testing the
 copied data or decoder numerics.
 
-The next device gate is one fixed recording with stable slab addresses.
-Vary descriptor contents, preserve the exact descriptor version through
-completion and reserve its backing storage alongside the derived indirect
-ranges. Compare outputs against the chunk reference and verify untouched
-sentinel rows. The current whole-buffer command adapter has no such indirect
-access contract. Keep this extension separate from ordinary direct calls.
+## Reusable paged recordings
+
+One executable per batch shape now serves every route. Pool addresses,
+geometry and kernels are fixed when it is recorded. Descriptor contents and
+the reservation derived from them change with each invocation.
+
+### Planner contract
+
+[command_plan.clj](command_plan.clj) accepts optional `:pools` and `:access`
+entries. A pool is persistent storage, never a value. No command defines it.
+`:access` names one host-evaluable access function, the descriptor input it
+reads and the pools it covers. The descriptor must be an `:int` program
+input, so the host knows it before submission. A command may declare
+`:effects`, an ordered vector of `[pool :read|:write]`. A command with a
+pool write may omit its direct `:write`.
+
+The planner orders pool effects without assuming disjointness. Each effect
+waits for the pool's last writer. A writer also waits for every reader since
+that writer. These edges join the dataflow waits and determine the sinks.
+When a pool has any writer, its first effect must be a write. The appended
+rows must be completely written before a causal read. Whether a kernel
+writes every derived row remains a provider obligation. `bind` places each
+pool on an exclusive whole root whose capacity equals its extent. No direct
+view may share that root. `interpret` declines pool programs. An effectful
+CPU interpreter is still outstanding.
+
+### Device realization
+
+[paged_device.clj](paged_device.clj) builds two commands per layer, an
+append and a causal attention, and records each shape once. It refuses any
+access function other than `:paged-causal-append`, the only one with a host
+evaluator. The six descriptor arrays are packed into one `:int` buffer. Its
+upload is an ordinary D2 write, and the resulting lease is one of the
+submission's reads. The descriptor version therefore cannot change while
+queued work can read it. Uploads happen outside the recording and complete
+before submission. A recorded copy would read host memory at execution time
+and would require reserving its staging buffer as well.
+
+A submission reserves the direct input and output spans together with the
+read and write ranges derived from the descriptor, in one D2 transaction.
+The recording pins the generation of every root. After a pool is closed and
+reopened, the recording is refused before any upload. Each derived read
+needs a lease held by the caller with exactly that span. Every load inside
+the kernels is bounded by the lane's logical length. Padding entries of the
+page table are never dereferenced.
+
+### Application stand-in
+
+[paged_pool.clj](paged_pool.clj) mirrors pretrained-rstr's page pool for
+the test. It does not replace it. It chooses pages, copies a shared partial
+tail before a private append and keeps one lease per route, page and slab.
+After publication it coalesces a page's leases. It retains the union while
+holding both parts, which excludes writers, then releases the parts. All
+lanes of an invocation commit together. On failure it re-poisons every row
+the invocation could have written. A page whose poison is refused, because
+a use may still be outstanding, is withheld from reuse.
+
+### Differential gate
+
+[paged_cases.clj](paged_cases.clj) runs one decode recording with three
+lanes and one six-row prefill recording. Every pool starts filled with NaN,
+and freed or aborted rows are re-poisoned. After each step the test downloads
+every pool, outside D2 while nothing is outstanding. It compares each word
+bit for bit with the contents implied by the routes. Routed slots must hold
+their token's K or V. All other slots must still be NaN. Attention rows are
+compared with a full-history FP64 softmax.
+
+The sequence covers a prefill across a page boundary, a fork and two lanes
+appending into the shared partial page with one copy. It then covers an
+injected wait failure with rollback, a conflicting write reservation refused
+before submission, a missing read lease, page reuse after a drop, a route at
+capacity and a stale recording after pool reallocation. Throughout, exactly
+two recordings serve all submissions. A negative control extends one lane's
+length by one row inside its poisoned tail. The output must become NaN, which
+shows that the poison detects reads.
+
+Mutated kernels were run once on OpenCL to check that the gate can fail. A
+write one slot too far, a read one row too far, a skipped newest row, a
+skipped first row and a wrong page offset each failed 24 to 54 assertions.
+The over-read also failed on CUDA. The earlier [KV data](kv_cases.clj) used
+amplitude 4. Its scores reached about 35, so softmax approximated an argmax.
+Dropping the newest row then failed only the two rows without history.
+Both fixtures now use unit amplitude, and the same mutation fails the KV
+test as well.
+
+```sh
+design/v0.3/check-paged opencl
+design/v0.3/check-paged cuda
+design/v0.3/check-paged cuda --probe
+```
+
+The [probe](paged_probe.clj) times one decode lane per step after a 16-row
+prefill, with two layers, d = 64 and 16-token pages. Each interval covers
+host preparation, uploads, submission, waiting and publication, with no
+download. Paged medians come from the last of 20 episodes of 48 steps.
+The fixed-chunk path compiles and records each append, so eight appends
+were measured. On one RTX 3080 Ti:
+
+| Provider | Reusable paged step | Fixed-chunk append | Paged upload, each | Submit | Wait |
+|---|---:|---:|---:|---:|---:|
+| OpenCL | 0.97 ms | 1,208 ms | 52 µs | 113 µs | 37 µs |
+| CUDA native graph | 7.2 ms | 648 ms | 2,542 µs | 342 µs | 99 µs |
+
+Each step makes two uploads, the projected rows and the descriptor. On
+CUDA they take about 5 ms of the 7.2 ms step. The inherited range transfer
+allocates pinned host staging and synchronizes for every call. On OpenCL,
+host-side Clojure accounts for about 0.7 ms of the step. That time covers
+route checks, D2 transactions and page bookkeeping. Neither cost is
+inherent to the recording.
+
+### Still outstanding
+
+The kernels are written by hand for this layout. The access function is
+named in the plan, but its host evaluator is hand-written in
+[paged_access.clj](paged_access.clj). The next step derives both from one
+index map in the array IR, with the current pass as the oracle. One
+submission per recording may be outstanding, and each step waits on the
+host. A descriptor ring and asynchronous retirement come later. Neither the
+allocator stand-in nor the kernels have been run against pretrained-rstr's
+actual page pool or model weights.

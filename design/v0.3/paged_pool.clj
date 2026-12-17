@@ -1,0 +1,190 @@
+(ns paged-pool
+  "Application stand-in for pretrained-rstr's page pool. It owns page choice,
+  copy-on-write, prospective routes, commit and rollback. Raster only checks
+  the access set and completion. Single caller."
+  (:require [d2.owner :as mem]
+            [paged-device :as pd]))
+
+(defn- check [ok reason]
+  (when-not ok (throw (ex-info "Invalid page pool operation" {:declined reason}))))
+
+(defn make [physical-pages]
+  (atom {:free (apply sorted-set (range physical-pages)) :refs {} :routes {}}))
+
+(defn- roots [{:keys [config]}]
+  (for [l (range (:layers config)) kind [:k :v]] (pd/root kind l)))
+
+(defn- page-bytes [{:keys [config]}] (* 4 (:d config) (:page-size config)))
+
+(defn tokens [p id] (get-in @p [:routes id :tokens]))
+
+(defn allocate! [p id start]
+  (check (and (nat-int? start) (not (get-in @p [:routes id]))) :allocate)
+  (swap! p assoc-in [:routes id] {:pages [] :tokens [] :start start :leases {}}))
+
+(defn fork!
+  "Share every page. Leases are forked, so the source can be dropped first."
+  [p {:keys [owner]} src dst]
+  (let [r (get-in @p [:routes src])]
+    (check (and r (not (get-in @p [:routes dst]))) :fork)
+    (let [leases (update-vals (:leases r) (fn [[span t]] [span (mem/fork! owner t)]))]
+      (check (every? (comp some? second) (vals leases)) :stale)
+      (swap! p (fn [s] (-> s (assoc-in [:routes dst] (assoc r :leases leases))
+                           (update :refs #(reduce (fn [m pg] (update m pg inc)) % (:pages r)))))))))
+
+(defn- free-pages!
+  "Return unreferenced pages and poison them so stale reads stay detectable."
+  [p ctx pages]
+  (doseq [page pages id (roots ctx)
+          :let [lo (* page (page-bytes ctx))]]
+    (pd/poison! ctx id [lo (+ lo (page-bytes ctx))]))
+  (swap! p update :free into pages))
+
+(defn drop! [p {:keys [owner] :as ctx} id]
+  (let [{:keys [pages leases] :as r} (get-in @p [:routes id])]
+    (check r :drop)
+    (doseq [[_ t] (vals leases)] (check (mem/release! owner t) :release))
+    (let [refs (reduce (fn [m pg] (update m pg dec)) (:refs @p) pages)
+          freed (filterv #(zero? (refs %)) (distinct pages))]
+      (swap! p (fn [s] (-> s (update :routes dissoc id) (assoc :refs (apply dissoc refs freed)))))
+      (free-pages! p ctx freed)
+      freed)))
+
+(defn- take-page! [p]
+  (let [page (first (:free @p))]
+    (check (some? page) :capacity)
+    (swap! p update :free disj page)
+    page))
+
+(defn- copy-on-write!
+  "A shared partial tail page cannot receive private rows. Copy the used rows
+  of every slab to a fresh page and switch only this route to it."
+  [p {:keys [owner] :as ctx} id]
+  (let [{:keys [pages leases]} (get-in @p [:routes id])
+        old (peek pages)
+        fresh (take-page! p)
+        moved (try
+                (into {} (for [root (roots ctx)
+                               :let [[[lo hi] t] (leases [root old])
+                                     dst (* fresh (page-bytes ctx))]]
+                           [[root fresh] [[dst (+ dst (- hi lo))]
+                                          (pd/copy-rows! ctx t root [lo hi] [dst])]]))
+                (catch Throwable e (swap! p update :free conj fresh) (throw e)))]
+    (doseq [root (roots ctx)] (check (mem/release! owner (second (leases [root old]))) :release))
+    (swap! p (fn [s]
+               (-> s
+                   (update-in [:refs old] dec)
+                   (assoc-in [:refs fresh] 1)
+                   (update-in [:routes id :pages] #(conj (pop %) fresh))
+                   (update-in [:routes id :leases]
+                              #(merge (apply dissoc % (for [root (roots ctx)] [root old])) moved)))))
+    1))
+
+(defn prepare!
+  "Reserve pages for `new-tokens` appended to route `id`. Returns the lane
+  for paged-access and the pending pages for commit or abort."
+  [p {:keys [config] :as ctx} id new-tokens]
+  (let [{:keys [page-size pages-per-sequence]} config
+        before (count (tokens p id))
+        rows (count new-tokens)
+        end (+ before rows)
+        shared-tail? #(let [{:keys [pages]} (get-in @p [:routes id])]
+                        (and (pos? (rem before page-size)) (> (get-in @p [:refs (peek pages)]) 1)))]
+    (check (and (get-in @p [:routes id]) (pos? rows)
+                (<= (quot (+ end page-size -1) page-size) pages-per-sequence)) :capacity)
+    (let [copies (if (shared-tail?) (copy-on-write! p ctx id) 0)
+          {:keys [pages start]} (get-in @p [:routes id])
+          needed (- (quot (+ end page-size -1) page-size) (count pages))
+          fresh (loop [acc []]
+                  (if (= needed (count acc)) acc
+                      (recur (conj acc (try (take-page! p)
+                                            (catch Throwable e
+                                              (swap! p update :free into acc) (throw e)))))))
+          pages (into pages fresh)
+          slot (fn [t] {:logical-page (quot t page-size) :physical-page (pages (quot t page-size))
+                        :page-offset (rem t page-size)})
+          slots (mapv slot (range before end))]
+      {:copies copies
+       :pending {:id id :fresh fresh :tokens new-tokens}
+       :lane {:continuation-id id :position (+ start before)
+              :route {:continuation-id id :start-position start :token-count end :pages pages}
+              :reservation (merge (first slots)
+                                  {:expected-token-count before :token-count rows :slots slots})}})))
+
+(defn abort!
+  "Re-poison every row the failed invocation could have written. A refused
+  poison means a use may still be outstanding, so that page is not reused."
+  [p ctx {:keys [fresh]} lane]
+  (let [row (* 4 (:d (:config ctx)))
+        clean? (fn [id span] (try (pd/poison! ctx id span) true (catch clojure.lang.ExceptionInfo _ false)))]
+    (doseq [{:keys [physical-page page-offset]} (get-in lane [:reservation :slots])
+            :when (not (some #{physical-page} fresh))
+            id (roots ctx)
+            :let [lo (* row (+ (* physical-page (:page-size (:config ctx))) page-offset))]]
+      (clean? id [lo (+ lo row)]))
+    (swap! p update :free into
+           (filter (fn [page] (every? #(let [lo (* page (page-bytes ctx))]
+                                         (clean? % [lo (+ lo (page-bytes ctx))]))
+                                      (roots ctx)))
+                   fresh))))
+
+(defn- coalesce
+  "Holding both parts excludes writers, so the union is the same version."
+  [{:keys [owner]} existing root [lo hi] token]
+  (if-let [[[elo ehi] et] existing]
+    (do (check (= ehi lo) :gap)
+        (let [joined (mem/retain! owner root [elo hi])]
+          (check (and joined (mem/release! owner et) (mem/release! owner token)) :coalesce)
+          [[elo hi] joined]))
+    [[lo hi] token]))
+
+(defn commit!
+  "Publish all lanes of one completed invocation together."
+  [p ctx pendings lanes published]
+  (let [owner-of (into {} (for [{:keys [lane]} lanes s (get-in lane [:reservation :slots])]
+                            [(:physical-page s) (:continuation-id lane)]))
+        page-bytes (page-bytes ctx)]
+    ;; D2 calls happen once each, so build the state first and then replace it.
+    (reset! p
+           ((fn [s]
+             (let [s (reduce (fn [s {:keys [id fresh tokens]}]
+                               (-> s (update-in [:routes id :pages] into fresh)
+                                   (update-in [:routes id :tokens] into tokens)
+                                   (update :refs #(reduce (fn [m pg] (assoc m pg 1)) % fresh))))
+                             s pendings)]
+               (reduce (fn [s [[root [lo hi]] token]]
+                         (let [page (quot lo page-bytes)
+                               id (owner-of page)
+                               path [:routes id :leases [root page]]]
+                           (assoc-in s path (coalesce ctx (get-in s path) root [lo hi] token))))
+                       s published)))
+            @p))))
+
+(defn lease-for
+  "Any held lease with exactly this span pins the same bytes."
+  [p]
+  (let [index (into {} (for [r (vals (:routes @p)) [[root _] [span t]] (:leases r)]
+                         [[root span] t]))]
+    (fn [view] (index view))))
+
+(defn step!
+  "Append one block per active lane through the recording for `shape`.
+  `work` holds nil or {:id :tokens} per lane. Returns the published direct
+  output leases and the copy count. Rolls back every pending page on failure."
+  [p ctx shape work qkv]
+  (let [prepared (reduce (fn [acc w]
+                           (if (nil? w) (conj acc nil)
+                               (conj acc (try (prepare! p ctx (:id w) (:tokens w))
+                                              (catch Throwable e
+                                                (doseq [x (remove nil? acc)] (abort! p ctx (:pending x) (:lane x)))
+                                                (throw e))))))
+                         [] work)
+        active (remove nil? prepared)]
+    (try
+      (let [{:keys [pool outputs descriptor]}
+            (pd/invoke! ctx shape (mapv :lane prepared) qkv (lease-for p))]
+        (commit! p ctx (map :pending active) active pool)
+        {:outputs outputs :copies (reduce + (map :copies active)) :descriptor descriptor})
+      (catch Throwable e
+        (doseq [x active] (abort! p ctx (:pending x) (:lane x)))
+        (throw e)))))
