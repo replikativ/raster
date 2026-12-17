@@ -83,20 +83,33 @@
                        [(-> s (update :leases dissoc lease)
                             (update-in [:memory id :uses] dissoc lease)) true]))))
 
-(defn reserve! [o reads writes]
-  (let [requests (into (mapv #(vector :read %) reads) (map #(vector :write %) writes))]
-    (when (seq requests)
-      (commit! o
-        (fn [s]
-          (loop [state s todo (seq requests) accesses []]
-            (if-let [[mode arg] (first todo)]
-              (let [[id span :as view] (if (= mode :read) (get-in s [:leases arg]) arg)
-                    t (Object.)]
-                (when (and (vector? view) (= 2 (count view)))
-                  (when-let [next-state (acquire state t id span mode)]
-                    (recur next-state (next todo) (conj accesses [id t])))))
-              (let [op (Object.)]
-                [(assoc-in state [:ops op] {:phase :reserved :accesses accesses}) op]))))))))
+(defn- matches? [s reads writes expected]
+  (or (nil? expected)
+      (and (= writes (:writes expected))
+           (= (mapv (:leases s) reads) (:reads expected))
+           (every? (fn [[id _]]
+                     (let [{:keys [generation size]} (get-in s [:memory id])]
+                       (= [generation size] (get-in expected [:roots id]))))
+                   (concat (:reads expected) writes)))))
+
+(defn reserve!
+  "Optional fixed placement is checked in the same transaction as admission."
+  ([o reads writes] (reserve! o reads writes nil))
+  ([o reads writes expected]
+   (let [requests (into (mapv #(vector :read %) reads) (map #(vector :write %) writes))]
+     (when (seq requests)
+       (commit! o
+         (fn [s]
+           (when (matches? s reads writes expected)
+             (loop [state s todo (seq requests) accesses []]
+               (if-let [[mode arg] (first todo)]
+                 (let [[id span :as view] (if (= mode :read) (get-in s [:leases arg]) arg)
+                       t (Object.)]
+                   (when (and (vector? view) (= 2 (count view)))
+                     (when-let [next-state (acquire state t id span mode)]
+                       (recur next-state (next todo) (conj accesses [id t])))))
+                 (let [op (Object.)]
+                   [(assoc-in state [:ops op] {:phase :reserved :accesses accesses}) op]))))))))))
 
 (defn- finish [s op accesses event]
   (reduce
@@ -143,20 +156,21 @@
   "Synchronous driver boundary. Preparation cannot touch device contents.
   A submit or wait error is ambiguous. Only an explicit drained failure
   invalidates writes and retires the operation. No callback runs twice."
-  [o reads writes prepare! submit! await!]
-  (when-let [op (reserve! o reads writes)]
-    (let [prepared (try (prepare!)
-                        (catch Throwable e (signal! o op :reject) (throw e)))
-          result (try
-                   (let [event (submit! prepared)]
-                     (signal! o op :submit)
-                     (case (await! event)
-                       :success :publish
-                       :drained-failure :failed))
-                   (catch Throwable e
-                     (signal! o op :uncertain)
-                     (throw (ex-info "Completion unknown" {:op op} e))))]
-      (let [outputs (signal! o op result)]
-        (when (= :failed result)
-          (throw (ex-info "Drained driver failure" {:reason :failed})))
-        outputs))))
+  ([o reads writes prepare! submit! await!] (invoke! o reads writes prepare! submit! await! nil))
+  ([o reads writes prepare! submit! await! expected]
+   (when-let [op (reserve! o reads writes expected)]
+     (let [prepared (try (prepare!)
+                         (catch Throwable e (signal! o op :reject) (throw e)))
+           result (try
+                    (let [event (submit! prepared)]
+                      (signal! o op :submit)
+                      (case (await! event)
+                        :success :publish
+                        :drained-failure :failed))
+                    (catch Throwable e
+                      (signal! o op :uncertain)
+                      (throw (ex-info "Completion unknown" {:op op} e))))]
+       (let [outputs (signal! o op result)]
+         (when (= :failed result)
+           (throw (ex-info "Drained driver failure" {:reason :failed})))
+         outputs)))))

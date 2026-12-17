@@ -210,6 +210,8 @@ source alias and failure contract.
 
 ### 5.2 Executor (rewritten, §5.3)
 
+The [execution contract](execution.md) refines the portable planning, runtime and provider boundaries for the v0.3 experiments.
+
 The [resident memory contract](resident-model.md) separates content versions,
 recording ownership and allocation retirement. Its executable oracle is the
 first differential gate for D.
