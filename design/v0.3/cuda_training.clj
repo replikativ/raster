@@ -4,7 +4,9 @@
   (:require [clojure.java.io :as io] [clojure.string :as str]
             [checked-ad :refer [admit!]]
             [contraction-cuda :as cuda] [contraction-fixtures :as fixture]
-            [training-device :as device :refer [spec entry stage]]
+            [training-device :as device]
+            [cuda-commands :refer [runtime]]
+            [command-device :refer [spec entry stage]]
             [raster.gpu.cuda-runtime :as cu]))
 
 (defn device []
@@ -47,23 +49,6 @@ extern \"C\" __global__ void " entry "(" signature "){
 
 (defn program [m k n rate]
   (device/program m k n rate contraction pointwise))
-
-(def ^:private runtime
-  {:array->buffer! #'cu/array->buffer!
-   :await-event! #'cu/await-event!
-   :bind-kernel-call #'cu/bind-kernel-call
-   :buffer->array #'cu/buffer->array
-   :close-kernel-arena! #'cu/close-kernel-arena!
-   :destroy-graph! #'cu/destroy-graph!
-   :destroy-prepared! #'cu/destroy-prepared!
-   :free-buffer! #'cu/free-buffer!
-   :make-buffer #'cu/make-buffer
-   :make-kernel-arena! #'cu/make-kernel-arena!
-   :record-graph! #'cu/record-graph!
-   :register-kernel! #'cu/register-kernel!
-   :release-event! #'cu/release-event!
-   :submit-graph! #'cu/submit-graph!
-   :synchronize-async! #'cu/synchronize-async!})
 
 (defn train!
   "Synchronous fixed-batch probe. Return selected post-update snapshots.

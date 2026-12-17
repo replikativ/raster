@@ -3,26 +3,11 @@
   (:require [checked-ad :refer [admit!]]
             [contraction-fixtures :as fixture]
             [joint-contraction :as c]
-            [training-device :as device :refer [spec entry stage]]
+            [training-device :as device]
+            [opencl-commands :refer [runtime]]
+            [command-device :refer [spec entry stage]]
             [raster.compiler.passes.workgroup :as tree]
             [raster.gpu.ocl-runtime :as ocl]))
-
-(def ^:private runtime
-  {:array->buffer! #'ocl/array->buffer!
-   :await-event! #'ocl/await-event!
-   :bind-kernel-call #'ocl/bind-kernel-call
-   :buffer->array #'ocl/buffer->array
-   :close-kernel-arena! #'ocl/close-kernel-arena!
-   :destroy-graph! #'ocl/destroy-graph!
-   :destroy-prepared! #'ocl/destroy-prepared!
-   :free-buffer! #'ocl/free-buffer!
-   :make-buffer #'ocl/make-buffer
-   :make-kernel-arena! #'ocl/make-kernel-arena!
-   :record-graph! #'ocl/record-graph!
-   :register-kernel! #'ocl/register-kernel!
-   :release-event! #'ocl/release-event!
-   :submit-graph! #'ocl/submit-graph!
-   :synchronize-async! #'ocl/synchronize-async!})
 
 (defn- kernel [inputs output count-items args body]
   (let [{:keys [width groups]} (tree/limits-1d (ocl/selected-device-info))
