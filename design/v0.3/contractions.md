@@ -379,3 +379,66 @@ unload. Launch handles are valid only on their original stream inside
 the scope. Raster's native resource owner, asynchronous retirement,
 cross-stream dependency tracking, optimizer updates and automatic AD
 pipeline selection remain outside this experiment.
+
+## Native training replay
+
+[The Clojure experiment](cuda_training.clj) uses the inherited CUDA runtime
+directly with the v0.3 contraction compiler and interval owner. No Python
+process or PyTorch allocation participates. Run from the checkout with JDK
+25, Clojure CLI, the NVIDIA driver and NVRTC on the library path. Set
+CUDA_HOME to the toolkit prefix if needed.
+
+```sh
+design/v0.3/check-cuda-training
+design/v0.3/check-cuda-training --probe
+```
+
+The workload trains one dense layer on a fixed batch. The objective is
+half the sum of squared errors. Its derivative is the residual. The
+six stages perform these operations in order.
+
+1. Round the current FP32 master weights to BF16, ties to even.
+2. Compute Y = W Xᵀ with BF16 operands and FP32 output.
+3. Subtract the FP32 targets and round the resulting seed to BF16.
+4. Compute the input gradient Sᵀ W.
+5. Compute the shared weight gradient S X.
+6. Subtract the scaled FP32 weight gradient into the other master buffer.
+
+The three contractions come from the same checked graph. Casts,
+residual and SGD are explicit pointwise fixture kernels. The design
+uses a straight-through update of master weights. It does not attempt
+to differentiate rounding. Loss reporting uses downloaded Y at selected
+checkpoints, outside the update. BF16 payloads travel as opaque bytes
+in the inherited ABI. The native binding checks entry names, argument
+order, buffer types, alignment and launch geometry.
+
+Two prepared command lists exchange the weight buffers on alternate
+steps. One interval reservation covers the full submission. Each root
+has its own allocation and each output is written once in the list.
+The owner publishes the new version only after event completion.
+The synchronous harness waits once per step. Intermediate values stay
+on the GPU between checkpoints. The current CUDA graph abstraction
+performs ordered stream submissions rather than native graph capture.
+
+[Tests](cuda_training_cases.clj) exercise dense, masked and scalar routes
+with nonzero data. They compare BF16 payloads byte for byte and FP32
+outputs, both gradients and updated master weights against independent
+CPU equations. They also check conflicting writes, early close, stale
+leases and cleanup after injected binding and event-wait failures.
+The runtime reports zero child leases afterward. Its root deliberately
+refuses live teardown, so the script uses a fresh JVM.
+
+The larger probe uses a synthetic 4096 × 3840 matrix and 32 basis vectors.
+An independent scalar recurrence checks every final master weight after
+400 updates. The four windows each cover 100 steps. Host elapsed time
+starts before reservation and ends after publication, excluding setup,
+compilation, initial uploads, snapshot downloads and lease release.
+Submission is a nested interval and can include driver stalls. These
+times cannot be compared directly with isolated CUDA event timings.
+
+On the RTX 3080 Ti, median replay times were 3.12, 2.41, 3.18 and
+2.16 ms across the four windows. Median submission times were 2.25,
+1.76, 2.38 and 1.61 ms respectively. This single run motivates separating
+host preparation, driver submission and device work before choosing an
+optimization. The experiment uses the existing runtime in the source
+tree. It is not a packaged training API.

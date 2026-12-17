@@ -102,7 +102,7 @@
     (str "((" coord "%8/2)*8+(" coord "/8)*2+" coord "%2)")
     coord))
 
-(defn- emit! [{:keys [shape transpose padded-k swap? rows cols fragments warps unroll
+(defn- emit! [entry {:keys [shape transpose padded-k swap? rows cols fragments warps unroll
                       stripe-elements stripe-step]}]
   (let [[m n k] shape
         [height width] (if swap? [n m] [m n])
@@ -111,8 +111,11 @@
         pitch (quot k 8) tiles (quot width cols)
         param (fn [name t size]
                 (str "const " (if (and t (not= size 32)) "unsigned" "uint4") "* __restrict__ " name))
-        [a b] (orient [(param "w" ta rows) (param "x" tb cols)])]
-    (println (str "extern \"C\" __global__ void warp_dot(" a "," b ", float* y){
+        [left right] (orient ["a" "b"])
+        [a b] (orient [(param left ta rows) (param right tb cols)])]
+    (println (str "extern \"C\" __global__ void " entry "(" a "," b ", float* y){
+ const auto *w=" left ";
+ const auto *x=" right ";
  int lane=threadIdx.x%32, warp=threadIdx.x/32;
  int row=blockIdx.x/" tiles "*" rows ", col=blockIdx.x%" tiles "*" cols ";
  float acc[" (count fragments) "][4]={};
@@ -139,7 +142,7 @@
  }
 }"))))
 
-(defn- scalar [{[m n k] :shape [ta tb] :transpose :as matrix}
+(defn- scalar [entry {[m n k] :shape [ta tb] :transpose :as matrix}
                {:keys [max-threads max-grid]} reason]
   ;; One thread per output. No conversion of FP32 inputs to BF16.
   (let [threads (min max-threads 128)
@@ -149,7 +152,7 @@
                 (if t (str "i*" width "+" axis) (str axis "*" k "+i")))]
     (admit! (<= blocks max-grid) :resources)
     {:schedule (assoc matrix :fallback reason :threads threads :blocks blocks :shared-bytes 0)
-     :source (str "extern \"C\" __global__ void warp_dot(const unsigned short *a,
+     :source (str "extern \"C\" __global__ void " entry "(const unsigned short *a,
  const unsigned short *b, float *y){
  unsigned idx=blockIdx.x*blockDim.x+threadIdx.x;
  if(idx>=" total ") return;
@@ -166,19 +169,21 @@
 (defn compile-best
   "Within the authorized BF16 family only, allow a slower FP32 sum for
   incomplete fragments or insufficient tile resources."
-  [graph {:keys [device] :as request}]
-  (let [{:keys [matrix] :as a} (analyze graph request)
-        compiled (try
+  ([graph request] (compile-best graph request "warp_dot"))
+  ([graph {:keys [device] :as request} entry]
+   (admit! (and (string? entry) (re-matches #"[a-zA-Z_][a-zA-Z0-9_]*" entry)) :entry)
+   (let [{:keys [matrix] :as a} (analyze graph request)
+         compiled (try
                    (let [s (schedule matrix device)]
-                     {:schedule s :source (with-out-str (emit! s))})
+                     {:schedule s :source (with-out-str (emit! entry s))})
                    (catch clojure.lang.ExceptionInfo e
                      (let [reason (:declined (ex-data e))]
                        (if (#{:fragment :resources} reason)
-                         (scalar matrix device reason)
+                         (scalar entry matrix device reason)
                          (throw e)))))]
-    (merge (dissoc a :matrix) compiled)))
+     (merge (dissoc a :matrix) compiled))))
 
 (defn compile-graph [graph request]
   ;; Emit only from freshly derived facts. The launch harness links the MMA primitive.
   (let [{:keys [schedule] :as checked} (plan graph request)]
-    (assoc checked :source (with-out-str (emit! schedule)))))
+    (assoc checked :source (with-out-str (emit! "warp_dot" schedule)))))
