@@ -124,8 +124,8 @@
   "Conservative equation-level activity. Passive operands may still be
   primal reads, but never require adjoint storage."
   [body wrt]
-  (reduce (fn [active [_ _ ids [_ attrs arrays captures]]]
-            (if (some active (concat (:identities attrs) arrays captures))
+  (reduce (fn [active [_ _ ids _ :as eq]]
+            (if (some active (ir/operands eq))
               (into active ids) active))
           (set wrt) body))
 
@@ -236,3 +236,38 @@
                     (every? (set inputs) wrt))
        (throw (ex-info "Expected distinct input names in :wrt" {:declined :wrt})))
      (joint program wrt))))
+
+(defn- subprogram [facts inputs body outputs]
+  (let [ids (into inputs (mapcat #(nth % 2)) body)]
+    (ir/validate!
+     (list 'soac-program
+           {:inputs inputs :effects #{}
+            :values (select-keys (:values facts) ids)
+            :equations (select-keys (:equations facts) (map second body))}
+           body outputs))))
+
+(defn linearize
+  "Partition a single VJP before scheduling. The forward outputs are the
+  original result occurrences followed by private saved values. The backward
+  inputs are borrowed arguments, retained results, private saves and seeds.
+  Values remain immutable between calls. No storage or replay is implied.
+  With no active inputs there is no backward program."
+  ([program] (linearize program {}))
+  ([program options]
+   (let [[_ facts body outputs :as combined] (vjp program options)
+         [_ {:keys [inputs]} original results] program
+         ;; Transposition augments each original equation in place, then
+         ;; appends the reverse equations. Split before any fusion or DCE.
+         prefix (subvec body 0 (count original))
+         suffix (subvec body (count original))
+         gradients (subvec outputs (count results))
+         seeds (subvec (:inputs facts) (count inputs))
+         needed (if (seq gradients) (into (set gradients) (mapcat ir/operands) suffix) #{})
+         borrowed (filterv needed inputs)
+         visible (set (concat inputs results))
+         retained (filterv (every-pred needed (complement (set inputs))) (distinct results))
+         saved (into [] (comp (mapcat #(nth % 2)) (filter needed) (remove visible)) prefix)
+         ports (vec (concat borrowed retained saved seeds))]
+     {:combined combined :borrowed borrowed :retained retained :saved saved :seeds seeds
+      :forward (subprogram facts inputs prefix (into results saved))
+      :backward (when (seq gradients) (subprogram facts ports suffix gradients))})))

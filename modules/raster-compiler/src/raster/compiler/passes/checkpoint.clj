@@ -34,16 +34,13 @@
         {:kind :declined :reason :array-budget :required (:array-bytes s)}))
     {:kind :declined :reason :scan-pair}))
 
-(defn- operands [[_ _ _ [_ attrs arrays captures]]]
-  (concat arrays captures (filter symbol? (:identities attrs))))
-
 (defn regions
   "Partition checked SSA into single equations and closed adjacent scan
   pairs. Preserve every externally read result. No motion across equations."
   [program]
   (let [[tag facts body outputs] (ir/validate! program)
         last-use (reduce-kv (fn [uses i eq]
-                              (reduce #(assoc %1 %2 i) uses (operands eq)))
+                              (reduce #(assoc %1 %2 i) uses (ir/operands eq)))
                             {} body)
         users (merge last-use (zipmap outputs (repeat (count body))))
         rank (zipmap (distinct outputs) (range))
@@ -52,7 +49,7 @@
                      eqs (subvec body i (inc end))
                      ids (mapv second eqs)
                      results (vec (mapcat #(nth % 2) eqs))
-                     inputs (vec (distinct (remove (set results) (mapcat operands eqs))))
+                     inputs (vec (distinct (remove (set results) (mapcat ir/operands eqs))))
                      outs (->> results
                                (filter #(< end (get users % -1)))
                                (sort-by #(get rank % (count outputs)))

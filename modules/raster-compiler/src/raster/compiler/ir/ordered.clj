@@ -52,6 +52,11 @@
                         (set params) locals)]
       (doseq [x results] (scope! bound x)))))
 
+(defn operands
+  "All value references of a checked equation, including dynamic fold seeds."
+  [[_ _ _ [_ attrs arrays captures]]]
+  (concat arrays captures (filter symbol? (:identities attrs))))
+
 (defn differentiable-inputs [{:keys [inputs values]}]
   (filterv #(= :double (:dtype (values %))) inputs))
 

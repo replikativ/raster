@@ -233,3 +233,52 @@
     (is (thrown? Exception (ir/validate! (list tag (assoc-in facts [:values 'group :dtype] :double)
                                                (nth p 2) '[rows]))))
     (is (thrown? Exception (ir/validate! (list tag facts (nth p 2) '[group]))))))
+
+(defn- delayed [bundle args seeds]
+  (let [{:keys [forward backward borrowed retained saved]} bundle
+        inputs (zipmap (:inputs (second forward)) args)
+        values (ir/interpret forward args)
+        results (zipmap (last forward) values)
+        ports (vec (concat (map inputs borrowed) (map results retained) (map results saved) seeds))]
+    (into (subvec values 0 (- (count values) (count saved))) (when backward (ir/interpret backward ports)))))
+
+(deftest delayed-pullback
+  (doseq [order [:left :right] n [0 1 7]]
+    (let [p (recurrence n order)
+          b (r/linearize p)
+          xs (mapv double (range n))
+          args [xs 0.5 xs]]
+      (is (= '[r0] (:borrowed b)))
+      (is (= 1 (count (:saved b))))
+      (is (= 4 (count (distinct (:seeds b)))))
+      (doseq [seeds [[1.0 0.5 xs -2.0] [-2.0 0.0 xs 1.0]]]
+        (is (= (ir/interpret (:combined b) (into args seeds))
+               (delayed b args seeds))))))
+  (let [b (r/linearize (indexed-program 3))
+        args [[1.0 2.0 3.0 4.0] [1 3 1]]
+        seeds [[2.0 3.0 4.0] [1.0 0.0 0.0 0.5]]]
+    (is (= '[group] (:borrowed b)))
+    (is (empty? (:saved b)))
+    (is (= (ir/interpret (:combined b) (into args seeds)) (delayed b args seeds))))
+  (let [p (list 'soac-program {:inputs '[x] :effects #{} :equations {}
+                               :values {'x (fixture/tensor [])}} [] '[x])
+        b (r/linearize p)]
+    (is (= [3.0 2.0] (delayed b [3.0] [2.0])))
+    (is (empty? (:borrowed b)))
+    (is (= [3.0] (delayed (r/linearize p {:wrt []}) [3.0] [2.0])))))
+
+(deftest retain-visible-intermediate-once
+  (let [p (list 'soac-program
+                {:inputs '[x] :effects #{}
+                 :values (zipmap '[x y z] (repeat (fixture/tensor [])))
+                 :equations (zipmap '[a b] (repeat {:effects #{} :aliases {}}))}
+                '[(= a [y] (scalar {:index i :extent 1} [x] []
+                                   (lambda [u] (region [] [(raster.numeric/+ u u)]))))
+                  (= b [z] (scalar {:index i :extent 1} [y] []
+                                   (lambda [v] (region [] [(raster.numeric/* v v)]))))]
+                '[y y z])
+        b (r/linearize p)]
+    (is (= '[y] (:retained b)))
+    (is (empty? (:saved b)))
+    (is (empty? (:borrowed b)))
+    (is (= [4.0 4.0 16.0 22.0] (delayed b [2.0] [1.0 2.0 1.0])))))

@@ -51,7 +51,9 @@ for device measurements. Timings depend on the local driver and hardware.
 ## Acceptance sequence
 
 The isolated array path now covers steps 1–3 for the tested FP64 fragment,
-including composed methods and shared intermediates. Step 4 remains open.
+including composed methods and shared intermediates. Step 4 has a logical
+split and a native CPU differential test. Physical ownership and replay
+across the split remain open.
 
 1. Start with a user-defined squared loss over two inputs, then a nonlinear
    scan whose reverse pass crosses a memory budget. Use the functional

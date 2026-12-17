@@ -128,6 +128,22 @@
   (is (= [[]] (ir/interpret (:program (stage #'history 0)) [[]])))
   (is (= :missing-rule (decline #(stage #'unsupported 3)))))
 
+(deftest delayed-native
+  (let [{:keys [guard! program]} (stage #'chain 3)
+        {:keys [borrowed retained saved forward backward]} (rev/linearize program)
+        emit #(-> % (backend/inspect-storage 65536) :plan)]
+    (guard!)
+    (is (empty? borrowed))
+    (is (empty? retained))
+    (is (= 1 (count saved)))
+    (let [[loss & zs] (native (emit forward) [[1.0 2.0 3.0] [1.0 1.0 1.0]])
+          pull (emit backward)]
+      (is (= 29.0 loss))
+      (is (= [2.0 3.0 4.0] zs))
+      (doseq [seed [1.0 -0.5]]
+        (let [g (mapv #(* seed 2.0 %) zs)]
+          (is (= (into g g) (native pull [(vec zs) seed]))))))))
+
 (deftest checkpoint-transition
   ;; 0.5 is a fixed point of a*a + 0.25 with carry derivative 1.
   (let [n 65

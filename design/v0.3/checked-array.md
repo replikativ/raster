@@ -53,6 +53,30 @@ before and after differentiation.
   as a live specialization. Exported source is a frozen artifact. The
   harness does not implement relinking or synchronization with edits.
 
+## Delayed gradients
+
+`rev/linearize` builds one ordered VJP and splits its equations before fusion.
+Use `:combined` when all seeds are available up front. For delayed evaluation,
+`:forward` returns the original results in occurrence order followed by private
+saves. The input order of `:backward` is given by four vectors.
+
+| Ports | Meaning |
+| --- | --- |
+| `:borrowed` | Original inputs still read by the backward equations, including passive indices |
+| `:retained` | Computed results also needed by the backward equations, once per value |
+| `:saved` | Internal forward results that cross the split |
+| `:seeds` | One cotangent per result occurrence, including duplicates |
+
+A value belongs to only one of the first three groups. The backward program
+can be absent when no gradients were requested. Both programs are ordinary
+checked ordered IR. A caller must preserve the values across the split.
+
+For `chain` only the three sums cross the split. Neither input is needed
+for the derivative. The native test runs the forward program once and feeds
+its saved sums to two backward calls with different seeds. The test transfers
+these values through the host. Physical leases, replay choices across a
+delayed boundary and asynchronous completion remain runtime work.
+
 ## Evidence and limits
 
 The tests cover repeated inputs, nonzero initial carries, analytic JVPs
