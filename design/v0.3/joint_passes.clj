@@ -10,7 +10,8 @@
   (let [operands (mapv second nodes)]
     (assoc (flow/index operands outs) :operands operands)))
 
-(defn- fusion [{:keys [nodes outs live users]} {:keys [fuse?] :or {fuse? true}}]
+(defn- fusion [{:keys [nodes outs live users]} {:keys [fuse? rematerialize?]
+                                                        :or {fuse? true rematerialize? false}}]
   (let [results (set outs)
         ;; Initial carries are read once outside the iteration domain.
         seeds (into #{} (mapcat (fn [[op xs attr]]
@@ -26,17 +27,23 @@
                      (= :input (first (nodes id))) :input
                      ;; A read-only plane needs no copy even for visible
                      ;; outputs. Liveness keeps the packed owner through exit.
+                     (and fuse? (= :shift (first (nodes id)))) :view
                      (and fuse? (= :slice (first (nodes id)))
                           (= :fold (first (nodes (first (second (nodes id))))))) :view
                      (results id) :visible
                      (not fuse?) :disabled
                      (owners id) :iteration-local
+                     ;; Recompute only a single arithmetic operation
+                     ;; on immutable inputs. No recursive duplication.
+                     (and rematerialize? (> (count (users id)) 1)
+                          (#{:add :multiply} (first (nodes id)))
+                          (every? #(= :input (first (nodes %))) (second (nodes id)))) :recompute
                      (not= 1 (count (users id))) :shared
                      (#{:add :multiply :gather :indexed-gather :slice :constant} (first (nodes id))) :inline
                      :else :ordered))
         decisions (mapv decision (range (count nodes)))]
-    {:fuse? fuse? :decisions decisions :owners owners
-     :fused (set (filter #(#{:inline :iteration-local :view} (decisions %)) live))}))
+    {:fuse? fuse? :rematerialize? rematerialize? :decisions decisions :owners owners
+     :fused (set (filter #(#{:inline :iteration-local :view :recompute} (decisions %)) live))}))
 
 (defn- schedule [{:keys [nodes inputs outs widths live fused]}
                  {:keys [feedback factored? parallel?] :or {feedback {} factored? false parallel? false}}]
@@ -72,11 +79,19 @@
     {:locations (dissoc (into {} entries) nil)
      :streams streams :sizes (mapv #(reduce + (map second %)) streams)}))
 
-(defn- storage [{:keys [intervals widths feedback] :as p} {:keys [reuse?] :or {reuse? true}}]
-  (let [{:keys [buffers] :as a} (scratch/allocate intervals reuse?)]
+(defn- storage [{:keys [intervals widths feedback] :as p} {:keys [reuse? array-budget-bytes]
+                                                        :or {reuse? true}}]
+  (let [{:keys [buffers] :as a} (scratch/allocate intervals reuse?)
+        scratch (reduce + (map second buffers))
+        state (reduce + (map widths (keys feedback)))
+        required (*' 8 (+ scratch state))]
     (verify-storage! (merge p a))
-    (assoc a :reuse? reuse? :scratch (reduce + (map second buffers))
-           :state (reduce + (map widths (keys feedback))))))
+    (when (and (some? array-budget-bytes)
+               (not (and (nat-int? array-budget-bytes) (<= required array-budget-bytes))))
+      (throw (ex-info "Private FP64 arrays exceed the per-lane budget"
+                      {:declined :array-budget :required required :available array-budget-bytes})))
+    (assoc a :reuse? reuse? :scratch scratch :state state
+           :array-budget-bytes array-budget-bytes :array-bytes required)))
 
 (defn- bindings [{:keys [widths inputs outs] :as p} {:keys [streams]}]
   (assoc (layout p streams) :in-size (reduce + (map widths inputs))
@@ -89,15 +104,15 @@
   [(stage :check :equations :typed [:nodes :outs] [] [:inputs :widths]
           (fn [g _] (select-keys (j/check g) [:inputs :widths])))
    (stage :uses :typed :indexed [:nodes :outs] [] [:operands :live :users] uses)
-   (stage :fusion :indexed :placed [:nodes :outs :live :users] [:fuse?]
-          [:fuse? :decisions :owners :fused] fusion)
+   (stage :fusion :indexed :placed [:nodes :outs :live :users] [:fuse? :rematerialize?]
+          [:fuse? :rematerialize? :decisions :owners :fused] fusion)
    (stage :schedule :placed :scheduled [:nodes :inputs :outs :widths :live :fused]
           [:feedback :factored? :parallel?]
           [:feedback :factored? :parallel? :work-items :material] schedule)
    (stage :lifetimes :scheduled :intervals [:operands :widths :outs :material :parallel?]
           [] [:intervals] lifetimes)
-   (stage :allocate :intervals :storage [:intervals :widths :feedback :operands :outs :material :parallel?] [:reuse?]
-          [:slots :buffers :reuse? :scratch :state] storage)
+   (stage :allocate :intervals :storage [:intervals :widths :feedback :operands :outs :material :parallel?] [:reuse? :array-budget-bytes]
+          [:slots :buffers :reuse? :scratch :state :array-budget-bytes :array-bytes] storage)
    (stage :bind :storage :invocation [:inputs :widths :outs] [:streams]
           [:locations :streams :sizes :in-size :out-size] bindings)])
 

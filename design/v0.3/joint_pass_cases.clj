@@ -336,3 +336,50 @@
       (cases/devices (jp/plan graph {:fuse? fuse?}) (mapv pack args) 1 (mapv pack expected)))
     (doseq [bad [-1.0 4.0 0.25 ##NaN ##Inf]]
       (is (= :index (cases/decline #(runner/batch plan [(assoc-in (pack (first args)) [1 2] bad)] 1)))))))
+
+(defn- product-history [n order init]
+  (let [[tag facts [[_ id _ [_ attrs arrays]]]] (ordered-probe/prefix-loss n)
+        facts (-> facts
+                  (update :values select-keys '[x start total row])
+                  (update :equations select-keys [id]))
+        f '(lambda [a x] (region [(let-value next :double (raster.numeric/* a x))] [next next]))]
+    (list tag facts
+          [(list '= id '[total row]
+                 (list 'scan (assoc attrs :order order :identities [init]) arrays [] f))]
+          '[total row])))
+
+(deftest inclusive-history-as-checkpoint
+  (doseq [order [:left :right] [n init] [[1 -0.0] [7 'start] [7 -0.25]]]
+    (let [d (reverse-ad/vjp (product-history n order init))
+          graph (bridge/lower d)
+          plan (jp/plan graph)
+          args [(vec (take n (cycle [2.0 -1.0 0.0 0.5]))) 0.75 1.0 (mapv double (range n))]
+          planes (fn [vs] (mapv #(if (vector? %) % [%]) vs))
+          expected (planes (ordered/interpret d args))
+          shift (.indexOf (mapv first (:nodes graph)) :shift)]
+      (is (= :view (get (:decisions plan) shift)))
+      ;; With a literal boundary, the unused start input gets a
+      ;; separate scalar zero cotangent at export.
+      (is (= (+ (* 2 (inc n)) (if (symbol? init) 0 1)) (:scratch plan)))
+      (is (= (cases/bits [expected]) (cases/bits [(j/run graph (planes args))])))
+      (cases/devices plan [(planes args)] 1 [expected])))
+  ;; The third full plane would exceed the experimental codegen budget.
+  (let [plan (jp/plan (bridge/lower (reverse-ad/vjp (product-history 3000 :right 'start))))]
+    (is (= 6002 (:scratch plan)))
+    (is (string? (jp/source plan :opencl)))))
+
+(deftest bounded-private-arrays
+  (let [g (offset-square)
+        args [[1.0 2.0 3.0 4.0] [2.0 -1.0 0.5 -0.5]]
+        trials (probe/candidates g {:array-budget-bytes 32})
+        accepted (keep :plan trials)
+        rejected (:failure (first (filter #(= :reused (:mode %)) trials)))
+        plan (first accepted)]
+    (is (= {:pass :allocate :declined :array-budget :required 64 :available 32}
+           (select-keys rejected [:pass :declined :required :available])))
+    (is (= [32] (mapv :array-bytes accepted)))
+    (is (= :recompute (get (:decisions plan) 2)))
+    (is (empty? (keep :plan (probe/candidates g {:array-budget-bytes 31}))))
+    (cases/devices plan [args] 1 [(j/run g args)])
+    ;; State counts even when no intermediate arrays survive.
+    (is (= :array-budget (cases/decline #(jp/plan g {:feedback {0 3} :array-budget-bytes 64}))))))

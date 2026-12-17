@@ -27,7 +27,8 @@
 
 (def alternatives
   [[:material {:fuse? false :reuse? false}] [:fused {:reuse? false}]
-   [:reused {}] [:factored {:factored? true}] [:groups {:parallel? true}]])
+   [:reused {}] [:recompute {:rematerialize? true}]
+   [:factored {:factored? true}] [:groups {:parallel? true}]])
 
 (defn candidates
   "No driver calls. Declines stay visible alongside accepted proposals."

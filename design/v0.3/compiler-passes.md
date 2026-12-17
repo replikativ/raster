@@ -235,6 +235,24 @@ Final carries retain independent slots even when their update expressions
 agree because their initial values can differ. Read-only projections keep
 their packed owner live through result export and simultaneous feedback.
 
+The same packing pass recovers the inherited
+[inclusive checkpoint reuse](../../src/raster/ad/reverse.clj#L3878).
+When both an incoming carry and its exact next SSA value occur as rows,
+keep just the next-state row. A read of the incoming state at index i
+becomes a read at i−1 for left scans or i+1 for right scans. At the first
+iteration in traversal order the view returns the original initial value.
+The conditional guards the load. This works even when the update has no
+inverse. Only a non-carry SSA name qualifies as the source, ruling out
+cycles through simultaneous carry permutations. FP64 storage is exact in
+this fragment. Future narrowing stores require a new proof.
+
+For a length-3000 product history and its seeded pullback, one forward
+plane and one reverse plane plus two terminals require 6,002 doubles.
+A separate incoming tape would raise that to 9,002 and exceed the
+experimental emitter's 8,192-double cap. This is a capacity calculation.
+The native tests use smaller sizes and check both directions, literal
+and dynamic boundaries, signed zero and a non-invertible update.
+
 The experimental [lowering](joint_soac.clj) maps a fold to one closed
 equation and a packed vector of final carries followed by emitted rows. The [emitter](joint_plan.clj)
 uses generated C names and snapshots all next values before the commit.
@@ -338,6 +356,17 @@ native output. Any disagreement fails the experiment. Selection is local
 to the caller. A measurement never authorizes a rewrite. Use
 `design/v0.3/check-joint test` and `design/v0.3/check-joint probe` for
 fresh processes.
+
+An optional `:array-budget-bytes` for `probe/candidates` or `explore!`
+limits the per-lane FP64 arrays for scratch and feedback state. The
+allocator reports required and available bytes on refusal. A candidate
+can rematerialize shared pointwise arithmetic on direct inputs. This
+bounds duplication to one layer and leaves evaluation order inside each
+expression intact. For a length-four `(x+y)²` result a 32-byte budget fits
+the output by recomputing the sum, while storing both arrays takes 64.
+A 31-byte budget refuses all current schedules. These counts exclude
+borrowed input and output buffers, scalar locals, index tables and driver
+spills. A budget refusal describes the explored schedules only.
 
 ## Three experiments informing the design
 
@@ -455,11 +484,9 @@ general affine composition remain open.
 
 ### Remaining migration gates from the inherited compiler review
 
-* Preserve [inclusive checkpoint reuse](../../src/raster/ad/reverse.clj#L3878).
-  The current transpose can reuse a row exposing the incoming state.
-  An exact outgoing state also suffices with a shifted read and initial
-  boundary value. Reverse the shift for right scans. Check representation
-  and keep the row alive until the last reverse read.
+* When no exact history is available, full carry tapes can still exceed
+  the budget. Segmenting a scan and replaying from sparse checkpoints
+  remains open. Any replay must preserve strict evaluation order.
 * Exercise the old [scalar capture tests](../../test/raster/ad/normalized_scalar_capture_test.clj)
   and [indexed scan tests](../../test/raster/ad/scan_gather_test.clj) before
   replacing inherited AD. The FP64 fragment now covers scalar captures and

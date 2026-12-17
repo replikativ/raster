@@ -36,24 +36,32 @@
            equations (mapv value outs)))))
 
 (defn- pack-rows
-  "Two row ports returning the same SSA name can share a physical
-  plane. Carries have distinct initial values. Keep literals separate
-  too, since numeric equality would conflate signed zeros."
+  "Keep distinct terminals and literal rows. Share identical SSA rows.
+  A carry input is a shifted view of an emitted next state with the
+  initial value at the boundary. Require a non-carry source to exclude
+  circular views for tuple permutations."
   [[_ id ids [kind attrs arrays captures [_ params [_ locals body]]] :as equation]]
-  (let [k (count (:identities attrs))
+  (let [initial (:identities attrs)
+        k (count initial)
+        carries (subvec params 0 k)
+        carry? (set carries)
+        rows (set (filter symbol? (drop k body)))
+        shifts (into {} (for [[x next init] (map vector carries body initial)
+                              :when (and (rows x) (rows next) (not (carry? next)))]
+                          [x [next init]]))
         keys (mapv (fn [i x] (if (and (>= i k) (symbol? x)) x i)) (range) body)
-        order (vec (distinct keys))
-        projection (mapv (zipmap order (range)) keys)]
-    (if (= (count order) (count ids))
-      [equation projection]
-      (let [positions (mapv (zipmap keys (range)) order)
-            lambda (list 'lambda params (list 'region locals (mapv body positions)))]
-        [(list '= id (mapv ids positions) (list kind attrs arrays captures lambda)) projection]))))
+        order (vec (distinct (remove shifts keys)))
+        positions (mapv (zipmap keys (range)) order)
+        lambda (list 'lambda params (list 'region locals (mapv body positions)))]
+    {:equation (if (= (count order) (count ids)) equation
+                   (list '= id (mapv ids positions) (list kind attrs arrays captures lambda)))
+     :physical order :logical keys :shifts shifts}))
 
 (defn- lower-fold [emit env facts source]
   ;; Keep a closed V2 equation as the loop body. The temporary backend
   ;; represents a tuple of final carries as one packed scratch value.
-  (let [[[_ id results [_ attrs arrays captures] :as equation] projection] (pack-rows source)
+  (let [{:keys [equation physical logical shifts]} (pack-rows source)
+        [_ id results [_ attrs arrays captures]] equation
         inputs (vec (distinct (concat arrays captures (filter symbol? (:identities attrs)))))
         sub (list 'soac-program
                   {:inputs inputs :effects #{}
@@ -64,8 +72,14 @@
         widths (mapv #(j/width (get-in facts [:values %])) results)
         slots (if (= 1 (count results)) [packed]
                   (mapv #(emit :slice [packed] {:offset %1 :length %2})
-                        (reductions + 0 widths) widths))]
-    (mapv slots projection)))
+                        (reductions + 0 widths) widths))
+        views (reduce-kv
+               (fn [ports x [next init]]
+                 (let [edge (if (symbol? init) (env init)
+                                (emit :constant [] {:length 1 :value init}))]
+                   (assoc ports x (emit :shift [(ports next) edge] (:order attrs)))))
+               (zipmap physical slots) shifts)]
+    (mapv views logical)))
 
 (defn- lower-checked
   "Lower checked V2 to the experimental array backend."

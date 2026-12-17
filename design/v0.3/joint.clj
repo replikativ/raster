@@ -59,6 +59,7 @@
                           (<= (:extent attrs) Integer/MAX_VALUE)
                           (every? #(or (symbol? %) (Double/isFinite %)) (:identities attrs))) :fold)
           (extent! (reduce + (map #(width (values %)) outputs))))
+        :shift (do (ad/admit! (and (= 2 (count xs)) (= 1 b) (#{:left :right} attr)) :shift) a)
         :scan (do (ad/admit! (and (= 1 (count xs)) (#{:prefix :suffix} attr)) :scan) a)
         (:indexed-gather :indexed-add)
         (let [groups (extent! attr)]
@@ -147,7 +148,7 @@
          (fn [[live rows] id [op xs attr]]
            (let [edges (case op
                          :input []
-                         (:fold :slice :constant :select :indexed-gather :indexed-add) (ad/admit! false :differentiate-before-lowering)
+                         (:fold :slice :shift :constant :select :indexed-gather :indexed-add) (ad/admit! false :differentiate-before-lowering)
                          (:add :multiply) (ad/edges op xs live #(vector :read %))
                          (when (live (first xs)) [[(first xs) [op attr]]]))]
              (if (seq edges)
@@ -205,6 +206,7 @@
     (case op
       :select (apply mapv ordered/select-value (map values xs))
       :constant (vec (repeat (:length a) (:value a)))
+      :shift (if (= a :left) (into y (pop x)) (conj (subvec x 1) (first y)))
       :slice (subvec x (:offset a) (+ (:offset a) (:length a)))
       :fold (let [args (reduce #(update %1 %2 first) (mapv values xs) (scalar-ports a))]
               (ad/admit! (double? zero) :fold-algebra)

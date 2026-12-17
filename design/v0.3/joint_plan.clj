@@ -109,6 +109,10 @@
                                         (expression y ix) ")")
                   :select (choose (expression x ix) (expression y ix) (expression z ix))
                   :constant (literal (:value attr))
+                  :shift (let [left? (= attr :left)
+                               edge (if left? 0 (dec (widths x)))
+                               prev (str "((" ix ")" (if left? "-1" "+1") ")")]
+                           (str "((" ix ")==" edge "?" (expression y "0") ":" (expression x prev) ")"))
                   :slice (expression x (str "(" (:offset attr) "+" ix ")"))
                   :indexed-gather (expression x (str "((int)" (expression y ix) ")"))
                   :gather (expression x (address id attr ix)))))]
