@@ -3,6 +3,7 @@
   Closed primitive equations only. Run after differentiation."
   (:require [joint :as j] [checked-ad :as ad]
             [raster.compiler.pass :as pass]
+            [raster.compiler.passes.checkpoint :as cp] [joint-passes :as passes]
             [raster.compiler.passes.scan-fusion :as scans]
             [raster.compiler.ir.ordered :as ordered]
             [raster.compiler.ir.abstract-value :as av]
@@ -81,9 +82,15 @@
                (zipmap physical slots) shifts)]
     (mapv views logical)))
 
+(defn- lower-segment [emit env [_ {:keys [inputs values]} _ outs :as sub]]
+  (let [packed (emit :segment (mapv env inputs) sub)
+        widths (mapv #(j/width (values %)) outs)]
+    (into env (map (fn [x offset w] [x (emit :slice [packed] {:offset offset :length w})])
+                   outs (reductions + 0 widths) widths))))
+
 (defn- lower-checked
   "Lower checked V2 to the experimental array backend."
-  [program]
+  [program regions]
   (let [[_ {:keys [inputs values] :as facts} body outputs] program]
     (j/program
      (mapv #(j/width (values %)) inputs)
@@ -105,16 +112,34 @@
                                                        #(emit :constant [] {:length (:extent attrs) :value %})))
                                 (reduce scan) (lower-fold emit env facts equation))]
                       (into env (zipmap results ids))))
-             env (reduce bind (zipmap inputs ids) body)]
+             step (fn [env {:keys [equation program]}]
+                    (if equation (bind env equation) (lower-segment emit env program)))
+             env (if regions (reduce step (zipmap inputs ids) regions)
+                     (reduce bind (zipmap inputs ids) body))]
          (mapv env outputs))))))
 
 (defn lower-unfused
   "Reference path for measuring the effect of scan composition."
   [program]
-  (lower-checked (ordered/validate! program)))
+  (lower-checked (ordered/validate! program) nil))
 
 (defn lower [program]
-  (lower-checked (scans/fuse program)))
+  (lower-checked (scans/fuse program) nil))
+
+(defn inspect-storage
+  "Try full history first. Retry with local replay only on a capacity
+  refusal. All attempts use identical fused equations and byte limits."
+  [program budget]
+  (let [fused (scans/fuse program)
+        attempt (fn [mode regions]
+                  (assoc (passes/inspect (lower-checked fused regions) {:array-budget-bytes budget})
+                         :mode mode))
+        full (attempt :retain nil)
+        regions (when (= :array-budget (get-in full [:failure :declined]))
+                  (cp/regions fused))
+        replay (when (some :program regions) (attempt :replay regions))
+        attempts (cond-> [full] replay (conj replay))]
+    (assoc (peek attempts) :attempts attempts :regions (vec (keep :ids regions)))))
 
 (defn verify-maps
   "Intern ordered arithmetic in a shared table for comparison ONLY.

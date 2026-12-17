@@ -2,9 +2,12 @@
   "Pure passes over immutable equations. Inspection and normal compilation
   run the same pass functions. No runtime, emitter or process-wide registry."
   (:require [raster.compiler.pass :as pass]
+            [raster.compiler.passes.checkpoint :as cp]
             [raster.compiler.dataflow :as flow]
             [raster.compiler.storage :as scratch]
             [joint :as j] [checked-ad :as ad]))
+
+(def array-limit 65536)
 
 (defn- uses [{:keys [nodes outs]} _]
   (let [operands (mapv second nodes)]
@@ -24,7 +27,7 @@
                  {})
         packed? (fn [id]
                   (let [[op [source]] (nodes id)]
-                    (and (= :slice op) (= :fold (first (nodes source))))))
+                    (and (= :slice op) (#{:fold :segment} (first (nodes source))))))
         decision (fn [id]
                    (cond
                      (not (live id)) :dead
@@ -51,21 +54,44 @@
     {:fuse? fuse? :rematerialize? rematerialize? :decisions decisions :owners owners
      :fused (set (filter #(#{:inline :iteration-local :view :recompute} (decisions %)) live))}))
 
-(defn- schedule [{:keys [nodes inputs outs widths live fused]}
+(defn- direct-segment
+  "A complete contiguous output projection needs no intermediate tuple.
+  No internal reader or state update may observe the direct write."
+  [nodes users outs widths fused]
+  (let [id (first (second (nodes (first outs))))]
+    (when (and id (= :segment (first (nodes id)))
+               (= (set outs) (set (map first (users id))))
+               (every? empty? (map users outs))
+               (= (widths id) (reduce + (map widths outs)))
+               (every? true?
+                       (map (fn [x offset]
+                              (let [[op args a] (nodes x)]
+                                (and (contains? fused x) (= op :slice) (= [id] args)
+                                     (= offset (:offset a)))))
+                            outs (reductions + 0 (map widths outs)))))
+      id)))
+
+(defn- schedule [{:keys [nodes inputs outs widths live fused users]}
                  {:keys [feedback factored? parallel?] :or {feedback {} factored? false parallel? false}}]
   (let [input? (set inputs) output? (set outs) indices (j/index-limits nodes)
         _ (ad/admit! (and (seq inputs) (map? feedback)
                           (every? (fn [[i o]] (and (input? i) (not (indices i)) (output? o) (not (input? o))
                                                    (= (widths i) (widths o)))) feedback)) :feedback)
         [op _ {:keys [length groups stride]}] (nodes (first outs))
-        material (vec (remove (into fused inputs) (sort live)))]
+        segments (into {} (for [i live :let [[op _ sub] (nodes i)] :when (= op :segment)]
+                            (let [s (cp/plan sub Long/MAX_VALUE)]
+                              (ad/admit! (= :segmented (:kind s)) :segment)
+                              [i s])))
+        direct (when (and (seq segments) (empty? feedback))
+                 (direct-segment nodes users outs widths fused))
+        material (vec (remove (conj (into fused inputs) direct) (sort live)))]
     ;; Independent groups may change relative order. Terms inside one
     ;; group must visit the same indices in the same order.
     (when parallel?
       (ad/admit! (and (empty? feedback) (= 1 (count outs)) (= outs material)
                       (= op :scatter) stride (zero? (mod length (* groups stride)))) :parallel-domain))
     {:feedback feedback :factored? factored? :parallel? parallel?
-     :work-items (if parallel? groups 1) :material material}))
+     :segments segments :direct direct :work-items (if parallel? groups 1) :material material}))
 
 (defn- lifetimes [{:keys [operands widths outs material parallel?]} _]
   {:intervals (if parallel? [] (flow/intervals operands outs widths material))})
@@ -85,19 +111,22 @@
     {:locations (dissoc (into {} entries) nil)
      :streams streams :sizes (mapv #(reduce + (map second %)) streams)}))
 
-(defn- storage [{:keys [intervals widths feedback] :as p} {:keys [reuse? array-budget-bytes]
+(defn- storage [{:keys [intervals widths feedback segments] :as p} {:keys [reuse? array-budget-bytes]
                                                         :or {reuse? true}}]
   (let [{:keys [buffers] :as a} (scratch/allocate intervals reuse?)
         scratch (reduce + (map second buffers))
         state (reduce + (map widths (keys feedback)))
-        required (*' 8 (+ scratch state))]
+        ;; Each segment completes before the next starts. The emitter
+        ;; uses one arena disjoint from persistent slots and feedback.
+        checkpoint-bytes (reduce max 0 (map :array-bytes (vals segments)))
+        required (+' checkpoint-bytes (*' 8 (+ scratch state)))]
     (verify-storage! (merge p a))
     (when (and (some? array-budget-bytes)
                (not (and (nat-int? array-budget-bytes) (<= required array-budget-bytes))))
       (throw (ex-info "Private FP64 arrays exceed the per-lane budget"
                       {:declined :array-budget :required required :available array-budget-bytes})))
     (assoc a :reuse? reuse? :scratch scratch :state state
-           :array-budget-bytes array-budget-bytes :array-bytes required)))
+           :checkpoint-bytes checkpoint-bytes :array-budget-bytes array-budget-bytes :array-bytes required)))
 
 (defn- bindings [{:keys [widths inputs outs] :as p} {:keys [streams]}]
   (assoc (layout p streams) :in-size (reduce + (map widths inputs))
@@ -112,13 +141,13 @@
    (stage :uses :typed :indexed [:nodes :outs] [] [:operands :live :users] uses)
    (stage :fusion :indexed :placed [:nodes :outs :live :users] [:fuse? :rematerialize? :feedback]
           [:fuse? :rematerialize? :decisions :owners :fused] fusion)
-   (stage :schedule :placed :scheduled [:nodes :inputs :outs :widths :live :fused]
+   (stage :schedule :placed :scheduled [:nodes :inputs :outs :widths :live :fused :users]
           [:feedback :factored? :parallel?]
-          [:feedback :factored? :parallel? :work-items :material] schedule)
+          [:feedback :factored? :parallel? :work-items :material :segments :direct] schedule)
    (stage :lifetimes :scheduled :intervals [:operands :widths :outs :material :parallel?]
           [] [:intervals] lifetimes)
-   (stage :allocate :intervals :storage [:intervals :widths :feedback :operands :outs :material :parallel?] [:reuse? :array-budget-bytes]
-          [:slots :buffers :reuse? :scratch :state :array-budget-bytes :array-bytes] storage)
+   (stage :allocate :intervals :storage [:intervals :widths :feedback :segments :operands :outs :material :parallel?] [:reuse? :array-budget-bytes]
+          [:slots :buffers :reuse? :scratch :state :checkpoint-bytes :array-budget-bytes :array-bytes] storage)
    (stage :bind :storage :invocation [:inputs :widths :outs] [:streams]
           [:locations :streams :sizes :in-size :out-size] bindings)])
 
@@ -141,7 +170,7 @@
 
 (defn explain-value
   "Explain a slot of a completed plan, including reuse of its physical storage."
-  [{:keys [nodes widths outs users decisions slots intervals parallel?]} id]
+  [{:keys [nodes widths outs users decisions slots intervals parallel? direct segments]} id]
   (ad/admit! (and (nat-int? id) (< id (count nodes))) :value-id)
   (let [slot (slots id)
         interval (some (fn [[i end _]] (when (= i id) [i end])) intervals)]
@@ -151,4 +180,5 @@
       (some? slot)
       (assoc :buffer slot :lifetime interval
              :shares-with (vec (sort (for [[i s] slots :when (and (= slot s) (not= i id))] i))))
-      (and parallel? (= id (first outs))) (assoc :write :direct))))
+      (segments id) (assoc :checkpoint (segments id))
+      (or (= id direct) (and parallel? (= id (first outs)))) (assoc :write :direct))))

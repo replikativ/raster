@@ -1,10 +1,10 @@
 (ns joint-pass-cases
   (:require [clojure.test :refer [deftest is]]
             [raster.compiler.passes.reverse :as reverse-ad]
-            [raster.compiler.passes.workgroup :as tree] [workgroup-probe :as wg]
+            [raster.compiler.passes.workgroup :as tree] [workgroup-probe :as wg] [joint-schedule :as schedule]
             [raster.compiler.passes.scan-fusion :as scans]
             [raster.compiler.ir.ordered :as ordered] [raster.compiler.passes.forward :as forward]
-            [joint :as j] [joint-runner :as runner] [joint-cases :as cases] [joint-plan :as jp] [joint-segments :as segments]
+            [joint :as j] [joint-runner :as runner] [joint-cases :as cases] [joint-plan :as jp]
             [joint-passes :as passes] [joint-soac :as bridge] [joint-probe :as probe]
             [ordered-probe :as ordered-probe] [joint-examples :as ex] [joint-tower :as tower]))
 
@@ -291,7 +291,7 @@
 (deftest catalogue-hints-are-advisory
   (let [p (ordered-probe/loss 65)
         candidates (fn [name limit policy]
-                     (wg/trials p policy {:name name :max-work-group-size limit}))]
+                     (schedule/cooperative p policy {:name name :max-work-group-size limit} 1 0))]
     (is (= [32 64 96] (:widths (candidates "NVIDIA H100" 96 :reassociate))))
     (is (= [16] (:widths (candidates "NVIDIA H100" 16 :reassociate))))
     (is (= [32 128] (:widths (candidates "uncatalogued" 256 :reassociate))))
@@ -397,12 +397,14 @@
   (doseq [order [:left :right] n [1 13 4097]]
     (let [[tag facts body] (product-history n order 'start)
           d (reverse-ad/vjp (list tag facts body '[total]))
-          plan (segments/plan d 1024)
+          budget (min 1024 (* 8 n))
+          plan (get-in (schedule/inspect d {:array-budget-bytes budget}) [:ordered :plan])
           xs (vec (take n (cycle [1.25 -0.8 -1.0 1.0])))
           lanes [[xs 1.25 -0.5] [(assoc xs (quot n 2) 0.0) -0.75 1.0]]
           pack #(mapv (fn [x] (if (vector? x) x [x])) %)]
-      (is (<= (:array-bytes plan) 1024))
-      (is (= :stale-plan (cases/decline #(segments/source (update plan :block inc) :c "joint_step"))))
+      (is (= :direct (:write (passes/explain-value plan (:direct plan)))))
+      (is (<= (:array-bytes plan) budget))
+      (is (= :stale-plan (cases/decline #(jp/source (update-in plan [:segments (:direct plan) :block] inc) :c))))
       (cases/devices plan (mapv pack lanes) 1 (mapv #(pack (ordered/interpret d %)) lanes)))))
 
 (deftest shared-shift-source-size
@@ -422,10 +424,10 @@
         p (list tag facts [(list '= id '[total product row squares] (list 'scan attr '[x] [] f))]
                 '[squares total product row])
         device {:max-work-group-size 7}
-        trials (:candidates (wg/candidates p :reassociate device 2 1887))]
+        trials (:candidates (schedule/cooperative p :reassociate device 2 1887))]
     (is (= [0 1888] (mapv :workspace-bytes trials)))
     (is (= [nil :workspace] (mapv :declined trials)))
-    (is (empty? (:candidates (wg/candidates p :ordered device 2 1888))))
+    (is (empty? (:candidates (schedule/cooperative p :ordered device 2 1888))))
     (check-tree p 7 [[(vec (take n (cycle [1.5 0.5 -1.0]))) 3.0]
                      [(vec (repeat n -0.0)) -0.0]])))
 
@@ -439,4 +441,56 @@
         facts (assoc facts :values (merge (select-keys (:values facts) '[x start])
                                           (zipmap names (repeat (get-in facts [:values 'total])))))
         p (list tag facts [(list '= id names (list 'scan attr '[x] [] f))] names)]
-    (is (= [31] (:widths (wg/trials p :reassociate {:name "NVIDIA H100" :max-work-group-size 128}))))))
+    (is (= [31] (:widths (schedule/cooperative p :reassociate {:name "NVIDIA H100" :max-work-group-size 128} 1 0))))))
+
+(defn- composed-scans [n]
+  (let [[tag facts [[_ _ _ [_ attrs]]]] (product-history n :left 'start)
+        scalar (get-in facts [:values 'start])
+        array (get-in facts [:values 'x])
+        pair (fn [id back init terminal tape sum]
+               [(list '= id [terminal tape]
+                      (list 'scan (assoc attrs :identities [init]) '[x] []
+                            '(lambda [a x] (region [] [(raster.numeric/* a x) a]))))
+                (list '= back [sum]
+                      (list 'scan (assoc attrs :order :right :identities [terminal]) [tape] '[start]
+                            '(lambda [a y s] (region [] [(raster.numeric/+ a (raster.numeric/* y s))]))))])
+        body (vec (concat (pair 'f 'b 'start 'first 't1 'sum1)
+                          ['(= mid [seed] (scalar {:extent 1 :index i} [first sum1] []
+                                                  (lambda [a b] (region [] [(raster.numeric/+ a b)]))))]
+                          (pair 'g 'h 'seed 'second 't2 'sum2)
+                          ['(= end [score] (scalar {:extent 1 :index i} [sum1 sum2] []
+                                                   (lambda [a b] (region [] [(raster.numeric/* a b)]))))]))]
+    (list tag (assoc facts
+                     :values (merge (zipmap '[start first sum1 seed second sum2 score] (repeat scalar))
+                                    (zipmap '[x t1 t2] (repeat array)))
+                     :equations (zipmap (map second body) (repeat {:effects #{} :aliases {}})))
+          body '[score second score])))
+
+(deftest replay-in-a-larger-graph
+  (let [p (composed-scans 65)
+        {:keys [plan regions attempts]} (bridge/inspect-storage p 256)
+        lanes [[(vec (take 65 (cycle [0.5 1.25 0.0]))) 0.75] [(vec (repeat 65 1.0)) -0.25]]
+        pack #(mapv (fn [v] (if (vector? v) v [v])) %)
+        expected (mapv #(pack (ordered/interpret p %)) lanes)]
+    (is (= [:retain :replay] (mapv :mode attempts)))
+    (is (= '[[f b] [g h]] regions))
+    (is (= 2 (count (:segments plan))))
+    (is (nil? (:direct plan)))
+    (is (= 128 (:checkpoint-bytes plan)))
+    (is (= (+ 128 (* 8 (:scratch plan))) (:array-bytes plan)))
+    (is (= :array-budget (get-in (bridge/inspect-storage p (dec (:array-bytes plan))) [:failure :declined])))
+    (is (= :retain (:mode (bridge/inspect-storage p 65536))))
+    (is (= expected (mapv #(j/run plan (pack %)) lanes)))
+    (cases/devices plan (mapv pack lanes) 1 expected)))
+
+(deftest inspect-schedules-without-driver
+  (let [p (ordered-probe/loss 65)
+        opts {:device {:max-work-group-size 64 :local-mem-bytes 128}
+              :batch-size 2 :workspace-bytes 79}
+        strict (schedule/inspect p opts)
+        relaxed (schedule/inspect p (assoc opts :policy :reassociate))]
+    (is (= :ordered (get-in strict [:cooperative :declined])))
+    (is (= :retain (get-in strict [:ordered :mode])))
+    (is (= (:ordered strict) (:ordered relaxed)))
+    (is (= [16] (get-in relaxed [:cooperative :widths])))
+    (is (= [nil :workspace] (mapv :declined (get-in relaxed [:cooperative :candidates]))))))

@@ -5,7 +5,7 @@
             [raster.compiler.ir.ordered :as ir]
             [raster.compiler.ir.kernel-abi :as abi]
             [raster.gpu.ocl-runtime :as ocl]
-            [raster.runtime.hardware-catalogue :as catalogue]
+            [joint-schedule :as schedule]
             [joint-plan :as jp] [joint-runner :as runner] [joint-soac :as bridge]
             [joint-probe :as probe] [ordered-probe :as examples]))
 
@@ -148,23 +148,19 @@
     (let [b (ocl/make-buffer size :double)]
       (try (f b) (finally (ocl/free-buffer! b))))))
 
+(defn- device-info []
+  (assoc (ocl/selected-device-info)
+         :fp64? (contains? (:extensions (ocl/execution-device-info)) "cl_khr_fp64")))
+
 (defn- with-batch [program policy width batch multi? f]
-  (let [{:keys [kind inputs shapes extent outputs tiles partials carries stages] :as plan}
+  (let [{:keys [kind inputs shapes outputs stages] :as plan}
         ((if multi? tree/multi-group-plan tree/plan) program policy width)]
     (when (= :sequential kind) (throw (ex-info "Requires ordered execution" plan)))
     (doseq [args batch] (ir/check-arguments! inputs shapes args))
-    (let [device (ocl/selected-device-info)
-          n (count batch)
-          sizes (mapv #(if (= :final (first %)) 1 extent) outputs)
-          total (reduce + sizes)
-          bound (*' n width (or tiles 1))
-          tmp (*' n (or partials 0))
-          sums (*' n (or carries 0))]
-      (when-not (and (pos? n) (seq inputs) (<= width (:max-work-group-size device))
-                     (contains? (:extensions (ocl/execution-device-info)) "cl_khr_fp64")
-                     (<= (max bound tmp sums (*' n total) (*' n (reduce + (map #(or (first %) 1) shapes))))
-                         Integer/MAX_VALUE))
-        (throw (ex-info "Unsupported launch" {:declined :launch})))
+    (let [n (count batch)
+          {:keys [sizes total bound tmp sums declined] :as launch-info}
+          (tree/launch plan (device-info) n Long/MAX_VALUE)]
+      (when declined (throw (ex-info "Unsupported launch" launch-info)))
       (let [data (double-array (flatten batch))
             out (double-array (* n total))
             arena (ocl/make-kernel-arena!)]
@@ -198,41 +194,6 @@
                     outputs (reductions + 0 sizes) sizes))
             (range (count batch)))))))
 
-(defn trials
-  "Propose widths for measurement. Catalogue data supplies a preference
-  only. Keep generic controls even when a device matches a known model."
-  [program policy {:keys [name max-work-group-size]}]
-  (let [warp (:warp-size (catalogue/find-gpu-spec name))
-        suggested (when (pos-int? warp) (map #(*' warp %) [1 2 3 4]))
-        per-pair (:local-bytes (tree/plan program policy 2))
-        cap (when (and per-pair (pos-int? max-work-group-size))
-              (min max-work-group-size (quot (* 2 tree/local-budget) per-pair)))
-        widths (distinct (concat suggested [32 128] (when cap [(min cap 32)])))]
-    {:device name :catalogue-warp warp
-     :widths (filterv (fn [w]
-                        (and (pos-int? max-work-group-size) (<= w max-work-group-size)
-                             (not= :sequential (:kind (tree/plan program policy w)))))
-                      widths)}))
-
-(defn candidates
-  "Declared extra global workspace is per batch. Local storage is per group."
-  [program policy device n budget]
-  (when-not (and (pos-int? n) (nat-int? budget))
-    (throw (ex-info "Invalid batch or workspace limit" {:declined :workspace})))
-  (let [search (trials program policy device)]
-    (assoc search :candidates
-           (vec (for [w (:widths search)
-                      :let [p (tree/multi-group-plan program policy w)]
-                      multi? [false true]
-                      :let [bytes (if multi? (*' n (:workspace-bytes p)) 0)
-                            reason (cond
-                                     (empty? (:inputs p)) :no-input
-                                     (and multi? (= 1 (:tiles p))) :one-tile
-                                     (> bytes budget) :workspace
-                                     (> (*' n w (if multi? (:tiles p) 1)) Integer/MAX_VALUE) :launch)]]
-                  (cond-> {:width w :multi? multi? :workspace-bytes bytes :local-bytes (:local-bytes p)}
-                    reason (assoc :declined reason)))))))
-
 (defn- time-checked [program policy batch expected {:keys [width multi?] :as candidate}]
   (with-batch program policy width batch multi?
     (fn [data ^doubles out _ _ launch]
@@ -251,15 +212,13 @@
   "Measure resident buffers, including synchronization after each launch.
   The winner is specific to this invocation. Keep declined schedules visible."
   [program policy batch budget]
-  (let [device (ocl/selected-device-info)
-        search (candidates program policy device (count batch) budget)
-        fp64? (contains? (:extensions (ocl/execution-device-info)) "cl_khr_fp64")
+  (let [device (device-info)
+        search (schedule/cooperative program policy device (count batch) budget)
         oracle (memoize (fn [width]
                           (double-array (flatten (mapv #(tree/interpret program % policy width) batch)))))
         runs (mapv (fn [c]
-                     (cond (:declined c) c
-                           (not fp64?) (assoc c :declined :fp64)
-                           :else (time-checked program policy batch (oracle (:width c)) c)))
+                     (if (:declined c) c
+                         (time-checked program policy batch (oracle (:width c)) c)))
                    (:candidates search))]
     (assoc search :driver (:driver-version device) :candidates runs
            :winner (first (sort-by :median-us (filter :median-us runs))))))

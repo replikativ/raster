@@ -24,3 +24,12 @@
       (is (= :array-budget (:reason (cp/plan d (dec bytes)))))
       (is (= (* n 8) (:full-bytes s)))))
   (is (= :scan-pair (:reason (cp/plan (rev/vjp (product 0)) 100)))))
+
+(deftest region-boundaries
+  (let [[tag facts body outs :as d] (rev/vjp (product 25))
+        tape (second (nth (first body) 2))
+        escaped (list tag facts body (conj outs tape))
+        [{:keys [program ids]}] (cp/regions d)]
+    (is (= ids (mapv second body)))
+    (is (= outs (last program)))
+    (is (= (mapv #(hash-map :equation %) body) (cp/regions escaped)))))

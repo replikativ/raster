@@ -1,22 +1,6 @@
 (ns joint-segments
-  "Experimental direct-output schedule for a pair of opposite scans."
-  (:require [raster.compiler.passes.checkpoint :as cp]
-            [checked-ad :as ad] [joint :as j] [joint-plan :as jp]))
-
-(defn plan [program budget]
-  (let [s (cp/plan program budget)
-        [_ {:keys [values inputs]} _ outs] program
-        widths (update-vals values j/width)
-        total #(reduce +' (map widths %))
-        size (total inputs)]
-    (when-not (= :segmented (:kind s))
-      (throw (ex-info "Checkpoint schedule unavailable" (assoc s :declined (:reason s)))))
-    (ad/admit! (and (seq inputs) (every? pos-int? (vals widths))
-                    (<= (max size (total outs) (:extent s)) Integer/MAX_VALUE)
-                    (<= (:array-bytes s) 65536)) :budget)
-    (assoc s :program program :budget budget :inputs inputs :outs outs :widths widths
-           :streams [(mapv #(vector % (widths %)) inputs)] :work-items 1
-           :sizes [size] :in-size size :out-size (total outs))))
+  "One scheduled operation in the shared C-family emitter."
+  (:require [joint :as j] [joint-region :as region]))
 
 (defn- loop-info [[_ _ ids [_ attrs arrays captures f]] prefix]
   (let [init (:identities attrs)
@@ -26,30 +10,28 @@
 
 (defn- initialize! [{:keys [names initial]} env]
   (doseq [[v x] (map vector names initial)]
-    (println (str "double " v "=" (if (symbol? x) (env x) (jp/literal x)) ";"))))
+    (println (str "double " v "=" (if (symbol? x) (env x) (region/literal x)) ";"))))
 
 (defn- transition! [{:keys [names args lambda emissions]} env store!]
-  (jp/step! lambda names (into names (map env args))
+  (region/step! lambda names (into names (map env args))
             (fn [j x] (store! (emissions j) x))))
 
-(defn- body! [{:keys [program inputs widths outs extent order block checkpoints rows]}]
-  (let [[forward backward] (nth program 2)
-        a (loop-info forward "f")
-        b (loop-info backward "b")
-        offsets #(reductions + 0 (map widths %))
-        ref (fn [array id offset]
-              (str array "[(" offset (when (seq (get-in (second program) [:values id :shape])) "+i") ")*n+lane]"))
-        env (zipmap inputs (map #(ref "a0" %1 %2) inputs (offsets inputs)))
+(defn emit! [[_ {:keys [inputs values]} [forward backward] outs]
+             {:keys [extent order block checkpoints rows]} sources dst]
+  (let [a (loop-info forward "forward")
+        b (loop-info backward "backward")
+        env (zipmap inputs sources)
+        offsets (reductions + 0 (map #(j/width (values %)) outs))
         out (fn [id value]
-              (doseq [[x offset] (map vector outs (offsets outs)) :when (= id x)]
-                (println (str (ref "out" x offset) "=" value ";"))))
+              (doseq [[x offset] (map vector outs offsets) :when (= id x)]
+                (let [ix (if (seq (:shape (values id))) (str offset "+i") offset)]
+                  (println (str (dst ix) "=" value ";")))))
         index (fn [pos] (str "int i=" (if (= order :left) pos (str (dec extent) "-(" pos ")")) ";"))
-        tape (zipmap rows (map #(str "tape[" (* block %) "+j]") (range)))
-        saved #(str "saved[" (* checkpoints %) "+s-1]")
+        base (* checkpoints (count (:names a)))
+        tape (zipmap rows (map #(str "checkpoints[" (+ base (* block %)) "+j]") (range)))
+        saved #(str "checkpoints[" (* checkpoints %) "+s-1]")
         names (:names a)]
-    (when (pos? checkpoints)
-      (println (str "double saved[" (* checkpoints (count names)) "];")))
-    (println (str "double tape[" (* block (count rows)) "];"))
+    (println "{")
     (initialize! a env)
     (println (str "for(int t=0;t<" extent ";++t){" (index "t")))
     (when (pos? checkpoints)
@@ -67,26 +49,11 @@
                     ", len=" extent "-start; if(len>" block ")len=" block ";"))
       (doseq [[j v init] (map vector (range) names (:initial a))]
         (println (str v "=" (when (pos? checkpoints) (str "s?" (saved j) ":"))
-                      (if (symbol? init) (env init) (jp/literal init)) ";")))
+                      (if (symbol? init) (env init) (region/literal init)) ";")))
       (println (str "for(int j=0;j<len;++j){" (index "start+j")))
       (transition! a env (fn [id x] (when (tape id) (println (str (tape id) "=" x ";")))))
       (println (str "}for(int j=len-1;j>=0;--j){" (index "start+j")))
       (transition! b sources out)
       (println "}}")
       (doseq [[id x] (merge finals (zipmap (:finals b) (:names b)))] (out id x))
-      (doseq [id inputs :when (some #{id} outs)]
-        (println (str "for(int i=0;i<" (widths id) ";++i){"))
-        (out id (env id))
-        (println "}")))))
-
-(defn source [{:keys [program budget] :as proposal} target name]
-  (ad/admit! (= proposal (plan program budget)) :stale-plan)
-  (ad/admit! (re-matches #"joint_step(_[0-9]+)?" name) :entry)
-  (with-out-str
-    (case target
-      :opencl (println (str "#pragma OPENCL EXTENSION cl_khr_fp64 : enable\n#pragma OPENCL FP_CONTRACT OFF\n"
-                            "__kernel void " name "(__global const double *a0,__global double *out,int steps,int n){"
-                            "size_t lane=get_global_id(0); if(lane>=(size_t)n)return;{"))
-      :c (println "void joint_step(const double *a0,double *out,int steps,int n){for(int lane=0;lane<n;++lane){"))
-    (body! proposal)
-    (println "}}")))
+      (println "}"))))

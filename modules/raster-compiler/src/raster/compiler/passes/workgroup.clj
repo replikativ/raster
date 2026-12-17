@@ -55,25 +55,33 @@
 
 (def local-budget 8192)
 
-(defn plan
-  "The caller supplies numerical policy independently of the proposed
-  tile size. A sequential result preserves the original V2 program."
-  [program policy width]
+(defn- analyze [program policy]
   (ir/validate! program)
   (try
     (require! (= policy :reassociate) :ordered)
-    (require! (and (pos-int? width) (<= 2 width 128)) :width)
-    (let [{:keys [extent operators outputs] :as facts} (decompose program)
-          local (* 8 width (count operators))
-          scan? (some #(not= :final (first %)) outputs)]
+    (let [{:keys [extent outputs] :as facts} (decompose program)]
       (require! (pos? extent) :empty)
-      (require! (<= local local-budget) :local-storage)
-      (assoc facts :kind (if scan? :scan :reduce) :width width :local-bytes local
-             :offsets (vec (take-while #(< % width) (iterate #(* 2 %) 1)))))
+      (assoc facts :kind (if (some #(not= :final (first %)) outputs) :scan :reduce)))
     (catch clojure.lang.ExceptionInfo e
       (if-let [reason (:declined (ex-data e))]
         {:kind :sequential :reason reason}
         (throw e)))))
+
+(defn- size-group [facts width]
+  (cond
+    (= :sequential (:kind facts)) facts
+    (not (and (pos-int? width) (<= 2 width 128))) {:kind :sequential :reason :width}
+    :else
+    (let [local (* 8 width (count (:operators facts)))]
+      (if (> local local-budget) {:kind :sequential :reason :local-storage}
+        (assoc facts :width width :local-bytes local
+               :offsets (vec (take-while #(< % width) (iterate #(* 2 %) 1))))))))
+
+(defn plan
+  "The caller supplies numerical policy independently of the proposed
+  tile size. A sequential result preserves the original V2 program."
+  [program policy width]
+  (size-group (analyze program policy) width))
 
 (defn- combine [ops a b]
   (mapv (fn [op x y] (case op raster.numeric/+ (+ x y) raster.numeric/* (* x y))) ops a b))
@@ -114,17 +122,68 @@
                   :exclusive (rows (into [init] (pop history)) i)))
               outputs)))))
 
-(defn multi-group-plan
+(defn- split-tiles
   "Each group computes one contiguous tile. The carry pass uses the same
   left fold over tile results as the single-group plan. A scan also needs
   carry injection. Workspace counts FP64 elements per problem."
-  [program policy width]
-  (let [{:keys [kind operators extent] :as p} (plan program policy width)]
-    (if (= kind :sequential) p
+  [{:keys [width kind operators extent] :as p}]
+  (if (= kind :sequential) p
       (let [tiles (inc (quot (dec extent) width))
             scan? (= :scan kind)
             partials (*' (count operators) (if scan? extent tiles))
             carries (if scan? (*' (count operators) (inc tiles)) 0)]
         (assoc p :tiles tiles :partials partials :carries carries
                :workspace-bytes (*' 8 (+' partials carries))
-               :stages (if scan? [:tiles :carry :inject] [:tiles :carry]))))))
+               :stages (if scan? [:tiles :carry :inject] [:tiles :carry])))))
+
+(defn multi-group-plan [program policy width]
+  (split-tiles (plan program policy width)))
+
+(defn launch
+  "Check target constraints against an already sized tree. Sizes count
+  FP64 elements, workspace counts bytes across the entire batch."
+  [{:keys [inputs shapes extent outputs tiles partials carries width local-bytes] :as p}
+   {:keys [max-work-group-size local-mem-bytes fp64?]} n budget]
+  (let [sizes (mapv #(if (= :final (first %)) 1 extent) outputs)
+        total (reduce +' 0 sizes)
+        bound (*' n width (or tiles 1))
+        tmp (*' n (or partials 0))
+        sums (*' n (or carries 0))
+        bytes (*' n (or (:workspace-bytes p) 0))
+        reason (cond
+                 (false? fp64?) :fp64
+                 (empty? inputs) :no-input
+                 (not (and (pos-int? max-work-group-size) (<= width max-work-group-size))) :width
+                 (> local-bytes (or local-mem-bytes local-budget)) :local-storage
+                 (> bytes budget) :workspace
+                 (or (not (pos-int? n))
+                     (> (max bound tmp sums (*' n total)
+                             (*' n (reduce +' 0 (map #(or (first %) 1) shapes))))
+                        Integer/MAX_VALUE)) :launch)]
+    (cond-> {:sizes sizes :total total :bound bound :tmp tmp :sums sums
+             :width width :local-bytes local-bytes :workspace-bytes bytes}
+      reason (assoc :declined reason))))
+
+(defn candidates
+  "Analyze the region once. A preferred lane count is only a hint."
+  [program policy {:keys [max-work-group-size local-mem-bytes preferred-width] :as device} n budget]
+  (require! (and (pos-int? n) (nat-int? budget)) :workspace)
+  (let [{:keys [reason operators] :as facts} (analyze program policy)
+        limit (min local-budget (or local-mem-bytes local-budget))
+        cap (when (and operators (pos-int? max-work-group-size))
+              (min max-work-group-size (quot limit (* 8 (count operators)))))
+        hints (when (pos-int? preferred-width) (map #(*' preferred-width %) [1 2 3 4]))
+        widths (if cap (filterv #(<= 2 % (min 128 cap))
+                                (distinct (concat hints [32 128 (min cap 32)]))) [])]
+    (cond-> {:widths widths
+             :candidates
+             (vec (for [w widths
+                        :let [single (size-group facts w)]
+                        multi? [false true]
+                        :let [p (if multi? (split-tiles single) single)
+                              info (launch p device n budget)]]
+                    (cond-> (assoc (select-keys info [:width :workspace-bytes :local-bytes :declined])
+                                   :multi? multi?)
+                      (= 1 (:tiles p)) (assoc :declined :one-tile))))}
+      (empty? widths) (assoc :declined (or reason (if (and cap (> max-work-group-size cap))
+                                                   :local-storage :width))))))

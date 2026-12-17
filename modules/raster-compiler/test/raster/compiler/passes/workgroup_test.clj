@@ -43,3 +43,14 @@
     (is (= 8 (:tiles s)))
     (is (= (* 8 (+ 50 9)) (:workspace-bytes s)))
     (is (= :ordered (:reason (tree/multi-group-plan p :ordered 7))))))
+
+(deftest resource-admission
+  (let [p (prefix 65 :left)
+        dev {:max-work-group-size 128 :local-mem-bytes 128}
+        options #(tree/candidates p :reassociate % 2 2048)]
+    (is (= [16] (:widths (options dev))))
+    (is (= :local-storage (:declined (options (assoc dev :local-mem-bytes 8)))))
+    (is (= [:fp64 :fp64] (mapv :declined (:candidates (options (assoc dev :fp64? false))))))
+    (is (= :ordered (:declined (tree/candidates p :ordered dev 2 2048))))
+    (is (= :launch (:declined (tree/launch (tree/plan p :reassociate 16)
+                                           dev Integer/MAX_VALUE Long/MAX_VALUE))))))

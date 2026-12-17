@@ -51,6 +51,15 @@
                                  (nat-int? offset) (pos-int? length)
                                  (<= (+' offset length) a)) :slice)
                  (extent! length))
+        :segment
+        (let [[_ {:keys [inputs values]} body outputs] (ordered/validate! attr)]
+          (ad/admit! (and (= 2 (count body))
+                          (every? #(= 'scan (first (last %))) body)
+                          (every? (set (mapcat #(nth % 2) body)) outputs)
+                          (every? #(= :double (:dtype %)) (vals values))
+                          (= (mapv widths xs) (mapv #(width (values %)) inputs))
+                          (every? #(<= (width %) Integer/MAX_VALUE) (vals values))) :segment)
+          (extent! (reduce +' (map #(width (values %)) outputs))))
         :fold
         (let [[_ {:keys [inputs values]} body outputs] (ordered/validate! attr)
               [_ _ results [kind attrs]] (first body)]
@@ -148,7 +157,7 @@
          (fn [[live rows] id [op xs attr]]
            (let [edges (case op
                          :input []
-                         (:fold :slice :shift :constant :select :indexed-gather :indexed-add) (ad/admit! false :differentiate-before-lowering)
+                         (:segment :fold :slice :shift :constant :select :indexed-gather :indexed-add) (ad/admit! false :differentiate-before-lowering)
                          (:add :multiply) (ad/edges op xs live #(vector :read %))
                          (when (live (first xs)) [[(first xs) [op attr]]]))]
              (if (seq edges)
@@ -208,7 +217,7 @@
       :constant (vec (repeat (:length a) (:value a)))
       :shift (if (= a :left) (into y (pop x)) (conj (subvec x 1) (first y)))
       :slice (subvec x (:offset a) (+ (:offset a) (:length a)))
-      :fold (let [args (reduce #(update %1 %2 first) (mapv values xs) (scalar-ports a))]
+      (:segment :fold) (let [args (reduce #(update %1 %2 first) (mapv values xs) (scalar-ports a))]
               (ad/admit! (double? zero) :fold-algebra)
               (into [] (mapcat #(if (vector? %) % [%]))
                     (ordered/interpret a args {:plus plus :times times})))

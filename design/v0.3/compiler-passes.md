@@ -28,6 +28,38 @@ extraction. Its large namespace imports target implementations, which would
 make it a poor dependency of the small standalone checker. Keep the pass
 runner independent of those imports and supply the target at emission.
 
+## Inspecting the schedule
+
+The [inspection entry point](joint_schedule.clj) accepts a V2 program.
+For a derivative, run the AD pass before inspection. The ordered branch
+runs scan fusion and physical planning. The cooperative branch analyzes
+the same original equations, because moving a map across a loop boundary
+can change the proof needed for a parallel tree. Neither branch can
+authorize reassociation. Inspection keeps the ordered alternative even
+when a device is present. It performs no launches or timing.
+
+```clojure
+(require '[joint-schedule :as schedule]
+         '[ordered-probe :as examples]
+         '[raster.compiler.passes.reverse :as reverse-ad])
+
+(def p (examples/loss 65))
+(def choices
+  (schedule/inspect p {:policy :reassociate
+                       :device {:max-work-group-size 64 :local-mem-bytes 128}
+                       :batch-size 2 :workspace-bytes 79}))
+(get-in choices [:cooperative :candidates])
+(get-in (schedule/inspect (reverse-ad/vjp p)) [:ordered :plan :array-bytes])
+```
+
+The example device has room for 16 FP64 lanes per group. Two problems
+with five tiles each require 80 bytes of intermediate global storage.
+That candidate is declined. A single group per problem requires no such
+buffer. The target-independent workgroup pass analyzes the scalar region
+once per search and shares the launch calculation with the device harness.
+The catalogue adapter supplies hints only. Emission and invocation still
+recheck against the program and the selected device.
+
 ## What is implemented
 
 The [seven passes](joint_passes.clj) currently cover planning between the
@@ -42,9 +74,9 @@ invocation remain explicit operations around the seven passes.
 | check | Scopes, arities, input order, widths, projection bounds |
 | uses | Reachable values and ordered pairs of consumer ID and operand position |
 | fusion | Per-value reason for inlining, preserving or discarding a value |
-| schedule | Feedback legality, materializations and work-items per problem |
+| schedule | Feedback legality, materializations, direct results, checkpoint layout and work-items per problem |
 | lifetimes | Inclusive intervals measured at the last actual reader after fusion |
-| allocate | Reusable private slots, overlap check, scratch and feedback capacities |
+| allocate | Reusable private slots, overlap check, checkpoint arena, scratch and feedback capacities |
 | bind | Physical input planes, offsets and logical input/output extents |
 
 ### C1 extraction and rewrite boundaries
@@ -198,8 +230,8 @@ arithmetic. The cooperative planner declines conditional regions.
 
 This retains the old reverse pass's exact checkpoint requirement. Each
 saved carry costs one FP64 value per iteration. Scalar intermediates are
-recomputed from those inputs. A bounded-memory schedule that replays
-segments from sparse checkpoints remains open. See the [transpose and
+recomputed from those inputs. A later schedule can replay
+segments when those logical values do not fit in private memory. See the [transpose and
 numerical checks](../../modules/raster-compiler/test/raster/compiler/passes/reverse_test.clj)
 for mixed derivatives, repeated arguments, inactive carries and zero trips.
 
@@ -261,8 +293,12 @@ recursive duplication of shared shifts during source generation.
 ### Bounded checkpoint replay
 
 The [checkpoint planner](../../modules/raster-compiler/src/raster/compiler/passes/checkpoint.clj)
-consumes checked ordered IR after differentiation. The initial fragment
-admits two opposite, equal-extent FP64 scans. The second may consume the
+consumes checked ordered IR after differentiation and fusion. The ordered
+planner first attempts normal storage, including exact history reuse.
+Only a private array budget refusal triggers a second attempt. A last-use
+analysis then closes adjacent opposite, equal-extent FP64 scans over
+their inputs. It exports every result needed by later equations or the
+caller. No equations move across the pair. The second may consume the
 first scan's terminal scalars and private history planes. The region
 language guarantees determinism and immutable inputs. A history that
 also escapes as output is outside this schedule.
@@ -277,20 +313,26 @@ k * floor((n - 1) / b) + r * b
 The initial tuple already exists. For each constant quotient interval,
 only its smallest b can minimize capacity. The planner checks those
 candidates and reports the minimum on a budget refusal. The
-[experimental emitter](joint_segments.clj) writes results directly,
-saves carries at segment boundaries and replays each segment once in
-original traversal order. The reverse loop consumes the local rows in
-the opposite order. Both targets reuse the ordinary region emitter.
+[experimental emitter](joint_segments.clj) saves carries at segment
+boundaries and replays each segment once in original traversal order.
+The reverse loop consumes the local rows in the opposite order.
 Scalar locals, compiler spills, borrowed inputs and output buffers sit
 outside this budget. A 4,097-step scalar product needs 64 checkpoints
 and 64 local rows, or 1,024 bytes. Full private history takes 32,776
-bytes. The direct schedule is explicit in the experiment.
+bytes. Each closed pair becomes one scheduled operation. Both targets
+use the [same transition emitter](joint_region.clj) and the same kernel
+ABI as unsegmented programs. If the entire output projects the tuple
+in order with no feedback or internal reader, writes go directly to
+the output buffer. Otherwise normal liveness and allocation govern the
+packed tuple. This keeps the launcher independent of checkpointing.
 
-```clojure
-(require '[joint-segments :as segments]
-         '[raster.compiler.passes.reverse :as reverse-ad])
-(segments/plan (reverse-ad/vjp program) 1024)
-```
+The allocation pass reserves one arena sized to the largest sequential
+region, disjoint from live slots and feedback. The per-lane requirement
+is eight times the sum of scratch and feedback doubles, plus the arena
+in bytes. Tests compose two regions with a scalar between them and a
+repeated output. Both use one 128-byte arena. A one-byte shortfall
+declines the schedule. The returned `:ordered` report retains the attempts,
+the chosen mode, the grouped equation IDs and either a plan or a failure.
 
 The experimental [lowering](joint_soac.clj) maps a fold to one closed
 equation and a packed vector of final carries followed by emitted rows. The [emitter](joint_plan.clj)
@@ -352,9 +394,8 @@ with 64 and 1,024 problems showed no consistent OpenCL latency win.
 Legality and measured profitability remain separate decisions.
 
 C1 remains open. Extend this grammar as operations acquire interpreters,
-AD rules and backend coverage. The next challenges are checkpoint scheduling,
-placement costs, explicit permission for reduction trees and V3–V4
-schedules. Keep the inherited optimizer as a differential reference.
+AD rules and backend coverage. Open questions include relative replay
+costs and placement of independent computations between scans. Keep the inherited optimizer as a differential reference.
 The standalone compiler has no production jar entry yet.
 
 ## Inspect or change one decision
@@ -539,7 +580,7 @@ small device also gets a trial capped at its reported group limit.
 The experiment records the driver name and catalogue hint. A missing
 match leaves only the generic controls. The catalogue's warp width is
 a price hint, never a required OpenCL subgroup size, a resource limit
-or permission to change arithmetic. This adapter lives in the probe.
+or permission to change arithmetic. This adapter lives in the experimental schedule layer.
 The standalone compiler and the ordered runner have no catalogue dependency.
 
 The driver still enforces kernel-specific limits and actual local memory.
@@ -550,8 +591,10 @@ and integration with automatic graph scheduling remain open.
 
 ### Remaining migration gates from the inherited compiler review
 
-* Extend checkpoint placement to scan pairs inside larger graphs. Preserve
-  externally visible histories and avoid replay across effect boundaries.
+* Replay currently uses a greedy, disjoint partition of adjacent pairs
+  and tries all eligible pairs together. Explore sparse placement when
+  intervening equations or multiple legal pairings matter. Keep effect
+  boundaries and externally visible histories intact.
 * Exercise the old [scalar capture tests](../../test/raster/ad/normalized_scalar_capture_test.clj)
   and [indexed scan tests](../../test/raster/ad/scan_gather_test.clj) before
   replacing inherited AD. The FP64 fragment now covers scalar captures and

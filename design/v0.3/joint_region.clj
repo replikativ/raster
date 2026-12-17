@@ -1,0 +1,29 @@
+(ns joint-region
+  "Shared C and OpenCL emission of ordered scalar transitions."
+  (:require [checked-ad :as ad] [raster.compiler.ir.ordered :as ordered]))
+
+(defn literal [x]
+  (ad/admit! (Double/isFinite x) :constant)
+  (Double/toHexString x))
+
+(defn choose [flag yes no] (str "((" flag ")!=0.0?(" yes "):(" no "))"))
+
+(defn step!
+  "Emit one simultaneous transition. Store each emission before the carry commit."
+  [lambda names operands store!]
+  (let [ids (range (count names))
+        serial (volatile! -1)
+        bind (fn [expr]
+               (let [v (str "tmp" (vswap! serial inc))]
+                 (println (str "double " v "=" expr ";"))
+                 v))
+        binary (fn [op x y] (bind (str x op y)))]
+    (let [next-values (ordered/region lambda operands
+                                      {:plus (partial binary "+") :times (partial binary "*")
+                                       :select #(bind (choose %1 %2 %3)) :constant literal})
+          k (count ids)]
+      (doseq [[row value] (map-indexed vector (drop k next-values))]
+        (store! row value))
+      ;; Snapshot even a bare carry reference before updating any carry.
+      (doseq [i ids] (println (str "double next" i "=" (next-values i) ";")))
+      (doseq [i ids] (println (str (names i) "=next" i ";"))))))

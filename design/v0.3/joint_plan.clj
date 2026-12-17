@@ -1,6 +1,6 @@
 (ns joint-plan
   "Schedule pure array equations. The same plan feeds host C and OpenCL."
-  (:require [raster.compiler.ir.ordered :as ordered]
+  (:require [joint-region :refer [literal choose step!]] [joint-segments :as segments]
             [clojure.string :as str] [joint :as j] [joint-passes :as passes] [checked-ad :as ad]))
 
 (def verify-storage! passes/verify-storage!)
@@ -49,32 +49,6 @@
                     (dst "g") "=acc;}"))
       (loop! length (str (dst (address id attr "i")) "+=" value ";")))))
 
-(defn literal [x]
-  (ad/admit! (Double/isFinite x) :constant)
-  (Double/toHexString x))
-
-(defn- choose [flag yes no] (str "((" flag ")!=0.0?(" yes "):(" no "))"))
-
-(defn step!
-  "Emit one simultaneous transition. Store each emission before the carry commit."
-  [lambda names operands store!]
-  (let [ids (range (count names))
-        serial (volatile! -1)
-        bind (fn [expr]
-               (let [v (str "tmp" (vswap! serial inc))]
-                 (println (str "double " v "=" expr ";"))
-                 v))
-        binary (fn [op x y] (bind (str x op y)))]
-    (let [next-values (ordered/region lambda operands
-                                      {:plus (partial binary "+") :times (partial binary "*")
-                                       :select #(bind (choose %1 %2 %3)) :constant literal})
-          k (count ids)]
-      (doseq [[row value] (map-indexed vector (drop k next-values))]
-        (store! row value))
-      ;; Snapshot even a bare carry reference before updating any carry.
-      (doseq [i ids] (println (str "double next" i "=" (next-values i) ";")))
-      (doseq [i ids] (println (str (names i) "=next" i ";"))))))
-
 (defn- fold! [[_ {:keys [inputs]} [equation]] sources dst emit-locals!]
   (let [[_ _ _ [_ {:keys [extent identities order]} arrays captures lambda]] equation
         ids (range (count identities))
@@ -96,7 +70,7 @@
     (doseq [i ids] (println (str (dst i) "=" (names i) ";")))
     (println "}")))
 
-(defn- body! [{:keys [nodes locations widths outs feedback factored? parallel? live fused owners slots buffers intervals]}]
+(defn- body! [{:keys [nodes locations widths outs feedback factored? parallel? live fused owners slots buffers intervals segments direct checkpoint-bytes]}]
   (let [at locations
         locals (group-by owners (sort (keys owners)))
         local #(str "element" %)
@@ -110,6 +84,11 @@
                 (owners id) (local id)
                 (fused id) (rhs id ix)
                 :else (temp id ix)))
+            (segment! [id dst]
+              (let [[_ args sub] (nodes id)
+                    scalar (set (j/scalar-ports sub))
+                    sources (mapv #(expression %2 (if (scalar %1) "0" "i")) (range) args)]
+                (segments/emit! sub (segments id) sources dst)))
             (rhs [id ix]
               (let [[op [x y z] attr] (nodes id)]
                 (case op
@@ -140,6 +119,8 @@
                         "acc+=" (expression src "i") ";}"
                         "out[g*n+lane]=acc;")))
         (do
+          (when (pos? checkpoint-bytes)
+            (println (str "double checkpoints[" (quot checkpoint-bytes 8) "];")))
           (doseq [[k [_ size]] (map-indexed vector buffers)]
             (println (str "double b" k "[" size "];")))
           (doseq [id (sort (keys feedback))]
@@ -148,6 +129,7 @@
           (println "for(int step=0;step<steps;++step){")
           (doseq [[id _ w] intervals :let [[op [x] attr] (nodes id)]]
             (case op
+              :segment (segment! id #(temp id %))
               :fold (let [scalar (set (j/scalar-ports attr))
                           args (second (nodes id))
                           sources (mapv #(expression %2 (if (scalar %1) "0" "i")) (range) args)]
@@ -169,8 +151,10 @@
                 (println "}"))
               (loop! w (str (temp id "i") "=" (rhs id "i") ";"))))
           (println "if(step==steps-1){")
-          (doseq [[id offset] (map vector outs (reductions + 0 (map widths outs)))]
-            (loop! (widths id) (str "out[(" offset "+i)*n+lane]=" (expression id "i") ";")))
+          (if direct
+            (segment! direct #(str "out[(" % ")*n+lane]"))
+            (doseq [[id offset] (map vector outs (reductions + 0 (map widths outs)))]
+              (loop! (widths id) (str "out[(" offset "+i)*n+lane]=" (expression id "i") ";"))))
           (println "}else{")
           (doseq [[id src] (sort feedback)]
             (loop! (widths id) (str (state id "i") "=" (expression src "i") ";")))
@@ -179,9 +163,9 @@
 (defn- emit-source [proposal target entry]
   ;; Recompute all storage decisions at the boundary. Never accept offsets
   ;; from a proposed schedule without checking the data dependencies.
-  (let [{:keys [nodes scratch state live] :as p} (plan proposal proposal)]
+  (let [{:keys [nodes array-bytes live] :as p} (plan proposal proposal)]
     (ad/admit! (= proposal p) :stale-plan)
-    (ad/admit! (and (<= (count nodes) 256) (<= (+ scratch state) 8192)
+    (ad/admit! (and (<= (count nodes) 256) (<= array-bytes passes/array-limit)
                     (<= (reduce + (map #(count (:indices (last (nodes %)))) live)) 4096)) :budget)
     (with-out-str
       (let [params (str/join (for [i (range (count (:streams p)))]
