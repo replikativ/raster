@@ -430,7 +430,18 @@ compilation and staging are excluded. No claim of optimal width follows.
 
 The experimental limits are 2–128 lanes and 8 KiB declared local storage.
 The probe checks the selected device's FP64 extension and group-size limit.
-Kernel-specific resource limits remain subject to driver acceptance.
+The `trees` measurement uses the inherited GPU catalogue to suggest one
+through four warp widths alongside generic 32 and 128 lane trials. A
+small device also gets a trial capped at its reported group limit.
+The experiment records the driver name and catalogue hint. A missing
+match leaves only the generic controls. The catalogue's warp width is
+a price hint, never a required OpenCL subgroup size, a resource limit
+or permission to change arithmetic. This adapter lives in the probe.
+The standalone compiler and the ordered runner have no catalogue dependency.
+
+The driver still enforces kernel-specific limits and actual local memory.
+A production selector needs those queries plus measured results keyed
+by device, driver, numerical policy, problem shape and generated kernel.
 Multiple cooperating groups per problem, automated cost selection and
 general affine composition remain open.
 

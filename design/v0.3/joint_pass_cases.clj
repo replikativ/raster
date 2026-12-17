@@ -286,3 +286,13 @@
             fuse? [true false]]
       (let [plan (jp/plan (bridge/lower program) {:fuse? fuse?})]
         (cases/devices plan [(planes xs)] 1 [(planes (ordered/interpret program xs))])))))
+
+(deftest catalogue-hints-are-advisory
+  (let [p (ordered-probe/loss 65)
+        candidates (fn [name limit policy]
+                     (wg/trials p policy {:name name :max-work-group-size limit}))]
+    (is (= [32 64 96] (:widths (candidates "NVIDIA H100" 96 :reassociate))))
+    (is (= [16] (:widths (candidates "NVIDIA H100" 16 :reassociate))))
+    (is (= [32 128] (:widths (candidates "uncatalogued" 256 :reassociate))))
+    (is (empty? (:widths (candidates "NVIDIA H100" nil :reassociate))))
+    (is (empty? (:widths (candidates "NVIDIA H100" 128 :ordered))))))

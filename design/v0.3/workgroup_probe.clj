@@ -5,6 +5,7 @@
             [raster.compiler.ir.ordered :as ir]
             [raster.compiler.ir.kernel-abi :as abi]
             [raster.gpu.ocl-runtime :as ocl]
+            [raster.runtime.hardware-catalogue :as catalogue]
             [joint-plan :as jp] [joint-runner :as runner] [joint-soac :as bridge]
             [joint-probe :as probe] [ordered-probe :as examples]))
 
@@ -112,12 +113,28 @@
                     outputs (reductions + 0 sizes) sizes))
             (range (count batch))))))
 
+(defn trials
+  "Propose widths for measurement. Catalogue data supplies a preference
+  only. Keep generic controls even when a device matches a known model."
+  [program policy {:keys [name max-work-group-size]}]
+  (let [warp (:warp-size (catalogue/find-gpu-spec name))
+        suggested (when (pos-int? warp) (map #(*' warp %) [1 2 3 4]))
+        widths (distinct (concat suggested [32 128] (when (pos-int? max-work-group-size)
+                                                     [(min max-work-group-size 32)])))]
+    {:device name :catalogue-warp warp
+     :widths (filterv (fn [w]
+                        (and (pos-int? max-work-group-size) (<= w max-work-group-size)
+                             (not= :sequential (:kind (tree/plan program policy w)))))
+                      widths)}))
+
 (defn measure []
   ;; One problem gives identical contiguous layouts. Dyadic inputs
   ;; ensure that both legal numerical orders have the same exact answer.
-  (doseq [n [608 65537 262144] width [32 128]]
-    (let [p (examples/loss n)
-          batch [[(vec (repeat n 0.5)) (vec (repeat n 0.25))]]
+  (doseq [n [608 65537 262144]
+          :let [p (examples/loss n)
+                search (trials p :reassociate (ocl/selected-device-info))]
+          width (:widths search)]
+    (let [batch [[(vec (repeat n 0.5)) (vec (repeat n 0.25))]]
           expected (* n 0.5625)]
       (with-batch p :reassociate width batch
         (fn [data _ _ _ cooperative]
@@ -132,7 +149,8 @@
                                         (throw (ex-info "Wrong result" {:n n})))
                                       us))]
                     (try
-                      (prn {:n n :width width :ordered-us (time-call #(ordered [x] y 1 1))
-                            :tree-us (time-call #(cooperative x y))})
+                      (prn (assoc search :n n :width width
+                                  :ordered-us (time-call #(ordered [x] y 1 1))
+                                  :tree-us (time-call #(cooperative x y))))
                       (finally (ocl/free-buffer! y))))
                   (finally (ocl/free-buffer! x)))))))))))
