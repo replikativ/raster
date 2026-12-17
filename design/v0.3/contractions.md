@@ -135,3 +135,89 @@ measure register pressure, local traffic and spills, and compare
 larger cooperative tiles with a mixed-precision matrix instruction
 path under a separate input precision contract. General FP32 activations
 cannot silently be rounded to BF16.
+
+## Cooperative CUDA feasibility probe
+
+[warp_dot.cu](warp_dot.cu) is an isolated instruction-level experiment.
+It measures a possible lowering target. Raster does not emit this kernel
+or select it for user programs. [warp_bench.py](warp_bench.py) uses
+NVRTC, CUDA Python bindings, CUDA-enabled PyTorch, safetensors and NumPy.
+Run on one visible NVIDIA GPU. The local setup used CUDA 13 and SM86.
+
+```sh
+python design/v0.3/warp_bench.py "$BASE_FILE" model.language_model.layers.0.self_attn.q_proj.weight --sweep
+python design/v0.3/warp_bench.py "$BASE_FILE" model.language_model.layers.0.mlp.down_proj.weight --sweep
+python design/v0.3/warp_cases.py
+python design/v0.3/warp_cases.py --adapter "$BASE_FILE" "$W_NAME" "$ADAPTER_FILE" "$A_NAME" "$B_NAME"
+```
+
+The measured primitive consumes aligned, contiguous BF16 W[M,K] and
+X[N,K] and returns contiguous FP32 Y[M,N]. Both K axes have unit stride.
+Each block computes a rectangle of complete rows across all N lanes.
+Four threads per row each load eight BF16 elements in a 16-byte vector.
+Two MMA instructions consume each 32-element stripe per 16 × 8 fragment.
+Warps partition the stripes, publish FP32 partials in shared memory and
+synchronize once. The final reduction visits warps in order. No global
+scratch or atomic accumulation is required.
+
+Admission requires SM80 or later, K a multiple of 32, M a multiple of
+the row tile and N in {8,16,24,32}. The harness also checks alignment,
+index bounds and a conservative 48 KiB shared-memory budget.
+These conditions only establish the physical interface. A compiler must
+also require explicit permission for tensor-core arithmetic. Unordered
+FP32 addition alone does not grant this permission. BF16 conversion,
+MMA accumulation, exceptional values and denormals need a numerical
+contract. The tests cover finite inputs. No FP32 model is implicitly
+converted by this probe.
+
+### Measurements
+
+RTX 3080 Ti. Fixed schedule of 16 rows, four warps and unroll factor two,
+used on both matrices and all batches. Each cell is the median across
+three process runs in microseconds per call. After eight eager warmups
+per implementation, CUDA graphs replay 16 identical calls on the same
+stream. Alternate which graph goes first and discard the first two pairs,
+then take 31 paired device-event measurements. Both implementations
+return the same physical row-major output. Compilation, graph capture,
+transfers, layout changes and adapter execution are excluded.
+
+| Projection | Batch | CUDA probe µs | cuBLAS µs |
+|---|---:|---:|---:|
+| Query | 8 | 39.7 | 60.4 |
+| Query | 16 | 41.2 | 62.5 |
+| Query | 32 | 44.2 | 44.7 |
+| Down | 8 | 142.2 | 160.9 |
+| Down | 16 | 143.9 | 159.9 |
+| Down | 32 | 152.8 | 150.6 |
+
+Output layout matters. In a separate run allowing cuBLAS column-major
+output, query at batch 8 took 44.6 µs and down took 152.0 µs. Earlier
+OpenCL tables used individual launches and a different activation sample.
+Compare only within a common protocol. Maximum absolute differences
+against CPU FP64 for the fixed schedule were 4.89e-6 for the probe and
+1.23e-5 for cuBLAS. The activation samples are dyadic.
+
+At batch 32 the fixed CUDA kernel reported 68 registers per thread,
+8192 shared bytes and zero local bytes per thread. Expanding to 32 rows
+used 108 registers and 16384 shared bytes, and slowed both projections.
+The earlier OpenCL 8 × 8 kernel reported 167 registers and zero spills on
+query at batch 32. Changing the reduction to one barrier with a private
+tree per output gave only a modest gain in an exploratory run. Hardware
+counters were restricted, so actual DRAM traffic and occupancy remain
+unmeasured. The CUDA kernel logically reads each weight once, and each
+activation once per row tile. Cache effects can change physical traffic.
+
+[Device checks](warp_cases.py) include idle warps, uneven stripe counts,
+changing inputs and rejected layouts. The local FP32 rank-16 adapter
+from [downstream checks](downstream.md) passed at batch 32. This check
+uses the CUDA probe for the frozen base only. PyTorch computes
+Y = W Xᵀ + B (A Xᵀ) with unit adapter scale and differentiates half the
+squared output norm with respect to A and B. The check compares Y and
+both gradients against CPU FP64 equations. It does not test a full
+training step, quantized weights or gradients through the frozen base.
+
+The next compiler decision is how to represent contraction axes,
+storage strides and admissible accumulation separately. Derive a tile
+from those facts and target limits, then verify the emitted candidate
+against this probe and the ordinary ordered path under their respective
+contracts. Keep this standalone kernel out of the dispatch table.

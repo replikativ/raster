@@ -8,18 +8,18 @@ import tempfile
 import time
 
 import numpy as np
-import pyopencl as cl
 import torch
 from safetensors import safe_open
 
 
-def blas_call(lib, weights, x):
-    # Row-major W[M,K] = column-major W^T. X[K,N] and Y[M,N] are
-    # column-major. BF16 inputs, FP32 output and CUBLAS_COMPUTE_32F.
-    m, k = weights.shape
-    n = x.shape[1]
-    w = weights.cuda().contiguous()
-    b = torch.from_numpy(x.T.copy()).cuda().bfloat16()
+def blas_kernel(lib, w, b):
+    """BF16 contiguous CUDA operands [M,K], [N,K], FP32 output [M,N]."""
+    if any(t.ndim != 2 or t.dtype != torch.bfloat16 or not t.is_cuda
+           or t.device.index != torch.cuda.current_device() or not t.is_contiguous()
+           for t in (w, b)) or w.shape[1] != b.shape[1]:
+        raise ValueError("Incompatible BF16 matrices")
+    m, k = w.shape
+    n = b.shape[0]
     y = torch.empty((n, m), device="cuda", dtype=torch.float32)
     one, zero = ct.c_float(1), ct.c_float(0)
     ptr = ct.c_void_p
@@ -34,6 +34,12 @@ def blas_call(lib, weights, x):
         if status:
             raise RuntimeError(f"cublasGemmEx status {status}")
 
+    return run, y.T
+
+
+def blas_call(lib, weights, x):
+    run, result = blas_kernel(lib, weights.cuda().contiguous(),
+                              torch.from_numpy(x.T.copy()).cuda().bfloat16())
     for _ in range(8):
         run()
     times = []
@@ -44,10 +50,12 @@ def blas_call(lib, weights, x):
         end.record()
         end.synchronize()
         times.append(start.elapsed_time(end) * 1000)
-    return y.cpu().numpy().T, float(np.median(times))
+    return result.cpu().numpy(), float(np.median(times))
 
 
 def bench(weights, directory, lib, batches):
+    import pyopencl as cl
+
     m, k = weights.shape
     device = next(d for p in cl.get_platforms() for d in p.get_devices()
                   if d.name == torch.cuda.get_device_name(0))
