@@ -192,6 +192,34 @@
     (is (nil? (o/reserve! a [] [[:x [0 2]] [:x [1 2]]])))
     (is (o/close! a :x))))
 
+(deftest narrow-delayed-lease
+  (let [o (o/owner {:a 64 :b 16})
+        [parent] (o/invoke! o [] [[:a [8 56]]] (constantly nil) identity (constantly :success))]
+    (doseq [bad [[[0 16]] [[48 64]] [[8 24] [16 32]] [[32 48] [8 16]] [[8 8]] [nil]]]
+      (let [before @o]
+        (is (nil? (o/narrow! o parent bad)))
+        (is (identical? before @o))))
+    (let [[x y] (o/narrow! o parent [[8 16] [32 48]])
+          hole (o/reserve! o [] [[:a [16 32]]])
+          read (o/reserve! o [x y] [[:b [0 16]]])]
+      (is hole)
+      (is (o/signal! o hole :reject))
+      (is (nil? (o/narrow! o parent [[8 16]])))
+      (is (nil? (o/reserve! o [parent] [])))
+      (is (o/signal! o read :submit))
+      (is (o/signal! o read :uncertain))
+      (is (o/release! o x))
+      (is (o/release! o y))
+      (is (nil? (o/reserve! o [] [[:a [8 16]]])))
+      (is (nil? (o/close! o :a)))
+      (is (nil? (o/close! o :b)))
+      (is (o/signal! o read :failed))
+      (is (nil? (o/retain! o :b [0 16])))
+      (is (o/close! o :a))
+      (is (o/reopen! o :a))
+      (is (nil? (o/reserve! o [x] [])))
+      (is (nil? (o/retain! o :a [8 16]))))))
+
 (defn -main []
   (let [{:keys [fail error]} (run-tests 'd2.owner-test)]
     (shutdown-agents)

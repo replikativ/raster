@@ -58,6 +58,26 @@
   (commit! o (fn [s] (when-let [[id span] (get-in s [:leases lease])]
                        (retain s id span)))))
 
+(defn narrow!
+  "Atomically exchange an existing lease for ordered disjoint subranges
+  of that same version. An empty selection releases the parent."
+  [o lease spans]
+  (when (vector? spans)
+    (commit! o
+      (fn [s]
+        (when-let [[id [lo hi]] (get-in s [:leases lease])]
+          (loop [state (-> s (update :leases dissoc lease)
+                           (update-in [:memory id :uses] dissoc lease))
+                 remaining (seq spans) end lo tokens []]
+            (if remaining
+              (let [span (first remaining)]
+                (when (and (vector? span) (= 2 (count span)) (every? integer? span)
+                           (<= end (first span)) (< (first span) (second span))
+                           (<= (second span) hi))
+                  (when-let [[next-state token] (retain state id span)]
+                    (recur next-state (next remaining) (second span) (conj tokens token)))))
+              [state tokens])))))))
+
 (defn release! [o lease]
   (commit! o (fn [s] (when-let [[id] (get-in s [:leases lease])]
                        [(-> s (update :leases dissoc lease)
