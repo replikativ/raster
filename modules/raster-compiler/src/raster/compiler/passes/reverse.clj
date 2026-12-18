@@ -259,6 +259,8 @@
    (let [[_ facts] (ir/validate! program)
          inputs (ir/differentiable-inputs facts)
          wrt (get options :wrt inputs)]
+     (when (:destinations facts)
+       (throw (ex-info "VJP of a program with declared writes" {:declined :destination})))
      (when-not (and (map? options) (every? #{:wrt} (keys options))
                     (vector? wrt) (= (count wrt) (count (set wrt)))
                     (every? (set inputs) wrt))

@@ -38,6 +38,8 @@
 
 (defn jvp [program]
   (let [[_ {:keys [inputs values] :as facts} body outs] (ir/validate! program)
+        _ (when (:destinations facts)
+            (throw (ex-info "JVP of a program with declared writes" {:declined :destination})))
         sizes (ir/sizes program)
         names (concat inputs (mapcat #(nth % 2) body))
         available (remove (into (set names) sizes) (map #(symbol (str "t" %)) (range)))

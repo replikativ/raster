@@ -67,6 +67,7 @@
   (ir/validate! program)
   ;; Tile counts need numbers. The caller binds size parameters first.
   (require! (ir/concrete? program) :symbolic-extent)
+  (require! (not (:destinations (second program))) :destination)
   (try
     (require! (= policy :reassociate) :ordered)
     (require! (ir/finite-literals? program) :constant)

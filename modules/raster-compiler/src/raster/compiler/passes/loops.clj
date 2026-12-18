@@ -3,7 +3,8 @@
   `:sequential` dialect of the JVM route. No fusion and no storage plan:
   each equation is its own loop over an `int` index whose bound is read
   once, accumulators are primitive loop locals of their carrier, and each
-  array result is a fresh primitive array of its extent.
+  array result is a fresh primitive array of its extent, or the input
+  array it is placed in.
 
   A region operation becomes the typed call of the method it denotes at
   its carrier (`scalar-op/method`), a `convert` the call of its declared
@@ -80,7 +81,7 @@
 (defn- equation
   "Append the bindings of one equation to `out` and return `env` with its
   results bound."
-  [{:keys [values sizes]} out env [_ _ results [kind attrs arrays captures lambda] :as eq]]
+  [{:keys [values sizes destinations]} out env [_ _ results [kind attrs arrays captures lambda] :as eq]]
   (decline! (not (ir/indexed-op? kind)) {:declined :lowering :kind kind})
   (let [{:keys [extent identities dtypes order]} attrs
         dtypes (vec dtypes)
@@ -94,8 +95,11 @@
       (into env (map vector results
                      (region out lambda param-dtypes (mapv env (concat arrays captures)) out-dtypes)))
       (let [rows (subvec results k)
-            row-syms (mapv #(bind! % (list (allocators (:dtype (values %)))
-                                           (list 'clojure.core/int (extent-form sizes extent))))
+            ;; A placed row is its input array: the loop stores into it.
+            row-syms (mapv #(if-let [d (destinations %)]
+                              (env d)
+                              (bind! % (list (allocators (:dtype (values %)))
+                                             (list 'clojure.core/int (extent-form sizes extent)))))
                            rows)
             n (gensym "n") i (stamp (gensym "i") 'int)
             carries (mapv #(stamp (gensym "c") (scalar-tags %)) dtypes)
@@ -169,6 +173,29 @@
                     acc))))
           {:sizes {} :first-input {}} inputs))
 
+(defn- alias-guards
+  "Before any loop, throw {:reason :alias} when a destination is the same
+  object as another array input of its dtype, unless that input is read
+  by no equation after the writer, is no destination and no output: reads
+  up to and in the writing loop see lane i before its store."
+  [out values destinations body inputs outputs]
+  (let [writer (into {} (for [[j [_ _ results]] (map-indexed vector body)
+                              r results :when (destinations r)]
+                          [(destinations r) j]))
+        later-read? (fn [x j] (some #(some #{x} (ir/operands %)) (subvec body (inc j))))]
+    (doseq [[d j] writer
+            x inputs
+            :when (and (not= x d) (seq (:shape (values x)))
+                       (= (:dtype (values x)) (:dtype (values d)))
+                       (or (writer x) (some #{x} outputs) (later-read? x j)))]
+      (vswap! out conj (gensym "_alias")
+              (list 'if (list 'clojure.core/identical? x d)
+                    (list 'throw
+                          (list 'clojure.core/ex-info "A destination is the same array as another input"
+                                (list 'clojure.core/hash-map :reason :alias
+                                      :destination (list 'quote d) :input (list 'quote x))))
+                    nil)))))
+
 (defn lower
   "Lower a valid ordered program to a :sequential form for the JVM route.
   Returns {:form :parameters :param-env :return-tag :dtype}, or {:declined
@@ -176,16 +203,21 @@
   kind this pass does not lower (gather, scatter-add), `:method` for an
   operation without its exact method. The form takes the program inputs as
   parameters in order. One output is returned as itself (a primitive
-  scalar or array), several as a persistent vector."
+  scalar or array), several as a persistent vector. A row placed in an
+  input (`:destinations`) is stored into that array, which is returned
+  when the row is an output; see `alias-guards` for the entry check.
+  Each iteration reads its elements before any store of that lane."
   [program]
-  (let [[_ {:keys [inputs values]} body outputs] (ir/validate! program)]
+  (let [[_ {:keys [inputs values destinations]} body outputs] (ir/validate! program)
+        destinations (or destinations {})]
     (try
       (decline! (empty? (ir/free-sizes program))
                 {:declined :free-size :sizes (ir/free-sizes program)})
       (let [inputs (mapv #(with-meta % nil) inputs)
             out (volatile! [])
+            _ (alias-guards out values destinations body inputs outputs)
             {:keys [sizes]} (bind-sizes out values inputs)
-            env (reduce (partial equation {:values values :sizes sizes} out)
+            env (reduce (partial equation {:values values :sizes sizes :destinations destinations} out)
                         (zipmap inputs inputs) body)
             result (if (= 1 (count outputs))
                      (env (first outputs))

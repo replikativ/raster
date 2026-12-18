@@ -67,7 +67,7 @@
           {:owner :c1/ordered-ir
            :sources [raster.compiler.ir.ordered]
            :tests [raster.compiler.ir.ordered-test raster.compiler.ir.sizes-test
-                   raster.compiler.ir.carriers-test]}
+                   raster.compiler.ir.carriers-test raster.compiler.ir.destinations-test]}
           {:owner :c3/ordered-forward
            :sources [raster.compiler.passes.forward]
            :tests [raster.compiler.passes.forward-test]}

@@ -138,7 +138,7 @@
            :equations (zipmap (map first body) (repeat {:effects #{} :aliases {}}))}
           (mapv (fn [[id results kind attrs arrays captures params outs]]
                   (list '= id results
-                        (if (= 'gather kind)
+                        (if (ir/indexed-op? kind)
                           (list kind attrs arrays [])
                           (list kind attrs arrays captures
                                 (list 'lambda params (list 'region [] (clojure.walk/postwalk-replace ops outs)))))))

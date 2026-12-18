@@ -62,6 +62,8 @@
   "Lower checked V2 to the experimental array backend."
   [program regions]
   (let [[_ {:keys [inputs values] :as facts} body outputs] program]
+    ;; Values only: this backend would compute a placed row out of place.
+    (ad/admit! (nil? (:destinations facts)) :destination)
     (ad/admit! (ordered/single-carrier facts) :mixed-carrier)
     (ad/admit! (or (= :double (ordered/single-carrier facts))
                    (every? #(= :float (:dtype %)) (vals values))) :precision)

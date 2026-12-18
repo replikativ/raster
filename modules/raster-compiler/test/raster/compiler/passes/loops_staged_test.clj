@@ -114,7 +114,9 @@
       (is (identical? typed-impl (get-in m [:entry :typed-impl])) (pr-str v site))
       (is (= (str implementation "-impl") (str (:implementation-op m))) (pr-str v site)))))
 
-(defn- allocated-per-call [f args]
+(defn allocated-per-call
+  "Bytes the calling thread allocates per warm call of `f`."
+  [f args]
   (let [bean (ManagementFactory/getThreadMXBean)
         id (.getId (Thread/currentThread))
         bytes #(.getThreadAllocatedBytes ^com.sun.management.ThreadMXBean bean id)

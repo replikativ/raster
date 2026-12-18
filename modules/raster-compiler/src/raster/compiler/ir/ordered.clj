@@ -1,6 +1,7 @@
 (ns raster.compiler.ir.ordered
   "FP32 and FP64 fragment of TypedSOAC. Pointwise regions and bidirectional scans.
   Immutable tensors with explicit rank-zero captures, no alias promises or implicit effect roots.
+  The one effect is a declared write: a row placed in an input array (`:destinations`, `place`).
   A region calls operations admitted by `raster.compiler.ir.scalar-op` at one carrier; only
   `(convert {:from f :to t} x)` changes the carrier of a value."
   (:require [pattern.nanopass.dialect :as dialect :refer [def-dialect]]
@@ -169,7 +170,40 @@
               :indexed id)
     (require! (= (:dtype (values x)) (:dtype (values (first results)))) :carrier id)))
 
-(defn- check-equation! [{:keys [values equations] :as facts} bound
+(defn- check-destinations!
+  "`:destinations` {result input}: the array row `result` of a `map` or
+  `scan` equation is placed in the program input `input` of its dtype and
+  shape. An iteration of either reads only its own lane of each array
+  operand, before its stores. The old contents may be read by earlier
+  equations and by the writer; the input is neither shared with another
+  result nor a program output. Returns the declared writes per equation,
+  `#{[:write input]}`. Captures and seeds are rank zero, so neither can be
+  a destination."
+  [{:keys [destinations inputs values]} body outputs]
+  (letfn [(refuse! [ok rule at]
+            (when-not ok
+              (throw (ex-info "Outside ordered TypedSOAC" {:declined :destination :rule rule :at at}))))]
+    (when (some? destinations)
+      (refuse! (and (map? destinations) (seq destinations)
+                    (every? symbol? (keys destinations)) (every? symbol? (vals destinations))) :form :program)
+      (refuse! (unique? (vals destinations)) :shared (vec (vals destinations))))
+    (reduce-kv
+     (fn [writes result input]
+       (let [j (first (keep-indexed (fn [j [_ _ results]] (when (some #{result} results) j)) body))
+             [_ id results [kind attrs]] (when j (body j))
+             at [result input]
+             {:keys [dtype shape]} (values result)]
+         (refuse! (and j (#{'map 'scan} kind)
+                       (<= (count (:identities attrs)) (.indexOf ^java.util.List results result))) :kind at)
+         (refuse! (some #{input} inputs) :input at)
+         (refuse! (and (seq shape) (= dtype (:dtype (values input)))
+                       (same-shape? shape (:shape (values input)))) :type at)
+         (refuse! (not-any? #{input} outputs) :output at)
+         (refuse! (not-any? #(some #{input} (operands %)) (subvec body (inc j))) :later-read at)
+         (update writes id (fnil conj #{}) [:write input])))
+     {} (or destinations {}))))
+
+(defn- check-equation! [writes {:keys [values equations] :as facts} bound
                          [_ id results [kind attrs arrays captures lambda] :as eq]]
   (let [{:keys [index extent accumulators identities dtypes order]} attrs
         fold? (#{'reduce 'scan} kind)
@@ -179,7 +213,7 @@
         declared (set (:sizes facts))
         facts (equations id)
         out (mapv (comp :dtype values) results)]
-    (require! (and (= #{} (:effects facts)) (= {} (:aliases facts))) :effect id)
+    (require! (and (= (get writes id #{}) (:effects facts)) (= {} (:aliases facts))) :effect id)
     (require! (and (unique? results) (not-any? bound results)
                    (every? #(#{:float :double} (:dtype (values %))) results)) :duplicate id)
     (if (indexed-op? kind)
@@ -248,14 +282,30 @@
     (require! (and (map? values) (map? equations) (vector? inputs) (every? map? (vals values))) :facts :program)
     (require! (every? simple-symbol? (names program)) :name :program)
     (check-sizes! facts body)
-    (require! (and (= #{} effects) (every? symbol? inputs) (unique? inputs)
+    (require! (and (every? symbol? inputs) (unique? inputs)
                    (every? (partial tensor? (set (sizes program))) (vals values))
                    (every? #(contains? values %) inputs)
                    (unique? ids) (= (set ids) (set (keys equations)))) :facts :program)
-    (let [bound (reduce (partial check-equation! facts) (set inputs) body)]
+    (let [writes (check-destinations! facts body outs)
+          _ (require! (= (reduce into #{} (vals writes)) effects) :facts :program)
+          bound (reduce (partial check-equation! writes facts) (set inputs) body)]
       (require! (= bound (set (keys values))) :values :program)
       (require! (and (seq outs) (every? #(and (bound %) (#{:float :double} (:dtype (values %)))) outs)) :outputs :program))
     program))
+
+(defn place
+  "The validated program with the array row `result` placed in the input
+  `input`: a declared write, `[:write input]` in the effects of the
+  writing equation and of the program. Values are unchanged; `interpret`
+  returns the placed row as a value and mutates no argument."
+  [[tag facts body outputs :as program] result input]
+  (validate! program)
+  (let [[_ id] (first (filter #(some #{result} (nth % 2)) body))
+        write [:write input]]
+    (validate!
+     (list tag (cond-> (-> facts (assoc-in [:destinations result] input) (update :effects conj write))
+                 id (update-in [:equations id :effects] conj write))
+           body outputs))))
 
 (defn finite-literals?
   "Check numeric literals in executable positions of validated equations.

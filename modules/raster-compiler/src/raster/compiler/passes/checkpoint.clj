@@ -28,17 +28,21 @@
 
 (defn plan
   "Only replay deterministic floating regions on immutable inputs. The second
-  traversal may read forward terminal scalars and private row results."
+  traversal may read forward terminal scalars and private row results.
+  Replay recomputes rows, so a declared write (`:destinations`) declines."
   [program budget]
   (if-let [{:keys [extent carry-bytes row-bytes] :as facts}
-           (and (ir/concrete? (ir/validate! program)) (eligible program))]
+           (and (ir/concrete? (ir/validate! program)) (not (:destinations (second program)))
+                (eligible program))]
     (let [s (smallest extent carry-bytes row-bytes)]
       (if (and (nat-int? budget) (<= (:array-bytes s) budget))
         (assoc (merge (dissoc facts :carry-bytes :row-bytes) s)
                :kind :segmented :full-bytes (*' extent row-bytes))
         {:kind :declined :reason :array-budget :required (:array-bytes s)}))
     ;; Segment sizes need numbers. The caller binds size parameters first.
-    {:kind :declined :reason (if (ir/concrete? program) :scan-pair :symbolic-extent)}))
+    {:kind :declined :reason (cond (not (ir/concrete? program)) :symbolic-extent
+                                   (:destinations (second program)) :destination
+                                   :else :scan-pair)}))
 
 (defn regions
   "Partition checked SSA into single equations and closed adjacent scan
@@ -47,6 +51,8 @@
   [program]
   (when-not (ir/concrete? program)
     (throw (ex-info "Checkpoint regions need concrete extents" {:declined :symbolic-extent})))
+  (when (:destinations (second program))
+    (throw (ex-info "Checkpoint regions of a program with declared writes" {:declined :destination})))
   (let [[tag facts body outputs] (ir/validate! program)
         last-use (reduce-kv (fn [uses i eq]
                               (reduce #(assoc %1 %2 i) uses (ir/operands eq)))
