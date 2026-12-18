@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/../.."
+if [[ -n "${CUDA_HOME:-}" ]]; then
+  export LD_LIBRARY_PATH="$CUDA_HOME/lib:$CUDA_HOME/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+fi
+script=(-M design/v0.3/snapshot_cases.clj "$@")
+if [[ "${2:-}" == --probe ]]; then script=(-M -m snapshot-probe "$1"); fi
+exec clojure -Srepro -J--enable-native-access=ALL-UNNAMED -J--add-modules=jdk.incubator.vector \
+  -J-Xss8m -J-Xmx1152m -J-XX:ActiveProcessorCount=2 \
+  -Sdeps '{:paths ["src" "modules/raster-core/src" "modules/raster-compiler/src" "design/v0.3"]}' \
+  "${script[@]}"

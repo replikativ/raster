@@ -34,24 +34,33 @@
                                                           (/ (- (System/nanoTime) t) 1e3)))))))))
           rt [:array->buffer! :submit-graph! :await-event! :buffer->array]))
 
+(def ^:dynamic *ring* false)
+
+(declare episodes!)
+
 (defn- paged [rt target]
   (let [config {:layers layers :d d :page-size 16 :physical-pages 8 :pages-per-sequence 8
                 :shapes [{:batch 1 :rows 1} {:batch 1 :rows 16}]}]
     (pd/with-pool rt target config
       (fn [ctx]
-        (let [p (pool/make 8)
-              step (fn [shape tokens]
-                     (let [w [{:id :a :tokens tokens}]
-                           {:keys [outputs]} (pool/step! p ctx shape w (project tokens))]
-                       (doseq [t outputs] (dev/release! (:owner ctx) t))))]
-          ;; Whole episodes warm the JIT. Report the last one only.
-          (last (for [_ (range episodes)]
-                  (do (reset! phases {})
-                      (pool/allocate! p :a 0)
-                      (step {:batch 1 :rows 16} prompt)
-                      (let [times (mapv #(timed (fn [] (step {:batch 1 :rows 1} [%]))) (range steps))]
-                        (pool/drop! p ctx :a)
-                        times)))))))))
+        (if *ring*
+          (@(requiring-resolve 'host-transfer/with-upload-ring) ctx 2 (pd/upload-bytes ctx) #(episodes! %))
+          (episodes! ctx))))))
+
+(defn- episodes! [ctx]
+  (let [p (pool/make 8)
+        step (fn [shape tokens]
+               (let [w [{:id :a :tokens tokens}]
+                     {:keys [outputs]} (pool/step! p ctx shape w (project tokens))]
+                 (doseq [t outputs] (dev/release! (:owner ctx) t))))]
+    ;; Whole episodes warm the JIT. Report the last one only.
+    (last (for [_ (range episodes)]
+            (do (reset! phases {})
+                (pool/allocate! p :a 0)
+                (step {:batch 1 :rows 16} prompt)
+                (let [times (mapv #(timed (fn [] (step {:batch 1 :rows 1} [%]))) (range steps))]
+                  (pool/drop! p ctx :a)
+                  times))))))
 
 (defn- chunked [rt target]
   ;; Every append compiles and records afresh, so a few samples suffice.
@@ -69,7 +78,8 @@
                            "cuda" ['cuda-commands/runtime :cuda-c]
                            "opencl" ['opencl-commands/runtime :opencl-c])
         rt @(requiring-resolve runtime)]
-    (doseq [[label f] [[:paged paged] [:chunked chunked]]]
+    (doseq [[label f] (cond-> [[:paged paged] [:chunked chunked]]
+                        (= provider "cuda") (conj [:paged-ring #(binding [*ring* true] (paged %1 %2))]))]
       (reset! phases {})
       (let [times (f (phase-timed rt) target)]
         (println provider label "per-call median µs:"

@@ -188,3 +188,36 @@
       (catch Throwable e
         (doseq [x active] (abort! p ctx (:pending x) (:lane x)))
         (throw e)))))
+
+(defn route [p id] (get-in @p [:routes id]))
+
+(defn take-pages!
+  "Remove n free pages for a restore. Nothing is published yet."
+  [p n]
+  (let [pages (vec (take n (:free @p)))]
+    (check (= n (count pages)) :capacity)
+    (swap! p update :free #(reduce disj % pages))
+    pages))
+
+(defn return-pages!
+  "Give back pages of a failed restore after poisoning them, so a partial
+  write cannot leak into a later route. A refused poison means a transfer
+  may still be outstanding, so that page is withheld."
+  [p ctx pages]
+  (let [clean? (fn [id page]
+                 (let [lo (* page (page-bytes ctx))]
+                   (try (pd/poison! ctx id [lo (+ lo (page-bytes ctx))]) true
+                        (catch clojure.lang.ExceptionInfo _ false))))]
+    (swap! p update :free into (filter (fn [page] (every? #(clean? % page) (roots ctx))) pages))))
+
+(defn install!
+  "Publish a restored route. `leases` maps [root page] to [span lease] for
+  every page, as commit! produces for appended rows."
+  [p ctx id {:keys [start tokens pages leases]}]
+  (check (and (not (get-in @p [:routes id])) (nat-int? start) (seq tokens)
+              (= (count pages) (quot (+ (count tokens) (:page-size (:config ctx)) -1)
+                                     (:page-size (:config ctx))))
+              (= (set (keys leases)) (set (for [root (roots ctx) page pages] [root page]))))
+         :install)
+  (swap! p (fn [s] (-> s (assoc-in [:routes id] {:pages pages :tokens tokens :start start :leases leases})
+                       (update :refs #(reduce (fn [m pg] (assoc m pg 1)) % pages))))))

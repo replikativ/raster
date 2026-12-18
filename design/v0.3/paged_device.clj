@@ -205,6 +205,11 @@
                                   (into {} (for [[k g] graphs] [k (assoc (built k) :graph g)])))))))))
               (finally ((:close-kernel-arena! rt) arena)))))))))
 
+(defn upload-bytes
+  "The largest per-invocation upload, for sizing a staging ring."
+  [{:keys [buffers]}]
+  (reduce max (for [[[kind] b] buffers :when (#{:qkv :route} kind)] (:byte-size b))))
+
 (defn geometry [{:keys [owner buffers config]} {:keys [batch rows]}]
   (let [{:keys [layers d page-size physical-pages pages-per-sequence]} config]
     {:page-size page-size :physical-pages physical-pages :pages-per-sequence pages-per-sequence
@@ -233,9 +238,13 @@
         _ (admit! (every? some? read-leases) :read-lease)
         qkv-buffer (first (get-in placement [:spans :qkv]))
         route-buffer (first (get-in placement [:spans :route]))
-        qkv-lease (dev/upload! rt owner buffers qkv-buffer qkv)
-        route-lease (try (dev/upload! rt owner buffers route-buffer (pack (:config ctx) shape uploads))
-                         (catch Throwable e (dev/release! owner qkv-lease) (throw e)))
+        packed (pack (:config ctx) shape uploads)
+        [qkv-lease route-lease]
+        (if-let [upload! (:upload! ctx)]
+          (upload! [[qkv-buffer qkv] [route-buffer packed]])
+          (let [qkv-lease (dev/upload! rt owner buffers qkv-buffer qkv)]
+            [qkv-lease (try (dev/upload! rt owner buffers route-buffer packed)
+                            (catch Throwable e (dev/release! owner qkv-lease) (throw e)))]))
         writes (into (vec (:writes derived)) (:writes placement))
         expected {:reads (into (vec (:reads placement)) (:reads derived))
                   :writes writes :roots (:roots placement)}]

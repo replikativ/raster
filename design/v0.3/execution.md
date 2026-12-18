@@ -331,14 +331,19 @@ were measured. On one RTX 3080 Ti:
 | Provider | Reusable paged step | Fixed-chunk append | Paged upload, each | Submit | Wait |
 |---|---:|---:|---:|---:|---:|
 | OpenCL | 0.97 ms | 1,208 ms | 52 µs | 113 µs | 37 µs |
-| CUDA native graph | 7.2 ms | 648 ms | 2,542 µs | 342 µs | 99 µs |
+| CUDA native graph, inherited uploads | 3.3–7.2 ms | 373–648 ms | 1,170–2,542 µs | 116–342 µs | 99–115 µs |
+| CUDA native graph, ring-staged uploads | 1.04 ms | | in step | 116 µs | 115 µs |
 
-Each step makes two uploads, the projected rows and the descriptor. On
-CUDA they take about 5 ms of the 7.2 ms step. The inherited range transfer
-allocates pinned host staging and synchronizes for every call. On OpenCL,
-host-side Clojure accounts for about 0.7 ms of the step. That time covers
-route checks, D2 transactions and page bookkeeping. Neither cost is
-inherent to the recording.
+Each step makes two uploads, the projected rows and the descriptor. The
+inherited range transfer allocates pinned host staging and synchronizes
+the stream for every call, which cost 2.3 to 5 ms per step across runs.
+[host_transfer.clj](host_transfer.clj) replaces it with explicit staging
+through a persistent pinned ring that is an owned D2 root. Each array is a
+host write into its own slot. An asynchronous copy moves each slot to its
+buffer, and one event completes both copies. `paged_cases` runs every case
+a second time on CUDA through the ring. On both providers about 0.7 ms of
+host-side Clojure remains per step, covering route checks, D2 transactions
+and page bookkeeping. Neither cost is inherent to the recording.
 
 ### Still outstanding
 
@@ -349,4 +354,5 @@ index map in the array IR, with the current pass as the oracle. One
 submission per recording may be outstanding, and each step waits on the
 host. A descriptor ring and asynchronous retirement come later. Neither the
 allocator stand-in nor the kernels have been run against pretrained-rstr's
-actual page pool or model weights.
+actual page pool or model weights. Restoring sealed snapshots into the
+pool is covered in [external-memory.md](external-memory.md#provider-realizations).

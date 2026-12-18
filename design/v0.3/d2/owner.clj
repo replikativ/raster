@@ -12,7 +12,7 @@
   (when-not (and (integer? size) (<= 0 size Long/MAX_VALUE))
     (throw (ex-info "Invalid byte capacity" {:size size})))
   {:size size :generation generation :open? true :serial 0
-   :origin :owned :runs (sorted-map 0 nil) :uses {}})
+   :origin :owned :runs (sorted-map 0 nil) :uses {} :writes (sorted-map) :shared (sorted-map 0 0)})
 
 (defn owner [sizes]
   (atom {:memory (update-vals sizes #(allocation % 0)) :ops {} :leases {}}))
@@ -61,21 +61,57 @@
           runs (map vector parts (concat (rest parts) [nil]))))
 
 ;; Uses
+;;
+;; Uses are indexed so admission does not scan them. Nonempty write spans
+;; are pairwise disjoint, so a sorted map from start to end finds an overlap
+;; from the last start below hi. Read and lease spans may overlap each other,
+;; so they are kept as coverage counts in coalesced runs, like versions.
+;; Empty spans never conflict and are not indexed.
+
+(defn- at [runs p] (val (first (rsubseq runs <= p))))
+
+(defn- cover [runs [lo hi] d]
+  (if (= lo hi) runs
+      (let [split (-> runs (assoc lo (at runs lo)) (assoc hi (at runs hi)))
+            bumped (reduce (fn [m [k v]] (assoc m k (+ v d))) split (subseq split >= lo < hi))
+            merge-at (fn [m p] (if-let [[_ v] (first (rsubseq m < p))] (if (= v (m p)) (dissoc m p) m) m))]
+        (-> bumped (merge-at hi) (merge-at lo)))))
+
+(defn- covered? [runs [lo hi]]
+  (or (pos? (at runs lo)) (some (comp pos? val) (subseq runs > lo < hi))))
+
+(defn- written? [writes [lo hi]]
+  (when-let [[_ end] (first (rsubseq writes < hi))] (> end lo)))
+
+(defn- conflict? [{:keys [writes shared]} [lo hi :as span] mode]
+  (and (< lo hi)
+       (or (written? writes span) (and (= mode :write) (covered? shared span)))))
+
+(defn- add-use [state id token {:keys [mode span] :as use}]
+  (let [[lo hi] span]
+    (update-in state [:memory id]
+               #(cond-> (assoc-in % [:uses token] use)
+                  (and (= mode :write) (< lo hi)) (update :writes assoc lo hi)
+                  (not= mode :write) (update :shared cover span 1)))))
+
+(defn- drop-use [state id token]
+  (if-let [{:keys [mode span]} (get-in state [:memory id :uses token])]
+    (update-in state [:memory id]
+               #(cond-> (update % :uses dissoc token)
+                  (and (= mode :write) (< (first span) (second span))) (update :writes dissoc (first span))
+                  (not= mode :write) (update :shared cover span -1)))
+    state))
 
 (defn- acquire [state token id [lo hi :as span] mode]
-  (let [{:keys [size open? serial generation uses runs sealed]} (get-in state [:memory id])]
+  (let [{:keys [size open? serial generation runs sealed] :as a} (get-in state [:memory id])]
     (when (and open? (vector? span) (= 2 (count span))
                (integer? lo) (integer? hi) (<= 0 lo hi size)
                (not (and (= mode :write) sealed))
                (or (= mode :write) (initialized? runs span))
-               (not-any? (fn [{[x y] :span other :mode}]
-                           (and (or (= mode :write) (= other :write))
-                                (< (max x lo) (min y hi))))
-                         (vals uses)))
+               (not (conflict? a span mode)))
       (-> state
           (update-in [:memory id :serial] inc')
-          (assoc-in [:memory id :uses token]
-                    {:mode mode :span span :stamp [id generation serial]})))))
+          (add-use id token {:mode mode :span span :stamp [id generation serial]})))))
 
 (defn- retain [s id span]
   (let [t (Object.)]
@@ -96,8 +132,7 @@
     (commit! o
       (fn [s]
         (when-let [[id [lo hi]] (get-in s [:leases lease])]
-          (loop [state (-> s (update :leases dissoc lease)
-                           (update-in [:memory id :uses] dissoc lease))
+          (loop [state (-> s (update :leases dissoc lease) (drop-use id lease))
                  remaining (seq spans) end lo tokens []]
             (if remaining
               (let [span (first remaining)]
@@ -110,8 +145,7 @@
 
 (defn release! [o lease]
   (commit! o (fn [s] (when-let [[id] (get-in s [:leases lease])]
-                       [(-> s (update :leases dissoc lease)
-                            (update-in [:memory id :uses] dissoc lease)) true]))))
+                       [(-> s (update :leases dissoc lease) (drop-use id lease)) true]))))
 
 (defn- width [[lo hi]] (- hi lo))
 
@@ -172,7 +206,7 @@
    (fn [[state outputs] [id t]]
      (let [{:keys [mode span stamp]} (get-in state [:memory id :uses t])
            {:keys [runs size]} (get-in state [:memory id])
-           free (update-in state [:memory id :uses] dissoc t)]
+           free (drop-use state id t)]
        (cond
          (= event :reject) [free outputs]
          (= mode :read)
@@ -197,7 +231,7 @@
         reads (filter read? accesses)
         left (vec (remove read? accesses))]
     (when (and (#{:pending :unknown} phase) (seq reads) (not persist))
-      [(cond-> (reduce (fn [st [id t]] (update-in st [:memory id :uses] dissoc t)) s reads)
+      [(cond-> (reduce (fn [st [id t]] (drop-use st id t)) s reads)
          (seq left) (assoc-in [:ops op :accesses] left)
          (empty? left) (update :ops dissoc op))
        true])))
@@ -271,7 +305,7 @@
   (atom (-> @o
             (assoc :ops {} :leases {})
             (update :memory update-vals
-                    (fn [a] (assoc a :uses {} :open? false
+                    (fn [a] (assoc a :uses {} :writes (sorted-map) :shared (sorted-map 0 0) :open? false
                                    :runs (or (:durable a) (sorted-map 0 nil))))))))
 
 (defn invoke!

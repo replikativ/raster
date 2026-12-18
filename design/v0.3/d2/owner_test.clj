@@ -32,7 +32,12 @@
                (when (:durable a) (mapv #(o/stamp-at (:durable a) %) (range (count bytes))))))
         (is (= [origin sealed] [(:origin a) (:sealed a)]))
         (is (= [generation next open?] [(:generation a) (:serial a) (:open? a)]))
-        (is (= (facts holds) (facts uses)))))
+        (is (= (facts holds) (facts uses)))
+        ;; The admission indices are exactly derived from the uses.
+        (is (= (:writes a) (into (sorted-map) (for [{:keys [mode] [lo hi] :span} (vals uses)
+                                                   :when (and (= mode :write) (< lo hi))] [lo hi]))))
+        (is (= (:shared a) (reduce #(@#'o/cover %1 %2 1) (sorted-map 0 0)
+                                   (for [{:keys [mode span]} (vals uses) :when (not= mode :write)] span))))))
     (is (= (count leases) (count (filter #(= :lease (:mode %))
                                         (mapcat (comp vals :holds) (vals (:allocations model)))))))
     (is (= (count ops) (count (:ops model))))))

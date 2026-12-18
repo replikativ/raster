@@ -5,6 +5,7 @@
   (:require [clojure.test :refer [deftest is run-tests]]
             [d2.owner :as mem]
             [paged-device :as pd]
+            [paged-fixture :as fx]
             [paged-pool :as pool]))
 
 (def config {:layers 2 :d 5 :page-size 4 :physical-pages 12 :pages-per-sequence 4
@@ -14,64 +15,9 @@
 (def d (:d config))
 (def P (:page-size config))
 
-(defn- component [l token which i]
-  ;; Unit amplitude keeps softmax soft, so every history row matters.
-  (float (Math/sin (+ (* l 11) (* token 7) (* which 3) i))))
-
-(defn- qkv [{:keys [batch rows]} work]
-  (let [out (float-array (* (:layers config) batch rows 3 d))]
-    (doseq [l (range (:layers config)) [b w] (map-indexed vector work) :when w
-            [j token] (map-indexed vector (:tokens w)) which (range 3) i (range d)]
-      (aset out (+ (* (+ (* l batch rows) (* b rows) j) 3 d) (* which d) i) (component l token which i)))
-    out))
-
-(defn- reference [l tokens i]
-  ;; Full-history double precision softmax, independent of pages.
-  (let [prefix (subvec tokens 0 (inc i))
-        scores (mapv (fn [t] (/ (reduce + (for [j (range d)]
-                                            (* (component l (tokens i) 0 j) (component l t 1 j))))
-                                (Math/sqrt d))) prefix)
-        peak (apply max scores)
-        weights (mapv #(Math/exp (- % peak)) scores)]
-    (for [j (range d)]
-      (/ (reduce + (map #(* %1 (component l %2 2 j)) weights prefix)) (reduce + weights)))))
-
-(defn- expected-pools
-  "Every routed slot holds its token's K or V. Everything else is NaN."
-  [p]
-  (let [n (* (:physical-pages config) P d)
-        out (into {} (for [l (range (:layers config)) kind [:k :v]]
-                       [(pd/root kind l) (float-array n Float/NaN)]))]
-    (doseq [{:keys [pages tokens]} (vals (:routes @p))
-            [t token] (map-indexed vector tokens)
-            l (range (:layers config)) [kind which] [[:k 1] [:v 2]] i (range d)]
-      (aset (out (pd/root kind l)) (+ (* d (+ (* P (pages (quot t P))) (rem t P))) i)
-            (component l token which i)))
-    out))
-
-(defn- check-pools!
-  "Test oracle only: downloads outside D2 while no work is outstanding."
-  [{:keys [rt buffers]} p]
-  (doseq [[id expected] (expected-pools p)]
-    (let [actual ((:buffer->array rt) (buffers id))]
-      (is (= (map #(Float/floatToRawIntBits %) expected) (map #(Float/floatToRawIntBits %) actual))
-          (str "pool " id)))))
-
-(defn- run!
-  "Step, compare outputs of the active lanes, check the pools."
-  [ctx p shape work]
-  (let [before (mapv #(when % (count (pool/tokens p (:id %)))) work)
-        {:keys [outputs copies descriptor]} (pool/step! p ctx shape work (qkv shape work))
-        ys (pd/read-outputs! ctx shape outputs)
-        rows (:rows shape)]
-    (doseq [[b w] (map-indexed vector work) l (range (:layers config)) j (range rows)
-            :let [row (vec (for [c (range d)] (aget (ys l) (+ (* d (+ (* b rows) j)) c))))]]
-      (if w
-        (let [want (reference l (pool/tokens p (:id w)) (+ (before b) j))]
-          (is (< (reduce max (map #(abs (- %1 %2)) want row)) 1e-4) (str "lane " b " layer " l)))
-        (is (every? zero? row))))
-    (check-pools! ctx p)
-    {:copies copies :descriptor descriptor}))
+(defn- qkv [shape work] (fx/qkv config shape work))
+(defn- check-pools! [ctx p] (fx/check-pools! ctx p))
+(defn- run! [ctx p shape work] (fx/run! ctx p shape work))
 
 (defn- over-read!
   "Negative control, outside D2: extend one lane's length by a single row
@@ -175,7 +121,15 @@
                (update :record-graph! (fn [f] (fn [& args] (swap! counts update :records inc) (apply f args))))
                (update :submit-graph! (fn [f] (fn [& args] (swap! counts update :submits inc) (apply f args)))))]
     (pd/with-pool rt target config #(exercise! % counts))
-    (println "recordings" (:records @counts) "submissions" (:submits @counts))))
+    (println "recordings" (:records @counts) "submissions" (:submits @counts))
+    ;; The same cases with uploads explicitly staged through a pinned ring.
+    (when (= target :cuda-c)
+      (let [counts (atom {:records 0 :submits 0})
+            ht-ring @(requiring-resolve 'host-transfer/with-upload-ring)
+            rt (update rt :record-graph! (fn [f] (fn [& args] (swap! counts update :records inc) (apply f args))))]
+        (pd/with-pool rt target config
+          (fn [ctx] (ht-ring ctx 2 (pd/upload-bytes ctx) #(exercise! % counts))))
+        (println "ring staged: recordings" (:records @counts))))))
 
 (try
   (let [{:keys [fail error]} (run-tests 'paged-cases)]
