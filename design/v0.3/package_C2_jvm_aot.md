@@ -84,10 +84,20 @@ Fixed so far (1,950 → 1,050 µs, lazy JIT 749 µs in the same run):
 
 Open:
 
-* Let-bound `.invk` results stay `Object` (`:preserve-source-call-results?`)
-  so a custom `Number` result is never unboxed wrongly. Eight call sites
-  box, two inside the per-element error reduction. Unboxing needs evidence
-  of the selected method's return carrier.
+* The eight boxing call sites are numeric leaf operations (`min`, `max`,
+  `abs`, `pow`, `sqrt`), two inside the per-element error reduction. The
+  inliner keeps a scalar operation with a descriptor as a call, so that
+  passes and the native backends see the operation and not its body. The
+  JVM backend has no emitter for a descriptor, so it calls the method and
+  receives an `Object` (`:preserve-source-call-results?`, which stays as it
+  is). An experiment that expands these bodies gives 850 µs against 876 µs
+  for the lazy JIT and 1,287 µs unchanged, same run, bitwise equal at t=1
+  (single run on a loaded machine, not G2-grade).
+  Rule for the port: operation identity is kept through the shared passes.
+  The JVM route replaces a scalar operation by its primitive body as its
+  last step before emission. The experiment did this by redefining
+  `inline/canonical-callee`; the port does it as a named step with a
+  dialect.
 * Each `broadcast` allocates a fresh array per stage and step.
 
 ## Workloads and gates
