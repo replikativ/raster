@@ -280,7 +280,7 @@ test/raster/compiler/passes/scalar/cse_test.clj	176
 test/raster/compiler/passes/scalar/dce_test.clj	94
 test/raster/compiler/passes/scalar/effects_test.clj	138
 test/raster/compiler/passes/scalar/host_abstract_value_test.clj	66
-test/raster/compiler/passes/scalar/inline_test.clj	993
+test/raster/ad/inline_test.clj	993
 test/raster/compiler/passes/scalar/mem_merge_test.clj	164
 test/raster/compiler/passes/scalar/peephole_test.clj	32
 test/raster/compiler/passes/scalar/resolve_alength_test.clj	15

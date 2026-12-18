@@ -24,6 +24,7 @@
             [raster.compiler.core.inference :as inference]
             [raster.compiler.core.util :as util]
             [raster.compiler.ad.bind-ctx :as bind-ctx]
+            [raster.compiler.passes.scalar.inline.dispatch :as inline-dispatch]
             [raster.ad.tangent :as tangent]))
 
 ;; ================================================================
@@ -183,22 +184,13 @@
   [x]
   (tangent/tangent-tag (arg-tag x)))
 
-(def ^:private emission-resolver
-  "inline.clj's single-call devirtualizer (resolve-call-with-tags), loaded
-  lazily via requiring-resolve — genuine cycle (inline requires templates),
-  and the interpreted runtime-AD path may instantiate templates before the
-  compiler pass namespaces are loaded."
-  (delay (try (requiring-resolve
-               'raster.compiler.passes.scalar.inline/resolve-call-with-tags)
-              (catch Throwable _ nil))))
-
 (defn- resolve-emitted-expr
   "Emission-time devirtualization of an emitted gradient expression (the
   LIVE successor of the abandoned resolve-emitted-calls path). Inside-out:
   resolves each generic deftm call using ONLY carried tags — symbol
   :raster.type/tag metadata (primal args / Π-tagged grad syms), `env`
   (tags of earlier bindings in the same emission), literals, and the
-  result tags of already-resolved nested calls. inline's
+  result tags of already-resolved nested calls. The inliner's
   resolve-call-with-tags resolves a call ONLY when every arg tag is known;
   otherwise the form is returned unchanged (the no-guessing property —
   an untagged emission is byte-identical to the pre-tagging path).
@@ -206,19 +198,17 @@
   specializations are created at emission rather than as a later-pass
   side effect (the pipeline.clj fixpoint-finalize cold-compile hazard)."
   [expr env]
-  (if-let [resolve-call @emission-resolver]
-    (letfn [(walk [e]
-              (if (and (seq? e) (seq e) (not= 'quote (first e)))
-                (let [args (map walk (rest e))
-                      e' (if (= (seq args) (seq (rest e)))
-                           e
-                           (with-meta (apply list (first e) args) (meta e)))]
-                  (if (and (symbol? (first e')) (namespace (first e')))
-                    (or (resolve-call e' env) e')
-                    e'))
-                e))]
-      (walk expr))
-    expr))
+  (letfn [(walk [e]
+            (if (and (seq? e) (seq e) (not= 'quote (first e)))
+              (let [args (map walk (rest e))
+                    e' (if (= (seq args) (seq (rest e)))
+                         e
+                         (with-meta (apply list (first e) args) (meta e)))]
+                (if (and (symbol? (first e')) (namespace (first e')))
+                  (or (inline-dispatch/resolve-call-with-tags e' env) e')
+                  e'))
+              e))]
+    (walk expr)))
 
 (defn- stamp-emitted-bindings
   "Post-process the bindings a grads-fn just emitted (plan 1c):

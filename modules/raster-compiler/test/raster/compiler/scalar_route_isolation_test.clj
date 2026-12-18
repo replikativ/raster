@@ -6,6 +6,11 @@
             [raster.compiler.ir.scalar-dialects :as dialects]
             [raster.compiler.ir.semantic-fingerprint :as fingerprint]
             [raster.compiler.passes.region-copy :as region-copy]
+            [raster.compiler.passes.scalar.inline :as inline]
+            [raster.compiler.passes.scalar.inline.callee :as inline-callee]
+            [raster.compiler.passes.scalar.inline.dispatch :as inline-dispatch]
+            [raster.compiler.passes.scalar.inline.invk :as inline-invk]
+            [raster.compiler.passes.scalar.local-products :as local-products]
             [raster.compiler.passes.scalar.cse :as cse]
             [raster.compiler.passes.scalar.dce :as dce]
             [raster.compiler.passes.scalar.effects :as effects]
@@ -50,5 +55,22 @@
                                                   {:simplify? true :active-params '[x y]
                                                    :dtype :double})))))
     (is (fingerprint/equivalent? form form))
+    (let [source '(let* [a (raster.numeric/+ x y)
+                         p [a (raster.numeric/* a x)]]
+                    (if (clojure.core/nil? a) 0.0 (clojure.core/nth p 1)))]
+      (binding [inline-callee/*param-env* '{x double y double}]
+        (doseq [inlined [(inline/lower-to-ad-primitives source)
+                         (inline/inline-deftm-calls source)
+                         (inline/expand-for-backends source 3 '{x double y double})
+                         (inline-dispatch/resolve-generic-deftm-calls source '{x double y double})]]
+          (is (= 'let* (first inlined)))
+          (is (= (first inlined) (first (inline-invk/flatten-nested-lets inlined))))))
+      (is (= 'let* (first (inline/inline-transparent-lexical-calls source '{x double y double}))))
+      (let [application '(let* [vg ((raster.ad.reverse/value+grad (var f)) x)] vg)]
+        (is (= application (inline/inline-deftm-calls application))
+            "with no AD client installed, AD applications stay unchanged"))
+      (let [lowered (local-products/lower-local-products source)]
+        (is (not-any? #{'clojure.core/nth} (tree-seq coll? seq lowered))
+            "the nonescaping product is replaced by its fields")))
     (is (empty? (filter excluded? (loaded-libs)))
         (str "Loaded: " (vec (sort (filter excluded? (loaded-libs))))))))

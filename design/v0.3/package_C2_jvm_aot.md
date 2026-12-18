@@ -60,9 +60,13 @@ Not in C2, each with its reason:
    is an AD client: it requires `raster.ad.accumulation`, and it is the
    only consumer of the result types that come from the KernelBody lowerer
    (`scalar-expression-body`, V5). Split it. The scalar part moves to the
-   compiler and asks `normal-return` for presence. The projection stays
-   with AD and installs itself through the registration point of cut 2.
-   No second typing check is written.
+   compiler. The projection stays with AD and installs itself through a
+   registration point on the scalar pass. No second typing check is
+   written. `normal-return` does not know that a checked primitive result
+   is never nil, so that fact still comes from the lowerer, through the
+   same registration. Without it the scalar pass refines less and stays
+   sound. The fact provider moves to the lowerer's owner when V5 is lifted
+   (C1); today `raster.ad.local-products` installs it.
 5. The compiler takes hardware as data and never probes a driver (§5.3).
    The JVM route reaches no launch planning. Record the probe in
    `segop` and `opencl-pass/derive-param-types` in `pipeline` as D1
@@ -116,7 +120,9 @@ Open:
 | G2 | Phase A harness (`-m raster.phase-a record lorenz`) on the new entry, under its load guard. The median is at or below the lazy JIT in the same run. A surviving-dispatch warning on a gated workload is a failure |
 | Isolation | `bin/check-ports`, with the new units in [ports.edn](ports.edn) |
 
-Line budget: source 7,500, tests 2,500.
+Line budget: source 7,500, tests 3,200. The test budget was 2,500. Slices
+1 and 2 moved 2,536 lines of existing unit tests with their sources, and
+the entry and gate tests are still to come.
 
 ## Removals in the same series
 

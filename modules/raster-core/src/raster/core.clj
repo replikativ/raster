@@ -67,7 +67,7 @@
   (delay (requiring-resolve 'raster.compiler.backend.jvm.bytecode/compile-typed-impl!)))
 
 (def ^:private inline-ad-applications-fn
-  (delay (requiring-resolve 'raster.compiler.passes.scalar.inline/inline-ad-applications)))
+  (delay (requiring-resolve 'raster.ad.inline/inline-ad-applications)))
 
 (def ^:private invalidate-callsites-fn
   (delay (requiring-resolve 'raster.runtime.callsites/invalidate!)))
@@ -444,7 +444,7 @@
               effective-body fresh-body
               ;; Use the same retained AD program as AOT, without expanding ordinary
               ;; helper boundaries or rewalking its typed conversions. Lazy resolution
-              ;; avoids the scalar.inline -> raster.core namespace cycle.
+              ;; avoids the raster.ad.inline -> raster.core namespace cycle.
               effective-body
               (if (some '#{raster.ad.reverse/value+grad raster.ad.reverse/grad}
                         (tree-seq coll? seq effective-body))

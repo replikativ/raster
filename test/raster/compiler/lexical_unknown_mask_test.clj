@@ -2,7 +2,7 @@
   (:require [clojure.test :refer [deftest is]]
             [raster.compiler.core.inference :as inf]
             [raster.compiler.core.walker :as walker]
-            [raster.compiler.passes.scalar.inline :as inline]
+            [raster.compiler.passes.scalar.inline.dispatch :as inline-dispatch]
             [raster.compiler.pipeline :as pipeline]))
 
 (def environments [{'x 'long} {'x {:tag 'long}}])
@@ -67,7 +67,7 @@
         original (eval (list 'fn ['x 'unknown-source] expression))]
     (is (= "reference" (original 1 (fn [] "reference"))))
     (doseq [env environments]
-      (let [projected (inline/resolve-generic-deftm-calls expression env)
+      (let [projected (inline-dispatch/resolve-generic-deftm-calls expression env)
             result-binding (first (second projected))
             transformed (eval (list 'fn ['x 'unknown-source] projected))]
         (is (nil? (:tag (meta result-binding))))
@@ -81,7 +81,7 @@
   (let [use (with-meta 'x {:tag 'long :raster.type/tag 'long})
         expression (list 'let* ['x '(unknown-source)] use)]
     (doseq [env environments]
-      (doseq [projected [(inline/resolve-generic-deftm-calls expression env)
+      (doseq [projected [(inline-dispatch/resolve-generic-deftm-calls expression env)
                         (#'pipeline/tag-binding-types expression env)]]
         (is (nil? (:tag (meta (last projected)))))
         (is (nil? (:raster.type/tag (meta (last projected)))))))))
@@ -93,7 +93,7 @@
       (is (= 'double (inf/infer-arg-tag expression env)))
       (is (= [nil] (inf/infer-result-tags expression env *ns*))
           "a binder hint does not certify an unknown initializer's return alternatives")
-      (doseq [projected [(inline/resolve-generic-deftm-calls expression env)
+      (doseq [projected [(inline-dispatch/resolve-generic-deftm-calls expression env)
                         (#'pipeline/tag-binding-types expression env)]]
         (is (= 'double (inf/hint-tag (first (second projected)))))))))
 
@@ -110,7 +110,7 @@
         expression (list 'loop* ['x '(unknown-source) 'y use] 'y)
         source (list 'let* ['result expression] 'result)]
     (doseq [env environments]
-      (let [projected (inline/resolve-generic-deftm-calls source env)
+      (let [projected (inline-dispatch/resolve-generic-deftm-calls source env)
             loop-expression (second (second projected))
             second-initializer (nth (second loop-expression) 3)]
         (is (nil? (inf/hint-tag second-initializer)))
@@ -142,7 +142,7 @@
         expression (list 'let* ['result (list 'raster.par/reduce 'acc '(unknown-source) 'i 0 use)]
                          'result)]
     (doseq [env [{'acc 'long} {'acc {:tag 'long}}]]
-      (let [projected (inline/resolve-generic-deftm-calls expression env)
+      (let [projected (inline-dispatch/resolve-generic-deftm-calls expression env)
             reduction (second (second projected))
             accumulator-use (last reduction)]
         (is (nil? (:tag (meta accumulator-use))))

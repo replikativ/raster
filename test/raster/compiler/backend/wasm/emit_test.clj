@@ -12,7 +12,7 @@
             [raster.compiler.pipeline :as pl]
             [raster.compiler.backend.wasm.emit :as we]
             [raster.compiler.backend.wasm.node-util :as node]
-            [raster.compiler.passes.scalar.inline :as inl])
+            [raster.compiler.passes.scalar.inline.callee :as inl])
   (:import [com.dylibso.chicory.wasm Parser]
            [com.dylibso.chicory.runtime Instance]))
 

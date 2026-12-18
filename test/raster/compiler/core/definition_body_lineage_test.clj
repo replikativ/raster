@@ -5,6 +5,7 @@
             [raster.compiler.core.inference :as inference]
             [raster.compiler.core.types :as types]
             [raster.compiler.core.method-entry :as entry]
+            [raster.ad.local-products]
             [raster.compiler.passes.scalar.local-products :as products]
             [raster.compiler.passes.scalar.normal-return :as normal]))
 

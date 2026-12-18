@@ -11,7 +11,7 @@
             [raster.ad.normalized-program-bundle :as canonical]
             [raster.compiler.ir.soac-dialect :as soac]
             [raster.compiler.passes.parallel.typed-soac-frontend :as frontend]
-            [raster.compiler.passes.scalar.inline :as inline]))
+            [raster.compiler.passes.scalar.inline.invk :as inline-invk]))
 
 ;; Pointwise prediction spaces, not a claim that vector-latent regression, records,
 ;; general equation chains or the default AD engine have migrated.
@@ -46,7 +46,7 @@
                                  (= v #'gaussian-score) (assoc 'sigma :double))}]
     (frontend/form->program
      (frontend/normalize-source
-      (inline/flatten-nested-lets (list 'let* [result body] result)) options) options)))
+      (inline-invk/flatten-nested-lets (list 'let* [result body] result)) options) options)))
 
 (deftest actual-density-maps-compose-with-ordered-sum-and-excluded-data
   (doseq [[v dt array cast h tolerance oracle derivative]

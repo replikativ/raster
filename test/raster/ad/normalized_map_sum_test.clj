@@ -8,7 +8,7 @@
             [raster.compiler.ir.soac-dialect :as soac]
             [raster.compiler.passes.parallel.typed-soac-frontend :as frontend]
             [raster.compiler.passes.parallel.typed-soac-route :as route]
-            [raster.compiler.passes.scalar.inline :as inline]
+            [raster.compiler.passes.scalar.inline.invk :as inline-invk]
             [raster.core :as core :refer [deftm]]
             [raster.arrays :as ra]
             [raster.numeric :as n]
@@ -29,7 +29,7 @@
         options {:dtype dt :array-types {'xs dt 'weights dt} :scalar-types {'size :long}}]
     (frontend/form->program
      (frontend/normalize-source
-      (inline/flatten-nested-lets (list 'let* [result body] result)) options) options)))
+      (inline-invk/flatten-nested-lets (list 'let* [result body] result)) options) options)))
 
 (defn- source [dt]
   (let [zero (if (= dt :float) (float 0.0) 0.0)

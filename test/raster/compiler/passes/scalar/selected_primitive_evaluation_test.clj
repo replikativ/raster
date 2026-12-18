@@ -4,6 +4,7 @@
             [raster.core :as core :refer [deftm]]
             [raster.numeric :as n]
             [raster.compiler.core.method-entry :as entry]
+            [raster.ad.local-products]
             [raster.compiler.passes.scalar.local-products :as products]
             [raster.compiler.passes.scalar.normal-return :as normal]
             [raster.compiler.passes.parallel.scalar-expression-body :as scalar]))

@@ -163,6 +163,8 @@ compiler	raster.runtime.microbench	101				support
 compiler	raster.compiler.passes.parallel.device	92	5	738	0	
 compiler	raster.compiler.passes.scalar.rewalk	87	1	57	23	
 compiler	raster.ad.accumulation	86	3	0	88	reverse AD (may become raster-ad)
+compiler	raster.ad.inline	664	2	0	0	reverse AD (may become raster-ad); split from scalar.inline in C2
+compiler	raster.ad.local-products	64	1	0	0	reverse AD (may become raster-ad); split from scalar.local-products in C2
 compiler	raster.compiler.backend.jvm.source-owner	85	2	1090	85	
 compiler	raster.compiler.passes.parallel.descriptors	85	3	325	0	Proposed core with ir.par. Required in bytecode split analysis.
 compiler	raster.compiler.ir.structured-control-schedule	84	5	2363	0	

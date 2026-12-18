@@ -4,6 +4,8 @@
             [raster.compiler.pipeline :as pipeline]
             [raster.compiler.passes.scalar.simplify :as simplify]
             [raster.compiler.passes.scalar.inline :as inline]
+            [raster.compiler.passes.scalar.inline.callee :as inline-callee]
+            [raster.ad.inline :as ad-inline]
             [raster.compiler.passes.scalar.soa-lower :as soa-lower]
             [raster.compiler.passes.scalar.local-products :as local-products]
             [raster.compiler.passes.parallel.structured-control-route :as structured-route]
@@ -349,14 +351,14 @@
            [{:target-device :ocl:probe} false [false true]]
            [{} true [false true]]]]
     (let [seen (atom [])]
-      (binding [inline/*owned-jvm-calls?* true
-                inline/*inline-scalar-bodies?* inherited]
+      (binding [ad-inline/*owned-jvm-calls?* true
+                inline-callee/*inline-scalar-bodies?* inherited]
         (runner-probe runner
                       (fn [source _]
-                        (swap! seen conj [inline/*owned-jvm-calls?* inline/*inline-scalar-bodies?*])
+                        (swap! seen conj [ad-inline/*owned-jvm-calls?* inline-callee/*inline-scalar-bodies?*])
                         source)
                       (fn [& _]
-                        (swap! seen conj [inline/*owned-jvm-calls?* inline/*inline-scalar-bodies?*]))
+                        (swap! seen conj [ad-inline/*owned-jvm-calls?* inline-callee/*inline-scalar-bodies?*]))
                       observer opts))
       (is (= [expected [true inherited]] @seen)))))
 

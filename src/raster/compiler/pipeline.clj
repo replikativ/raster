@@ -26,6 +26,9 @@
             [raster.compiler.passes.scalar.dce :as dce]
             [raster.compiler.passes.scalar.cse :as cse]
             [raster.compiler.passes.scalar.inline :as inline]
+            [raster.compiler.passes.scalar.inline.callee :as inline-callee]
+            [raster.compiler.passes.scalar.inline.dispatch :as inline-dispatch]
+            [raster.compiler.passes.scalar.inline.invk :as inline-invk]
             [raster.compiler.passes.scalar.buffer-fuse :as buffer-fuse]
             [raster.compiler.passes.scalar.rewalk :as rewalk]
             [raster.compiler.ir.par :as par]
@@ -72,6 +75,7 @@
             [raster.ad.purity :as purity]
             ;; Load AD declarations before inspecting template/effect boundaries.
             [raster.ad.reverse]
+            [raster.ad.inline :as ad-inline]
             [raster.compiler.core.util :as util]
             [raster.compiler.ad.mode-select :as mode-select]
             [raster.compiler.passes.parallel.device :as device]
@@ -369,7 +373,7 @@
   (let [;; Normalize multi-body let FIRST — before inlining can drop effects
         normalized (normalize-let-body form)
         result (if (:inline? opts)
-                 (with-bindings {#'inline/*param-env* (:param-env opts)}
+                 (with-bindings {#'inline-callee/*param-env* (:param-env opts)}
                    (inline/lower-to-ad-primitives normalized))
                  normalized)
         ;; Ensure result is a let* form (dialect requirement)
@@ -754,7 +758,7 @@
           ;; introduced new bindings without type metadata
           tagged (tag-binding-types (:form dce-result) (:param-env opts))
           ;; Resolve any remaining generic dispatch calls
-          resolved (inline/resolve-generic-deftm-calls tagged (:param-env opts))
+          resolved (inline-dispatch/resolve-generic-deftm-calls tagged (:param-env opts))
           surviving (dispatch-diagnostics resolved opts)
           remaining (count surviving)
           op-freq (frequencies (map first surviving))
@@ -790,7 +794,7 @@
   [form opts]
   (if (form/binding-form? form)
     (let [result (buffer-fuse/fuse-let form :dtype (:dtype opts) :param-env (:param-env opts))
-          resolved (inline/resolve-generic-deftm-calls (:form result) (:param-env opts))]
+          resolved (inline-dispatch/resolve-generic-deftm-calls (:form result) (:param-env opts))]
       (assoc result :form resolved))
     {:form form :stats {:fused 0 :fresh-allocs 0 :unchanged 0}}))
 
@@ -839,7 +843,7 @@
         ;; wrappers after expansion. Normalize those once at shared semantic
         ;; admission, without moving work out of calls or vector operands.
         source (if (device/gpu-target? (:target-device opts))
-                 (inline/flatten-nested-lets source)
+                 (inline-invk/flatten-nested-lets source)
                  source)
         ;; A public array's backing capacity is independent of each traversal.
         ;; Semantic owners must prove their logical access footprint separately.
@@ -1211,9 +1215,9 @@
 
 (defn- execute-pass
   [source pass-key pass-fn target opts validation-start]
-  (let [result (binding [inline/*owned-jvm-calls?* (boolean (:owned-jvm-calls? opts))
-                         inline/*inline-scalar-bodies?*
-                         (or inline/*inline-scalar-bodies?*
+  (let [result (binding [ad-inline/*owned-jvm-calls?* (boolean (:owned-jvm-calls? opts))
+                         inline-callee/*inline-scalar-bodies?*
+                         (or inline-callee/*inline-scalar-bodies?*
                              (device/gpu-target? (:target-device opts)))]
                  (pass-fn source opts))
         transformed (pass-result-form result)]
@@ -1309,12 +1313,12 @@
         ;; GPU sessions enter with a walked deftm body, bypassing the forward pipeline's
         ;; fixpoint/expand stages. Reuse that same shared expansion here so scalar helpers
         ;; and source constants reach TypedSOAC as expressions, not opaque calls/vars.
-        source (binding [inline/*inline-scalar-bodies?* true
-                         inline/*preserve-canonical-intrinsics?* true]
+        source (binding [inline-callee/*inline-scalar-bodies?* true
+                         inline-callee/*preserve-canonical-intrinsics?* true]
                  (-> source
-                     (inline/resolve-generic-deftm-calls (:param-env opts))
+                     (inline-dispatch/resolve-generic-deftm-calls (:param-env opts))
                      (inline/expand-for-backends 3 (:param-env opts))
-                     (inline/resolve-generic-deftm-calls (:param-env opts))))
+                     (inline-dispatch/resolve-generic-deftm-calls (:param-env opts))))
         typed (semantic-program-attempt source opts
                                         (abstract-machine-for-target target-device
                                                                      (:target-descriptor opts)))
@@ -2520,7 +2524,7 @@
         ;; aligned with V8's ~1250-node wasm inline-eligibility, so only genuinely
         ;; large callees outline; fusable (loop/par) callees always inline. JVM/GPU
         ;; leave the limit nil (inline all + split.clj). See .internal notes.
-        form (binding [inline/*inline-size-limit* (or inline/*inline-size-limit* 1200)]
+        form (binding [inline-callee/*inline-size-limit* (or inline-callee/*inline-size-limit* 1200)]
                (run-passes raw-form forward-passes opts))
         d-params (:raster.core/deftm-params (meta resolved))
         d-tags   (:raster.core/deftm-tags (meta resolved))
@@ -2604,7 +2608,7 @@
                  (if (empty? pending)
                    {:by-key by-key :root-ck root-ck}
                    (let [impl (peek pending), more (pop pending)
-                         rkey (inline/recursion-key impl)]
+                         rkey (inline-callee/recursion-key impl)]
                      (cond
                        (= rkey root-rkey)            ; self-call → resolves to the root fn
                        (recur more by-key impl)
@@ -2612,7 +2616,7 @@
                        (recur more by-key root-ck)
                        :else
                        (let [cv   (resolve rkey)
-                             spec (assoc (wasm-kernel-spec cv dtype (str (clojure.core/name (inline/recursion-key impl))) wasm-simd?)
+                             spec (assoc (wasm-kernel-spec cv dtype (str (clojure.core/name (inline-callee/recursion-key impl))) wasm-simd?)
                                          :call-key impl :export? false)]
                          (recur (into more (discover-callees (:ir spec)))
                                 (assoc by-key impl spec) root-ck))))))

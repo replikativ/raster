@@ -97,4 +97,16 @@
            :sources [raster.compiler.passes.scalar.simplify raster.compiler.passes.scalar.pe
                      raster.compiler.passes.scalar.rewalk]
            :tests [raster.compiler.passes.scalar.simplify-test raster.compiler.simplify-test
-                   raster.compiler.pe-test raster.compiler.passes.scalar.rewalk-test]}]}]
+                   raster.compiler.pe-test raster.compiler.passes.scalar.rewalk-test]}
+          {:owner :c2/inline
+           :sources [raster.compiler.passes.scalar.inline raster.compiler.passes.scalar.inline.callee
+                     raster.compiler.passes.scalar.inline.invk raster.compiler.passes.scalar.inline.dispatch]
+           :tests [raster.compiler.passes.scalar.inline-test]}
+          {:owner :c2/local-products
+           :sources [raster.compiler.passes.scalar.local-products raster.compiler.passes.scalar.normal-return
+                     raster.compiler.core.value-product]
+           :tests [raster.compiler.passes.scalar.local-products-test
+                   raster.compiler.passes.scalar.normal-return-test raster.compiler.core.value-product-test]}
+          {:owner :c2/source-owner
+           :sources [raster.compiler.backend.jvm.source-owner raster.compiler.core.ordered-call]
+           :tests [raster.compiler.backend.jvm.source-owner-test raster.compiler.core.ordered-call-test]}]}]

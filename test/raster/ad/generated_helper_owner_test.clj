@@ -3,7 +3,8 @@
             [raster.ad.reverse :as reverse]
             [raster.compiler.core.method-entry :as entry]
             [raster.compiler.backend.jvm.source-owner :as source-owner]
-            [raster.compiler.passes.scalar.inline :as inline]
+            [raster.compiler.passes.scalar.inline.callee :as inline-callee]
+            [raster.ad.inline :as ad-inline]
             [raster.core :as core]
             [raster.par]
             [raster.arrays]
@@ -74,10 +75,10 @@
                          ;; Even a malformed owner must not become unowned source.
                          :raster.compiler/source-owner nil}))]
         (is (= :unprojected-jvm-source-owner
-               (try (#'inline/try-resolve-walked-body v)
+               (try (#'inline-callee/try-resolve-walked-body v)
                     (catch clojure.lang.ExceptionInfo e (:reason (ex-data e))))))
         (is (= :unprojected-jvm-source-owner
-               (try (#'inline/resolve-deftm-for-ad (symbol (str (ns-name scope)) "owned"))
+               (try (#'ad-inline/resolve-deftm-for-ad (symbol (str (ns-name scope)) "owned"))
                     (catch clojure.lang.ExceptionInfo e (:reason (ex-data e))))))
         (is (= :unprojected-jvm-source-owner
                (try (reverse/value+grad v)

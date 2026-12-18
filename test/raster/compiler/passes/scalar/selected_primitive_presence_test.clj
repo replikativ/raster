@@ -5,6 +5,7 @@
             [raster.numeric :as n]
             [raster.compiler.core.method-entry :as entry]
             [raster.compiler.passes.parallel.scalar-expression-body :as scalar]
+            [raster.ad.local-products]
             [raster.compiler.passes.scalar.local-products :as products]))
 
 (defn- selected-product []

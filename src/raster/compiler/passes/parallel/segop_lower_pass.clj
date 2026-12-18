@@ -24,7 +24,7 @@
             [raster.compiler.passes.parallel.scheduled-equation-graph :as equation-graph]
             [raster.compiler.passes.parallel.typed-soac-route :as typed-route]
             [raster.compiler.passes.parallel.typed-soac-resident :as resident]
-            [raster.compiler.passes.scalar.inline :as inline]
+            [raster.compiler.passes.scalar.inline.invk :as inline-invk]
             [raster.compiler.passes.scalar.effects :as effects]
             [raster.compiler.ir.form :as form]
             [clojure.set :as set]))
@@ -732,16 +732,16 @@
                                             [:binding sym]
                                             [:body (- idx original-binding-count)])])
                                    (partition 2 (second normalized))))
-            form (->> (inline/flatten-nested-lets
+            form (->> (inline-invk/flatten-nested-lets
                        normalized {:binding-origins binding-origins
                                    :body-origin [:body (max 0 (dec original-body-count))]})
                       util/normalize-let-body
                       util/uniquify-rebindings)
-            exposed (inline/expose-parallel-unary-spines
+            exposed (inline-invk/expose-parallel-unary-spines
                      form (concat (keys (:scalar-types opts)) (keys (:array-types opts))
                                   (keys (:values opts))))
             form (util/uniquify-rebindings
-                  (inline/flatten-nested-lets
+                  (inline-invk/flatten-nested-lets
                    exposed {:binding-origins (into {} (map (fn [[id _]]
                                                            [id (:raster.compiler/lexical-origin (meta id))]))
                                                    (partition 2 (second form)))

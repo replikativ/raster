@@ -4,7 +4,7 @@
             [raster.numeric :as numeric]
             [raster.arrays :as arrays]
             [raster.ad.reverse :as reverse]
-            [raster.compiler.passes.scalar.inline :as inline]))
+            [raster.ad.inline :as ad-inline]))
 
 (deftm square-loss [x :- Double] :- Double (* x x))
 
@@ -16,7 +16,7 @@
                       vg ((raster.ad.reverse/value+grad
                            (var raster.compiler.backend.jvm.jit-ad-test/overloaded-loss)) local)
                       gradient (clojure.core/nth vg 1)] gradient)
-        transformed (inline/inline-ad-applications source {'x 'double})
+        transformed (ad-inline/inline-ad-applications source {'x 'double})
         f (eval (list 'fn '[x] transformed))]
     (is (= (float 6.0) (f 3.0)))
     (is (instance? Float (f 3.0)))))
@@ -68,7 +68,7 @@
                                             (var raster.compiler.backend.jvm.jit-ad-test/square-loss))
                                            (draw)) :not-taken)] answer)
                   '(loop* [i 0] (if (< i 3) (recur (inc i)) i))]]
-    (is (= source (inline/inline-ad-applications source {'x 'double})))))
+    (is (= source (ad-inline/inline-ad-applications source {'x 'double})))))
 
 (deftest ad-tuple-projection-does-not-cross-shadowing-or-quotation
   (let [nested '(let* [vg [:shadowed]] (clojure.core/nth vg 0))
@@ -79,7 +79,7 @@
                                   (var raster.compiler.backend.jvm.jit-ad-test/square-loss)) x)
                            'nested nested 'caught caught 'quoted quoted]
                      '[nested caught quoted])
-        transformed (inline/inline-ad-applications source {'x 'double})
+        transformed (ad-inline/inline-ad-applications source {'x 'double})
         bindings (into {} (map vec (partition 2 (second transformed))))]
     (is (= nested (get bindings 'nested)))
     (is (= caught (get bindings 'caught)))

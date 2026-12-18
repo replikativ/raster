@@ -1,19 +1,43 @@
 (ns raster.compiler.passes.scalar.local-products
   "Closed lexical presence refinement and nonescaping local vector replacement.
-   No calls are evaluated or arithmetic reassociated. An approved optional
-   scalar sum projects to addition only with independent present, homogeneous
-   producer carriers and the existing checked scalar lowerer. Owners retaining
-   definition-freshness guards must capture dependencies before projection. Fields
-   are snapshotted in source order; escaping products retain their source form."
+   No calls are evaluated or arithmetic reassociated. Fields are snapshotted in
+   source order; escaping products retain their source form.
+
+   A client may install one accumulation projection with
+   `register-accumulation-projection!`. It rewrites a call it approves once its
+   operands are lowered, and may contribute checked scalar result facts for the
+   bindings it later reads. Owners retaining definition-freshness guards must
+   capture dependencies before projection."
   (:require [raster.compiler.ir.form :as form]
-            [raster.ad.accumulation :as accumulation]
             [raster.compiler.core.op-descriptor :as descriptor]
             [raster.compiler.core.value-product :as value-product]
             [raster.compiler.core.dtype :as dtype]
             [raster.compiler.core.inference :as inference]
-            [raster.compiler.passes.parallel.scalar-expression-body :as scalar-body]
             [raster.compiler.passes.scalar.normal-return :as normal-return]
             [raster.compiler.core.util :as util]))
+
+(defonce ^:private accumulation-projection
+  ;; {:facts (fn [scope init]) :project (fn [env expression])}, or nil.
+  (atom nil))
+
+(defn register-accumulation-projection!
+  "Install the accumulation projection. Its owner calls this when it loads; a
+   later registration replaces the earlier one.
+
+   :project (fn [env expression]) -> a replacement for the call `expression`,
+     whose operands are already lowered, or nil. `env` maps each visible binder
+     to its `binding-fact`.
+   :facts (fn [scope init]) -> nil or {:present? true :scalar-type dtype}, a
+     checked normal-return result fact for a binding initializer that `fact`, a
+     primitive cast and literal analysis did not establish. It is consulted
+     before `normal-return/result-fact`."
+  [{:keys [facts project] :as projection}]
+  (when-not (and (ifn? facts) (ifn? project))
+    (throw (ex-info "An accumulation projection supplies :facts and :project"
+                    {:reason :invalid-accumulation-projection
+                     :keys (set (keys projection))})))
+  (reset! accumulation-projection projection)
+  nil)
 
 (defn- literal? [x]
   (or (nil? x) (boolean? x) (number? x) (string? x) (keyword? x) (char? x)))
@@ -96,7 +120,10 @@
                       {:reason :local-product-budget})))
     (swap! *conditional-expansion-budget* - cost)))
 
-(defn- binding-fact [scope id init]
+(defn binding-fact
+  "The lexical fact of binding `id` to `init` in `scope`: presence, literal value,
+   checked scalar result type and producer scalar type."
+  [scope id init]
   (let [known (or (fact scope init)
                   ;; A real primitive conversion cannot return nil. This is a
                   ;; normal-return fact, not permission to remove its source
@@ -105,17 +132,8 @@
                     (let [type (some-> (descriptor/semantic-op init)
                                        descriptor/cast-result-tag dtype/dtype-for-scalar-tag)]
                       (cond-> {:present? true} type (assoc :scalar-type type))))
-                  (when-let [proof (and (seq? init)
-                                       (descriptor/scalar-op? (descriptor/semantic-op init))
-                                       (scalar-body/checked-primitive-result
-                                        init (into {} (keep (fn [argument]
-                                                             (when-let [type (:producer-scalar-type (get scope argument))]
-                                                               [argument type])))
-                                                   (descriptor/call-args init))))]
-                    {:present? true :scalar-type (:type proof)}))
-        known (or known
-                  (when-let [proof (scalar-body/checked-selected-primitive-result init)]
-                    {:present? true :scalar-type (:type proof)})
+                  (when-let [{:keys [facts]} @accumulation-projection]
+                    (facts scope init))
                   (let [result (normal-return/result-fact init scope)]
                     (when (= :present (:presence result))
                       (assoc result :present? true))))
@@ -127,37 +145,6 @@
       (:present? known) (assoc :presence :present)
       producer-type (assoc :producer-scalar-type producer-type)
       (and (:scalar-type known) retained) (assoc :scalar-type retained))))
-
-(defn- project-scalar-accumulation [env expression]
-  (when (accumulation/approved-call? expression)
-    (let [arguments (:arguments (descriptor/call-description expression))
-          facts (mapv (fn [argument]
-                        (let [known (binding-fact env (gensym "sum_operand__") argument)
-                              dt (:producer-scalar-type known)]
-                          (when (and dt (= dt (:scalar-type known))
-                                     (or (:present? known)
-                                         (and (contains? known :literal) (some? (:literal known)))))
-                            {:present? true :dtype dt}))) arguments)]
-      (accumulation/project-checked-addition
-       expression facts
-       (fn [addition dt]
-         ;; Validate the selected operation using independently established
-         ;; producer widths. Proxies are proof inputs, not emitted temporaries:
-         ;; original operands and their evaluation order remain unchanged.
-         (let [ports [(gensym "sum_left__") (gensym "sum_right__")]
-               probe (with-meta (apply list (first addition) ports) (meta addition))
-               proof (scalar-body/checked-primitive-result probe (zipmap ports (repeat dt)))]
-           (= dt (:type proof))))))))
-
-(defn- project-array-accumulation [env expression]
-  (when (accumulation/approved-call? expression)
-    (let [facts (mapv #(normal-return/result-fact % env)
-                      (:arguments (descriptor/call-description expression)))]
-      (accumulation/project-checked-array-addition
-       expression facts
-       (fn [addition tag]
-         (= {:presence :present :array-tag tag}
-            (normal-return/result-fact addition env)))))))
 
 (defn- lower-let [env expression products?]
   (let [[head bindings & body] expression]
@@ -275,8 +262,9 @@
 
     (seq? expression)
     (let [lowered (relist expression (map #(lower env % products?) expression))]
-      (or (project-scalar-accumulation env lowered)
-          (project-array-accumulation env lowered) lowered))
+      (or (when-let [{:keys [project]} @accumulation-projection]
+            (project env lowered))
+          lowered))
     (vector? expression) (with-meta (mapv #(lower env % products?) expression) (meta expression))
     (map? expression) (into (empty expression) (map (fn [[k v]] [(lower env k products?) (lower env v products?)])) expression)
     (set? expression) (into (empty expression) (map #(lower env % products?)) expression)

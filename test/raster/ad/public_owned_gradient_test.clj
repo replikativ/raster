@@ -7,7 +7,7 @@
             [raster.ad.reverse :as reverse]
             [raster.compiler.pipeline :as pipeline]
             [raster.compiler.core.value-completion :as completion]
-            [raster.compiler.passes.scalar.inline :as inline]))
+            [raster.ad.inline :as ad-inline]))
 
 (deftm response [amplitude :- Double kappa :- Double exposure :- Double] :- Double
   (n/* amplitude (n// exposure (n/+ kappa exposure))))
@@ -120,8 +120,8 @@
 
 (deftest portable-source-inliner-does-not-drop-a-private-bytecode-owner
   (is (= :unprojected-jvm-source-owner
-         (try (binding [inline/*owned-jvm-calls?* false]
-                (inline/inline-value+grad-call
+         (try (binding [ad-inline/*owned-jvm-calls?* false]
+                (ad-inline/inline-value+grad-call
                  {:var-sym 'raster.ad.public-owned-gradient-test/tail-factor
                   :args ['theta 'exposure] :mode :value+grad :options [:wrt [0]]}
                  :param-env {'theta 'doubles 'exposure 'double}))

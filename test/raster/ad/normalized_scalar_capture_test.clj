@@ -12,7 +12,7 @@
             [raster.compiler.ir.soac-dialect :as soac]
             [raster.compiler.ir.semantic-fingerprint :as fingerprint]
             [raster.compiler.passes.parallel.typed-soac-frontend :as frontend]
-            [raster.compiler.passes.scalar.inline :as inline]))
+            [raster.compiler.passes.scalar.inline.invk :as inline-invk]))
 
 (deftm gaussian-double [observations :- (Array double) mu :- Double sigma :- Double size :- Long]
   :- Double
@@ -36,7 +36,7 @@
                  :scalar-types {'mu dt 'sigma dt 'size :long}}]
     (frontend/form->program
      (frontend/normalize-source
-      (inline/flatten-nested-lets (list 'let* [result body] result)) options) options)))
+      (inline-invk/flatten-nested-lets (list 'let* [result body] result)) options) options)))
 
 (defn- reason [f]
   (try (f) nil (catch clojure.lang.ExceptionInfo e (:reason (ex-data e)))))

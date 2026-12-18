@@ -45,6 +45,9 @@
             [raster.compiler.ir.par :as par-ir]
             [raster.compiler.ir.index-expression :as index-expression]
             [raster.compiler.passes.scalar.inline :as inline]
+            [raster.compiler.passes.scalar.inline.callee :as inline-callee]
+            [raster.ad.inline]
+            [raster.ad.local-products]
             [raster.compiler.passes.scalar.effects :as effects]
             [raster.compiler.passes.scalar.soa-lower :as soa-lower]
             [raster.compiler.passes.scalar.local-products :as local-products]
@@ -5165,14 +5168,14 @@
          body (inline/inline-transparent-lexical-calls body param-env)
          ;; A source-written reduction must project its initializer and step
         ;; before broad ANF is allowed to move either across the binder.
-        source-scoped (binding [inline/*param-env* param-env]
+        source-scoped (binding [inline-callee/*param-env* param-env]
                         (-> body lower-recurrence-bodies
                             binaryize-core-arithmetic inline-qualified-constants
                             soa-lower/lower-local-constructors))
         ;; ANF-normalize + inline composite deftm calls to a fixpoint so BARE
         ;; and multi-level composites fully lower before AD (lower-composites
         ;; runs anf-wrap-bare-body itself).
-        lowered (binding [inline/*param-env* param-env]
+        lowered (binding [inline-callee/*param-env* param-env]
                   (-> source-scoped binaryize-core-arithmetic lower-composites
                       binaryize-core-arithmetic inline-qualified-constants))
         lowered (soa-lower/lower-local-constructors lowered)
@@ -5184,7 +5187,7 @@
         ;; §15.2 (2): materialize surviving pure-carry recurrences as par/scan
         ;; (the synthesized out IS the tape — store-the-carry checkpointing).
         canonical (canonicalize-carry-loops lifted)
-        scoped (binding [inline/*param-env* param-env]
+        scoped (binding [inline-callee/*param-env* param-env]
                  (-> canonical lower-recurrence-bodies
                      binaryize-core-arithmetic inline-qualified-constants
                      soa-lower/lower-local-constructors))

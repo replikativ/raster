@@ -9,7 +9,7 @@
             [raster.compiler.core.dispatch :as dispatch]
             [raster.compiler.equation-artifact :as equation-artifact]
             [raster.compiler.pipeline :as pipeline]
-            [raster.compiler.passes.scalar.inline :as inline]
+            [raster.compiler.passes.scalar.inline.callee :as inline-callee]
             [raster.compiler.fixtures.checked-casts :as checked-casts]
             [raster.compiler.fixtures.extrema :as extrema]
             [raster.compiler.backend.intrinsics :as intrinsics]
@@ -1569,14 +1569,14 @@
     (with-redefs [pipeline/pass-specs
                   {:probe {:from :walked :to :walked
                            :fn (fn [form _]
-                                 (swap! seen conj inline/*inline-scalar-bodies?*)
+                                 (swap! seen conj inline-callee/*inline-scalar-bodies?*)
                                  {:form form})}}]
       (doseq [runner [pipeline/run-passes diagnostic]]
-        (binding [inline/*inline-scalar-bodies?* false]
+        (binding [inline-callee/*inline-scalar-bodies?* false]
           (runner 'x [:probe] {})
           (runner 'x [:probe] {:target-device :cpu:0})
           (runner 'x [:probe] {:target-device ocl-target}))
-        (binding [inline/*inline-scalar-bodies?* true]
+        (binding [inline-callee/*inline-scalar-bodies?* true]
           (runner 'x [:probe] {}))))
     (is (= [false false true true false false true true] @seen))))
 
