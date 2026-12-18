@@ -1,0 +1,199 @@
+(ns raster.compiler.passes.loops
+  "Lower a validated ordered program (V2) to sequential loops in the
+  `:sequential` dialect of the JVM route. No fusion and no storage plan:
+  each equation is its own loop over an `int` index whose bound is read
+  once, accumulators are primitive loop locals of their carrier, and each
+  array result is a fresh primitive array of its extent.
+
+  A region operation becomes the typed call of the method it denotes at
+  its carrier (`scalar-op/method`), a `convert` the call of its declared
+  conversion (`scalar-op/conversion-method`), and `select` evaluates all
+  three operands before choosing, as `ir/select-value` does. Size
+  parameters are read from the input lengths before any loop, and every
+  recorded equality is checked there. A decline is data."
+  (:require [raster.compiler.core.util :as util]
+            [raster.compiler.ir.ordered :as ir]
+            [raster.compiler.ir.scalar-op :as scalar-op]))
+
+(defn- decline! [ok data]
+  (when-not ok (throw (ex-info "Outside sequential lowering" data))))
+
+(def ^:private scalar-tags {:double 'double :float 'float})
+(def ^:private array-tags {:double 'doubles :float 'floats :long 'longs})
+(def ^:private allocators {:double 'clojure.core/double-array :float 'clojure.core/float-array})
+
+(defn- tag-of [{:keys [dtype shape]}]
+  ((if (empty? shape) scalar-tags array-tags) dtype))
+
+(defn- stamp
+  "Carrier metadata for a generated local, as the walker stamps it: the
+  compiler tag always, the host :tag for an array."
+  [sym tag]
+  (cond-> (vary-meta sym assoc :raster.type/tag tag)
+    (#{'doubles 'floats 'longs} tag) (vary-meta assoc :tag tag)))
+
+(defn- cast-to [dtype x] (list (symbol "clojure.core" (name dtype)) x))
+
+(defn- literal [dtype x]
+  (case dtype :double (double x) :float (cast-to :float (double x))))
+
+(defn- call [{:keys [implementation-op typed-iface operation return-tag]} args]
+  (util/make-invk (vary-meta implementation-op assoc :tag typed-iface) args
+                  {:raster.op/original operation :raster.type/tag return-tag}))
+
+(defn- region
+  "Append the bindings of a checked region to `out` (a volatile vector of
+  let* pairs). `args` are the forms bound to its parameters, `dtypes` the
+  carriers of its parameters and `out-dtypes` of its results. Returns the
+  result forms, each an atom."
+  [out [_ params [_ locals results]] dtypes args out-dtypes]
+  (letfn [(bind! [base tag form]
+            (if (or (symbol? form) (number? form))
+              form
+              (let [s (stamp (gensym base) tag)] (vswap! out conj s form) s)))
+          (term [env x d]
+            (cond (symbol? x) (env x)
+                  (ir/real-literal? x) (literal d x)
+                  :else
+                  (let [[op a & more] x]
+                    (case op
+                      select (let [[yes no] more
+                                   flag (cond (symbol? a) (env a)
+                                              (ir/real-literal? a) (literal (ir/literal-dtype a) a)
+                                              :else (bind! "flag" (scalar-tags d) (term env a d)))
+                                   y (bind! "yes" (scalar-tags d) (term env yes d))
+                                   n (bind! "no" (scalar-tags d) (term env no d))]
+                               (list 'if (list 'clojure.core/zero? flag) n y))
+                      convert (let [m (scalar-op/conversion-method a)]
+                                (decline! m {:declined :method :op 'convert :dtype (:from a) :conversion a})
+                                (call m [(term env (first more) (:from a))]))
+                      (let [m (scalar-op/method op d)]
+                        (decline! m {:declined :method :op op :dtype d})
+                        (call m (mapv #(term env % d) (cons a more))))))))]
+    (let [env (reduce (fn [env [_ name d expr]]
+                        (assoc env name (bind! (str name "_") (scalar-tags d) (term env expr d))))
+                      (zipmap params args) locals)]
+      (mapv (fn [x d] (bind! "r" (scalar-tags d) (term env x d))) results out-dtypes))))
+
+(defn- extent-form [sizes extent] (if (symbol? extent) (sizes extent) extent))
+
+(defn- equation
+  "Append the bindings of one equation to `out` and return `env` with its
+  results bound."
+  [{:keys [values sizes]} out env [_ _ results [kind attrs arrays captures lambda] :as eq]]
+  (decline! (not (ir/indexed-op? kind)) {:declined :lowering :kind kind})
+  (let [{:keys [extent identities dtypes order]} attrs
+        dtypes (vec dtypes)
+        k (count dtypes)
+        param-dtypes (ir/parameter-dtypes values eq)
+        out-dtypes (mapv (comp :dtype values) results)
+        bind! (fn [id form]
+                (let [s (stamp (gensym (str id "_")) (tag-of (values id)))]
+                  (vswap! out conj s form) s))]
+    (if (= 'scalar kind)
+      (into env (map vector results
+                     (region out lambda param-dtypes (mapv env (concat arrays captures)) out-dtypes)))
+      (let [rows (subvec results k)
+            row-syms (mapv #(bind! % (list (allocators (:dtype (values %)))
+                                           (list 'clojure.core/int (extent-form sizes extent))))
+                           rows)
+            n (gensym "n") i (stamp (gensym "i") 'int)
+            carries (mapv #(stamp (gensym "c") (scalar-tags %)) dtypes)
+            ;; Carries beyond the first leave the loop through one small
+            ;; primitive array per carrier.
+            spill (into {} (for [d (distinct (rest dtypes))
+                                 :let [s (stamp (gensym (str "fin_" (name d))) (array-tags d))]]
+                             (do (vswap! out conj s (list (allocators d) (count (filter #{d} (rest dtypes)))))
+                                 [d s])))
+            slots (vec (rest (reductions (fn [seen d] (update seen d (fnil inc -1))) {} (rest dtypes))))
+            body (volatile! [])
+            elements (mapv (fn [a d]
+                             (let [s (stamp (gensym "x") (scalar-tags d))]
+                               (vswap! body conj s (list 'clojure.core/aget (env a) i)) s))
+                           arrays (subvec param-dtypes k))
+            outs (region body lambda param-dtypes
+                         (-> carries (into elements) (into (map env) captures)) out-dtypes)
+            right? (= :right order)
+            step (list (if right? 'clojure.core/unchecked-dec-int 'clojure.core/unchecked-inc-int) i)
+            stores (map (fn [row x d] (list 'clojure.core/aset row i (cast-to d x)))
+                        row-syms (subvec outs k) (subvec out-dtypes k))
+            exit (if (zero? k)
+                   (first row-syms)
+                   (apply list 'do
+                          (concat (for [j (range 1 k) :let [d (dtypes j)]]
+                                    (list 'clojure.core/aset (spill d) (get-in slots [(dec j) d]) (carries j)))
+                                  [(first carries)])))
+            loop-form
+            (list 'let* [n (list 'clojure.core/int (extent-form sizes extent))]
+                  (list 'loop*
+                        (into [i (if right? (list 'clojure.core/unchecked-dec-int n) (list 'clojure.core/int 0))]
+                              (mapcat (fn [c d x] [c (cast-to d (if (symbol? x) (env x) (literal d x)))])
+                                      carries dtypes identities))
+                        (list 'if (if right? (list 'clojure.core/>= i 0) (list 'clojure.core/< i n))
+                              (list 'let* @body
+                                    (apply list 'do (concat stores
+                                                            [(apply list 'recur step (map cast-to dtypes (subvec outs 0 k)))])))
+                              exit)))]
+        (if (zero? k)
+          (do (vswap! out conj (gensym "_loop") loop-form)
+              (into env (map vector rows row-syms)))
+          (let [first-end (bind! (first results) loop-form)
+                ends (into [first-end]
+                           (for [j (range 1 k) :let [d (dtypes j)]]
+                             (bind! (results j) (list 'clojure.core/aget (spill d) (get-in slots [(dec j) d])))))]
+            (into env (map vector results (into ends row-syms)))))))))
+
+(defn- size-check [size expected actual inputs]
+  (list 'if (list 'clojure.core/== expected actual) nil
+        (list 'throw
+              (list 'clojure.core/ex-info "Array length differs from the program size"
+                    (list 'clojure.core/hash-map :reason :size :size (list 'quote size)
+                          :lengths (list 'clojure.core/vector expected actual)
+                          :inputs (list 'quote inputs))))))
+
+(defn- bind-sizes
+  "Each size parameter is the length of the first input that has it, read
+  where it is used, as the route's own loops read it. Every other input of
+  that size, and each concrete extent, is checked before any loop."
+  [out values inputs]
+  (reduce (fn [{:keys [sizes first-input] :as acc} id]
+            (let [[d] (:shape (values id))
+                  length (list 'clojure.core/long (list 'clojure.core/alength id))]
+              (cond
+                (nil? d) acc
+                (and (symbol? d) (not (sizes d)))
+                (-> acc (assoc-in [:sizes d] length) (assoc-in [:first-input d] id))
+                :else
+                (do (vswap! out conj (gensym "_size")
+                            (size-check d (get sizes d d) length (filterv some? [(get first-input d) id])))
+                    acc))))
+          {:sizes {} :first-input {}} inputs))
+
+(defn lower
+  "Lower a valid ordered program to a :sequential form for the JVM route.
+  Returns {:form :parameters :param-env :return-tag :dtype}, or {:declined
+  …}: `:free-size` for a size no input fixes, `:lowering` for an equation
+  kind this pass does not lower (gather, scatter-add), `:method` for an
+  operation without its exact method. The form takes the program inputs as
+  parameters in order. One output is returned as itself (a primitive
+  scalar or array), several as a persistent vector."
+  [program]
+  (let [[_ {:keys [inputs values]} body outputs] (ir/validate! program)]
+    (try
+      (decline! (empty? (ir/free-sizes program))
+                {:declined :free-size :sizes (ir/free-sizes program)})
+      (let [inputs (mapv #(with-meta % nil) inputs)
+            out (volatile! [])
+            {:keys [sizes]} (bind-sizes out values inputs)
+            env (reduce (partial equation {:values values :sizes sizes} out)
+                        (zipmap inputs inputs) body)
+            result (if (= 1 (count outputs))
+                     (env (first outputs))
+                     (apply list 'clojure.core/vector (map env outputs)))]
+        {:form (list 'let* @out result)
+         :parameters inputs
+         :param-env (into {} (map (fn [id] [id (tag-of (values id))])) inputs)
+         :return-tag (if (= 1 (count outputs)) (tag-of (values (first outputs))) 'Object)
+         :dtype (or (ir/single-carrier program) :double)})
+      (catch clojure.lang.ExceptionInfo e
+        (if (contains? (ex-data e) :declined) (ex-data e) (throw e))))))

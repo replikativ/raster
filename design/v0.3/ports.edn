@@ -80,6 +80,9 @@
           {:owner :c1/stage
            :sources [raster.compiler.passes.stage]
            :tests [raster.compiler.passes.stage-test raster.compiler.passes.stage-workloads]}
+          {:owner :c1/loops
+           :sources [raster.compiler.passes.loops]
+           :tests [raster.compiler.passes.loops-test raster.compiler.passes.loops-staged-test]}
           {:owner :c1/scan-fusion
            :sources [raster.compiler.passes.scan-fusion]
            :tests [raster.compiler.passes.scan-fusion-test]}

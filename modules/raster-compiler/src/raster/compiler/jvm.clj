@@ -11,7 +11,11 @@
    AD: it consults no AD client and no accumulation projection, whatever is
    loaded, so an AD application form stays an ordinary call. Parallel forms
    run as sequential loops, as in the lazy JIT. Buffer fusion, SOAC fusion, SIMD
-   and device backends are not on this route."
+   and device backends are not on this route.
+
+   An ordered program (V2) enters the same route late: `raster.compiler.passes.loops`
+   lowers it to `:sequential` loops, and only the tail of the route (scalar
+   operations, hoist, bytecode) runs on them (`compile-program`)."
   (:require [clojure.pprint :as pp]
             [raster.compiler.backend.jvm.loader :as loader]
             [raster.compiler.core.closure :as closure]
@@ -21,6 +25,7 @@
             [raster.compiler.ir.par :as par]
             [raster.compiler.ir.scalar-dialects :as dialects]
             [raster.compiler.pass :as pass]
+            [raster.compiler.passes.loops :as loops]
             [raster.compiler.passes.parallel.materialize :as materialize]
             [raster.compiler.passes.region-copy :as region-copy]
             [raster.compiler.passes.scalar.dce :as dce]
@@ -46,6 +51,11 @@
    :provides [:form] :replaces [:form]
    :run (fn [{:keys [form]} opts] {:form (check-dialect! to (run form opts) id)})})
 
+(def ^:private tail
+  "Steps from the :sequential dialect on. An ordered program enters here."
+  [(step :scalar-operations :sequential :primitive-operations []
+         (fn [form _] (:form (operation/expand-scalar-operations form))))])
+
 (def ^:private steps
   [(step :lower :walked :lowered [:inline? :param-env] fixpoint/lower)
    (step :region-copy :lowered :region-copied [:param-env]
@@ -67,13 +77,13 @@
    (step :sequential :host-materialized :sequential [:source-ns]
          (fn [form {:keys [source-ns]}]
            (binding [*ns* (or source-ns *ns*)]
-             (mex/macroexpand-core (par/expand-par-forms form)))))
-   (step :scalar-operations :sequential :primitive-operations []
-         (fn [form _] (:form (operation/expand-scalar-operations form))))])
+             (mex/macroexpand-core (par/expand-par-forms form)))))])
 
 (def route
   "The JVM route as a checked pass pipeline over the fact :form."
-  (pass/pipeline :walked [:form] steps))
+  (pass/pipeline :walked [:form] (into steps tail)))
+
+(def ^:private sequential-route (pass/pipeline :sequential [:form] tail))
 
 (def ^:private option-keys #{:dtype :inline? :reuse-buffers?})
 
@@ -104,6 +114,17 @@
                                  local-products/*accumulation-projection* nil]
                          (:form (pass/run route {:form form} options observe))))))
 
+(defn- compile-form
+  "Hoist and compile a :primitive-operations form in the loader of `owner`."
+  [owner form parameters {:keys [param-env source-ns return-tag] :as options}]
+  (let [parent (loader/compilation-parent owner)]
+    (binding [me/*compilation-classloader* parent]
+      (let [class-loader (loader/retained-compilation-loader
+                          parent source-ns form (conj (vec (vals param-env)) return-tag))]
+        (binding [me/*compilation-classloader* class-loader]
+          (closure/hoist-and-compile form parameters parameters
+                                     (into {} (filter (comp some? val)) options)))))))
+
 (defn compile-aot
   "Compile a deftm var for the JVM. Returns the compiled function.
 
@@ -121,17 +142,58 @@
        (binding [me/*compilation-classloader* parent]
          (let [{:keys [form parameters return-tag] step-options :options} (prepare f-var options nil)
                {:keys [param-env source-ns dtype]} step-options
-               class-loader (loader/retained-compilation-loader
-                             parent source-ns form (conj (vec (vals param-env)) return-tag))
-               result (binding [me/*compilation-classloader* class-loader]
-                        (closure/hoist-and-compile
-                         form parameters parameters
-                         (cond-> {:dtype dtype :reuse-buffers? reuse-buffers?}
-                           param-env (assoc :param-env param-env)
-                           return-tag (assoc :return-tag return-tag)
-                           source-ns (assoc :source-ns source-ns))))]
+               result (compile-form f-var form parameters
+                                    {:dtype dtype :reuse-buffers? reuse-buffers? :param-env param-env
+                                     :return-tag return-tag :source-ns source-ns})]
            (alter-meta! f-var assoc :raster.compiler/compiled-diagnostics (dissoc result :fn))
            (:fn result)))))))
+
+(defn program-form
+  "The :primitive-operations form of an ordered program and its signature,
+  or the decline of `loops/lower`. The lowered form is checked as
+  :sequential before it enters the tail of the route."
+  [program]
+  (let [{:keys [form declined] :as lowered} (loops/lower program)]
+    (if declined
+      lowered
+      (do (check-dialect! :sequential form :loops)
+          (assoc lowered :form (:form (pass/run sequential-route {:form form} {} nil)))))))
+
+(defn compile-program
+  "Compile a valid ordered program (V2) to a JVM function of its inputs, in
+  order: primitive arrays for tensors, primitive scalars for rank zero.
+  Sizes are read from the array lengths on each call; a length that breaks
+  a recorded equality throws ex-info {:reason :size :size :lengths
+  :inputs}. One output is returned as itself (primitive scalar or array);
+  several outputs are returned as a persistent vector, boxing scalars at
+  that boundary only. Returns the function, or the decline map of
+  `raster.compiler.passes.loops/lower`."
+  [program]
+  (me/call-with-definition-inputs
+   (fn []
+     (let [{:keys [form parameters param-env return-tag dtype declined] :as lowered}
+           (program-form program)]
+       (if declined
+         lowered
+         (:fn (compile-form nil form parameters
+                            {:dtype dtype :param-env param-env :return-tag return-tag
+                             :source-ns (the-ns 'raster.compiler.jvm)})))))))
+
+(defn compile-staged
+  "Stage the deftm Var `f-var` (`raster.compiler.passes.stage/stage`), run
+  its guard, and compile the program with `compile-program`. Returns {:fn
+  :program}, or the decline of staging, guard or lowering as data. The
+  stager runs the TypedClojure checker, an optional dependency resolved on
+  first use, so that requiring this namespace does not load the checker."
+  [f-var & {:keys [dtype]}]
+  (let [stage (requiring-resolve 'raster.compiler.passes.stage/stage)
+        {:keys [program guard! declined] :as staged} (stage f-var {:dtype dtype})]
+    (if declined
+      staged
+      (let [compiled (try (guard!) (compile-program program)
+                          (catch clojure.lang.ExceptionInfo e
+                            (if (contains? (ex-data e) :declined) (ex-data e) (throw e))))]
+        (if (map? compiled) compiled {:fn compiled :program program})))))
 
 (defn route-form
   "The form the route hands to hoisting, without compiling it."

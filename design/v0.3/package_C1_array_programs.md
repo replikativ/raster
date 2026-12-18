@@ -145,7 +145,7 @@ move `par_simd_test` and the typed fold tests off the root JVM branch.
 | 1.3c Library helpers stage | Done 2026-12-18, in part. `stage` resolves a generic Var through `core/resolve-deftm-var`, so an `(All [T])` method stages at its `:dtype` specialization. `par/axpy` now uses `raster.numeric` and stages at `:double`. Still declining: `dot-product`, `sum`, `norm`, `scale` (a `Double` accumulator or scalar over `T`: host arithmetic today, and replacing it with `raster.numeric` would round float products to float, so they wait for mixed carriers); `cumsum`, `cumprod` (inside `raster.par` the name `scan` is that namespace's own macro, which the checker rejects) |
 | 1.3d Mixed carriers with explicit conversion | Done 2026-12-18 in the IR and the passes; not reachable from source yet. A program may mix `float` and `double` values. `(convert {:from f :to t} x)` is the only form that changes a carrier; every other mismatch is refused with `:carrier`. Tangents and cotangents take their primal's carrier, and a conversion transposes to the opposite conversion. Scan fusion and checkpoint sizing handle mixed programs; the workgroup planner and the experimental C lowering refuse them (`:domain`, `:mixed-carrier`). Staging produces no `convert`, and `par.clj` is unchanged (below). 274 source and 200 test lines |
 | 1.3e Conversions and trailing scalar code from source | Done 2026-12-18. The source spelling of a conversion is the generic functions `raster.numeric/to-double` and `to-float`, declared with a `:conversion` descriptor facet. Staging maps a site to `convert`, or to its operand when both carriers are one (the guard is kept); a `long` source declines with `:conversion`. `to-float` on a `Double` now rounds as `d2f` and no longer throws out of range. A call of an admitted operation over rank-zero staged values becomes one `scalar` equation, through the same import, selection and guard path as a region. `par/sum` and `par/norm` are spelled with `raster.numeric` (24 lazy-JIT results bitwise unchanged) and stage at `:double`. `par/dot-product` is unchanged and still declines (below). 118 source and 80 test lines |
-| 1.4 Sequential JVM lowering, R2 test | next |
+| 1.4 Sequential JVM lowering, R2 test | Done 2026-12-18. `raster.compiler.passes.loops/lower` turns a program into one sequential loop per equation (`scalar`, `map`, `reduce`, `scan`; any carries, both orders, mixed carriers). `raster.compiler.jvm/compile-program` compiles it and `compile-staged` stages, guards, lowers and compiles a Var; `compile-aot` is unchanged. About 30 programs (IR fixtures and their jvp and vjp) are bitwise equal to the interpreter at extents 0, 1, 2, 7 with one compilation each. `chain`, `two-maps`, `axpy`, `sum`, `norm` and the two mixed workloads are bitwise equal to the lazy JIT at three extents. `gather` and `scatter-add` decline with `:lowering`, a free size with `:free-size`. At 4,096 doubles `compile-staged` equals `compile-aot` in time (`sum` 3,729 against 3,689 ns, `axpy` 2,638 against 2,625 ns; one run, load 2.5); `sum` allocates 66 bytes per call. 300 source and 206 test lines |
 
 Owed to core, found in 1.3c: a derived specialization (for example
 `axpy` at `float`) carries no source lineage, so staging declines it with
@@ -171,6 +171,45 @@ Found in 1.3d, both open:
   double). No explicit spelling can be bitwise equal to this and also
   match the declaration, so the three functions are unchanged until the
   meaning is decided.
+
+Decided for 1.4 (2026-12-18):
+
+- **A lowered program enters the JVM route at the `:sequential` dialect**,
+  the input of `:scalar-operations`. The lowering writes its own loops; it
+  does not emit the inherited `reduce`/`map!` forms (a fused loop has
+  several results, which they cannot express) and never runs the walker.
+  Running the walker would select every operation a second time, and the
+  two frontends disagree (bare `0.0` accumulator, promotion casts, `aget`
+  element type, guard checking other entries than the code calls).
+- **An operation at a carrier denotes one method**: the method of that
+  generic function whose parameter tags and return tag are all the scalar
+  tag of the carrier. Staging admits an operation only when the checker
+  selected that method; the lowering finds it by exact lookup in the
+  dispatch table (`scalar-op/method`), never by ranking. Operations that
+  AD and fusion generate have the same meaning.
+
+Found in 1.4, open:
+
+- **Not every admitted operation becomes primitive code.**
+  `:scalar-operations` keeps a call whose method body is not a primitive
+  expression, and a kept call boxes its result. This holds for both
+  conversions (`to-double [float]`, `to-float [double]`), so a `convert`
+  in a loop boxes per element, and for 29 other operation and carrier
+  pairs (`cbrt`, `cosh`, `expm1`, `log10`, `tanh`, `trunc`, `hypot`,
+  `clamp` among them). `+ - * /` and `sqrt` are primitive. Owed to C2.
+- `raster.math/round` at both carriers and `raster.numeric/clamp` at
+  float have no method with one carrier throughout, so they decline with
+  `:method`.
+- A fold with several carries returns the later ones through one small
+  array per carrier, and three vjp fixtures box one value per call that
+  crosses from top level into an extracted loop helper. Each loop reads
+  its bound from the input length for the same reason. All three are the
+  C2 items "loop box" and "`n-dim` `Object` helper".
+- The layer test allows `raster.compiler.backend.intrinsics` by name
+  (owed since 1.1).
+- Slice 1 gate: five of the six workloads pass. `dot-product` and
+  `cumsum` do not stage, each for a core gap recorded here (lazy-JIT
+  cost of `raster.numeric` calls; the `scan` registry key).
 
 Found in 1.3e, both open:
 

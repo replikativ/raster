@@ -4,7 +4,10 @@
   Host arithmetic such as clojure.core/+ is not one: it has no typed
   dispatch and other carrier rules. Nothing here loads code. Laws come from
   the descriptor's :algebra."
-  (:require [raster.compiler.backend.intrinsics :as intrinsics]))
+  (:require [raster.compiler.backend.intrinsics :as intrinsics]
+            [raster.compiler.core.method-entry :as me]
+            [raster.compiler.core.op-descriptor :as descriptor]
+            [raster.compiler.core.types :as types]))
 
 (def ^:private admitted-kinds #{:infix :fn})
 
@@ -40,6 +43,39 @@
              (get-in (intrinsics/descriptor key) [:algebra k]))))
 
 (def ^:private carrier {:float Float :double Double})
+(def ^:private scalar-tag {:float 'float :double 'double})
+
+(defn- exact-method
+  "The registered method of generic `op` with parameter tags `tags` and
+  return tag `ret`: an exact lookup in its dispatch table, never overload
+  ranking. The implementation is the method's mangled name plus `-impl`,
+  confirmed by `method-entry/selected-definition`."
+  [op tags ret]
+  (when-let [v (source-var op)]
+    (when-let [entry (first (filter #(= tags (:tags %))
+                                     (get @(:raster.core/dispatch-table (meta v)) (count tags))))]
+      (let [impl (symbol (str (:mangled-ns entry)) (str (types/mangle (symbol (name op)) tags) "-impl"))
+            selected (me/selected-definition op impl (count tags))]
+        (when (and selected (= ret (:return-tag selected)) (:typed-iface entry))
+          (assoc selected :typed-iface (:typed-iface entry)))))))
+
+(defn method
+  "The method an admitted operation denotes at carrier `dtype`: the one
+  whose parameter and return tags are all the scalar tag of `dtype`.
+  Returns the `selected-definition` projection plus `:typed-iface`, or nil."
+  [op dtype]
+  (when-let [{:keys [arity]} (and (accepts? op dtype) (operation op))]
+    (let [tag (scalar-tag dtype)]
+      (exact-method op (vec (repeat arity tag)) tag))))
+
+(defn conversion-method
+  "The method of the declared conversion to `to` (the generic function with
+  that :conversion facet) taking `from`, as `method` returns it. Nil unless
+  exactly one loaded generic declares the conversion."
+  [{:keys [from to]}]
+  (let [ops (filter #(= to (conversion %)) (descriptor/registered-op-descriptors))]
+    (when (= 1 (count ops))
+      (exact-method (first ops) [(scalar-tag from)] (scalar-tag to)))))
 
 (defn apply-op
   "Invoke the source operation. The result must already have the carrier
