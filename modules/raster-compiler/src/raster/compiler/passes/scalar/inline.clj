@@ -5,7 +5,8 @@
    Callee resolution lives in `inline.callee`, `.invk` inlining and let
    flattening in `inline.invk`, late dispatch resolution in `inline.dispatch`.
    This namespace knows nothing about automatic differentiation: an AD client
-   installs itself with `register-ad-client!`. With no client installed every
+   installs itself with `register-ad-client!`, and a route binds `*ad-client*`
+   to choose it per compilation. With no client every
    resolvable deftm call is inlinable and AD application forms stay unchanged.
    It does not perform buffer reuse."
   (:require [raster.compiler.core.op-descriptor :as op]
@@ -24,14 +25,18 @@
 ;; AD client
 ;; ================================================================
 
-(defonce ^:private ad-client
-  ;; The installed AD client, or nil.
-  (atom nil))
+(defonce ^{:dynamic true
+           :doc "The AD client the inliner consults, or nil. Its root value is the client
+                 installed by `register-ad-client!`. A route without AD binds it to nil
+                 around its pipeline: AD application forms then stay ordinary calls, as when
+                 AD is not loaded."}
+  *ad-client*
+  nil)
 
 (defn register-ad-client!
-  "Install the AD client of the scalar inliner. The AD owner calls this when it
-   loads; the inliner never loads AD to ask. A later registration replaces the
-   earlier one. `client` answers exactly two questions:
+  "Install `client` as the root value of `*ad-client*`. The AD owner calls this
+   when it loads; the inliner never loads AD to ask. A later registration
+   replaces the earlier one. The client is a map of three functions:
 
    :keep-symbolic? (fn [callee]) -> truthy when a call to the qualified `callee`
      must stay a call so the AD transform can apply its rule. Asked only by the
@@ -52,15 +57,15 @@
   (when-not (and (ifn? keep-symbolic?) (ifn? application?) (ifn? expansion))
     (throw (ex-info "An AD client answers keep-symbolic?, application? and expansion"
                     {:reason :invalid-ad-client :keys (set (keys client))})))
-  (reset! ad-client client)
+  (alter-var-root #'*ad-client* (constantly client))
   nil)
 
 (defn- keep-symbolic? [callee]
-  (when-let [{:keys [keep-symbolic?]} @ad-client]
+  (when-let [{:keys [keep-symbolic?]} *ad-client*]
     (keep-symbolic? callee)))
 
 (defn- ad-application? [form]
-  (when-let [{:keys [application?]} @ad-client]
+  (when-let [{:keys [application?]} *ad-client*]
     (application? form)))
 
 (def ^:private no-expansion
@@ -69,7 +74,7 @@
    :finish (fn [pairs body] {:pairs pairs :body body :inlined? false})})
 
 (defn- expansion-session []
-  (if-let [{:keys [expansion]} @ad-client]
+  (if-let [{:keys [expansion]} *ad-client*]
     (expansion)
     no-expansion))
 

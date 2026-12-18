@@ -8,8 +8,14 @@
    calls the method through its typed interface and receives a boxed `Object`.
    A route whose backend has no such emitter runs this step after every shared
    pass. It reuses the inliner's body resolution, alpha conversion and
-   call-by-value substitution. It changes no policy of the inliner itself."
+   call-by-value substitution. It changes no policy of the inliner itself.
+
+   The Var whose walked body replaces a call is recorded as a definition input
+   of the enclosing compilation (`method-entry/observe-definition-input!`), so
+   `method-entry/call-with-definition-inputs` detects a redefinition before
+   publication. The compiled code keeps the body it was compiled with."
   (:require [raster.compiler.core.macroexpand :as mex]
+            [raster.compiler.core.method-entry :as me]
             [raster.compiler.core.op-descriptor :as op]
             [raster.compiler.core.util :as util]
             [raster.compiler.passes.scalar.inline.callee :as callee]))
@@ -34,6 +40,21 @@
 (defn- admit-primitive-body [{:keys [params body]}]
   (primitive-expression? body (set (map #(symbol (name %)) params))))
 
+(def ^:private walked-body-keys
+  [:raster.core/deftm-walked-body-typed :raster.core/deftm-walked-body])
+
+(defn- observe-body-definition!
+  "Record `v`, whose metadata `read` supplied the body, as a definition input.
+   Throws a stale-input failure when the observed definition no longer carries
+   the walked body that was read."
+  [v read]
+  (when (me/observe-definition-input! v (:ns (meta v))
+                                      (symbol (str (ns-name (:ns (meta v)))) (str (:name (meta v)))))
+    (let [observed (get-in @me/*emission-inputs* [:definition-proofs v :metadata])]
+      (when-not (every? #(identical? (get read %) (get observed %)) walked-body-keys)
+        (throw (ex-info "scalar operation definition changed while its body was read"
+                        {:reason :stale-definition-proof-input :source v}))))))
+
 (defn- operation-call
   "[implementation arguments] of a typed-interface call in walked or closed-core
    spelling, else nil."
@@ -54,7 +75,15 @@
   (when (and (qualified-symbol? implementation)
              (callee/canonical-callee implementation))
     (when-let [{:keys [params tags walked-body return-tag]}
-               (callee/try-resolve-deftm implementation nil admit-primitive-body)]
+               (let [read (volatile! nil)
+                     resolved (callee/try-resolve-deftm
+                               implementation nil
+                               (fn [{:keys [metadata] :as candidate}]
+                                 (vreset! read metadata)
+                                 (admit-primitive-body candidate)))]
+                 (when resolved
+                   (observe-body-definition! (:var resolved) @read))
+                 resolved)]
       (callee/check-inline-arity! implementation params arguments
                                   (cons implementation arguments))
       (let [params (mapv #(symbol (name %)) params)

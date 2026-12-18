@@ -102,6 +102,14 @@ that body is a pure expression over parameters, literals and host scalar
 operations. Arguments are evaluated once, in order. Any other callee stays
 a call. The inliner's own policy is unchanged.
 
+Compiled code keeps the body it was compiled with. A later redefinition of
+a `raster.numeric` or `raster.math` method no longer reaches code compiled
+through this entry, as for every inlined deftm. The step records the
+selected definition as a compilation input, so a redefinition during
+compilation fails with `:stale-definition-proof-input`. The ordinary
+inliner records no such input for the helpers it inlines; that is owed. The live-redefinition contract of
+[jvm-float](jvm-float.md) applies to the lazy JIT.
+
 DP5 on `raster.compiler.jvm/compile-aot` (t=100, one run, load 2–3, not
 G2-grade): 603 µs against 737 µs for the lazy JIT, bitwise equal at t=1.
 
@@ -124,9 +132,43 @@ Open:
 | G2 | Phase A harness (`-m raster.phase-a record lorenz`) on the new entry, under its load guard. The median is at or below the lazy JIT in the same run. A surviving-dispatch warning on a gated workload is a failure |
 | Isolation | `bin/check-ports`, with the new units in [ports.edn](ports.edn) |
 
-Line budget: source 7,500 (used 7,310), tests 3,300 (used 3,211). The
-test budget was 2,500. The slices moved about 2,900 lines of existing unit
-tests with their sources.
+Line budget: source 7,800 (used 7,683), tests 3,400 (used 3,322). The
+first figures were 7,500 and 2,500. The slices moved about 3,000 lines of
+existing unit tests with their sources, and the review moved
+`ir.invariants` (371 lines) into the compiler.
+
+## Review (2026-12-18, Opus)
+
+A differential of all 89 methods the scalar-operation step can expand,
+bitwise against the lazy JIT on adversarial inputs, found no difference.
+Findings fixed in the same series:
+
+* The route has no AD, whatever is loaded. The entry binds no AD client
+  and no accumulation projection. An AD application stays an ordinary call.
+* The entry runs the structural invariants after every step, as the root
+  path does. `ir.invariants` moved to the compiler.
+* Four semantic JVM test namespaces run against both entries until the
+  root branch is removed. Root needs `:simd? false` in `checked_long`,
+  because its SIMD pass has no `:int` clause.
+* Isolation is also tested on the root classpath, where it can fail.
+
+Behavior changes to know:
+
+* Loading `raster.dl.loss` after a normalized-scalar function took its
+  revision snapshot bumps the template revision, and that function then
+  refuses with `:ad-normalized-stale-rules`. Before, effect analysis
+  loaded `dl.loss` first. Load the owner before defining such functions.
+* `raster.core` names `raster.ad.inline` in a `requiring-resolve` when a
+  body contains `value+grad`. This is a core-to-AD reference and is owed
+  to C3.
+
+Found on the way, not introduced here:
+
+* Mixed `Double` and `Float` arguments to `min`, `max`, `mod`, `pow` and
+  `atan2` are narrowed to `float` by the fixpoint rewalk on both entries,
+  where the lazy JIT refuses with "No matching method". Owed to V1d.
+* `raster.numeric/pow [Long Long]` does not terminate for a negative
+  exponent with base 0, 1 or −1.
 
 ## Removals in the same series
 

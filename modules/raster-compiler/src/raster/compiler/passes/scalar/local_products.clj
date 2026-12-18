@@ -4,7 +4,8 @@
    source order; escaping products retain their source form.
 
    A client may install one accumulation projection with
-   `register-accumulation-projection!`. It rewrites a call it approves once its
+   `register-accumulation-projection!`; a route binds `*accumulation-projection*`
+   to choose it per compilation. It rewrites a call it approves once its
    operands are lowered, and may contribute checked scalar result facts for the
    bindings it later reads. Owners retaining definition-freshness guards must
    capture dependencies before projection."
@@ -16,13 +17,17 @@
             [raster.compiler.passes.scalar.normal-return :as normal-return]
             [raster.compiler.core.util :as util]))
 
-(defonce ^:private accumulation-projection
-  ;; {:facts (fn [scope init]) :project (fn [env expression])}, or nil.
-  (atom nil))
+(defonce ^{:dynamic true
+           :doc "The accumulation projection the pass consults, or nil:
+                 {:facts (fn [scope init]) :project (fn [env expression])}. Its root value is
+                 the projection installed by `register-accumulation-projection!`. A route
+                 without AD binds it to nil around its pipeline."}
+  *accumulation-projection*
+  nil)
 
 (defn register-accumulation-projection!
-  "Install the accumulation projection. Its owner calls this when it loads; a
-   later registration replaces the earlier one.
+  "Install `projection` as the root value of `*accumulation-projection*`. Its
+   owner calls this when it loads; a later registration replaces the earlier one.
 
    :project (fn [env expression]) -> a replacement for the call `expression`,
      whose operands are already lowered, or nil. `env` maps each visible binder
@@ -36,7 +41,7 @@
     (throw (ex-info "An accumulation projection supplies :facts and :project"
                     {:reason :invalid-accumulation-projection
                      :keys (set (keys projection))})))
-  (reset! accumulation-projection projection)
+  (alter-var-root #'*accumulation-projection* (constantly projection))
   nil)
 
 (defn- literal? [x]
@@ -132,7 +137,7 @@
                     (let [type (some-> (descriptor/semantic-op init)
                                        descriptor/cast-result-tag dtype/dtype-for-scalar-tag)]
                       (cond-> {:present? true} type (assoc :scalar-type type))))
-                  (when-let [{:keys [facts]} @accumulation-projection]
+                  (when-let [{:keys [facts]} *accumulation-projection*]
                     (facts scope init))
                   (let [result (normal-return/result-fact init scope)]
                     (when (= :present (:presence result))
@@ -262,7 +267,7 @@
 
     (seq? expression)
     (let [lowered (relist expression (map #(lower env % products?) expression))]
-      (or (when-let [{:keys [project]} @accumulation-projection]
+      (or (when-let [{:keys [project]} *accumulation-projection*]
             (project env lowered))
           lowered))
     (vector? expression) (with-meta (mapv #(lower env % products?) expression) (meta expression))

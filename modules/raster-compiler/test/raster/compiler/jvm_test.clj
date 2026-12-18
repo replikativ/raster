@@ -4,7 +4,9 @@
             [clojure.test :refer [deftest is testing]]
             [raster.compiler.dp5-fixture :as fx]
             [raster.compiler.jvm :as jvm]
-            [raster.compiler.pass :as pass])
+            [raster.compiler.pass :as pass]
+            [raster.compiler.passes.scalar.inline :as inline]
+            [raster.compiler.passes.scalar.local-products :as local-products])
   (:import [java.lang.classfile ClassFile ClassModel CodeModel MethodModel Opcode]
            [java.lang.classfile.instruction BranchInstruction InvokeInstruction LabelTarget
             TypeCheckInstruction]))
@@ -26,6 +28,32 @@
           [:sequential :host-materialized :sequential]
           [:scalar-operations :sequential :primitive-operations]]
          (mapv (juxt :pass :from :to) (pass/describe jvm/route)))))
+
+(deftest the-route-consults-no-ad-client-and-no-accumulation-projection
+  (let [client inline/*ad-client*
+        projection local-products/*accumulation-projection*
+        consulted (atom #{})
+        refuse (fn [question]
+                 (fn [& _]
+                   (swap! consulted conj question)
+                   (throw (ex-info "AD consulted on the JVM route" {:question question}))))]
+    (try
+      (inline/register-ad-client! {:keep-symbolic? (refuse :keep-symbolic?)
+                                   :application? (refuse :application?)
+                                   :expansion (refuse :expansion)})
+      (local-products/register-accumulation-projection! {:facts (refuse :facts)
+                                                         :project (refuse :project)})
+      (testing "the registered client is live outside the entry"
+        (let [{:keys [form options]} (#'jvm/facts #'fx/solve {})]
+          (is (thrown? clojure.lang.ExceptionInfo (pass/run jvm/route {:form form} options nil))))
+        (reset! consulted #{}))
+      (let [compiled (jvm/compile-aot #'fx/solve)]
+        (is (= (bits (fx/solve fx/lorenz! fx/u0 0.0 1.0 0.01 1e-8 1e-6))
+               (bits (compiled fx/lorenz! fx/u0 0.0 1.0 0.01 1e-8 1e-6)))))
+      (is (= #{} @consulted))
+      (finally
+        (alter-var-root #'inline/*ad-client* (constantly client))
+        (alter-var-root #'local-products/*accumulation-projection* (constantly projection))))))
 
 (deftest options-of-other-routes-are-refused
   (doseq [option [:simd? :target-device :target]]

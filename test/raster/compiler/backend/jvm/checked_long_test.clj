@@ -3,8 +3,14 @@
   (:require [clojure.test :refer [deftest is testing]]
             [raster.compiler.backend.jvm.bytecode :as bytecode]
             [raster.compiler.fixtures.checked-casts :as checked-casts]
-            [raster.compiler.jvm :as jvm])
+            [raster.compiler.jvm :as jvm]
+            [raster.compiler.pipeline :as pipeline])
   (:import (java.lang.reflect InvocationTargetException)))
+
+(def ^:private aot-entries
+  "Both JVM entries run every AOT case until root's JVM branch is removed."
+  [[:jvm jvm/compile-aot]
+   [:pipeline #(apply pipeline/compile-aot %1 :simd? false %&)]])
 
 (def ^:private cases
   [{:name 'add :types '[long long] :body '(clojure.core/+ x y)}
@@ -259,33 +265,39 @@
     (is (= [12] (vec output)))))
 
 (deftest floating-to-integral-source-casts-are-checked-in-jit-and-aot-bytecode
-  (doseq [[source reference] [[#'checked-casts/double-to-int (fn [^double x] (long (int x)))]
-                             [#'checked-casts/double-to-long (fn [^double x] (long x))]]]
-    (let [aot (jvm/compile-aot source)]
-      (doseq [value [-1.9 -0.0 0.0 1.9 2147483648.0 Double/MAX_VALUE
-                     Double/NEGATIVE_INFINITY Double/POSITIVE_INFINITY Double/NaN]
-              [tier run] [[:jit @source] [:aot aot]]]
-        (is (= (outcome reference [value]) (outcome run [value]))
-            (pr-str [source tier value]))))))
+  (doseq [[entry compile-aot] aot-entries]
+    (testing (str entry)
+      (doseq [[source reference] [[#'checked-casts/double-to-int (fn [^double x] (long (int x)))]
+                                 [#'checked-casts/double-to-long (fn [^double x] (long x))]]]
+        (let [aot (compile-aot source)]
+          (doseq [value [-1.9 -0.0 0.0 1.9 2147483648.0 Double/MAX_VALUE
+                         Double/NEGATIVE_INFINITY Double/POSITIVE_INFINITY Double/NaN]
+                  [tier run] [[:jit @source] [:aot aot]]]
+            (is (= (outcome reference [value]) (outcome run [value]))
+                (pr-str [source tier value]))))))))
 
 (deftest explicit-long-to-int-casts-are-checked-in-jit-and-aot-bytecode
-  (let [jit checked-casts/declared-narrow-rows!
-        aot (jvm/compile-aot #'checked-casts/declared-narrow-rows!)]
-    (doseq [[tier f] [[:jit jit] [:aot aot]]]
-      (testing (name tier)
-        (is (= {:output [Integer/MIN_VALUE]} (map-outcome f Integer/MIN_VALUE)))
-        (is (= {:output [Integer/MAX_VALUE]} (map-outcome f Integer/MAX_VALUE)))
-        (is (= {:exception ArithmeticException :output [17]}
-               (map-outcome f (inc (long Integer/MAX_VALUE)))))
-        (is (= {:exception ArithmeticException :output [17]}
-               (map-outcome f (dec (long Integer/MIN_VALUE)))))))))
+  (doseq [[entry compile-aot] aot-entries]
+    (testing (str entry)
+      (let [jit checked-casts/declared-narrow-rows!
+            aot (compile-aot #'checked-casts/declared-narrow-rows!)]
+        (doseq [[tier f] [[:jit jit] [:aot aot]]]
+          (testing (name tier)
+            (is (= {:output [Integer/MIN_VALUE]} (map-outcome f Integer/MIN_VALUE)))
+            (is (= {:output [Integer/MAX_VALUE]} (map-outcome f Integer/MAX_VALUE)))
+            (is (= {:exception ArithmeticException :output [17]}
+                   (map-outcome f (inc (long Integer/MAX_VALUE)))))
+            (is (= {:exception ArithmeticException :output [17]}
+                   (map-outcome f (dec (long Integer/MIN_VALUE)))))))))))
 
 (deftest explicit-unchecked-int-remains-wrapping-in-jit-and-aot-bytecode
-  (let [jit checked-casts/checked-prefix-rows!
-        aot (jvm/compile-aot #'checked-casts/checked-prefix-rows!)]
-    (doseq [[tier f] [[:jit jit] [:aot aot]]]
-      (testing (name tier)
-        (is (= {:output [Integer/MIN_VALUE]}
-               (map-outcome f (inc (long Integer/MAX_VALUE)) (long 0))))
-        (is (= {:output [Integer/MAX_VALUE]}
-               (map-outcome f (dec (long Integer/MIN_VALUE)) (long 0))))))))
+  (doseq [[entry compile-aot] aot-entries]
+    (testing (str entry)
+      (let [jit checked-casts/checked-prefix-rows!
+            aot (compile-aot #'checked-casts/checked-prefix-rows!)]
+        (doseq [[tier f] [[:jit jit] [:aot aot]]]
+          (testing (name tier)
+            (is (= {:output [Integer/MIN_VALUE]}
+                   (map-outcome f (inc (long Integer/MAX_VALUE)) (long 0))))
+            (is (= {:output [Integer/MAX_VALUE]}
+                   (map-outcome f (dec (long Integer/MIN_VALUE)) (long 0))))))))))

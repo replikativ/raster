@@ -23,18 +23,12 @@
   util/free-syms)
 
 ;; ================================================================
-;; Size-based method partitioning
+;; Bytecode size estimate
 ;; ================================================================
-
-(def ^:private ^:const METHOD_SIZE_BUDGET
-  "Target max bytecode size per method in bytes. JVM limit is 64KB,
-   but C2 aggressively optimizes methods under ~8KB. We target 25KB
-   to stay well within limits while allowing meaningful method bodies."
-  25000)
 
 (defn- estimate-bytecode-size
   "Rough estimate of bytecode size for a form. Used to decide when
-   to split into a new method. Heuristic — doesn't need to be exact,
+   to outline an expression into a helper method. Heuristic — doesn't need to be exact,
    just proportional to actual bytecode."
   [form]
   (cond
@@ -58,49 +52,6 @@
         (symbol? head) (+ 20 (* 5 (count (rest form))))
         ;; Default
         :else (+ 10 (reduce + 0 (map estimate-bytecode-size (rest form))))))))
-
-(defn- partition-bindings-by-size
-  "Partition a sequence of [sym expr] pairs into groups where each group's
-   total estimated bytecode stays under METHOD_SIZE_BUDGET. Returns a vector
-   of vectors, each containing the pairs for one method.
-
-   Bindings that are simple (aliases, literals, small calls) are kept in
-   the orchestrator. Only substantial bindings (loops, nested-lets, large
-   expressions) are grouped into helper methods."
-  [pairs type-env tag-for-param all-compute-params]
-  (let [;; Classify each binding
-        classified
-        (mapv (fn [[sym expr]]
-                (let [size (estimate-bytecode-size expr)
-                      simple? (or (symbol? expr) (number? expr) (nil? expr)
-                                  (and (seq? expr) (< size 50)))]
-                  {:sym sym :expr expr :size size :simple? simple?}))
-              pairs)]
-    ;; Group non-simple bindings into sized chunks
-    (loop [remaining classified
-           current-group []
-           current-size 0
-           groups []]
-      (if (empty? remaining)
-        (if (seq current-group)
-          (conj groups current-group)
-          groups)
-        (let [{:keys [simple? size] :as binding} (first remaining)]
-          (if simple?
-            ;; Simple bindings stay in orchestrator (pass through)
-            (recur (rest remaining)
-                   (conj current-group (assoc binding :keep-inline true))
-                   current-size
-                   groups)
-            ;; Non-simple: check if adding it exceeds the budget
-            (if (and (seq current-group) (> (+ current-size size) METHOD_SIZE_BUDGET))
-              ;; Start a new group
-              (recur remaining [] 0 (conj groups current-group))
-              ;; Add to current group
-              (recur (rest remaining)
-                     (conj current-group binding)
-                     (+ current-size size)
-                     groups))))))))
 
 (defn- expr-returns-void?
   "True if the expression's last evaluated form is void (aset, effect).

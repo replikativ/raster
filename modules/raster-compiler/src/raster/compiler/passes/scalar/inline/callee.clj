@@ -201,7 +201,8 @@
   true)
 
 (defn- try-resolve-walked-body
-  "Try to extract walked body from a var. Returns {:params :walked-body :tags} or nil.
+  "Try to extract walked body from a var. Returns {:var :params :walked-body :tags} or nil;
+  :var is the Var whose metadata supplied the body.
   Checks both var metadata (normal deftm) and the deref'd value's metadata
   (for value+grad/grad results stored in vars).
   :tags is the vector of deftm parameter type tags (e.g. ['doubles 'double ...]).
@@ -272,12 +273,14 @@
              ;; name prefix + tags, so name-based heuristics and dtype tags survive.
                  hygienic-wb (mapv util/alpha-convert effective-wb)]
              (if source-ns
-               {:params params
+               {:var v
+                :params params
                 :tags (or qualified-tags tags)
                 :return-tag return-tag
                 :walked-body (mapv #(inf/qualify-body-symbols % source-ns param-set)
                                    hygienic-wb)}
-               {:params params :tags tags :return-tag return-tag :walked-body hygienic-wb}))))))))
+               {:var v :params params :tags tags :return-tag return-tag
+                :walked-body hygienic-wb}))))))))
 
 (defn- force-mangled-specialization!
   "Fresh-JVM determinism: a walked body may reference a mangled specialization

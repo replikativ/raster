@@ -81,6 +81,9 @@
                      raster.compiler.core.scalar-conversion]
            :tests [raster.compiler.ir.scalar-dialects-test raster.compiler.ir.semantic-fingerprint-test
                    raster.compiler.scalar-route-isolation-test]}
+          {:owner :c2/invariants
+           :sources [raster.compiler.ir.invariants]
+           :tests [raster.compiler.ir.invariants-test]}
           {:owner :c2/effects
            :sources [raster.compiler.passes.scalar.effects]
            :tests [raster.compiler.passes.scalar.effects-test]}

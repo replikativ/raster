@@ -6,7 +6,10 @@
      materialize → sequential par → scalar operations → hoist → bytecode
 
    Each step names its input and output dialect (`raster.compiler.pass`) and its
-   output is checked against `raster.compiler.ir.scalar-dialects`. Parallel forms
+   output is checked against `raster.compiler.ir.scalar-dialects` and the
+   structural invariants of `raster.compiler.ir.invariants`. The route has no
+   AD: it consults no AD client and no accumulation projection, whatever is
+   loaded, so an AD application form stays an ordinary call. Parallel forms
    run as sequential loops, as in the lazy JIT. Buffer fusion, SOAC fusion, SIMD
    and device backends are not on this route."
   (:require [clojure.pprint :as pp]
@@ -14,6 +17,7 @@
             [raster.compiler.core.closure :as closure]
             [raster.compiler.core.macroexpand :as mex]
             [raster.compiler.core.method-entry :as me]
+            [raster.compiler.ir.invariants :as invariants]
             [raster.compiler.ir.par :as par]
             [raster.compiler.ir.scalar-dialects :as dialects]
             [raster.compiler.pass :as pass]
@@ -21,7 +25,9 @@
             [raster.compiler.passes.region-copy :as region-copy]
             [raster.compiler.passes.scalar.dce :as dce]
             [raster.compiler.passes.scalar.fixpoint :as fixpoint]
+            [raster.compiler.passes.scalar.inline :as inline]
             [raster.compiler.passes.scalar.inline.operation :as operation]
+            [raster.compiler.passes.scalar.local-products :as local-products]
             [raster.compiler.specialization :as spec]))
 
 (defn- check-dialect! [dialect form step]
@@ -30,6 +36,7 @@
       (throw (ex-info (str "Step " step " produced an invalid " dialect " form")
                       {:reason :invalid-dialect :step step :dialect dialect
                        :validation-error (validate form)})))
+    (invariants/check-structural! dialect form step)
     form))
 
 (defn- step
@@ -93,7 +100,9 @@
 (defn- prepare [f-var options observe]
   (check-options! options)
   (let [{:keys [form options] :as facts} (facts f-var options)]
-    (assoc facts :form (:form (pass/run route {:form form} options observe)))))
+    (assoc facts :form (binding [inline/*ad-client* nil
+                                 local-products/*accumulation-projection* nil]
+                         (:form (pass/run route {:form form} options observe))))))
 
 (defn compile-aot
   "Compile a deftm var for the JVM. Returns the compiled function.

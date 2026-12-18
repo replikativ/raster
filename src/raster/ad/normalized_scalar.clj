@@ -427,8 +427,10 @@
      :seed seed}))
 
 (defn ^:no-doc revisions []
-  ;; Effect analysis cold-loads numerical libraries and their AD/dispatch declarations. Establish
-  ;; that shared semantic context before any construction or execution authority snapshots epochs.
+  ;; Effect analysis builds its shared context on first use: it requires raster.numeric,
+  ;; raster.math and raster.arrays if they are not loaded yet, and adds the effect contracts that
+  ;; owners (AD among them) registered when they loaded; it loads no owner to find them. Establish
+  ;; that context before any construction or execution authority snapshots epochs.
   ;; The realized delay is cheap on hot calls; later mutations must still fail the existing fences.
   (effects/init-raster-context!)
   {:template-revision (templates/registry-revision)

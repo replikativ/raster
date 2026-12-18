@@ -1,5 +1,6 @@
 (ns raster.compiler.passes.scalar.inline.operation-test
   (:require [clojure.test :refer [deftest is testing]]
+            [raster.compiler.core.method-entry :as me]
             [raster.compiler.passes.scalar.inline.operation :as operation]
             [raster.numeric]
             [raster.arrays]))
@@ -60,3 +61,17 @@
   (is (not (operation/primitive-expression? '(raster.numeric/+ x y) #{'x 'y}))
       "a dispatch call is not primitive")
   (is (not (operation/primitive-expression? '(if (clojure.core/< x y) x y) #{'x 'y}))))
+
+(deftest the-replacing-definition-is-a-definition-input
+  (let [call '(.invk raster.numeric/min_m_double_double-impl x y)
+        source #'raster.numeric/min_m_double_double
+        inputs (atom {:static [] :values []})]
+    (binding [me/*emission-inputs* inputs] (expand call))
+    (is (= #{source} (set (keys (:definition-proofs @inputs)))))
+    (testing "a redefinition before publication fails the compilation"
+      (try
+        (is (= :stale-definition-proof-input
+               (try (me/call-with-definition-inputs
+                     (fn [] (expand call) (alter-meta! source update ::redefinitions (fnil inc 0)) :published))
+                    (catch clojure.lang.ExceptionInfo e (:reason (ex-data e))))))
+        (finally (alter-meta! source dissoc ::redefinitions))))))

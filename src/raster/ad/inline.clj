@@ -1,11 +1,12 @@
 (ns raster.ad.inline
   "The AD client of the scalar inliner.
 
-   Answers the inliner's two AD questions through
-   `raster.compiler.passes.scalar.inline/register-ad-client!`: which callees
-   stay symbolic because they carry an explicit gradient rule, and how AD
-   application forms expand — `value+grad`/`grad` applications through the
-   prepared reverse-gradient program, and the `D`/`partial-d` operators."
+   Installs itself with
+   `raster.compiler.passes.scalar.inline/register-ad-client!` and answers which
+   callees stay symbolic because they carry an explicit gradient rule, which
+   forms are AD applications, and how they expand: `value+grad`/`grad`
+   applications through the prepared reverse-gradient program, and the
+   `D`/`partial-d` operators."
   (:require [raster.ad.templates :as rt]
             [raster.compiler.backend.jvm.source-owner :as source-owner]
             [raster.compiler.core.types :as types]
