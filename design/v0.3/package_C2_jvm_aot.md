@@ -31,8 +31,12 @@ materialize → sequential `par` expansion → hoist → bytecode.
 
 Not in C2, each with its reason:
 
-* Buffer fusion. The [resource audit](resource-semantics.md#inherited-code-audit)
-  keeps it outside the trusted subset (three alias counterexamples).
+* Buffer fusion. Futhark-style reuse stays a goal. The inherited pass is
+  not the way there: the [resource audit](resource-semantics.md#inherited-code-audit)
+  keeps it outside the trusted subset (three alias counterexamples). Reuse
+  returns as a pass over V2 equations that consumes last-use and uniqueness
+  evidence from the memory model, as the ordered storage planner already
+  does for private slots.
 * `mem-merge` and `resolve-alength`. They assume SegOp output, and buffer
   merging needs the same resource evidence as fusion.
 * Loop lifting, write-read fusion, TypedSOAC fusion, compound detection,
