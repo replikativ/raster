@@ -241,10 +241,12 @@
                          (update-in [:holders [cid rows]] (fnil conj #{}) page))))))
 
 (defn chunk-at
-  "The chunk held by the first rows of page, if its versions are unchanged."
-  [p ctx page rows]
-  (when-let [{:keys [chunk versions]} (get-in @p [:resident page rows])]
-    (when (= versions (capture ctx page rows)) chunk)))
+  "The chunk held by the first rows of page, if its versions are unchanged.
+  With `wanted?`, versions are compared only for a chunk it accepts."
+  ([p ctx page rows] (chunk-at p ctx page rows (constantly true)))
+  ([p ctx page rows wanted?]
+   (when-let [{:keys [chunk versions]} (get-in @p [:resident page rows])]
+     (when (and (wanted? chunk) (= versions (capture ctx page rows))) chunk))))
 
 (defn resident-page
   "A routed page whose first rows still hold chunk cid."

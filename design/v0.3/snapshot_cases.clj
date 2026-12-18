@@ -60,6 +60,10 @@
           (str id root t))
       (is (empty? (subseq (runs ctx root) > lo < (+ lo row)))))))
 
+(defn- delete-tree [^Path dir]
+  (doseq [f (iterator-seq (.iterator (Files/list dir)))] (Files/delete f))
+  (Files/delete dir))
+
 (defn- export-session [rt target dir]
   (let [downloads (atom 0)
         rt (update rt :download-range! (fn [f] (fn [& args] (swap! downloads inc) (apply f args))))
@@ -90,15 +94,36 @@
               (is (every? #(= :sealed (:origin (val %)))
                           (filter #(= :export (first (key %))) (:memory @owner)))
                   "every pack root ends sealed")
+              (when (= target :cuda-c)
+                (testing "a ring-staged export, cutting chunks across slots, names the same bytes"
+                  (let [dir2 (Files/createTempDirectory "kvsnap-ring" (make-array FileAttribute 0))
+                        store2 (kv/store dir2 {})
+                        ring (ht/make-ring! ctx 3 (quot (* 3 page-bytes) 2))]
+                    (try
+                      ;; A long device copy ahead of each export keeps the stream
+                      ;; busy, so a consumer that does not wait for a slot's
+                      ;; event reads stale bytes and names the wrong content.
+                      (let [native! @(requiring-resolve 'raster.gpu.cuda-runtime/native!)
+                            stream (:stream @@(requiring-resolve 'raster.gpu.cuda-runtime/state))
+                            big (bit-shift-left 1 30)
+                            [x y] (repeatedly 2 #(native! :allocate [big]))
+                            ex #(try (native! :copy [x y big stream])
+                                     (kv/export! ctx p % store2 {:download (ht/ring-download ring)})
+                                     (finally (native! :stream-sync [stream])))
+                            ra (ex :a) rb (ex :b) rc (ex :c)]
+                        (is (= (mapv :route [ea eb ec]) (mapv :route [ra rb rc])))
+                        (is (= (mapv :pack [ea eb ec]) (mapv :pack [ra rb rc])))
+                        (is (= [1 2] [(:fresh rc) (:reused rc)]))
+                        (native! :free [x])
+                        (native! :free [y]))
+                      (finally (ht/free-ring! ctx ring)
+                               (kv/close-store! store2)
+                               (delete-tree dir2))))))
               (doseq [id [:a :b :c]] (pool/drop! p ctx id))
               (is (empty? (:leases @owner)))
               (is (empty? (:ops @owner)))
               {:routes {:a (:route ea) :b (:route eb) :c (:route ec)}}))))
       (finally (kv/close-store! store)))))
-
-(defn- delete-tree [^Path dir]
-  (doseq [f (iterator-seq (.iterator (Files/list dir)))] (Files/delete f))
-  (Files/delete dir))
 
 (defn- tampered-store
   "A copy of one pack in a fresh directory, with one byte flipped."

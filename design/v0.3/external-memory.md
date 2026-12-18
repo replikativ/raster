@@ -161,23 +161,31 @@ layout and the identities, not the encoding of the manifest.
 ### Content-addressed store
 
 [kv_snapshot.clj](kv_snapshot.clj) stores routes as chunks, packs and route
-manifests.
+manifests. Every identity is a BLAKE3 hash, computed by the C library,
+which selects SSE4.1, AVX2 or AVX-512 at run time. Build the library from
+the [BLAKE3 repository](https://github.com/BLAKE3-team/BLAKE3) and point
+`RASTER_BLAKE3` at it, or put it on the loader path:
+
+```sh
+cd BLAKE3/c && gcc -O3 -shared -fPIC -o libblake3.so blake3.c blake3_dispatch.c \
+  blake3_portable.c blake3_sse2_x86-64_unix.S blake3_sse41_x86-64_unix.S \
+  blake3_avx2_x86-64_unix.S blake3_avx512_x86-64_unix.S
+```
 
 * **Chunk.** The rows of one logical page across every root. Its identity
-  is the SHA-256 of a geometry tag (dtype, byte order, d, root count, rows)
-  followed by those rows, root by root. Chunks are hashed independently, in
-  parallel.
+  is the hash of a geometry tag (hash, dtype, byte order, d, root count,
+  rows) followed by those rows, root by root. Chunks hash independently.
 * **Pack.** A write-once file of chunks. A header region of whole 4096-byte
-  pages holds the magic `RSTRKP03`, the manifest length as a little-endian
+  pages holds the magic `RSTRKP04`, the manifest length as a little-endian
   int32 and a Boring manifest listing each chunk's identity and rows. One
   slab per root follows, starting 4096-aligned, with the pack's chunks for
   that root back to back as `[row][d]` float32. Slabs are zero-padded. The
-  pack's identity is the SHA-256 of its header region. The header commits
-  to every chunk identity and padding must be zero, so the identity fixes
+  pack's identity is the hash of its header region. The header commits to
+  every chunk identity and padding must be zero, so the identity fixes
   every byte. The file is named by it.
 * **Route.** A small Boring file with token ids, the start position and,
   for every logical page, its chunk identity, pack and index. It is named
-  by the SHA-256 of its bytes.
+  by the hash of its bytes.
 
 A fork's route refers to its parent's chunks, so a shared prefix is stored
 once. The store's index from chunk to pack location is rebuilt from pack
@@ -185,15 +193,36 @@ headers when the directory is opened.
 
 Export takes the pool's page size as the chunk size. A page whose chunk the
 pool knows (see residency below) and the store holds is referenced without
-being downloaded or hashed. Only the remaining chunks go into a new pack. A
-pack is written through a persistent D2 root:
+being downloaded or hashed. Only the remaining chunks go into a new pack,
+written through a persistent D2 root in one pass:
 
-1. One copy per contiguous run of physical pages.
-2. Parallel chunk hashes, under a lease of the data region.
-3. The header, as a host write.
-4. Persist with `force` over the whole root.
-5. The header hash under the same lease, then seal, close, make the file
-   read-only, rename atomically and sync the directory.
+1. A download realization delivers the pack's data in file order, one
+   piece at a time, each as a published lease of host staging. The pieces
+   are contiguous runs of physical pages, cut to the staging size.
+2. Each piece is written with `pwrite`, and in parallel its rows are fed
+   into the hashers of the chunks it covers. Both read under the piece's
+   lease. The write is a copy into the pack root, so the pack carries the
+   pool's versions, and the lease is released after both finish.
+3. Each write starts the piece's writeback with `sync_file_range`. This is
+   only a scheduling hint, so the final `fsync` waits for the tail alone.
+4. Padding, then the header with the final identities, as host writes.
+5. Persist with `fsync` over the whole root. Then hash the header, seal,
+   close, make the file read-only, rename atomically and sync the
+   directory.
+
+There are two download realizations. **Inherited** downloads through
+`gpu/core` into one native staging buffer, an owned D2 root, and runs on
+both providers. **Ring** issues asynchronous device-to-host copies into the
+pinned ring of the staged restore. Each piece is consumed when its slot's
+event has completed, oldest first. A slot is reused only after its
+consumer released the lease, which D2 enforces.
+
+Writing the device's bytes straight into the pack is not possible on this
+machine. Linux 6.5 and later refuse long-term pins of writable,
+file-backed shared mappings, and `cuMemHostRegister` of the pack mapping
+fails with `CUDA_ERROR_INVALID_VALUE`. Writing through a fresh shared
+mapping is also slow: faulting in 63 MiB costs about 16 ms before any
+copy. So export writes from pinned staging with `pwrite`.
 
 The route file follows the same write, force and rename discipline.
 Exporting an unchanged route again writes nothing and returns the same
@@ -201,8 +230,8 @@ identity.
 
 Opening a pack maps it, checks the magic, the manifest against the pool
 geometry and the header hash against the name, and attaches a sealed root
-`[:pack cid]`. `verify!` hashes chosen chunks in parallel and checks the
-padding.
+`[:pack cid]`. `verify!` hashes chosen chunks on the store's threads and
+checks the padding.
 
 ### Residency
 
@@ -269,6 +298,14 @@ copy-on-write. Export is checked by counting downloads:
 * exporting a route again writes nothing and returns the same identity;
 * the store holds exactly three packs.
 
+On CUDA the routes are exported again into a second store through the
+ring. Its slots are one and a half pages, so pieces cut chunks and each
+chunk's hash is fed in several steps. The routes and packs must get the same
+identities as through the inherited path. A one-gigabyte device copy is
+queued ahead of each of these exports to keep the stream busy. A consumer
+that does not wait for its slot's event then reads stale bytes and names
+the wrong content.
+
 Each realization then restores the routes in a fresh session, in reverse
 order and into different physical pages. The last route shares its two
 resident prefix pages with the fork's restore, and seven distinct pages
@@ -303,8 +340,9 @@ The cases also cover the following refusals and recoveries:
 * close while pinned.
 
 OpenCL realizes the inherited path only and runs 707 assertions. CUDA runs
-all four realizations, with direct both coalesced and per page, in 1,801
-assertions. These deliberate defects were each detected:
+both export realizations and all four restore realizations, with direct
+both coalesced and per page, in 1,804 assertions. These deliberate defects
+were each detected:
 
 * a device offset one row off;
 * ring slot reuse without waiting for its event, which D2 refuses;
@@ -313,7 +351,10 @@ assertions. These deliberate defects were each detected:
 * residency trusted without comparing versions, which the reallocation
   case catches;
 * a transfer cut that ignores page boundaries, which install refuses in
-  the scattered 2-row session.
+  the scattered 2-row session;
+* a piece hashed from the wrong offset within staging;
+* a ring export consuming a slot before its event, which the busy stream
+  exposes.
 
 One mutant is equivalent. Export joins consecutive chunks into one copy
 only when the earlier page is full. Every page of a route except the last
@@ -336,26 +377,40 @@ machine, where `force` and eviction mean nothing, so the probe writes to
 `KVSNAP_DIR` on ext4. The machine has 12 hardware threads and was shared
 with other work, so the figures vary by roughly 20% between runs.
 
-The measured ceilings on this PCIe Gen3 link are:
+The measured ceilings on this machine are:
 
-* 10.7 GB/s from pinned memory;
-* 6.9 GB/s pageable;
+* 10.7 GB/s from pinned memory over PCIe Gen3, and 6.9 GB/s pageable;
 * 7.2 GB/s for a single-threaded host copy;
-* 430 MB/s of SHA-256 per core, because this CPU has no SHA extensions.
+* about 4 GB/s of BLAKE3 per core with AVX2, against 430 MB/s of SHA-256,
+  since this i7-8700K has no SHA extensions;
+* about 24 ms to write and flush 64 MiB to the NVMe disk with writeback
+  started early, and 39 ms when the flush starts at the end.
 
 | Store operation | 1 hash thread | 8 hash threads |
 |---|---:|---:|
-| Export, fresh | 306 ms | 145 ms |
-| Open and verify every chunk, warm | 140 ms | 32 ms |
-| Open and verify every chunk, cold | | 53 ms |
-| Export of a fork, all 63 chunks reused | | 9 ms |
+| Export, fresh, ring download | 45 ms | 45 ms |
+| Export, fresh, inherited download | 96 ms | 106 ms |
+| Open and verify every chunk, warm | 27 ms | 9 ms |
+| Open and verify every chunk, cold | | 33 ms |
+| Export of a fork, all 63 chunks reused | | 4 ms |
 
-Export with eight threads is bound by the download and the write through
-the mapping. A fork's export downloads and hashes nothing: it writes only
-the route file. Before chunking, export took 335 ms and verification
-143 ms. A restore in which every chunk is resident shares 63 pages with no
-transfers. Restoring and dropping it takes 22 ms. Almost all of that is one
-lease per page and root on the way in and out (see below).
+With SHA-256 and writes through the mapping, export took 154 ms with
+eight threads and verification 32 ms. The remaining ring export splits as
+follows:
+
+* `pwrite` with writeback: 18 ms, close to the disk;
+* `fsync`: under 1 ms, since writeback is then nearly done;
+* hashing: hidden behind the writes;
+* waits for the ring's device copies: 4 ms;
+* recording residency for 63 pages: 4 ms;
+* D2 bookkeeping and sealing: about 7 ms.
+
+The inherited download allocates pinned memory and synchronizes on every
+call, as the inherited restore does. A fork's export downloads and hashes
+nothing: it writes only the route file. A restore in which every chunk is
+resident shares 63 pages with no transfers. Restoring and dropping it
+takes 15 ms. Almost all of that is one lease per page and root on the way
+in and out (see below).
 
 Restore with 16 coalesced transfers:
 
@@ -427,10 +482,15 @@ clojure -J-Xmx1g -Sdeps '{:paths ["verified" "design/v0.3"]}' -M -m d2.owner-tes
 
 ## Not yet established
 
-* OpenCL realizes only the inherited path.
+* OpenCL realizes only the inherited paths, for export and restore.
+* Export is durable before it returns. A recomputable cache could skip the
+  `fsync` and instead verify packs found after a crash, which content
+  identities allow. O_DIRECT writes are untried: they need 4096-aligned
+  pieces and leave the page cache cold for the next restore.
 * Shared and narrowed pages cost one lease per page and root, about 6 µs
   each, even when retained and released in one batch. A fully shared
-  restore spends most of its time there. Run-length leases need derived reads per run in the pool.
+  restore spends most of its time there. Run-length leases need derived
+  reads per run in the pool.
 * Freed pages lose their residency at once. Keeping clean freed pages as a
   cache would let a restore after an eviction share them.
 * Export recognizes only chunks the pool recorded as resident. A page

@@ -106,15 +106,31 @@
         rt @(requiring-resolve runtime)
         ;; Default tmpdir is often tmpfs, where eviction and force mean nothing.
         base (System/getenv "KVSNAP_DIR")
-        dir (temp-dir base) dir1 (temp-dir base)
-        store (kv/store dir {:hash-threads 8})
-        store1 (kv/store dir1 {:hash-threads 1})]
+        dir (temp-dir base)
+        store (kv/store dir {:hash-threads 8})]
     (try
       (pd/with-pool rt target config
         (fn [ctx]
           (let [p (pool/make (:physical-pages config))]
             (fill! ctx p)
-            (let [e1 (kv/export! ctx p :r store1)
+            (let [;; Fresh exports into new directories: the store holds no
+                  ;; chunk, so every page is downloaded, hashed and written.
+                  export-ms (fn [threads download]
+                              (let [ring (when (= download :ring) (ht/make-ring! ctx 4 (* 4 1048576)))
+                                    opts (if ring {:download (ht/ring-download ring)} {})]
+                                (try
+                                  (median-ms 5 #(let [d (temp-dir base) s (kv/store d {:hash-threads threads})]
+                                                  (try (kv/export! ctx p :r s opts)
+                                                       (finally (kv/close-store! s)
+                                                                (doseq [f (iterator-seq (.iterator (Files/list d)))]
+                                                                  (Files/delete f))
+                                                                (Files/delete d)))))
+                                  (finally (when ring (ht/free-ring! ctx ring))))))
+                  _ (export-ms 8 :inherited)
+                  ex (into {} (for [k (if (= provider "cuda")
+                                        [[8 :inherited] [1 :inherited] [8 :ring] [1 :ring]]
+                                        [[8 :inherited] [1 :inherited]])]
+                                [k (apply export-ms k)]))
                   e8 (kv/export! ctx p :r store)
                   _ (pool/fork! p ctx :r :f)
                   [ef fork-ms] (time-ms #(kv/export! ctx p :f store))
@@ -140,8 +156,10 @@
                   share-ms (median-ms 9 share!)]
               (kv/close-pack! ctx h)
               (pool/drop! p ctx :f)
-              (println (format "pack %.1f MiB; export with 1 hash thread %.1f ms, with 8 %.1f ms; fork export %.1f ms (%d fresh, %d reused)"
-                               (/ bytes 1048576.0) (:ms e1) (:ms e8) fork-ms (:fresh ef) (:reused ef)))
+              (println (format "pack %.1f MiB; fork export %.1f ms (%d fresh, %d reused)"
+                               (/ bytes 1048576.0) fork-ms (:fresh ef) (:reused ef)))
+              (doseq [[[threads download] t] (sort-by key ex)]
+                (println (format "export, %s download, %d hash threads: %.1f ms" (name download) threads t)))
               (println (format "open+verify, 8 threads warm %.1f ms cold %.1f ms; 1 thread warm %.1f ms"
                                v8w v8c v1w))
               (println (format "restore with every chunk resident (and drop), median of 9: %.2f ms, %d pages shared, %d transfers"
@@ -162,6 +180,6 @@
                                  (name (:realization opts)) (if coalesce? 16 1008) (if cold? "cold" "warm")
                                  (:open r) (:register r) (:transfer r) (:gbs r) (:wall r) (:native r) (:emit r))))))))
       (finally
-        (kv/close-store! store) (kv/close-store! store1)
-        (delete-tree dir) (delete-tree dir1)
+        (kv/close-store! store)
+        (delete-tree dir)
         (shutdown-agents)))))

@@ -1,5 +1,6 @@
 (ns host-transfer
-  "Realizations of one logical transfer: sealed host root -> device pool.
+  "Realizations of one logical transfer: sealed host root -> device pool,
+  and device pool -> pack for export.
   Every transfer is a D2 copy write, so restored bytes carry the snapshot's
   content versions. The realizations differ only in how and when the
   completion facts arrive.
@@ -14,6 +15,10 @@
     :direct     The mapping is registered once (read-only) and the device
                 reads it by DMA. Reads end only at completion. Registration
                 is an address-only pin, a lease held until unregistration.
+
+  Export runs the other way. `ring-download` copies device pages into the
+  same pinned ring and hands each slot to the pack writer as a published
+  lease, oldest first (see kv-snapshot/write-pack!).
 
   The CUDA realizations issue into the runtime's stream through its
   ledger-aware native entry, so they order with recorded graphs."
@@ -257,6 +262,35 @@
                   :let [m (min slot-bytes (- fhi flo o))]]
               (assoc item :file [(+ flo o) (+ flo o m)] :pool [(+ plo o) (+ plo o m)])))
           items))
+
+(defn ring-download
+  "Export realization: device-to-host copies into the pinned ring, one
+  piece per slot, each completing at its slot's event. Pieces are handed to
+  consume! in order, as the published lease of their slot. A slot is
+  rewritten only after its consumer released that lease, which D2 enforces."
+  [{:keys [root slots slot-bytes events] :as ring}]
+  (fn [{:keys [owner buffers] :as ctx} pieces consume!]
+    (let [pieces (split slot-bytes pieces)
+          queue (volatile! clojure.lang.PersistentQueue/EMPTY)
+          settle! (fn []
+                    (let [[i op piece] (peek @queue)
+                          lo (* i slot-bytes) n (width (:pool piece))]
+                      (native! :event-sync [(events i)])
+                      (vswap! queue pop)
+                      (consume! piece (publish! owner op)
+                                (.asSlice ^MemorySegment (:segment ring) (long lo) (long n)))))]
+      (try
+        (doseq [[k {:keys [src pool] :as piece}] (map-indexed vector pieces)
+                :let [i (rem k slots) lo (* i slot-bytes) n (width pool)]]
+          (when (= slots (count @queue)) (settle!))
+          (let [op (reserve-copy! owner src pool root [lo (+ lo n)])]
+            (vswap! queue conj [i op piece])
+            (native! :download-async [(+ (:device-pointer (buffers src)) (first pool))
+                                      (.asSlice ^MemorySegment (:segment ring) (long lo) (long n)) n (stream)])
+            (check (mem/signal! owner op :submit) :submit)
+            (native! :event-record [(events i) (stream)])))
+        (while (seq @queue) (settle!))
+        (catch Throwable e (drain! ctx (map second @queue) e))))))
 
 (defn plan
   "Transfers restoring the chunks `js` of a route into `pages`, root by
