@@ -300,7 +300,7 @@ adds executable traces and four arithmetic lemmas with explicit assumptions.
 | B | B3 `raster-sci` | ported on core | Sol / Opus |
 | C | C1 `raster-compiler` IR + [passes](compiler-passes.md#c1-extraction-and-rewrite-boundaries) | V2–V4 with validators, R2 test | Opus / Sol |
 | C | C2 JVM/CPU AOT entry | `compile-aot` without gpu on the classpath | Opus / Sol |
-| C | C3 Reverse AD | ported onto C1; R7 | Opus / Sol |
+| C | [C3 Reverse AD](package_C3_reverse_ad.md) | ported onto C1; R7 | Opus / Sol |
 | D | D1 `raster-gpu` IR + emit | V5–V8, C-family emitters | Sol / Opus |
 | D | D2 Executor | §5.2 written fresh against one driver (CUDA here), then a second device API | Sol / Opus |
 | D | D3 `raster-state` | snapshot/restore and paged-KV on the executor | Sol / Opus |
