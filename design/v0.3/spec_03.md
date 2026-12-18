@@ -298,7 +298,7 @@ adds executable traces and four arithmetic lemmas with explicit assumptions.
 | B | B1 `raster-core` | audited core set ported; G1 core rows, G4; released as 0.3.0-alpha | Sol / Opus |
 | B | B2 [checked frontend](package_B2_frontend.md) | V1 contracts, coverage and differential CPU experiment | independent review required |
 | B | B3 `raster-sci` | ported on core | Sol / Opus |
-| C | C1 `raster-compiler` IR + [passes](compiler-passes.md#c1-extraction-and-rewrite-boundaries) | V2–V4 with validators, R2 test | Opus / Sol |
+| C | [C1](package_C1_array_programs.md) `raster-compiler` IR + [passes](compiler-passes.md#c1-extraction-and-rewrite-boundaries) | V2–V4 with validators, R2 test | Opus / Sol |
 | C | C2 JVM/CPU AOT entry | `compile-aot` without gpu on the classpath | Opus / Sol |
 | C | [C3 Reverse AD](package_C3_reverse_ad.md) | ported onto C1; R7 | Opus / Sol |
 | D | D1 `raster-gpu` IR + emit | V5–V8, C-family emitters | Sol / Opus |
