@@ -62,10 +62,11 @@ fixture).
    fusion come from the descriptor (R3, R6), never from the spelling.
 3. **Extents are symbolic.** A program is valid for every extent that
    satisfies its recorded equalities. The entry checks them on call.
-4. **The frontend stages a checked `deftm` into V2** (the experiment's
-   bridge, moved into the module). A method outside the fragment is a
-   reported decline (R4). The caller then gets the C2 sequential
-   expansion, and the report says so.
+4. **The frontend stages the array regions of a checked `deftm` into
+   V2** (the experiment's bridge, moved into the module). The rest of the
+   method stays scalar-route code around them. A region outside the
+   fragment is a reported decline (R4): it gets the C2 sequential
+   expansion, and the report says so. See the layout review.
 5. **JVM lowering emits loops into the scalar route**, in three steps:
    sequential fused loops; SIMD for maps; SIMD for reductions only where
    the program's numerical policy permits reassociation. Without the
@@ -107,6 +108,8 @@ retired from the root tree only when its workload passes on the new path.
 | Family (inherited source) | Returns in |
 | --- | --- |
 | `broadcast`, `reduce!`, `scan`, `gather`, `scatter!` | C1 slices 1–3 |
+| `map-void!` and other writes to caller-owned arrays (`effect-map`) | C1 slice 2 |
+| Array regions under host `loop` and `if` (`structured_control_route`) | C1 slice 2 |
 | Map–map, map–reduce, write–read and scan fusion (`typed_soac_fusion`, `write_read_fuse`) | C1 slice 2 |
 | JVM SIMD (`par_simd`, `segop_simd`) | C1 slice 3 |
 | Contraction, matrix bodies, BLAS (`contract_route`, `contraction_schedule`, `matrix_body_plan`) | C1 slice 4 |
@@ -124,7 +127,7 @@ retired from the root tree only when its workload passes on the new path.
 | # | Content | Gate |
 | --- | --- | --- |
 | 1 | Bridge into the module; open regions; symbolic extents; mixed carriers with explicit conversion; sequential JVM lowering; the R2 layer test | The six workloads above bitwise equal to the lazy JIT, across three extents with one compilation; `loaded-libs` as in C2 |
-| 2 | Map–map and map–reduce fusion as checked V2 rewrites; storage placement and the reuse rule's verifier | "map then reduce" allocates no array; "map then map" allocates one; every refused reuse has a named condition |
+| 2 | Map–map and map–reduce fusion as checked V2 rewrites; regions under host control; caller-owned destinations; storage placement and the reuse rule's verifier | "map then reduce" allocates no array; "map then map" allocates one; every refused reuse has a named condition |
 | 3 | SIMD maps, then SIMD reductions under a policy | Maps bitwise equal and within 10% of the inherited SIMD time; a reduction without permission is bitwise equal to the ordered result |
 | 4 | Rank 2 and contraction, with BLAS as a registered intrinsic | MLP forward equal to uncompiled `deftm`; no workload name in a pass (R6) |
 
@@ -137,10 +140,107 @@ move `par_simd_test` and the typed fold tests off the root JVM branch.
 * Reverse AD beyond what already runs on the ordered IR (C3).
 * The families listed for later packages under "Inherited functionality".
 
-## Still owed in this brief
+## Layout review (2026-12-18)
 
-* A caller table for the inherited parallel route (which root tests and
-  workloads need which family), as C2 has for the JVM branch.
-* Line budgets per slice.
-* The numerical-policy value: where a program states that a reduction may
-  be reassociated, and who may set it.
+Read against `ir.soac-dialect`, `ir.abstract-value`, `ir.parallel-program`,
+`ir.segop` and `ir.numerical-contract` in the root tree.
+
+**The envelope is already the same.** `ir.ordered` is a fragment of the
+inherited TypedSOAC surface, not a different IR:
+`(soac-program facts [(= id [result…] (kind attrs [array…] [capture…] lambda))…] [output…])`
+with `(lambda [param…] (region [(let-value local dtype init)…] [result…]))`.
+Value descriptions carry the inherited `AbstractValue` keys; the new
+validator requires most of them to be empty. Growth is therefore a matter
+of admitted cases. The cases, and where each is first needed:
+
+| Area | Inherited | New today | Change |
+| --- | --- | --- | --- |
+| Values | `AbstractValue` record: kind (tensor, record, opaque), dtype, symbolic shape, logical layout, representation, memory space, placement, sharding, ownership, effects | plain map, tensor only, rank ≤ 1, integer shape, the rest empty | Port the record and its validator (127 lines) as the one description of a value. Admit symbolic shape in slice 1, rank 2 in slice 4. The remaining keys stay required-empty until their package |
+| Program facts | values, inputs, equations, effects, diagnostics, provenance, attributes | values, inputs, equations, effects | Add provenance in slice 1: the bridge has the source site, and reports and declines need it (R3, R4) |
+| Equation facts | effects, aliases, provenance, attributes, `:result-storage` | effects and aliases, both empty | Provenance in slice 1. `:result-storage` in slice 2, written by the storage plan, never by a rewrite |
+| Region | symbols, literals, `if`, `do`, `let*`, `.invk` and calls, `scalar-convert`, `write` | symbols, literals, `+`, `*`, `select` | Slice 1: calls with a descriptor and `scalar-convert`. `if` stays distinct from the eager `select`: a guarded division must not evaluate the discarded arm |
+| Operations | `scalar`, `map`, `reduce`, `scan`, `scatter`, `effect-map`, `stencil`, `segmented-reduce`, `contract`, `product-reduce`, `segmented-fold-map`, folds | `scalar`, `map`, `reduce`, `scan`, `gather`, `scatter-add` | One form per roadmap row. `gather` and `scatter-add` are new and stay |
+| Reduction law | `:algebra` certificate per accumulator; order implicit | `:order :left` or `:right`; no certificate | Keep both keys. Order is the meaning; the certificate is evidence that a different order is equal up to a stated model. Neither is a permission (below) |
+| Captures | rank-zero operands plus `:stable-array-captures` | rank-zero only | Array captures arrive with gather inside a lambda and with stencils |
+| Effects | `effect-map` with explicit destinations and a conflict contract per write | none | **Missed in the first roadmap.** Slice 2, see below |
+| Host control | `ParallelProgram.source`: the host form around the equations | none: a method is staged whole or declined | **Missed in the first draft.** See below |
+| Schedule | `ProgramEquation.operations`: `SegMap`, `SegRed`, `SegScan`, `SegStencil`, `SegFoldMap`, `SegContract`, each with space, level, grid, phase | none | Port the records without `KernelGrid` computation. `ir.segop` requires `runtime.hardware`; the compiler never probes a driver (§5.3) |
+
+**Two gaps the review found.**
+
+1. *Writes to caller-owned arrays.* `map-void!` is the most used array
+   form after `broadcast` in the libraries (ode 3 files, dl 3, quant 3,
+   abm 1, runtime 1). The inherited IR represents it as `effect-map`: every
+   destination explicit, every write with an injectivity proof or a
+   commutative-reduction contract. The new IR is purely functional. The
+   plan: keep V2 functional and express an in-place update as a map whose
+   result takes a caller-owned destination under the reuse rule, with the
+   destination in `:result-storage`. Writes that are not a whole-array
+   result (conditional or indexed writes) need the `effect-map` form
+   itself. Both belong to slice 2, because both rest on the storage
+   verifier.
+2. *Array equations inside host control.* DP5 runs `broadcast` and
+   `reduce!` inside a `loop`. A whole-method bridge declines it, and its
+   11 per-stage arrays would never reach the storage plan. V3 exists for
+   this: equations on an ordered spine, embedded in the host form. Since
+   the JVM lowering emits loops into the scalar route anyway, the host
+   form is the scalar-route form and a staged region is an island in it.
+   Decision 4 changes accordingly: the bridge stages maximal array regions
+   of a method and leaves the rest to the scalar route; it declines a
+   region, not the method. Slice 1 stages straight-line regions. Regions
+   under `loop` and `if`, with storage hoisted out of the loop, are
+   slice 2.
+
+## Numerical policy
+
+Three things are kept apart.
+
+| | What | Who writes it | Where |
+| --- | --- | --- | --- |
+| Meaning | The order of a fold; where a conversion rounds | the frontend, from the source | equation attributes (`:order`, `scalar-convert`) |
+| Permission | What may differ from the meaning: `:reassociate`, later contraction and approximate intrinsics | the user, per compilation or per definition | program facts, key `:numerical-policy`; default `{}` |
+| Attestation | What a pass actually did: `:exact`, `:reassociated`, `:bounded-error` | the pass | the inherited `ir.numerical-contract` value (202 lines), ported |
+
+A pass may produce a non-exact attestation only if the permission is in
+the program facts, and the validator checks exactly that. A certificate in
+`:algebra` is evidence a pass needs in addition; it never substitutes for
+the permission. `ir.numerical-contract` requires `backend.intrinsics`
+today, which breaks R2; the port cuts that edge.
+
+Entry spelling, proposed: `(compile-aot #'f :numerical-policy {:reassociate true})`.
+The report lists each reduction as ordered or reassociated, with the
+reason.
+
+## Users of each family
+
+Static count of library files using each form (compiler and `par`
+excluded). It shows who waits for which roadmap row; it is not a measure
+of which passes fire.
+
+| Form | Library files |
+| --- | --- |
+| `broadcast` | dl 5, ode 3, sci 2, nn 1, ad 2 |
+| `map-void!` | quant 3, ode 3, dl 3, runtime 1, abm 1 |
+| `reduce!` | sci 3, ode 2, dl 2, nn 1, linalg 1 |
+| `par/map`, `pmap`, `map2!` | dl 2, sci 1, nn 1, ad 1 |
+| `scan` | ad 2, dl 1, abm 1 |
+| `contract` | linalg 1, dl 1, ad 1 |
+| `gather`, `scatter!` | dl 1, ad 1 each |
+| `stencil!` | ode 1 |
+| `collect!`, `atomic-add!`, `active-ids!`, `rng-fill!` | abm only (plus one gpu file) |
+| `reduce-by-key`, `product-reduce!`, `segmented-fold-map!`, `butterfly!` | none in the libraries; tests only |
+
+Downstream checkouts on this machine: `foerster-raster` and
+`foerster-marketing` use `par/reduce`, `par/map` and one `par/scan`;
+`pretrained-rstr` uses `par/map!` and `par/axpy`. 41 root test files
+compile through the root AOT entry (compiler 15, ad 10, dl 5, others 11).
+Which parallel passes each needs was not measured; that takes a run of
+each file under the pass observer and is done per slice, for the files
+the slice claims.
+
+## Budgets
+
+Set when each slice is briefed, from the files it names. Slice 1 as a
+first figure: 1,800 source lines and 1,500 test lines, against 760 source
+lines in the module's array passes today and about 550 lines of bridge
+code under `design/v0.3`.
