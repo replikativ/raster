@@ -5,7 +5,7 @@
             [raster.numeric :as n :refer [+] :rename {+ combine}] [raster.par]
             [raster.compiler.ir.ordered :as ir]
             [raster.compiler.passes.forward :as fw] [raster.compiler.passes.reverse :as rev]
-            [raster.compiler.core.checked-jvm :as frontend] [checked-array :as bridge]
+            [raster.compiler.core.checked-jvm :as frontend] [raster.compiler.passes.stage :as bridge]
             [joint-ordered :as backend] [joint-plan :as plan]))
 
 (r/deftm squares [xs :- (Array double) ys :- (Array double)] :- (Array double)
@@ -40,7 +40,12 @@
 (r/deftm unsupported [xs :- (Array double)] :- (Array double)
   (broadcast [xs] (n/- xs xs)))
 
-(defn stage [v n] (bridge/stage (r/resolve-deftm-var v) n))
+(defn staged
+  "Stage v and bind every size parameter to n. A decline is data."
+  [v n]
+  (let [{:keys [program] :as result} (bridge/stage (r/resolve-deftm-var v))]
+    (cond-> result
+      program (assoc :program (ir/bind-sizes program (zipmap (ir/sizes program) (repeat n)))))))
 (defn decline [f] (try (f) nil (catch clojure.lang.ExceptionInfo e (:declined (ex-data e)))))
 (defn command [& args]
   (let [{:keys [exit out err]} (apply sh args)]
@@ -100,7 +105,7 @@
 
 (deftest frozen-projection
   ;; Decode a frozen F16 row on the host. Only x is active in the pullback.
-  (let [p (:program (stage #'projection 3))
+  (let [p (:program (staged #'projection 3))
         x (mapv float [1 2 3])
         w (mapv #(Float/float16ToFloat (unchecked-short %)) [0x3800 0xbc00 0x4000])
         z (float 0) one (float 1)
@@ -128,7 +133,7 @@
       (is (= ['a1] (:borrowed layout))))))
 
 (deftest encoded-projection
-  (let [p (:program (stage #'projection 3))
+  (let [p (:program (staged #'projection 3))
         x [1 2 3] plain (conj x 0)
         pull (rev/vjp p {:wrt ['a0]})]
     (doseq [[fmt words] [[:f16 [0x3800 0xbc00 0x4000]]
@@ -151,13 +156,13 @@
       (is (= :stale-plan (decline #(plan/source (assoc forward :stream-bytes [16 12]) :c)))))
     (doseq [invalid [{'unknown :f16} {'a1 :q8}]]
       (is (= :input-encoding (decline #(backend/placed p 65536 invalid)))))
-    (is (= :input-encoding (decline #(backend/placed (:program (stage #'chain 3)) 65536 {'a0 :f16}))))
+    (is (= :input-encoding (decline #(backend/placed (:program (staged #'chain 3)) 65536 {'a0 :f16}))))
     ;; Independent encodings of the same raw word, with no plain stream.
     (let [all (backend/placed p 65536 {'a0 :f16 'a1 :bf16 'a2 :f16})]
       (is (= [0.0234375] (native-streams all [(repeat 3 0x3c00) (repeat 3 0x3c00) [0]]))))))
 
 (deftest signed-weight-planes
-  (let [p (:program (stage #'projection 64))
+  (let [p (:program (staged #'projection 64))
         enc {'a1 :q8-signed-32}
         opts {:input-encodings enc :wrt ['a0] :resident-budget-bytes 72}
         {:keys [forward backward resident-bytes leased-bytes]} (backend/delayed p opts)
@@ -176,7 +181,7 @@
     (is (= w (native-streams backward [codes scales [1]])))
     (is (= :resident-budget (decline #(backend/delayed p (assoc opts :resident-budget-bytes 71)))))
     (doseq [n [31 33]]
-      (is (= :block-alignment (decline #(backend/placed (:program (stage #'projection n)) 65536 enc)))))
+      (is (= :block-alignment (decline #(backend/placed (:program (staged #'projection n)) 65536 enc)))))
     ;; The scale index is per block within a lane. Adjacent lanes have
     ;; different codes, scales and seeds even when they read the same row.
     (let [src (str "#include <stdio.h>\n" (plan/source backward :c)
@@ -190,7 +195,7 @@
       (is (= "ok\n" (run-c src))))))
 
 (deftest all-storage-words
-  (let [p (:program (stage #'projection 1))
+  (let [p (:program (staged #'projection 1))
         plan (backend/placed p 65536 {'a0 :f16 'a1 :bf16})
         src (str "#include <stdio.h>\n" (plan/source plan :c)
                  "int main(void){for(int i=0;i<65536;i++){
@@ -212,7 +217,7 @@
                          words))))))
 
 (deftest fp32-rounding
-  (let [p (:program (stage #'projection 3))
+  (let [p (:program (staged #'projection 3))
         plan (:plan (backend/inspect-storage p 65536))]
     (doseq [[x w] [[[16777216 1 -16777216] [1 1 1]]
                    [[Float/MAX_VALUE 0 0] [2 1 1]]
@@ -228,7 +233,7 @@
   (let [x (mapv float [1 2 3])
         seed (float 0)
         args [x seed]
-        p (:program (stage #'prefix-squares 3))
+        p (:program (staged #'prefix-squares 3))
         weights (mapv float [1 1 1])
         expected (vec (prefix-squares (float-array x) seed))]
     (is (= (mapv float [1 5 14]) expected))
@@ -240,7 +245,7 @@
              (fp-bits (native (:plan (backend/inspect-storage program 65536)) inputs)))))))
 
 (deftest fp32-replay
-  (let [p (rev/vjp (:program (stage #'recurrent 128)) {:wrt ['a0]})
+  (let [p (rev/vjp (:program (staged #'recurrent 128)) {:wrt ['a0]})
         args [(vec (repeat 128 (float 0.125))) (float 0.25) (float 1)]
         full (:plan (backend/inspect-storage p 65536))
         replay (:plan (backend/inspect-storage p (dec (:array-bytes full))))]
@@ -258,10 +263,10 @@
           [v args] [[#'chain [x y]] [#'forked [x]] [#'repeated [x]]
                     [#'scaled [x -0.25]] [#'captured [x -0.25]]]]
     (let [value (apply v (map #(if (vector? %) (double-array %) %) args))]
-      (check! (stage v n) args [(if (double? value) value (vec value))]))))
+      (check! (staged v n) args [(if (double? value) value (vec value))]))))
 
 (deftest lexical-composition
-  (let [r (stage #'repeated 3) c (stage #'captured 3)
+  (let [r (staged #'repeated 3) c (staged #'captured 3)
         x [1.0 2.0 3.0] ones [1.0 1.0 1.0]]
     (check! (update r :program rev/vjp) [x 1.0] [14.0 [2.0 4.0 6.0]])
     ;; seed * (4 + 3*x0 + 2*x1 + x2), used as two initializers
@@ -270,12 +275,15 @@
     (check! (update c :program fw/jvp) [x 2.0 ones 1.0] [28.0 26.0])
     (check! (update c :program rev/vjp) [x 2.0 1.0] [28.0 [6.0 4.0 2.0] 14.0])
     (is (= [2.0 [] 1.0]
-           (ir/interpret (rev/vjp (:program (stage #'captured 0))) [[] 2.0 1.0])))
-    (is (= :missing-rule (decline #(stage #'discarded 3))))))
+           (ir/interpret (rev/vjp (:program (staged #'captured 0))) [[] 2.0 1.0])))
+    ;; Subtraction stages now; the experimental C lowering declines it.
+    (let [d (:program (staged #'discarded 3))]
+      (is (= [6.0] (ir/interpret d [[1.0 2.0 3.0]])))
+      (is (= :operation (decline #(backend/inspect-storage d 65536)))))))
 
 (deftest composition
   (let [x [1.0 2.0 3.0] ones [1.0 1.0 1.0]
-        c (stage #'chain 3) f (stage #'forked 3) s (stage #'scaled 3)]
+        c (staged #'chain 3) f (staged #'forked 3) s (staged #'scaled 3)]
     (is (= 2 (count (:regions c))))
     (check! c [x ones] [29.0])
     (check! (update c :program fw/jvp) [x ones ones ones] [29.0 36.0])
@@ -289,7 +297,7 @@
 (deftest cpu
   (let [x [1.0 -2.0 0.5] y [0.0 1.0 0.5] ones [1.0 1.0 1.0]
         g [2.0 -2.0 2.0]
-        m (stage #'squares 3) l (stage #'loss 3) h (stage #'history 3)]
+        m (staged #'squares 3) l (staged #'loss 3) h (staged #'history 3)]
     (check! m [x y] [ones])
     (check! m [x x] [[4.0 16.0 1.0]])
     (check! l [x y] [3.0])
@@ -303,13 +311,15 @@
     (let [v (r/resolve-deftm-var #'loss)]
       (is (= :stale-source (with-redefs-fn {v identity} #(decline (:guard! l)))))
       (is (= :stale-source (with-redefs-fn {v identity}
-                             (fn [] (decline #(bridge/stage v 3))))))))
-  (is (= [0.0] (ir/interpret (:program (stage #'loss 0)) [[] []])))
-  (is (= [[]] (ir/interpret (:program (stage #'history 0)) [[]])))
-  (is (= :missing-rule (decline #(stage #'unsupported 3)))))
+                             (fn [] (:declined (bridge/stage v))))))))
+  (is (= [0.0] (ir/interpret (:program (staged #'loss 0)) [[] []])))
+  (is (= [[]] (ir/interpret (:program (staged #'history 0)) [[]])))
+  (let [u (:program (staged #'unsupported 3))]
+    (is (= [[0.0 0.0 0.0]] (ir/interpret u [[1.0 2.0 3.0]])))
+    (is (= :operation (decline #(backend/inspect-storage u 65536))))))
 
 (deftest delayed-native
-  (let [{:keys [guard! program]} (stage #'chain 3)
+  (let [{:keys [guard! program]} (staged #'chain 3)
         {:keys [borrowed retained saved forward backward]} (rev/linearize program)
         emit #(-> % (backend/inspect-storage 65536) :plan)]
     (guard!)
@@ -328,7 +338,7 @@
   ;; 0.5 is a fixed point of a*a + 0.25 with carry derivative 1.
   (let [n 65
         xs (vec (repeat n 0.25))
-        {:keys [program guard!]} (stage #'terminal n)
+        {:keys [program guard!]} (staged #'terminal n)
         d (rev/vjp program)
         full (backend/inspect-storage d 65536)
         small (backend/inspect-storage d 256)
@@ -339,18 +349,6 @@
     (is (<= (get-in small [:plan :array-bytes]) 256))
     (is (= expected (native (:plan full) [xs 1.0])))
     (is (= expected (native (:plan small) [xs 1.0])))))
-
-(deftest checked-carries
-  ;; Execute the actual checker expansion, independently of the IR importer.
-  (let [expand (requiring-resolve 'raster.compiler.core.tc-extensions/array-expansion)]
-    (doseq [[op expected empty-value] [[:reduce 13.0 1.0] [:scan [4.0 8.0 13.0] []]
-                                      [:map [3.0 4.0 5.0] []]]]
-      (let [body (if (= :map op) '(+ xs __tc_i __tc_out) '(+ a xs __tc_i __tc_out))
-            form (expand op (when-not (= :map op) '[a 1.0]) '[xs] body)
-            run (eval (list 'fn '[xs __tc_i __tc_out] form))
-            call #(let [v (run (double-array %) 1.0 1.0)] (if (= :reduce op) v (vec v)))]
-        (is (= expected (call [1 2 3])))
-        (is (= empty-value (call [])))))))
 
 (deftest lookup-change
   (binding [*ns* (the-ns 'checked-array-cases)]

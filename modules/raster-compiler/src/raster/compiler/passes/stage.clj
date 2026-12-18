@@ -1,0 +1,197 @@
+(ns raster.compiler.passes.stage
+  "Stage the array operations of a checked deftm into an ordered program
+  (V2). Each array parameter starts with its own size parameter. An
+  operation over several arrays makes their sizes one; the remaining
+  distinct sizes are the program's :sizes. A decline is returned as data.
+  A staged program is valid at its guard boundary."
+  (:require [raster.compiler.core.checked :as checked]
+            [raster.compiler.core.inference :as inf]
+            [raster.compiler.core.method-entry :as me]
+            [raster.compiler.core.tc-extensions :as tc]
+            [raster.compiler.ir.ordered :as ir]
+            [raster.compiler.ir.scalar-op :as scalar-op]))
+
+(defn- decline!
+  ([ok reason] (decline! ok reason nil))
+  ([ok reason data]
+   (when-not ok
+     (throw (ex-info "Outside the staged array fragment" (assoc data :declined reason))))))
+
+(defn- slot [i] (symbol (str "s" i)))
+
+(defn- operation
+  "The region operation of a call site: the generic function's qualified
+  symbol. Admitted when scalar-op admits it at dtype and the selected
+  method is the homogeneous one: its parameter tags (the entry's :tags)
+  and its return tag are the scalar tag of dtype. The entry has no return
+  tag; checked/specialize requires the result slot's tag to equal the
+  selected signature's :return-tag, so the slot tag is read."
+  [dtype tags {:keys [var entry result]}]
+  (let [op (symbol var)
+        tag (symbol (name dtype))
+        ret (tags result)]
+    (decline! (and (scalar-op/operation op) (scalar-op/accepts? op dtype)
+                   (every? #{tag} (:tags entry)) (= tag ret))
+              :operation {:op op :tags (:tags entry) :return-tag ret})
+    op))
+
+(defn- transition [dtype {:keys [params body]} ops scan?]
+  (let [{:keys [bindings exit]} body
+        result (slot (second exit))]
+    (decline! (= :return (first exit)) :control)
+    (list 'lambda (mapv slot params)
+          (list 'region
+                (mapv (fn [[id [op arg xs]]]
+                        (list 'let-value (slot id) dtype
+                              (case op
+                                :call (apply list (ops arg) (map slot xs))
+                                :const (do (decline! (ir/real-literal? arg) :constant) arg)
+                                (decline! false :control)))) bindings)
+                (if scan? [result result] [result])))))
+
+(defn- tensor [dtype shape]
+  {:kind :tensor :shape shape :dtype dtype :effects #{} :representation {:kind :plain}})
+
+(defn- bind [env binding id]
+  (let [key (:atom binding)]
+    (decline! (and (= :binding (:op binding)) (instance? clojure.lang.Atom key)
+                   (not (contains? env key))) :binder)
+    (assoc env key {:binding binding :id id})))
+
+(defn- local [env node]
+  (let [id (:id (get env (:atom node)))]
+    (decline! (and (= :local (:op node)) id) :unbound)
+    id))
+
+(defn- compile-step [dtype program scan?]
+  (decline! (every? #{(symbol (name dtype))} (:tags program)) :scalar-type)
+  (let [{:keys [region sites tags]} (checked/specialize program)
+        ops (update-vals sites (partial operation dtype tags))
+        zero (ir/literal dtype 0)]
+    {:region region
+     :checks (mapv (fn [{:keys [args] :as site}]
+                     (let [check (checked/selection-check site)]
+                       #(check (vec (repeat (count args) zero)))))
+                   (vals sites))
+     :lambda (transition dtype region ops scan?)}))
+
+;; Size equalities as a union-find over size symbols.
+(defn- root [same d] (if-let [p (same d)] (recur same p) d))
+
+(defn- unify [same ds]
+  (let [[r & more] (distinct (map (partial root same) ds))]
+    (reduce #(assoc %1 %2 r) same more)))
+
+(defn- append-region
+  [state env {step :body :keys [elements kind carry]}]
+  (let [{:keys [values equations dtype same]} @state
+        shape #(:shape (values %))
+        ports (mapv #(local env (get-in % [:init :args 0])) elements)
+        params (into (if carry [carry] []) elements)
+        program (checked/import-open-body params step nil (comp :binding env))
+        scalars (mapv (comp :id env) (:captures program))
+        init (when carry
+               (let [node (:init carry)]
+                 (case (:op node)
+                   :const (do (decline! (ir/real-literal? (:val node)) :initial) (:val node))
+                   :local (local env node)
+                   (decline! false :initial))))
+        _ (decline! (and (= (boolean carry) (not= kind :map)) (seq ports)
+                         (every? #(= 1 (count (shape %))) ports)
+                         (every? #(= [] (shape %)) scalars)
+                         (or (not (symbol? init)) (= [] (shape init)))) :operands)
+        same (unify same (map (comp first shape) ports))
+        extent (root same (first (shape (first ports))))
+        {:keys [region checks lambda]} (compile-step dtype program (= :scan kind))
+        i (count equations)
+        id (symbol (str "e" i))
+        row (symbol (str "row" i))
+        final (symbol (str "end" i))
+        results (case kind :map [row] :reduce [final] :scan [final row])
+        attrs (cond-> {:index 'i :extent extent}
+                carry (assoc :identities [init] :accumulators [(first (second lambda))]
+                             :order :left :dtypes [dtype]))
+        equation (list '= id results (list (symbol (name kind)) attrs ports scalars lambda))]
+    (vswap! state (fn [s]
+                    (-> s
+                        (assoc :same same)
+                        (update :checks into checks)
+                        (update :regions conj region)
+                        (update :equations conj equation)
+                        (cond-> carry (assoc-in [:values final] (tensor dtype []))
+                                (not= kind :reduce) (assoc-in [:values row] (tensor dtype [extent]))))))
+    (peek results)))
+
+(defn- expression [state env node]
+  ;; The checker owns each expansion. Its generated loops are opaque here.
+  (if-let [region (tc/array-region node)]
+    (append-region state env region)
+    (case (:op node)
+      :local (local env node)
+      :do (do (decline! (empty? (:statements node)) :statements)
+              (expression state env (:ret node)))
+      :let (let [_ (decline! (not (::tc/array-region node)) :region-shape)
+                 scope (reduce (fn [scope b]
+                                 (bind scope b (expression state scope (:init b))))
+                               env (:bindings node))]
+             (expression state scope (:body node)))
+      (decline! false :array-expression {:op (:op node)}))))
+
+(defn- symbolic
+  "Replace every size by its representative. The program's sizes are the
+  representatives of the input arrays, in input order."
+  [same inputs values equations]
+  (let [r (partial root same)
+        values (update-vals values #(update % :shape (partial mapv r)))]
+    {:sizes (vec (distinct (mapcat #(:shape (values %)) inputs)))
+     :values values
+     :equations (mapv (fn [[q id results [kind attrs & more]]]
+                        (list q id results (apply list kind (update attrs :extent r) more)))
+                      equations)}))
+
+(defn- stage* [source]
+  (let [owner (checked/lineage source)
+        _ (decline! (me/source-entry-current? owner) :stale-source)
+        ast (checked/checked source)
+        [{:keys [params body]}] (:methods ast)
+        tags (mapv inf/checked-node-tag params)
+        [array-tag scalar-tag dtype] (if (some #{'floats} tags)
+                                       ['floats 'float :float]
+                                       ['doubles 'double :double])
+        _ (decline! (and (= :fn (:op ast)) (= 1 (count (:methods ast)))
+                         (not (:variadic? ast)) (some #{array-tag} tags)
+                         (every? #{array-tag scalar-tag} tags) (= tags (:tags owner)))
+                    :array-signature {:tags tags})
+        inputs (mapv #(symbol (str "a" %)) (range (count params)))
+        env (reduce (fn [e [p id]] (bind e p id)) {} (map vector params inputs))
+        shapes (map-indexed (fn [i tag] (if (= scalar-tag tag) [] [(symbol (str "n" i))])) tags)
+        state (volatile! {:dtype dtype :same {} :regions [] :equations [] :checks []
+                          :values (zipmap inputs (map (partial tensor dtype) shapes))})
+        result (expression state env body)
+        {:keys [regions equations values checks same]} @state
+        _ (decline! (and (seq equations) (not (some #{result} inputs))
+                         (= (if (empty? (:shape (values result))) scalar-tag array-tag)
+                            (:return-tag owner))) :array-result)
+        {:keys [sizes values equations]} (symbolic same inputs values equations)
+        facts {:inputs inputs :values values :effects #{} :sizes sizes
+               :equations (zipmap (map second equations) (repeat {:effects #{} :aliases {}}))}
+        program (ir/validate! (list 'soac-program facts equations [result]))
+        guard! (fn []
+                 (decline! (me/source-entry-current? owner) :stale-source)
+                 (decline! (checked/current-lookups? source) :stale-lookup)
+                 (doseq [check checks] (check)))]
+    (guard!)
+    (cond-> {:guard! guard! :regions regions :program program}
+      (= 1 (count regions)) (assoc :region (first regions)))))
+
+(defn stage
+  "Stage checked array operations and sequential lexical bindings of the
+  deftm Var `source`. Scalar arguments and fold results are rank-zero
+  ports. Returns {:program :guard! :regions} (and :region for one), or
+  {:declined reason …} when the method is outside the staged fragment.
+  Call :guard! before using the program as a live specialization; bind
+  sizes with ir/bind-sizes or ir/infer-sizes."
+  [source]
+  (try (stage* source)
+       (catch clojure.lang.ExceptionInfo e
+         (if (contains? (ex-data e) :declined) (ex-data e) (throw e)))))

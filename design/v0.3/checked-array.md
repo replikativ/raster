@@ -14,15 +14,18 @@ The [acceptance cases](checked_array_cases.clj) start from ordinary methods.
 ```
 
 For an interactive experiment in that namespace, inspect the same V2 value
-before and after differentiation.
+before and after differentiation. `bridge/stage` (`raster.compiler.passes.stage`)
+returns a program over size parameters, here one size `n0` shared by both
+arrays, or `{:declined reason …}`. The interpreter binds sizes from the
+argument lengths. The C lowering needs them bound first.
 
 ```clojure
-(def linked (stage #'chain 3))
+(def linked (bridge/stage (r/resolve-deftm-var #'chain)))
 ((:guard! linked))
 (def d (rev/vjp (:program linked)))
 (ir/interpret d [[1.0 -2.0 0.5] [0.0 1.0 0.5] 1.0])
 ;; [3.0 [2.0 -2.0 2.0] [2.0 -2.0 2.0]]
-(def placement (backend/inspect-storage d 65536))
+(def placement (backend/inspect-storage (ir/bind-sizes d '{n0 3}) 65536))
 (plan/source (:plan placement) :c)
 ```
 
@@ -32,7 +35,7 @@ before and after differentiation.
 (r/deftm projection [x :- (Array float) w :- (Array float) seed :- Float] :- Float
   (reduce! [a seed] [x w] (n/+ a (n/* x w))))
 
-(def p (:program (stage #'projection 3)))
+(def p (ir/bind-sizes (:program (bridge/stage (r/resolve-deftm-var #'projection))) '{n0 3}))
 (def x (mapv float [1 2 3]))
 (def w (mapv float [0.5 -1 2]))
 (ir/interpret (rev/vjp p {:wrt ['a0]}) [x w (float 0) (float 1)])
@@ -104,15 +107,18 @@ that exposes contraction, a broadcast feeding a scan and segmented replay.
   template implements broadcast, left reduction and inclusive scan.
   The annotation records the operation and arity. Read binders from the
   final checked tree because later analyzer passes can replace their identities.
-* The [bridge](checked_array.clj) imports that transition through the
+* The [bridge](../../modules/raster-compiler/src/raster/compiler/passes/stage.clj) imports that transition through the
   existing V1 importer. Sequential lets extend a lexical environment after
   each initializer. Each combinator contributes one equation, even when
   several consumers reference its result. Captured scalar bindings become
   additional V1 parameters on first use and rank-zero V2 operands. A fold
   seed is a separate dependency even if the body captures the same value.
-  The bridge checks the scalar carriers and selected methods. Only the original
-  Float and Double addition and multiplication definitions supply numerical laws.
-  Replacing either implementation requires fresh evidence.
+  The bridge checks the scalar carriers and selected methods. A call site
+  becomes the generic function's qualified symbol when `ir.scalar-op` admits
+  it at the program's precision and the selected method is the homogeneous
+  one at that precision. Laws come from the operation's descriptor.
+  Each array parameter starts with its own size; an operation over several
+  arrays makes their sizes one.
 * The ordered IR owns array semantics. A scan exposes its emitted rows
   while its final carry remains internal. Forward and reverse passes
   produce ordinary ordered programs. The [lowering](joint_ordered.clj)
@@ -160,11 +166,13 @@ The three-step scan changes its carry and checks nonuniform gradients.
 
 The composition tests compare ordinary JVM calls with ordered interpretation
 and compiled C. They exercise shared producers, aliases, lexical shadowing,
-scalar captures, repeated uses of the initial carry and empty input. An
-unsupported operation in a discarded initializer still declines staging.
+scalar captures, repeated uses of the initial carry and empty input.
+Subtraction and division stage; the C lowering declines them by name. An
+operation outside the admitted set, such as `raster.numeric/mod`, declines
+staging even in a discarded initializer.
 
-This experimental path accepts equal-length arrays at a fixed extent
-and scalar arguments of the same precision (Float or Double). Array results can feed later operations through
+This experimental path accepts arrays whose extents are equal where an
+operation combines them, and scalar arguments of the same precision (Float or Double). Array results can feed later operations through
 lexical bindings. A fold may start from a literal, argument or earlier scalar
 result. The method returns one computed value. Slices, nested array operations
 inside scalar steps, mixed precision and arbitrary control flow need separate

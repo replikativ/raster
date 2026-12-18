@@ -141,8 +141,15 @@ move `par_simd_test` and the typed fold tests off the root JVM branch.
 | 1.1 Open region operations | Done 2026-12-18. `ir.scalar-op` admits Raster generic functions with a descriptor (`:infix` and `:fn` kinds; host arithmetic such as `clojure.core/+` is refused). Derivative rules for `+`, `*`, `-`, `/` in `passes.derivative`; an operation without a rule declines AD by name. Laws are an `:algebra` facet on the `:+` and `:*` descriptor rows. Emitted code for existing programs is unchanged (410 recorded pass calls byte-identical). 168 source and 186 test lines |
 | 1.2 Symbolic extents | Done 2026-12-18. A dimension is an integer or a size parameter declared in `:sizes`; sharing a symbol is the equality. `bind-sizes`, `infer-sizes` (the call guard) and `free-sizes` (sizes no input fixes, supplied by the caller; the split pullback of a sum has one). AD and scan fusion commute with binding over 11 fixtures at sizes 0, 1, 2, 3, 7. Checkpoint, workgroup and storage refuse a symbolic program with `:symbolic-extent`. Dimension expressions (`n+1`) are not admitted yet |
 | 1.3a Checked importer into `raster-core` | Done 2026-12-18. `raster.compiler.core.checked` (295 lines: importer, specializer, guard), moved unchanged from B2's experiment file. The differential JVM consumer is test support in the core test tree (`checked-jvm`), outside the jar, so all 21 importer tests (401 assertions) run in the module. Not run: `checked_coverage.clj`, `checked_bench.clj` (Phase A environment) |
-| 1.3b Array bridge into `raster-compiler` | Operation mapping from the selected method, replacing `raster.numeric/floating-operation` (hard-codes `+` and `*`) |
+| 1.3b Array bridge into `raster-compiler` | Done 2026-12-18. `raster.compiler.passes.stage` (197 lines). Operation from the selected method; size parameters unified per operation; declines as data. `chain` and `two-maps` stage and equal the lazy JIT bitwise at lengths 0, 1, 17 with one staging. The four `raster.par` helpers decline (below) |
+| 1.3c Library helpers stage | next. Three causes: `raster.par` bodies use `clojure.core` arithmetic (fix the library; host arithmetic stays out of regions); `(All [T])` methods are checked with `Number`/`Object` operands, so staging must run on a specialization; `par/scan` is not the macro the checker extension knows |
 | 1.4 Sequential JVM lowering, R2 test | |
+
+Owed from 1.3b: the method entry has no return tag, so staging reads it
+from the importer's verified result slot; `raster.numeric/floating-operation`
+and `double-operation` remain for two experiment callers (`checked_ad.clj`,
+`checked_array_cases.clj`); mixed carriers decline with `:scalar-type`;
+`norm` (a fold inside `sqrt`) waits for regions inside scalar code (1.4).
 
 Owed from 1.1: comparisons and flag carriers; unary minus; the operation
 table sits in `raster-core` under `backend.intrinsics`, so `ir.scalar-op`

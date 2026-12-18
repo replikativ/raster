@@ -1,7 +1,7 @@
 (ns joint-pass-cases
   (:require [clojure.test :refer [deftest is]]
             [raster.core :as r :refer [broadcast reduce!]] [raster.par] [raster.numeric :as num]
-            [checked-array :as checked] [raster.gpu.ocl-runtime :as ocl]
+            [raster.compiler.passes.stage :as checked] [raster.gpu.ocl-runtime :as ocl]
             [raster.compiler.passes.reverse :as reverse-ad]
             [raster.compiler.passes.workgroup :as tree] [workgroup-probe :as wg] [joint-schedule :as schedule]
             [raster.compiler.passes.scan-fusion :as scans]
@@ -554,8 +554,9 @@
     (reduce! [a 0.0] [zs] (num/+ a (num/* zs zs)))))
 
 (deftest delayed-device-intermediate
-  (let [{p :program guard! :guard!} (checked/stage (r/resolve-deftm-var #'device-loss) 3)
+  (let [{program :program guard! :guard!} (checked/stage (r/resolve-deftm-var #'device-loss))
         _ (guard!)
+        p (ordered/bind-sizes program (zipmap (ordered/sizes program) (repeat 3)))
         lanes [[[1.0 2.0 3.0] [1.0 1.0 1.0]]]
         seeds [(double-array [1.0]) (double-array [-0.5])]
         result (resident/evaluate-ordered! p {} lanes seeds)]
