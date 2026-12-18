@@ -5,6 +5,7 @@
             [raster.par :as par]
             [raster.compiler.core.tc-extensions :as tc]
             [raster.compiler.ir.ordered :as ir]
+            [raster.compiler.ir.scalar-op :as scalar-op]
             [raster.compiler.passes.forward :as fw]
             [raster.compiler.passes.reverse :as rev]
             [raster.compiler.passes.stage :as s]
@@ -25,6 +26,10 @@
   (reduce! [a 0.0] [xs] (n/+ a (double xs))))
 (r/deftm implicit [xs :- (Array float)] :- Double
   (reduce! [a 0.0] [xs] (n/+ a xs)))
+(r/deftm from-long [xs :- (Array double)] :- Double
+  (n/+ (reduce! [a 0.0] [xs] (n/+ a xs)) (n/to-double 3)))
+(r/deftm host-root [xs :- (Array double)] :- Double
+  (Math/sqrt (reduce! [a 0.0] [xs] (n/+ a xs))))
 
 (def ^:private stage s/stage)
 (defn- reason [thunk]
@@ -90,9 +95,9 @@
 
 (deftest workloads
   ;; The C1 slice-1 gate set. A workload outside the fragment records its reason.
+  ;; dot-product keeps host arithmetic: in raster.numeric the lazy JIT runs it
+  ;; about 20% slower (C1 1.3e).
   (let [declined {#'par/dot-product {:declined :descriptor :op :static-call}
-                  #'par/sum {:declined :static-signature :op :static-call}
-                  #'par/norm {:declined :array-expression :op :static-call}
                   #'par/cumsum {:declined :checker :op nil}}]
     (doseq [{v :var args :args} w/workloads
             :let [{:keys [program guard!] :as staged} (stage v {:dtype :double})]]
@@ -113,7 +118,8 @@
   ;; Owed to core: a derived (non-base) specialization carries no source
   ;; lineage, so the importer cannot tell that it is current.
   (is (= :stale-source (:declined (stage #'par/axpy {:dtype :float}))))
-  (is (= {:declined :stale-source} (stage #'par/dot-product {:dtype :float}))))
+  (is (= {:declined :stale-source} (stage #'par/dot-product {:dtype :float})))
+  (is (= {:declined :stale-source} (stage #'par/sum {:dtype :float}))))
 
 (deftest checked-carries
   ;; Execute the actual checker expansion, independently of the IR importer.
@@ -125,3 +131,62 @@
           call #(let [v (run (double-array %) 1.0 1.0)] (if (= :reduce op) v (vec v)))]
       (is (= expected (call [1 2 3])))
       (is (= empty-value (call []))))))
+
+(defn- heads [program]
+  (set (keep #(when (seq? %) (first %)) (tree-seq coll? seq (nth program 2)))))
+
+(deftest conversions
+  ;; raster.numeric/to-float rounds like d2f; out of range it is infinite.
+  (is (= Float/POSITIVE_INFINITY (n/to-float 1e40)))
+  (is (= [:double :float nil] (mapv scalar-op/conversion '[raster.numeric/to-double raster.numeric/to-float
+                                                           raster.numeric/+])))
+  (is (nil? (scalar-op/operation 'raster.numeric/to-double)))
+  ;; float -> double and double -> float, from source.
+  (let [{:keys [program guard!]} (stage #'w/float-sum)]
+    (guard!)
+    (is (= program (ir/validate! program)))
+    (is (= '[:float :float :double] (mapv #(:dtype ((:values (second program)) (first (nth % 2)))) (nth program 2))))
+    (is (contains? (heads program) 'convert))
+    (doseq [k [0 1 17] :let [xs (mapv float (w/values k 0))]]
+      (is (= (bits [(w/float-sum (float-array xs))]) (bits (ir/interpret program [xs]))) (str k))))
+  (let [{:keys [program]} (stage #'w/narrowed-sum)]
+    (doseq [xs [[] [0.3] (w/values 17 0) [3e38 3e38]]
+            :let [[z] (ir/interpret program [xs])]]
+      (is (instance? Float z))
+      (is (= (bits [(w/narrowed-sum (double-array xs))]) (bits [z]))))
+    (is (= [Float/POSITIVE_INFINITY] (ir/interpret program [[3e38 3e38]]))))
+  ;; A conversion to its own carrier is its operand: one equation, guard kept.
+  (let [{:keys [program guard!]} (stage #'par/sum {:dtype :double})]
+    (is (= 1 (count (nth program 2))))
+    (is (not (contains? (heads program) 'convert)))
+    (is (= :stale (:declined (with-redefs-fn {#'n/to-double identity} #(reason guard!))))))
+  (is (= {:declined :conversion :op 'raster.numeric/to-double :tags '[long] :return-tag 'double}
+         (stage #'from-long)))
+  (is (= {:declined :array-expression :op :static-call} (select-keys (stage #'host-root) [:declined :op])))
+  ;; A conversion is not a region operation: written inside a region, it is refused.
+  (is (= {:declined :operation :at '[e raster.numeric/to-double]}
+         (reason #(ir/validate!
+                   (list 'soac-program
+                         {:inputs '[x] :effects #{} :equations '{e {:effects #{} :aliases {}}}
+                          :values {'x {:kind :tensor :shape [2] :dtype :float :effects #{} :representation {:kind :plain}}
+                                   'y {:kind :tensor :shape [2] :dtype :double :effects #{} :representation {:kind :plain}}}}
+                         '[(= e [y] (map {:index i :extent 2} [x] []
+                                         (lambda [x] (region [] [(raster.numeric/to-double x)]))))]
+                         '[y]))))))
+
+(deftest mixed-derivatives
+  ;; The staged float fold converted to double. Inputs are multiples of 1/8 and
+  ;; directions are -1, 0, 1, so x + h*v is exact in float.
+  (let [{:keys [program]} (stage #'w/float-sum)
+        xs (mapv #(float (- (* 0.125 (mod (* 5 %) 13)) 0.75)) (range 7))
+        dir (mapv #(float (- (mod % 3) 1)) (range 7))
+        h (/ 1.0 4096)
+        f #(first (ir/interpret program [(mapv (fn [x v] (float (+ (double x) (* % (double v))))) xs dir)]))
+        fd (/ (- (f h) (f (- h))) (* 2 h))
+        [y dy] (ir/interpret (fw/jvp program) [xs dir])
+        [y' g] (ir/interpret (rev/vjp program) [xs 1.0])]
+    (is (= (f 0) y y'))
+    (is (instance? Double dy))
+    (is (every? #(instance? Float %) g))
+    (is (< (abs (- dy fd)) (* 1e-3 (max 1.0 (abs fd)))))
+    (is (< (abs (- dy (reduce + (map #(* (double %1) (double %2)) dir g)))) 1e-4))))

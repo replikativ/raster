@@ -19,6 +19,7 @@
             [raster.core :refer [deftm broadcast reduce!]] ;; broadcast/reduce! are typed-macro stubs; scan defined locally
             [raster.arrays :refer [aget aset alength aclone]]
             [raster.numeric :as n]
+            [raster.math :as m]
             [raster.compiler.ir.par :as ir.par]
             [raster.compiler.core.op-descriptor :as descriptor]
             [raster.compiler.ir.contract :as contract]
@@ -768,7 +769,8 @@
 ;; ================================================================
 ;; Common array operations as deftm — parametric over element type.
 ;; Element-wise ops preserve the array type.
-;; Reductions accumulate in Double for numerical stability.
+;; dot-product, sum and norm fold in the element type T (the bare 0.0
+;; accumulator takes T's carrier); the result is converted to Double.
 ;; ================================================================
 
 ;; Element-wise operations: (All [T]) — body uses broadcast which is type-polymorphic
@@ -792,16 +794,18 @@
          (aset out i val))
        out))
 
-;; Scalar reductions: accumulate in Double for stability
+;; Host arithmetic computes the same fold in T. Spelled with raster.numeric
+;; and n/to-double it stages, but the lazy JIT runs it about 20% slower at
+;; 4,096 doubles, so it stays host arithmetic and does not stage.
 (deftm dot-product
   "Compute the dot product of arrays a and b."
   (All [T] [a :- (Array T), b :- (Array T)] :- Double
        (reduce! [acc 0.0] [a b] (+ acc (* a b)))))
 
 (deftm sum
-  "Sum all elements of array a."
+  "Sum all elements of array a: a left fold in T, converted to Double."
   (All [T] [a :- (Array T)] :- Double
-       (reduce! [acc 0.0] [a] (+ acc a))))
+       (n/to-double (reduce! [acc 0.0] [a] (n/+ acc a)))))
 
 (deftm amax
   "Return the maximum element of array a."
@@ -814,9 +818,10 @@
        (reduce! [acc ##Inf] [a] (Math/min acc (double a)))))
 
 (deftm norm
-  "Compute the L2 norm of array a."
+  "Compute the L2 norm of array a: the sum of squares folds in T; the
+  square root is taken in Double."
   (All [T] [a :- (Array T)] :- Double
-       (Math/sqrt (reduce! [acc 0.0] [a] (+ acc (* a a))))))
+       (m/sqrt (n/to-double (reduce! [acc 0.0] [a] (n/+ acc (n/* a a)))))))
 
 ;; ================================================================
 ;; Scan-based operations (prefix sum, cumulative product)

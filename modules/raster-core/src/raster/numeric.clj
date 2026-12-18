@@ -643,9 +643,10 @@
 (deftm to-long [x :- Double] :- Long (long x))
 (deftm to-long [x :- Integer] :- Long (long x))
 
-(deftm to-float "Convert x to Float (may lose precision from Double)."
+(deftm to-float "Convert x to Float. A Double rounds to nearest; beyond the Float range it
+  becomes an infinity (the JVM's d2f)."
   [x :- Float] :- Float x)
-(deftm to-float [x :- Double] :- Float (float x))
+(deftm to-float [x :- Double] :- Float (unchecked-float x))
 (deftm to-float [x :- Long] :- Float (float x))
 
 (deftm to-int "Convert x to Integer (truncates from Long/Double)."

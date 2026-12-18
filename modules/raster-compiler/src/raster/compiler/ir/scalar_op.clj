@@ -21,6 +21,13 @@
       (when (and (admitted-kinds kind) (source-var op))
         {:op op :key key :arity arity}))))
 
+(defn conversion
+  "The target dtype of a declared carrier conversion (intrinsics
+  :conversion facet), or nil. A conversion is not a region operation:
+  `operation` refuses it and a region spells it `convert`."
+  [op]
+  (when (source-var op) (intrinsics/conversion op)))
+
 (defn accepts? [op dtype]
   (boolean (and (operation op) (intrinsics/accepts-scalar-dtype? op dtype))))
 

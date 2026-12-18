@@ -144,7 +144,8 @@ move `par_simd_test` and the typed fold tests off the root JVM branch.
 | 1.3b Array bridge into `raster-compiler` | Done 2026-12-18. `raster.compiler.passes.stage` (197 lines). Operation from the selected method; size parameters unified per operation; declines as data. `chain` and `two-maps` stage and equal the lazy JIT bitwise at lengths 0, 1, 17 with one staging. The four `raster.par` helpers decline (below) |
 | 1.3c Library helpers stage | Done 2026-12-18, in part. `stage` resolves a generic Var through `core/resolve-deftm-var`, so an `(All [T])` method stages at its `:dtype` specialization. `par/axpy` now uses `raster.numeric` and stages at `:double`. Still declining: `dot-product`, `sum`, `norm`, `scale` (a `Double` accumulator or scalar over `T`: host arithmetic today, and replacing it with `raster.numeric` would round float products to float, so they wait for mixed carriers); `cumsum`, `cumprod` (inside `raster.par` the name `scan` is that namespace's own macro, which the checker rejects) |
 | 1.3d Mixed carriers with explicit conversion | Done 2026-12-18 in the IR and the passes; not reachable from source yet. A program may mix `float` and `double` values. `(convert {:from f :to t} x)` is the only form that changes a carrier; every other mismatch is refused with `:carrier`. Tangents and cotangents take their primal's carrier, and a conversion transposes to the opposite conversion. Scan fusion and checkpoint sizing handle mixed programs; the workgroup planner and the experimental C lowering refuse them (`:domain`, `:mixed-carrier`). Staging produces no `convert`, and `par.clj` is unchanged (below). 274 source and 200 test lines |
-| 1.4 Sequential JVM lowering, R2 test | |
+| 1.3e Conversions and trailing scalar code from source | Done 2026-12-18. The source spelling of a conversion is the generic functions `raster.numeric/to-double` and `to-float`, declared with a `:conversion` descriptor facet. Staging maps a site to `convert`, or to its operand when both carriers are one (the guard is kept); a `long` source declines with `:conversion`. `to-float` on a `Double` now rounds as `d2f` and no longer throws out of range. A call of an admitted operation over rank-zero staged values becomes one `scalar` equation, through the same import, selection and guard path as a region. `par/sum` and `par/norm` are spelled with `raster.numeric` (24 lazy-JIT results bitwise unchanged) and stage at `:double`. `par/dot-product` is unchanged and still declines (below). 118 source and 80 test lines |
+| 1.4 Sequential JVM lowering, R2 test | next |
 
 Owed to core, found in 1.3c: a derived specialization (for example
 `axpy` at `float`) carries no source lineage, so staging declines it with
@@ -170,6 +171,24 @@ Found in 1.3d, both open:
   double). No explicit spelling can be bitwise equal to this and also
   match the declaration, so the three functions are unchanged until the
   meaning is decided.
+
+Found in 1.3e, both open:
+
+- **`raster.numeric` calls cost time in the lazy JIT.** `dot-product`
+  spelled `(n/+ acc (n/* a b))` is bitwise identical but about 21 %
+  slower at 4,096 doubles (about 5,080 ns against 4,180 ns, separate
+  JVMs, load 1.1 to 4.4). The walked body keeps `.invk` calls where host
+  arithmetic is inline. `sum` (+2 %) and `norm` (+5 %) were kept.
+  `dot-product` stays on host arithmetic and does not stage until the
+  scalar route inlines these calls or 1.4 replaces the route for it. The
+  `axpy` rewrite of 1.3c was not timed and is owed the same check.
+- **The two frontends disagree on a bare `0.0` accumulator.** In an
+  `(All [T])` method the walker narrows it to `T` (`nn/softmax` relies on
+  this), so the float fold runs in float. The checker reads it as
+  `Double`, so at float the fold would be a mixed `[double float]`
+  operation, which staging declines. Float staging is blocked earlier by
+  the missing lineage, so nothing diverges today. Owed to core: a spelling
+  for a zero of type `T`.
 
 Older root-tree errors seen while checking 1.3c (present with and without
 the `axpy` change): `raster.polymorphic-scalar-dtype-test`

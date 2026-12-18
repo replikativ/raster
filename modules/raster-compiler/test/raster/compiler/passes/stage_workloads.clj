@@ -1,6 +1,6 @@
 (ns raster.compiler.passes.stage-workloads
   "The six C1 slice-1 workloads and par/sum. Five are raster.par methods;
-  two are defined here. Each entry builds its arguments for a length n as vectors."
+  two are defined here, with two mixed-carrier folds. Each entry builds its arguments for a length n as vectors."
   (:require [raster.core :as r :refer [broadcast reduce!]]
             [raster.numeric :as n]
             [raster.par :as par]))
@@ -12,6 +12,17 @@
 (r/deftm two-maps [xs :- (Array double) ys :- (Array double)] :- (Array double)
   (let [zs (broadcast [xs ys] (n/+ xs ys))]
     (broadcast [zs xs] (n/* zs xs))))
+
+(r/deftm float-sum
+  "A fold in float from a float zero, converted to double: both conversions."
+  [xs :- (Array float)] :- Double
+  (let [zero (n/to-float 0.0)]
+    (n/to-double (reduce! [a zero] [xs] (n/+ a (n/* xs xs))))))
+
+(r/deftm narrowed-sum
+  "A fold in double rounded to float. Past the float range it is infinite."
+  [xs :- (Array double)] :- Float
+  (n/to-float (reduce! [a 0.0] [xs] (n/+ a xs))))
 
 (defn values
   "Non-symmetric doubles that are not exactly representable sums."

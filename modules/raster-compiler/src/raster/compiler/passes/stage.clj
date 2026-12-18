@@ -24,35 +24,51 @@
 (def ^:private array-carriers '{floats :float doubles :double})
 
 (defn- operation
-  "The region operation of a call site: the generic function's qualified
-  symbol, at the carrier of its result. Admitted when scalar-op admits it
-  there and the selected method is homogeneous: its parameter tags (the
-  entry's :tags) and its return tag are one floating scalar tag. The entry
-  has no return tag; checked/specialize requires the result slot's tag to
-  equal the selected signature's :return-tag, so the slot tag is read."
+  "The region term of a call site, as a function of its operand terms.
+  A region operation is the generic function's qualified symbol, at the
+  carrier of its result. Admitted when scalar-op admits it there and the
+  selected method is homogeneous: its parameter tags (the entry's :tags)
+  and its return tag are one floating scalar tag. The entry has no return
+  tag; checked/specialize requires the result slot's tag to equal the
+  selected signature's :return-tag, so the slot tag is read. A declared
+  conversion is `convert` between two floating carriers, and its operand
+  when both are one."
   [tags {:keys [var entry result]}]
   (let [op (some-> var symbol)
         ret (tags result)
-        dtype (carriers ret)]
-    (decline! (and op dtype (scalar-op/operation op) (scalar-op/accepts? op dtype)
-                   (every? #{ret} (:tags entry)))
-              :operation {:op op :tags (:tags entry) :return-tag ret})
-    op))
+        dtype (carriers ret)
+        evidence {:op op :tags (:tags entry) :return-tag ret}]
+    (if-let [to (scalar-op/conversion op)]
+      (let [[from & more] (:tags entry)]
+        (decline! (and (carriers from) (empty? more) (= to dtype)) :conversion evidence)
+        (if (= from ret)
+          first
+          #(list 'convert {:from (carriers from) :to to} (first %))))
+      (do (decline! (and op dtype (scalar-op/operation op) (scalar-op/accepts? op dtype)
+                         (every? #{ret} (:tags entry)))
+                    :operation evidence)
+          #(apply list op %)))))
 
 (defn- transition [tags {:keys [params body]} ops scan?]
+  ;; A term that is a bare symbol (a conversion to its own carrier) names
+  ;; its operand instead of a new local.
   (let [{:keys [bindings exit]} body
-        result (slot (second exit))]
-    (decline! (= :return (first exit)) :control)
+        _ (decline! (= :return (first exit)) :control)
+        term (fn [names id] (get names id (slot id)))
+        [locals names]
+        (reduce (fn [[locals names] [id [op arg xs]]]
+                  (case op
+                    :call (let [x ((ops arg) (mapv (partial term names) xs))]
+                            (if (symbol? x)
+                              [locals (assoc names id x)]
+                              [(conj locals (list 'let-value (slot id) (carriers (tags id)) x)) names]))
+                    :const (do (decline! (ir/real-literal? arg) :constant)
+                               [(conj locals (list 'let-value (slot id) (ir/literal-dtype arg) arg)) names])
+                    (decline! false :control)))
+                [[] {}] bindings)
+        result (term names (second exit))]
     (list 'lambda (mapv slot params)
-          (list 'region
-                (mapv (fn [[id [op arg xs]]]
-                        (case op
-                          :call (list 'let-value (slot id) (carriers (tags id))
-                                      (apply list (ops arg) (map slot xs)))
-                          :const (do (decline! (ir/real-literal? arg) :constant)
-                                     (list 'let-value (slot id) (ir/literal-dtype arg) arg))
-                          (decline! false :control))) bindings)
-                (if scan? [result result] [result])))))
+          (list 'region locals (if scan? [result result] [result])))))
 
 (defn- tensor [dtype shape]
   {:kind :tensor :shape shape :dtype dtype :effects #{} :representation {:kind :plain}})
@@ -127,6 +143,45 @@
                                 (not= kind :reduce) (assoc-in [:values row] (tensor result-dtype [extent]))))))
     (peek results)))
 
+(declare expression)
+
+(def ^:private expr-type :typed.cljc.checker.utils/expr-type)
+
+(defn- append-scalar
+  "A call outside the array regions whose operands are rank-zero staged
+  values or real literals: one scalar equation, imported, selected and
+  guarded as a region is. Each staged operand enters the import as a fresh
+  outer binding with the checker's type of the operand expression. A
+  conversion to its own carrier is its operand, with its guard kept."
+  [state env node]
+  (let [operands (mapv (fn [arg]
+                         (if (= :const (:op arg))
+                           {:node arg}
+                           (let [id (expression state env arg)
+                                 t (assoc (select-keys arg [expr-type]) :atom (atom nil))]
+                             {:id id :node (assoc t :op :local) :binding (assoc t :op :binding)})))
+                       (:args node))
+        staged (filter :binding operands)
+        {:keys [values equations]} @state
+        _ (decline! (every? #(= [] (:shape (values (:id %)))) staged) :operands)
+        outer (into {} (map (juxt (comp :atom :binding) :binding)) staged)
+        program (checked/import-open-body [] (assoc node :args (mapv :node operands)) nil outer)
+        ids (into {} (map (juxt (comp :atom :binding) :id)) staged)
+        args (mapv ids (:captures program))
+        {:keys [region checks lambda result-dtype]} (compile-step program false)
+        [_ params [_ locals [result]]] lambda
+        i (count equations)
+        out (symbol (str "val" i))
+        equation (list '= (symbol (str "e" i)) [out]
+                       (list 'scalar {:index 'i :extent 1} args [] lambda))
+        alias (when (empty? locals) (some (fn [[p a]] (when (= p result) a)) (map vector params args)))]
+    (vswap! state (fn [s]
+                    (cond-> (update s :checks into checks)
+                      (not alias) (-> (update :regions conj region)
+                                      (update :equations conj equation)
+                                      (assoc-in [:values out] (tensor result-dtype []))))))
+    (or alias out)))
+
 (defn- expression [state env node]
   ;; The checker owns each expansion. Its generated loops are opaque here.
   (if-let [region (tc/array-region node)]
@@ -140,6 +195,7 @@
                                  (bind scope b (expression state scope (:init b))))
                                env (:bindings node))]
              (expression state scope (:body node)))
+      :invoke (append-scalar state env node)
       (decline! false :array-expression {:op (:op node)}))))
 
 (defn- symbolic
@@ -201,11 +257,14 @@
          (decline! false :method {:var source :message (ex-message e)}))))
 
 (defn stage
-  "Stage checked array operations and sequential lexical bindings of the
-  deftm Var `source`. Scalar arguments and fold results are rank-zero
-  ports. Returns {:program :guard! :regions} (and :region for one), or
-  {:declined reason …} when the method is outside the staged fragment.
-  Call :guard! before using the program as a live specialization; bind
+  "Stage checked array operations, sequential lexical bindings and scalar
+  calls over their rank-zero results (one `scalar` equation per call) of
+  the deftm Var `source`. Scalar arguments and fold results are rank-zero
+  ports. A declared conversion (`raster.numeric/to-double`, `to-float`)
+  between float and double is `convert`. Returns {:program :guard!
+  :regions} (and :region for one), or {:declined reason …} when the
+  method is outside the staged fragment. Call :guard! before using the
+  program as a live specialization; bind
   sizes with ir/bind-sizes or ir/infer-sizes. `source` is a deftm Var,
   generic or backing; `:dtype` (:double or :float) selects the overload or
   the specialization of a parametric (All [T]) method."

@@ -317,6 +317,17 @@
                  (and (= ns-name "clojure.core") (wrapping-arithmetic-names spelling))
                  (assoc :source-overflow :wrap))}))
 
+;; A carrier conversion is a source operation with a target carrier, not a region
+;; operation: it has no :intrinsic key, so `canonical` does not name it and scalar
+;; consumers keep treating it as an ordinary helper.
+(doseq [[op to] '{raster.numeric/to-double :double raster.numeric/to-float :float}]
+  (operation/register-op-descriptor! op {:conversion to}))
+
+(defn conversion
+  "The target dtype of a declared carrier conversion, for its qualified source symbol."
+  [op]
+  (when (qualified-symbol? op) (:conversion (operation/get-op-descriptor op))))
+
 (defn- source-contract [op]
   (when (symbol? op)
     (if (namespace op)
