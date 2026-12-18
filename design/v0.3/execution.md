@@ -272,7 +272,8 @@ A submission reserves the direct input and output spans together with the
 read and write ranges derived from the descriptor, in one D2 transaction.
 The recording pins the generation of every root. After a pool is closed and
 reopened, the recording is refused before any upload. Each derived read
-needs a lease held by the caller with exactly that span. Every load inside
+must lie within a lease held by the caller. The pool's canonical runs make
+each one exactly a held lease. Every load inside
 the kernels is bounded by the lane's logical length. Padding entries of the
 page table are never dereferenced.
 
@@ -280,10 +281,13 @@ page table are never dereferenced.
 
 [paged_pool.clj](paged_pool.clj) mirrors pretrained-rstr's page pool for
 the test. It does not replace it. It chooses pages, copies a shared partial
-tail before a private append and keeps one lease per route, page and slab.
-After publication it coalesces a page's leases. It retains the union while
-holding both parts, which excludes writers, then releases the parts. All
-lanes of an invocation commit together. On failure it re-poisons every row
+tail before a private append and holds one lease per root and maximal
+physically contiguous run of each route. Append, copy-on-write and
+restore go through `settle`, which retains the new runs while the old
+leases are still held and then releases the rest. Fork and drop keep the
+partition and use `fork!` and `release-all!`. See
+[route leases](external-memory.md#route-leases). All lanes of an invocation
+commit together. On failure it re-poisons every row
 the invocation could have written. A page whose poison is refused, because
 a use may still be outstanding, is withheld from reuse.
 

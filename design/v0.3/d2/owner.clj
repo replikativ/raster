@@ -3,9 +3,11 @@
   Handles and operation tokens are local capabilities. Nil means refused.
 
   Runs map a start offset to the version of the bytes from there. A version
-  is nil, an owned write [id generation serial] or imported content
-  {:content cid :offset k}, where byte p of a run starting at s is content
-  offset k + p - s. Copies carry versions to their destination. See
+  is nil, an owned write {:write [id generation serial] :offset k} or
+  imported content {:content cid :offset k}, where byte p of a run starting
+  at s has offset k + p - s. Versions are positional, so a copy of part of
+  a write keeps the identity of each byte. Copies carry versions to their
+  destination. See
   external-memory.md and the b0.resident oracle.")
 
 (defn- allocation [size generation]
@@ -33,7 +35,10 @@
 (defn stamp-at
   "The version of byte p in the oracle's per-byte notation."
   [runs p]
-  (let [v (value-at runs p)] (if (map? v) [:content (:content v) (:offset v)] v)))
+  (let [v (value-at runs p)]
+    (cond (contains? v :content) [:content (:content v) (:offset v)]
+          (contains? v :write) [:write (:write v) (:offset v)]
+          :else v)))
 
 (defn- pieces
   "The versions of [lo hi) as offsets relative to lo."
@@ -110,10 +115,10 @@
     state))
 
 (defn- acquire [state token id [lo hi :as span] mode]
-  (let [{:keys [size open? serial generation runs sealed] :as a} (get-in state [:memory id])]
+  (let [{:keys [size open? serial generation runs] :as a} (get-in state [:memory id])]
     (when (and open? (vector? span) (= 2 (count span))
                (integer? lo) (integer? hi) (<= 0 lo hi size)
-               (not (and (= mode :write) sealed))
+               (not (and (= mode :write) (= :sealed (:origin a))))
                (or (= mode :write) (initialized? runs span))
                (not (conflict? a span mode)))
       (-> state
@@ -176,10 +181,25 @@
 
 (defn- width [[lo hi]] (- hi lo))
 
-(defn- matches? [s reads writes expected]
+(defn- read-view
+  "A read is a lease token, for its whole span, or {:lease t :span s} for a
+  subspan of it. The lease pins the version; the read is the range one
+  operation accesses. Nil if the lease is stale or s leaves it."
+  [s r]
+  (let [t (if (map? r) (:lease r) r)]
+    (when-let [[id [hlo hhi] :as view] (get-in s [:leases t])]
+      (if (map? r)
+        (let [span (:span r)]
+          (when (and (vector? span) (= 2 (count span)))
+            (let [[lo hi] span]
+              (when (and (integer? lo) (integer? hi) (<= hlo lo hi hhi))
+                [id span]))))
+        view))))
+
+(defn- matches? [s views writes expected]
   (or (nil? expected)
       (and (= writes (:writes expected))
-           (= (mapv (:leases s) reads) (:reads expected))
+           (= views (:reads expected))
            (every? (fn [[id _]]
                      (let [{:keys [generation size]} (get-in s [:memory id])]
                        (= [generation size] (get-in expected [:roots id]))))
@@ -187,19 +207,20 @@
 
 (defn- reserve
   [s reads writes expected extra]
-  (let [reads (vec reads)
-        requests (into (mapv #(vector :read %) reads) (map #(vector :write %) writes))
-        source (fn [k] (get-in s [:leases (get reads k)]))]
-    (when (and (seq requests) (matches? s reads writes expected)
+  ;; Views are computed once; admission and placement both use them.
+  (let [views (mapv #(read-view s %) reads)
+        requests (into (mapv #(vector :read %) views) (map #(vector :write %) writes))
+        source (fn [k] (get views k))]
+    (when (and (seq requests) (every? some? views) (matches? s views writes expected)
                (every? (fn [[_ span k :as w]]
                          (or (= 2 (count w))
-                             (and (= 3 (count w)) (nat-int? k) (< k (count reads))
-                                  (vector? span) (= 2 (count span)) (source k)
+                             (and (= 3 (count w)) (nat-int? k) (< k (count views))
+                                  (vector? span) (= 2 (count span))
                                   (= (width span) (width (second (source k)))))))
                        writes))
       (loop [state s todo (seq requests) accesses [] copies {}]
         (if-let [[mode arg] (first todo)]
-          (let [[id span :as view] (if (= mode :read) (get-in s [:leases arg]) arg)
+          (let [[id span :as view] arg
                 t (Object.)]
             (when (and (vector? view) (<= 2 (count view)))
               (when-let [next-state (acquire state t id span mode)]
@@ -224,7 +245,7 @@
   "Request durability of a leased range of a writable persistent root."
   [o lease]
   (commit! o (fn [s]
-               (let [[id] (get-in s [:leases lease])]
+               (when-let [[id] (get-in s [:leases lease])]
                  (when (= :persistent (get-in s [:memory id :origin]))
                    (reserve s [lease] [] nil {:persist true}))))))
 
@@ -246,7 +267,7 @@
                                   (fn [runs]
                                     (cond (= event :failed) (put runs size span nil)
                                           (copies t) (put-pieces runs size span (copies t))
-                                          :else (put runs size span stamp))))]
+                                          :else (put runs size span {:write stamp :offset 0}))))]
            (if (= event :publish)
              (let [[held handle] (retain written id span)]
                (if held [held (conj outputs handle)] (reduced nil)))

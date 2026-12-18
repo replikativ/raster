@@ -2,8 +2,10 @@
   "Finite byte oracle for one executor. Every transition is pure. Nil refuses.
   Reuse B0 reservations for both retained handles and per-submission accesses.
 
-  A byte's stamp is its version. An owned write stamps its own ticket. A
-  sealed import stamps [:content id offset]. A copy propagates the stamps it
+  A byte's stamp is its version. Byte i of an owned write stamps
+  [:write ticket i]. A sealed import stamps [:content id offset]. Stamps
+  are positional, so equal stamps imply equal bytes even after a copy moves
+  part of a write. A copy propagates the stamps it
   read, so the identity of copied content survives transfers. Any other
   write produces a fresh ticket. See external-memory.md."
   (:require [b0.model :as m]))
@@ -22,6 +24,9 @@
                                 sizes))}))
 
 (defn allocation-id [ticket] (second (first ticket)))
+
+(defn- ticket? [t]
+  (and (vector? t) (= 3 (count t)) (vector? (first t)) (= 2 (count (first t)))))
 
 (defn- change [s id f]
   (when-let [a (get-in s [:allocations id])]
@@ -64,7 +69,7 @@
   (when-let [a (get-in s [:allocations id])]
     (when (and (vector? span) (= 2 (count span))
                ;; Sealed content is immutable for the root's lifetime.
-               (not (and (= mode :write) (:sealed a))))
+               (not (and (= mode :write) (= :sealed (:origin a)))))
       (when-let [[b ticket] (m/reserve a mode span)]
         [(assoc-in s [:allocations id] b) ticket]))))
 
@@ -78,9 +83,10 @@
         [(assoc-in next [:allocations id :holds ticket :stamps] stamps) ticket]))))
 
 (defn held [s ticket]
-  (let [a (get-in s [:allocations (allocation-id ticket)])
+  (when (ticket? ticket)
+   (let [a (get-in s [:allocations (allocation-id ticket)])
         {:keys [phase span stamps] :as h} (get-in a [:holds ticket])]
-    (when (and (= :held phase) (= stamps (apply subvec (:bytes a) span))) h)))
+    (when (and (= :held phase) (= stamps (apply subvec (:bytes a) span))) h))))
 
 (defn fork [s ticket]
   (when-let [h (held s ticket)] (retain s (allocation-id ticket) (:span h))))
@@ -90,30 +96,45 @@
 
 (defn- width [[lo hi]] (- hi lo))
 
+(defn read-view
+  "A read names a live handle, for its whole span, or {:lease h :span s}
+  for a subspan of it. The handle pins the version; the read is the range
+  one operation accesses."
+  [s r]
+  (let [t (if (map? r) (:lease r) r)]
+    (when-let [{[hlo hhi] :span stamps :stamps} (held s t)]
+      (let [span (if (map? r) (:span r) [hlo hhi])]
+        (when (and (vector? span) (= 2 (count span)))
+          (let [[lo hi] span]
+            (when (and (integer? lo) (integer? hi) (<= hlo lo hi hhi))
+              {:id (allocation-id t) :span span
+               :stamps (subvec stamps (- lo hlo) (- hi hlo))})))))))
+
 (defn reserve
-  "Reserve a group atomically. Reads must name live handles. Each write is a
-  complete overwrite of a contiguous range. A write [id span k] copies the
-  k-th read, which must have the same width. No in-place kernels here."
+  "Reserve a group atomically. Reads must name live handles or subspans of
+  them (read-view). Each write is a complete overwrite of a contiguous
+  range. A write [id span k] copies the k-th read, which must have the same
+  width. No in-place kernels here."
   ([s reads writes] (reserve s reads writes {}))
   ([s reads writes extra]
-   (let [reads (vec reads)
-         requests (concat (map (fn [t] [(allocation-id t) :read (:span (held s t))]) reads)
+   (let [views (mapv #(read-view s %) reads)
+         requests (concat (map (fn [{:keys [id span]}] [id :read span]) views)
                           (map (fn [[id span]] [id :write span]) writes))]
-     (when (and (seq requests) (every? #(held s %) reads)
+     (when (and (seq requests) (every? some? views)
                 (every? (fn [[_ span k :as w]]
                           (or (= 2 (count w))
-                              (and (= 3 (count w)) (nat-int? k) (< k (count reads))
+                              (and (= 3 (count w)) (nat-int? k) (< k (count views))
                                    (vector? span) (= 2 (count span))
-                                   (= (width span) (width (:span (held s (reads k))))))))
+                                   (= (width span) (width (:span (views k)))))))
                         writes))
        (loop [state s tickets [] todo (seq requests)]
          (if-let [[id mode span] (first todo)]
            (when-let [[next-state t] (acquire state id mode span)]
              (recur next-state (conj tickets t) (next todo)))
            (let [op [(:owner s) (:next s)]
-                 copies (into {} (for [[t [_ _ k]] (map vector (drop (count reads) tickets) writes)
+                 copies (into {} (for [[t [_ _ k]] (map vector (drop (count views) tickets) writes)
                                        :when k]
-                                   [t (:stamps (held s (reads k)))]))]
+                                   [t (:stamps (views k))]))]
              [(-> state
                   (assoc-in [:ops op] (merge {:tickets tickets :copies copies} extra))
                   (update :next inc))
@@ -123,8 +144,8 @@
   "Request durability for a leased range of a writable persistent root.
   Completion evidence (msync, fsync) makes those bytes durable."
   [s lease]
-  (let [a (get-in s [:allocations (allocation-id lease)])]
-    (when (and (= :persistent (:origin a)) (held s lease))
+  (when (held s lease)
+    (when (= :persistent (get-in s [:allocations (allocation-id lease) :origin]))
       (reserve s [lease] [] {:persist true}))))
 
 (defn- finish [a ticket event copied]
@@ -136,7 +157,7 @@
         ;; the old stamp or publish a partially initialized result.
         (let [stamps (cond (= event :failed) (repeat nil)
                            copied copied
-                           :else (repeat ticket))]
+                           :else (map #(vector :write ticket %) (range)))]
           (update next :bytes #(reduce (fn [v [i st]] (assoc v i st)) %
                                        (map vector (apply range span) stamps))))
         next))))

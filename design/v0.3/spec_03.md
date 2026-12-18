@@ -483,3 +483,104 @@ on a stream. This is neither a native CUDA Graph measurement nor a public G1 pas
 For every migrated example record the old route to retire. Remove it after its last
 caller moves. A decline is useful evidence. A second production path would invalidate
 the exercise.
+
+## 13. Boundary review of the memory experiments (2026-12-17)
+
+This is the §8a review at the end of the resident and external memory
+experiments: [resident model](resident-model.md), [execution](execution.md)
+and [external memory](external-memory.md). It checks whether this spec still
+describes what was built. Nothing here moves code. An independent review
+found two defects in the model, fixed below.
+
+### Decided: an operation may read within a lease
+
+A lease pins one version of a range. An operation's read names a held
+lease, for its whole span, or `{:lease t :span s}` with `s` inside it. This
+separates permission from access, as the
+[resource semantics](resource-semantics.md) require. A planner's footprints,
+such as halo reads, tiles or a partial page, need not match how the caller
+partitions its leases. Safety is unchanged: the lease already excludes
+writers over its whole span, and an outstanding read protects its own
+range after the lease is released. A copy's width is the read's width.
+Placement compares the same read views that admission reserves, computed
+once. `persist!` accepts only a lease. The [oracle](../../verified/b0/resident.clj)
+and [D2 owner](d2/owner.clj) implement the same rule.
+
+### Fixed: versions are positional
+
+Every byte of a write used to carry the same version. After a partial copy,
+two different bytes compared equal, and a persistent root could seal with
+durable bytes that differ from its visible bytes. Owned versions now record
+the byte's offset in its write, like imported content. Sealed roots refuse
+writes by origin, not by the truthiness of their content identity. Both
+fixes apply to oracle and owner, with regressions that fail without them.
+
+### Destinations
+
+| Experiment | Responsibility | Destination |
+|---|---|---|
+| [d2/owner](d2/owner.clj) | Versions, leases, admission, completion, durability, sealing, recovery, atomically across allocations | Runtime ownership, free of GPU libraries (open question 1) |
+| [b0.resident](../../verified/b0/resident.clj) | Finite byte oracle | Verification only, never on a production classpath |
+| [command_plan](command_plan.clj) | Dependencies, pool effects, placement checks | Portable planner (open question 2) |
+| [command_device](command_device.clj) | Binding commands to roots, invoking through the owner | Executor, §5.2 |
+| [cuda_commands](cuda_commands.clj), [opencl_commands](opencl_commands.clj) | Driver tables | `raster-gpu` providers |
+| [paged_access](paged_access.clj) | Host evaluator of `:paged-causal-append`, runs and footprints | `raster-state`, the registered intrinsic of §5.4 |
+| [paged_device](paged_device.clj) | One recording per shape, versioned descriptor input, derived reservation | Split: recording with a versioned descriptor goes to the executor; append and attention commands go to `raster-state` |
+| [host_transfer](host_transfer.clj) | Direct, pageable and staged-ring transfers; ring download; restore composition over the pool and store | Realizations go to providers. Restore composition goes to `pretrained-rstr` |
+| [kv_snapshot](kv_snapshot.clj) | Chunks, packs, routes, BLAKE3, file I/O, export composition, inherited download, owner-mediated staging and persistence | Store and export composition go to `pretrained-rstr` (§3 keeps store handles out of `raster-state`). The inherited download is a provider realization |
+| [paged_pool](paged_pool.clj) | Routes, page choice, `settle` | `pretrained-rstr`, as the application owns page selection (execution.md) |
+| [kv_plan](kv_plan.clj), [kv_device](kv_device.clj) | One chunk per append, recorded afresh | Short-route correctness reference only. Retire once the paged path covers the contiguous G1 row |
+| [training_device](training_device.clj) | Weight rotation across two bindings, output lease retirement, snapshots, allocation closure | Training client of the executor, D5 |
+| [joint_plan](joint_plan.clj), [joint_ordered](joint_ordered.clj) | Delayed storage layout and residual planning for ordered pullbacks | Compiler storage planning, C3. It produces placements; it owns no allocation |
+| [joint_resident](joint_resident.clj) | Ordered pullbacks executed over owned storage | C3 client of the executor |
+| [cuda_ad](cuda_ad.clj) | Split and fused map AD through the owner on CUDA | C3 client of the executor |
+
+The owner, `command_plan` and `paged_access` require nothing. The store and
+pool depend on the device fixtures, never the reverse.
+
+### Where the spec no longer describes what was built
+
+* §5.2 lists `snapshot`/`restore` as executor operations, and §3 and D3
+  assign snapshots to `raster-state`. The model composes them from lower
+  transitions: `attach` of a sealed root, copy writes that inherit content
+  versions, `persist` and `seal`. The open point is which layer owns that
+  composition. The tested one lives in the application stand-ins.
+* §5.2 has one owner per owned allocation inside the executor. D2 is one
+  owner that admits, publishes and retires across several allocations in
+  one transition, and it also governs host, mapped and persistent roots
+  without a device. A CPU simulator that keeps large intermediates
+  off-heap needs it, while §5.3 forbids JVM `compile-aot` from loading any
+  GPU namespace or driver and C2 requires `raster-gpu` absent from the
+  classpath.
+* The planner boundary is unresolved rather than contradictory. §3 puts
+  InvocationPlan and LinkPlan in `raster-gpu`. [Execution](execution.md)
+  calls the split provisional and proposes moving pure validation and
+  scheduling into the compiler module. Moving `command_plan` there would
+  take dependency ordering, pool effect ordering and placement checks out
+  of the `plan` layer of `raster-gpu`. LinkPlan binding to live storage
+  would stay.
+
+### Open questions for the next revision
+
+1. **Where the owner lives.** Either a `raster-runtime` module after
+   `raster-core` that `raster-gpu` and `raster-state` depend on, or a
+   driver-free layer inside `raster-gpu` with the CPU path depending on
+   `raster-gpu`. Only the first satisfies §5.3 and C2 for off-heap CPU
+   memory.
+2. **Where the portable planner lives.** In `raster-compiler` beside V3/V4
+   or in `raster-gpu` before V8. `command_plan` already serves a CPU walk,
+   OpenCL queues and CUDA graphs.
+3. **Who composes snapshot and restore.** `raster-state` as a public
+   operation over owner transitions and provider realizations, or the
+   application, with `raster-state` supplying only checks.
+4. **Whether `settle` becomes an owner transition.** It exchanges held
+   leases for a new covering partition in two transactions, retaining before
+   releasing. Only routes use it. Decide when a second workload, such as
+   SMC resampling over resident state, needs the same exchange.
+
+### Not yet established
+
+The application stand-ins are tested but carry no gate. Throughput numbers
+in [external memory](external-memory.md) are local measurements, not G2
+baselines. Ansatz covers per-byte reservation counting, not the interval
+owner, positional versions or the read rule.

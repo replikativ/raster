@@ -32,8 +32,9 @@ a particular value version.
 transitions on [B0 reservations](../../verified/b0/model.clj). One owner
 scopes device and allocation IDs. Each allocation has a generation and
 monotone ticket serial. Reopening advances the generation and starts with
-uninitialized storage. A successful complete write stamps the covered bytes
-with its own ticket. Partial overwrites preserve unrelated stamps.
+uninitialized storage. A successful complete write stamps byte i of the
+covered range with `[:write ticket i]`. Partial overwrites preserve
+unrelated stamps.
 
 * `retain` captures the current initialized version. `fork` gives a sibling
   independent release authority. A delayed use supplies its original handle.
@@ -101,18 +102,32 @@ raster_probe "$ref" design/v0.3/cuda_ad.clj
 ## D2 interval owner experiment
 
 [The candidate](d2/owner.clj) stores sorted change points per allocation.
+A lease pins a version of a range. An operation's read names a held lease,
+for its whole span, or a subspan of it. The lease is the permission and the
+read is the range one operation accesses, so a planner's footprints need
+not match how the caller partitions its leases. Releasing the lease leaves
+an outstanding read protecting only its own range. The oracle applies the
+same rule (`b0.resident/read-view`).
 A write splits at its endpoints, replaces interior runs and coalesces equal
 neighbours. Nil marks unavailable contents. Tickets are opaque objects.
 An owner commits all allocation reservations, publication or retirement by
 one compare-and-set. A competing transition can force recomputation of the
-pure update. Driver calls run outside the retry loop. Conflict checks scan
-the outstanding uses on the allocation. This implementation scales with
-fragmentation and live uses, independent of byte capacity. Measure contention
+pure update. Driver calls run outside the retry loop. Admission finds
+conflicts through two indices per allocation: disjoint write spans in a
+sorted map and read and lease coverage counts in coalesced runs. Owned
+versions are positional, `{:write ticket :offset k}`, like imported content.
+This implementation scales with fragmentation and live uses, independent
+of byte capacity. Measure contention
 and fragmentation before selecting production data structures.
 
 [The differential suite](d2/owner_test.clj) compares admission, byte stamps,
 generation, serial, open state and active use counts on two allocations for
-12 seeded traces of 500 actions each. It exercises writes near Long/MAX_VALUE,
+12 seeded traces of 500 actions each. Reads and copies name whole leases,
+contained subspans and spans leaving the lease. Some copy destinations have
+the wrong width. Targeted cases cover a partial copy that must not seal
+with stale durable bytes, malformed read spans, a wrapped read passed to
+`persist!`, falsy sealed identities and a read collection that changes
+between traversals. It exercises writes near Long/MAX_VALUE,
 races reversed multi-buffer reservations, duplicate publication and concurrent
 release against reserve. It injects preparation, submission and wait failures
 as well as a drained failure. The schedule affects assertion counts. The

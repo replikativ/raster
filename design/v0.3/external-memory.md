@@ -58,10 +58,13 @@ unmapped file keeps its page cache.
 
 ## Version identity
 
-A byte's version is either the ticket of the write that produced it or a
-position in imported content, `[:content cid offset]`.
+A byte's version is either a position in the write that produced it,
+`[:write ticket offset]`, or a position in imported content,
+`[:content cid offset]`. Versions are positional, so equal versions imply
+equal bytes even after a copy moves part of a write.
 
-* A computation, including a dtype conversion, stamps its own ticket.
+* A computation, including a dtype conversion, stamps its own ticket and
+  each byte's offset within the written range.
 * A copy propagates the versions it read, position by position. Copying
   bytes 2 to 6 of sealed content `c` into device memory leaves the
   destination holding `c` at offsets 2 to 6.
@@ -166,9 +169,10 @@ canonical. `paged-access/runs` splits a route's used rows into maximal runs
 of physically contiguous pages in logical order, and the pool holds exactly
 one lease per run and root, as `{[root span] lease}`. The access
 derivation computes a submission's reads with the same function from the
-rows before the submission. D2 admits a read only as a held lease with
-exactly the read's span, so every derived read names a route lease without
-cutting or joining. Appended rows are written as maximal spans per lane.
+rows before the submission. D2 admits any subspan of a held lease as a
+read. Because the pool's partition is canonical, every derived read here
+is exactly one route lease, so it is found by lookup without cutting or
+joining. Appended rows are written as maximal spans per lane.
 
 Every change of a route's pages or length goes through one step, `settle`:
 
@@ -181,7 +185,9 @@ Every change of a route's pages or length goes through one step, `settle`:
 * everything not kept is released in one transaction.
 
 Bytes stay pinned throughout, since a retain happens before any release.
-Restore, append, fork, copy-on-write and drop all use this step. A route of
+Restore, append and copy-on-write use this step. Fork duplicates each
+lease with `fork!` and drop releases them all, since neither changes the
+partition. A route of
 63 contiguous pages over 16 roots holds 16 leases instead of 1,008, and a
 decode step over it admits 16 reads.
 

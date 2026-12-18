@@ -11,7 +11,8 @@
   [stamp]
   (cond (nil? stamp) nil
         (= :content (first stamp)) stamp
-        :else (into [(second (first stamp))] (rest stamp))))
+        :else (let [[_ ticket i] stamp]
+                [:write (into [(second (first ticket))] (rest ticket)) i])))
 
 (defn- canonical? [runs]
   ;; No run may continue its predecessor's version.
@@ -57,7 +58,13 @@
               action (pick (cond-> [:write :write :retain :close :reopen]
                              h (into [:fork :release :release :read :release])
                              op (into (repeat 10 :signal))))
+              ;; Half the reads name a random span, inside or outside the lease.
+              sub (when (and h (zero? (.nextInt rng 2)))
+                    (let [[lo hi] (get-in model [:allocations (ref/allocation-id h) :holds h :span] [0 0])
+                          a (+ lo (.nextInt rng (inc (- hi lo)))) b (+ lo (.nextInt rng (inc (- hi lo))))]
+                      (if (zero? (.nextInt rng 4)) [(max 0 (dec lo)) b] [(min a b) (max a b)])))
               reads (if (= action :read) [h] [])
+              as-read (fn [t] (if sub {:lease t :span sub} t))
               writes (if (and (seq reads) (zero? (.nextInt rng 2))) [] [[id s]])
               [expected actual]
               (case action
@@ -66,8 +73,8 @@
                 :retain [(ref/retain model id s) (o/retain! owner id s)]
                 :fork [(ref/fork model h) (o/fork! owner (handles h))]
                 :release [(ref/release model h) (o/release! owner (handles h))]
-                (:write :read) [(ref/reserve model reads writes)
-                                (o/reserve! owner (mapv handles reads) writes)]
+                (:write :read) [(ref/reserve model (mapv as-read reads) writes)
+                                (o/reserve! owner (mapv (comp as-read handles) reads) writes)]
                 :signal [(if (= :publish event) (ref/publish model op) (ref/signal model op event))
                          (o/signal! owner (ops op) event)])]
           (when-not (= (some? expected) (some? actual))
@@ -272,13 +279,21 @@
                 :fork [(ref/fork model h) (o/fork! owner (handles h))]
                 :release [(ref/release model h) (o/release! owner (handles h))]
                 :write [(ref/reserve model [] [[id s]]) (o/reserve! owner [] [[id s]])]
-                :copy (let [w (- (second (:span (get-in model [:allocations (ref/allocation-id h) :holds h])
-                                                   [0 0]))
-                                 (first (:span (get-in model [:allocations (ref/allocation-id h) :holds h])
-                                               [0 0])))
+                :copy (let [[hlo hhi] (:span (get-in model [:allocations (ref/allocation-id h) :holds h])
+                                             [0 0])
+                            ;; Copy the whole lease or a subspan of it.
+                            a (+ hlo (.nextInt rng (inc (- hhi hlo))))
+                            b (+ hlo (.nextInt rng (inc (- hhi hlo))))
+                            [slo shi] (case (.nextInt rng 4)
+                                        0 [hlo hhi]
+                                        1 [(max 0 (dec hlo)) (max a b)] ; may leave the lease
+                                        [(min a b) (max a b)])
+                            w (- shi slo)
                             lo (.nextInt rng (inc (- n (min n w))))
-                            dst [id [lo (+ lo w)] 0]]
-                        [(ref/reserve model [h] [dst]) (o/reserve! owner [(handles h)] [dst])])
+                            ;; Sometimes a destination one byte wider than the read.
+                            dst [id [lo (+ lo w (if (zero? (.nextInt rng 5)) 1 0))] 0]
+                            read #(if (= [slo shi] [hlo hhi]) % {:lease % :span [slo shi]})]
+                        [(ref/reserve model [(read h)] [dst]) (o/reserve! owner [(read (handles h))] [dst])])
                 :persist [(ref/persist model h) (o/persist! owner (handles h))]
                 :seal [(ref/seal model :p :h) (o/seal! owner :p :h)]
                 :recover [(ref/recover model) ::restart]
@@ -382,6 +397,110 @@
     (is (= [[:content :h 3] [:content :h 4] [:content :h 5] [:content :h 3]]
            (mapv #(o/stamp-at (get-in @@o [:memory :dev :runs]) %) (range 4))))
     (is (= 2 (count (get-in @@o [:memory :dev :runs]))))))
+
+(defn- paired
+  "Run each transition on the oracle and the owner, require equal admission
+  and compare states."
+  [sizes]
+  (let [m (atom (ref/executor sizes))
+        o (atom (o/owner sizes))
+        handles (atom {})
+        step (fn [f g]
+               (let [expected (f @m) actual (g @o)]
+                 (is (= (some? expected) (some? actual)))
+                 (when expected
+                   (reset! m (if (vector? expected) (first expected) expected))
+                   (compare-state @m @o))
+                 [expected actual]))]
+    {:step step :o o :handles handles
+     :op! (fn [f g]
+            (let [[[_ x] y] (step f g)]
+              (doseq [e [:submit :complete]]
+                (step #(ref/signal % x e) #(o/signal! % y e)))))
+     :lease! (fn [k id span]
+               (let [[[_ x] y] (step #(ref/retain % id span) #(o/retain! % id span))]
+                 (swap! handles assoc k [x y])))
+     :drop! (fn [k] (let [[x y] (@handles k)] (step #(ref/release % x) #(o/release! % y))))}))
+
+(deftest positional-versions
+  ;; Byte 0 is persisted, then overwritten by byte 1 of the same write.
+  ;; Equal unpositioned stamps would let the root seal with stale bytes.
+  (let [{:keys [step op! lease! drop! handles]} (paired {:c 2})
+        part (fn [k span] (let [[x y] (@handles k)] [{:lease x :span span} {:lease y :span span}]))]
+    (op! #(ref/reserve % [] [[:c [0 2]]]) #(o/reserve! % [] [[:c [0 2]]]))
+    (lease! :c :c [0 2])
+    (step #(ref/attach % :p 1 {:kind :persistent}) #(o/attach! % :p 1 {:kind :persistent}))
+    (let [[x y] (part :c [0 1])]
+      (op! #(ref/reserve % [x] [[:p [0 1] 0]]) #(o/reserve! % [y] [[:p [0 1] 0]])))
+    (lease! :p :p [0 1])
+    (let [[x y] (@handles :p)] (op! #(ref/persist % x) #(o/persist! % y)))
+    (drop! :p)
+    (let [[x y] (part :c [1 2])]
+      (op! #(ref/reserve % [x] [[:p [0 1] 0]]) #(o/reserve! % [y] [[:p [0 1] 0]])))
+    (drop! :c)
+    (let [[_ sealed] (step #(ref/seal % :p :h) #(o/seal! % :p :h))]
+      (is (nil? sealed)))))
+
+(deftest malformed-reads-and-sealed-identity
+  (let [{:keys [step lease! drop! handles]} (paired {:x 4})]
+    ;; A persistent root whose ID is nil: a wrapped read must not reach it.
+    (step #(ref/attach % nil 4 {:kind :persistent}) #(o/attach! % nil 4 {:kind :persistent}))
+    (step #(ref/attach % :s 4 {:kind :sealed :content false})
+          #(o/attach! % :s 4 {:kind :sealed :content false}))
+    (lease! :s :s [0 4])
+    (let [[x y] (@handles :s)]
+      (doseq [span [1 [0] [0 5] [3 1] nil]]
+        (step #(ref/reserve % [{:lease x :span span}] []) #(o/reserve! % [{:lease y :span span}] [])))
+      (step #(ref/reserve % [{:lease (Object.) :span [0 1]}] [])
+            #(o/reserve! % [{:lease (Object.) :span [0 1]}] []))
+      ;; persist accepts only a lease, and only on a persistent root.
+      (step #(ref/persist % {:lease x :span [0 1]}) #(o/persist! % {:lease y :span [0 1]}))
+      (step #(ref/persist % x) #(o/persist! % y)))
+    ;; Sealed content is immutable even under a falsy identity.
+    (drop! :s)
+    (let [[_ w] (step #(ref/reserve % [] [[:s [0 1]]]) #(o/reserve! % [] [[:s [0 1]]]))]
+      (is (nil? w)))))
+
+(deftest placement-enumerates-reads-once
+  ;; A read collection that changes between traversals must not let
+  ;; placement check one span while admission reserves another.
+  (let [o (o/owner {:a 8})
+        init (o/reserve! o [] [[:a [0 8]]])
+        _ (o/signal! o init :submit)
+        [lease] (o/signal! o init :publish)
+        n (atom 0)
+        reads (eduction (map (fn [_] {:lease lease :span (if (odd? (swap! n inc)) [0 4] [4 8])})) [nil])
+        ;; The first traversal yields [0 4); placement names [4 8).
+        op (o/reserve! o reads [] {:reads [[:a [4 8]]] :writes [] :roots {:a [0 8]}})]
+    (when op
+      (o/signal! o op :submit)
+      (o/release! o lease)
+      (is (nil? (o/reserve! o [] [[:a [4 8]]]))))))
+
+(deftest read-within-lease
+  ;; The lease pins [0 16); one operation reads only [4 8) of it.
+  (let [o (o/owner {:a 16 :b 16})
+        init (o/reserve! o [] [[:a [0 16]]])
+        _ (o/signal! o init :submit)
+        [lease] (o/signal! o init :publish)
+        before (o/versions o :a [4 8])]
+    (is (nil? (o/reserve! o [{:lease lease :span [4 17]}] [])))
+    (is (nil? (o/reserve! o [{:lease lease :span [8 4]}] [])))
+    (is (nil? (o/reserve! o [{:lease (Object.) :span [4 8]}] [])))
+    (let [copy (o/reserve! o [{:lease lease :span [4 8]}] [[:b [0 4] 0]])]
+      (is (some? copy))
+      ;; Placement names the read view, not the lease view.
+      (is (some? (o/reserve! o [{:lease lease :span [0 2]}] []
+                             {:reads [[:a [0 2]]] :writes [] :roots {:a [0 16]}})))
+      (is (nil? (o/reserve! o [{:lease lease :span [0 2]}] []
+                            {:reads [[:a [0 16]]] :writes [] :roots {:a [0 16]}})))
+      (o/signal! o copy :submit)
+      (is (o/release! o lease))
+      ;; Released lease: the outstanding read still protects [4 8) only.
+      (is (nil? (o/reserve! o [] [[:a [6 7]]])))
+      (is (some? (o/reserve! o [] [[:a [8 16]]])))
+      (o/signal! o copy :complete)
+      (is (= before (o/versions o :b [0 4]))))))
 
 (defn -main []
   (let [{:keys [fail error]} (run-tests 'd2.owner-test)]
