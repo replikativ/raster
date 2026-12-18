@@ -35,8 +35,8 @@ Not in C2, each with its reason:
   not the way there: the [resource audit](resource-semantics.md#inherited-code-audit)
   keeps it outside the trusted subset (three alias counterexamples). Reuse
   returns as a pass over V2 equations that consumes last-use and uniqueness
-  evidence from the memory model, as the ordered storage planner already
-  does for private slots.
+  evidence from the memory model ([rule](resource-semantics.md#when-may-a-result-take-the-storage-of-its-operand)),
+  as the ordered storage planner already does for private slots.
 * `mem-merge` and `resolve-alength`. They assume SegOp output, and buffer
   merging needs the same resource evidence as fusion.
 * Loop lifting, write-read fusion, TypedSOAC fusion, compound detection,

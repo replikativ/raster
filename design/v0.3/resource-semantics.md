@@ -142,6 +142,55 @@ automatic ownership inference. It models private scratch space. Invalidating
 a failed output is insufficient for a public operation promising visible
 partial writes.
 
+## When may a result take the storage of its operand?
+
+This is the rule for Futhark-style reuse. It is a rule about one use in a
+V2 equation, and it adds no surface syntax. An equation `y = f(x, …)` may
+write `y` into the slot that holds `x` when all of the following hold. Each
+line names the owner of its evidence. Missing evidence means separate
+storage. No pass guesses.
+
+| # | Condition | Evidence |
+|---|---|---|
+| 1 | The slot is private scratch of this region: produced by an equation here, and neither a borrowed input, a direct output nor storage the caller can name | Physical planner |
+| 2 | This equation is the last reader of every value that resides in the slot. That includes views of it, fused reads that reach it through inline operands, and values held for the epilogue | Dataflow last use over the ordered region |
+| 3 | No value in the slot escapes: it is not reachable from the result (also through a map, vector or record), not kept by an alias on any control path, and not retained by a callee or callback | V1 checked program |
+| 4 | AD needs no version in the slot after this point, for a delayed or repeated pullback | AD consumer |
+| 5 | The lane condition of the previous section holds for `f` with `x` as the old contents: each lane reads only its own old elements, before its writes | V2 footprints of the original equation, never of the optimized kernel |
+| 6 | `y` covers its extent completely, or `f` is defined as an update of the old contents. Extent, element size and residency match | V2 and planner |
+| 7 | A failure inside `f` leaves the slot dead. Nothing can observe the partial write | Follows from 1 and 3 |
+
+Conditions 2 to 4 together are uniqueness: at this use, the equation holds
+the only right to the contents. In the judgment above, the use consumes the
+affine right in Δ and the result receives a fresh one for the same slot.
+
+Uniqueness is inferred inside a region. After inlining, a region is one
+ordered program and last use is exact. A parameter of the region is
+borrowed, so condition 1 fails for it. A non-inlined callee receives its
+arguments as borrowed and returns fresh storage. A declaration that a
+function consumes its argument would let reuse cross that boundary. It is
+a precondition checked at the call (the caller must prove 2 to 4), as in
+Futhark's `*` types and the declared path in Klara. It is not introduced
+now.
+
+The three audit counterexamples each fail condition 3. An explicit
+`map!` into a caller's array is not reuse. It is an operation with promised
+writes and stays as written.
+
+The planner proposes reuse and an independent replay checks it. Today
+[`storage/verify!`](../../modules/raster-compiler/src/raster/compiler/storage.clj)
+reserves the destination before it reads any operand, which rejects every
+in-place update. The extension admits exactly one operand per equation as
+the old contents, and only with a certificate for conditions 5 and 6. All
+other operands are still read after the reservation. At run time the
+exclusive reservation of the arena owner stands for the same right.
+
+Order of work: the certificate for condition 5 on pointwise maps and
+tile-local updates, the verifier extension with the three counterexamples
+and a shifted read as refusals, then the planner proposal. Scans,
+reductions into their own input, scatters and masked writes stay on
+separate storage until each has its own lane argument.
+
 ## Cross-project contract
 
 Adopt the distinction between inferred and declared ownership in
