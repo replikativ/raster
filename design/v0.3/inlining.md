@@ -34,7 +34,7 @@ Run from the root with the [Phase A environment](phase-a.md#running-the-probes).
 
 ```sh
 raster_probe "$ref" design/v0.3/inlining_probe.clj
-bin/core-with-checker ../../design/v0.3/checked_cases.clj
+(cd modules/raster-core && clojure -Srepro -M:test -n raster.compiler.core.checked-jvm-test)
 ```
 
 A Double identity helper with a declared Float result rounds 16777217 to
@@ -58,7 +58,7 @@ pipeline also normalizes bindings, exposing that call to expansion.
 
 ## B2 experiment
 
-[prepare-inline](checked_frontend.clj) accepts one explicit backing Var to
+[prepare-inline](../../modules/raster-core/test/raster/compiler/core/checked_jvm.clj) accepts one explicit backing Var to
 expand at all matching sites, one level. It uses the same checked import,
 ABI adaptation and exact method selection as the caller. Each copy has fresh
 slots and call sites. A block supplies the value, a local loop binds arguments
@@ -67,7 +67,7 @@ The original call site becomes a guard after its arguments. An untaken branch
 does no work. A stale guard terminates execution without retry. The reference
 interpreter retains the original calls. The JVM experiment runs the rewritten IR.
 
-The [cases](checked_cases.clj) check repeated sites, loops, exact rounding,
+The [cases](../../modules/raster-core/test/raster/compiler/core/checked_jvm_test.clj) check repeated sites, loops, exact rounding,
 guard ordering and stale definitions. This does not enable automatic expansion
 or change deployed AD. The prototype still pays for guards and linked calls.
 

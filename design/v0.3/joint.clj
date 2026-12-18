@@ -3,7 +3,7 @@
   shapes are concrete widths. No method lookup or user callbacks at execution."
   (:refer-clojure :exclude [derive])
   (:require [raster.compiler.ir.ordered :as ordered]
-            [checked-frontend :as frontend] [checked-linear :as lin] [checked-ad :as ad]))
+            [raster.compiler.core.checked :as frontend] [checked-linear :as lin] [checked-ad :as ad]))
 
 ;; A projection maps each position in a flattened domain to one group.
 ;; The compact [stride groups length] form includes broadcast, rows and columns.

@@ -1,10 +1,8 @@
 (ns checked-coverage
   "Deterministic structural audit. No numerical body invocation."
   (:require [raster.core :as core]
+            [raster.compiler.core.checked :as b]
             [raster.compiler.core.inference :as inf]))
-
-(load-file "design/v0.3/checked_frontend.clj")
-(require '[checked-frontend :as b])
 
 (def corpus '[raster.numeric raster.math raster.arrays raster.random raster.sci.special
               raster.ode.core raster.linalg.core raster.dl.array-ops raster.dp5-fixture])

@@ -59,7 +59,7 @@ one-based column-major indexing needs explicit adaptation for JVM arrays.
 
 ## Declared results in the experimental checked frontend
 
-The [B2 prototype](checked_frontend.clj) treats a declared result as a
+The [B2 prototype](../../modules/raster-core/src/raster/compiler/core/checked.clj) treats a declared result as a
 boundary obligation. It keeps matching returns unchanged. For a different
 carrier it emits a call to raster.types.promote/convert on that exit,
 using the target type token. The ordinary selector must agree with the

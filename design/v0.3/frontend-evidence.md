@@ -96,7 +96,7 @@ checks passed. The existing unresolved DP5 dispatches remain open. The
 two independent diagnostic reviews do not constitute release approval
 under spec §8a.
 
-[The implementation](checked_frontend.clj) starts from a selected ordinary
+[The implementation](../../modules/raster-core/src/raster/compiler/core/checked.clj) starts from a selected ordinary
 `deftm` backing Var. It imports one checked method into the existing
 ordered IR using the shared analyzer binding object as a temporary key.
 Locals become integer IDs. Strict calls are retained even when unused.
@@ -115,7 +115,7 @@ classes. Guards assume sequential REPL edits. The experiment accepts
 trusted checker trees only and does not certify arbitrary extensions,
 concurrent mutation, typed macro equivalence or transitive dependencies.
 
-[Adversarial tests](checked_cases.clj) cover two independent review findings.
+[Adversarial tests](../../modules/raster-core/test/raster/compiler/core/checked_jvm_test.clj) cover two independent review findings.
 A cold JIT promotion rebuilds method vectors mid-execution. Reconfirm the
 selected callable instead of relying on vector identity alone. A declared
 Double method can return a Long literal and require a conversion. Reject

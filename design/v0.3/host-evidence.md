@@ -40,7 +40,7 @@ signatures. These counts measure eligibility for the experiment only.
 
 At 044b1fa8 two observations blocked automatic substitution.
 The checked-index migration below addresses the first. Reproduce with the
-[checked cases](checked_cases.clj) using the [B2 commands](package_B2_frontend.md).
+[checked cases](../../modules/raster-core/test/raster/compiler/core/checked_jvm_test.clj) using the [B2 commands](package_B2_frontend.md).
 
 * Earlier JVM `deftm` implicit array indexing narrowed a long with L2I.
   At 2^32, a read accessed element zero and a write changed it. Clojure
@@ -88,7 +88,7 @@ zero, subnormal underflow and infinities. The previous Number fallback
 already used `.floatValue`. The new overload exposes the exact signature
 and takes precedence for Double arguments. It changes no promotion rule.
 
-The [checked cases](checked_cases.clj) include a Double expression returning
+The [checked cases](../../modules/raster-core/test/raster/compiler/core/checked_jvm_test.clj) include a Double expression returning
 Float and a Float log with a Double body. An isolated experiment removed
 outer `float` calls on compound results in a temporary copy of raster.math.
 Of 38 all-Float signatures, B2 selected 32. Four stopped at constants and
@@ -217,7 +217,7 @@ parameter classes on the arguments and return class in `:o-tag`. A parameter
 class describes a JVM conversion target. Treating it as the expression's
 inferred type would silently authorize that conversion.
 
-The [importer](checked_frontend.clj) uses the expanded argument order and
+The [importer](../../modules/raster-core/src/raster/compiler/core/checked.clj) uses the expanded argument order and
 looks up local reads by binding atom in the current scope. It can consume
 the binder's checked type even when the operand has lost its own evidence.
 For a local read, this gives the declared carrier, without any narrower
@@ -273,7 +273,7 @@ as a required API until measuring remaining gaps after host resolution.
 
 ### Verification
 
-The [differential suite](checked_cases.clj) passed 6 tests with 71
+The [differential suite](../../modules/raster-core/test/raster/compiler/core/checked_jvm_test.clj) passed 6 tests with 71
 assertions, including invalid descriptors, overloaded methods, signed
 zero, infinity and NaN. Separately, the local checker retention patch
 passed 263 tests with 1,110 assertions across inline-evidence-test,
@@ -285,7 +285,7 @@ From the design worktree, use the [phase A shell setup](phase-a.md).
 Run each command in a fresh JVM to isolate the multimethod registrations.
 
 ```bash
-(cd modules/raster-core && clojure -Srepro -M ../../design/v0.3/checked_cases.clj)
+(cd modules/raster-core && clojure -Srepro -M:test -n raster.compiler.core.checked-jvm-test)
 raster_probe "$ref" design/v0.3/checked_coverage.clj
 p=raster/compiler/core/tc_extensions.clj
 mkdir -p .internal/no-math/raster/compiler/core

@@ -71,7 +71,7 @@ require the Phase A shell function and classpath including bench and test.
 ```sh
 (cd modules/raster-core && clojure -Srepro -J-Xss8m -J-Xmx3g -M:test)
 (cd modules/raster-core && clojure -Srepro -M ../../design/v0.3/checker_host.clj)
-bin/core-with-checker ../../design/v0.3/checked_cases.clj
+(cd modules/raster-core && clojure -Srepro -M:test -n raster.compiler.core.checked-jvm-test)
 raster_probe "$ref" design/v0.3/checked_coverage.clj
 raster_probe "$ref" design/v0.3/checked_bench.clj
 raster_probe "$ref" -m raster.phase-a check lorenz lotka

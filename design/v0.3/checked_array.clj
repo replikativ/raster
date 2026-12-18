@@ -1,7 +1,7 @@
 (ns checked-array
   "Experimental bridge for a whole functional array method. A linked program
   is valid at the guard boundary. AOT source is a frozen specialization."
-  (:require [checked-frontend :as f] [checked-ad :as ad]
+  (:require [raster.compiler.core.checked :as f] [checked-ad :as ad]
             [raster.compiler.core.method-entry :as me]
             [raster.compiler.core.inference :as inf]
             [raster.compiler.ir.ordered :as ir]

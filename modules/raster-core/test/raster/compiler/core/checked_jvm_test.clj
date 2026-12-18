@@ -1,5 +1,8 @@
-(ns checked-cases
-  (:require [clojure.test :refer [deftest is run-tests]]
+(ns raster.compiler.core.checked-jvm-test
+  "Differential tests of the checked importer through the JVM consumer."
+  (:require [clojure.test :refer [deftest is]]
+            [raster.compiler.core.checked :as c]
+            [raster.compiler.core.checked-jvm :as b]
             [raster.core :as r]
             [raster.compiler.core.applicability :as app]
             [raster.compiler.core.dispatch :as dispatch]
@@ -9,8 +12,6 @@
             [raster.math :as math]
             [raster.compiler.core.inference :as inf]))
 
-(load-file "../../design/v0.3/checked_frontend.clj")
-(require '[checked-frontend :as b])
 
 (r/deftm read-at [xs :- (Array double) i :- Long] :- Double
   (aget xs i))
@@ -144,7 +145,7 @@
 (alter-meta! #'repeat-first assoc :inline (fn [x _] (list 'StrictMath/atan2 x x)))
 
 (deftest expansion-order
-  (binding [*ns* (the-ns 'checked-cases)]
+  (binding [*ns* (the-ns 'raster.compiler.core.checked-jvm-test)]
     (require 'clojure.core.typed)
     (eval '(clojure.core.typed/ann reshuffle [Double Double :-> Double]))
     (eval '(clojure.core.typed/ann repeat-first [Double Double :-> Double]))
@@ -155,9 +156,9 @@
         (is (nil? (:ex r)))
         (is (some? (:checked-ast r)))
         (when (:checked-ast r)
-          (let [program (b/import-region (:checked-ast r))]
+          (let [program (c/import-region (:checked-ast r))]
             (is (= ids (:arguments (first (vals (:sites program))))))
-            (is (= answer ((b/emit-jvm (b/specialize program)) 1.0 2.0)))))))))
+            (is (= answer ((b/emit-jvm (c/specialize program)) 1.0 2.0)))))))))
 
 (deftest host-conversion-boundaries
   (let [{:keys [reference jvm]} (plan #'checked-int)]
@@ -207,7 +208,7 @@
         cast (first (filter #(= "intCast" (some-> % :method .getName)) (vals (:sites program))))]
     (is (some? cast))
     (is (nil? (get-in program [:tags (:result cast)])))
-    (is (= :host-carrier (failure #(b/specialize (assoc-in program [:tags (:result cast)] 'long)))))
+    (is (= :host-carrier (failure #(c/specialize (assoc-in program [:tags (:result cast)] 'long)))))
     (is (= :argument-class (failure #(jvm (float-array 1) 0))))
     (is (= :argument-class (failure #(jvm nil 0)))))
   (is (= :static-signature (:declined (plan #'allocate)))))
@@ -283,14 +284,6 @@
       (is (thrown? ArithmeticException (f a wrap 3.0)))
       (is (= [1.0] (vec a))))))
 
-(deftest host-validation
-  (let [ast (b/checked (backing #'sine))
-        path [:methods 0 :body :ret]]
-    (is (= :descriptor (failure #(b/import-region (assoc-in ast (conj path :validated?) false)))))
-    (is (= :static-signature (failure #(b/import-region (assoc-in ast (into path [:args 0 :tag]) Long/TYPE)))))
-    (is (= :static-signature (failure #(b/import-region (assoc-in ast (into path [:args 0 :o-tag]) Long/TYPE)))))
-    (is (= :static-signature (failure #(b/import-region (assoc-in ast (conj path :method) 'absent)))))))
-
 (deftest return-conversion
   (let [{:keys [program jvm]} (plan #'mixed)]
     (is (= [['long 'double]] (vec (keep :conversion (vals (:sites program))))))
@@ -313,31 +306,13 @@
   (let [p (plan #'shadow)]
     (is (= :stale (with-redefs [n/+ (fn [& _] -1.0)] (failure #((:jvm p) 1.0)))))))
 
-(deftest checked-loop-boundaries
-  (let [v (backing #'rotate)
-        ast (b/checked v)
-        program (b/import-region ast)
-        loop-path [:methods 0 :body :ret]
-        recur-path (into loop-path [:body :ret :then])
-        slots (get-in program [:region :body :exit 1])]
-    (is (= :recur-target
-           (failure #(b/import-region (assoc-in ast (conj recur-path :loop-id)
-                                                (get-in ast [:methods 0 :loop-id]))))))
-    (is (= :loop-carrier
-           (failure #(b/verify-abi (assoc-in program [:tags (first slots)] 'double) (meta v)))))
-    (is (= :recur-carrier
-           (failure #(b/verify-abi
-                      (assoc-in program [:region :body :exit 3 :exit 2 :exit 1 0]
-                                (get-in program [:region :body :exit 3 :exit 1]))
-                      (meta v)))))))
-
 (deftest expression-boundaries
   (let [v (backing #'branch-arg)
-        program (b/import-region (b/checked v))
+        program (c/import-region (c/checked v))
         id (ffirst (get-in program [:region :body :bindings]))]
     (doseq [bad [nil 'double]]
       (is (= :join-carrier
-             (failure #(b/verify-abi (assoc-in program [:tags id] bad) (meta v)))))))
+             (failure #(c/verify-abi (assoc-in program [:tags id] bad) (meta v)))))))
   (is (= :join-carrier (:declined (plan #'host-branch))))
   (let [{:keys [jvm reference]} (plan #'branch-local)]
     (doseq [run [jvm reference branch-local]]
@@ -366,7 +341,7 @@
 
 (deftest guard-obeys-runtime-priority
   (let [registry (atom {Long #{Logical}})
-        broad (binding [*ns* (the-ns 'checked-cases)]
+        broad (binding [*ns* (the-ns 'raster.compiler.core.checked-jvm-test)]
                 (dispatch/make-method-entry '[Logical Logical] (constantly :broad)))
         exact (dispatch/make-method-entry '[long long] +)
         table (atom {2 (app/index-methods [broad exact])})
@@ -378,14 +353,3 @@
       (swap! table assoc-in [2 1 :target-fn] -)
       (is (= -1 (dynamic 1 2)))
       (is (= :runtime-selection (failure #(linked 1 2)))))))
-
-(deftest lexical-evidence
-  (let [ast (b/checked (backing #'shadow))]
-    (is (= [[1 [:call :site-1 [0 0]]] [2 [:const 1.25]] [3 [:call :site-3 [1 2]]]]
-           (get-in (b/import-region ast) [:region :body :bindings])))
-    (is (= :unbound
-           (failure #(b/import-region (assoc-in ast [:methods 0 :params 0 :atom] (atom {}))))))))
-
-(let [{:keys [fail error]} (run-tests 'checked-cases)]
-  (shutdown-agents)
-  (when (pos? (+ fail error)) (System/exit 1)))

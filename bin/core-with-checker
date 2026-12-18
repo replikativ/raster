@@ -30,4 +30,4 @@ if [[ ! -d "$classes" ]]; then (
   # The trap removes a private build if another process published first.
 ); fi
 test -f "$classes/typed/clj/checker/check__init.class"
-exec java -Xss8m -cp "src:$classes:$cp" clojure.main "$@"
+exec java -Xss8m -cp "src:test:$classes:$cp" clojure.main "$@"

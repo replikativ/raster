@@ -5,7 +5,7 @@
             [raster.numeric :as n :refer [+] :rename {+ combine}] [raster.par]
             [raster.compiler.ir.ordered :as ir]
             [raster.compiler.passes.forward :as fw] [raster.compiler.passes.reverse :as rev]
-            [checked-frontend :as frontend] [checked-array :as bridge]
+            [raster.compiler.core.checked-jvm :as frontend] [checked-array :as bridge]
             [joint-ordered :as backend] [joint-plan :as plan]))
 
 (r/deftm squares [xs :- (Array double) ys :- (Array double)] :- (Array double)

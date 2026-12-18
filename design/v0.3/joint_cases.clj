@@ -2,7 +2,7 @@
   (:require [clojure.test :refer [is deftest testing run-tests]]
             [joint :as j] [joint-examples :as ex] [joint-plan :as jp]
             [joint-runner :as runner] [joint-resident :as resident]
-            [checked-frontend :as frontend] [raster.core :as r] [raster.numeric :as num]))
+            [raster.compiler.core.checked-jvm :as frontend] [raster.core :as r] [raster.numeric :as num]))
 
 (defn decline [f]
   (try (f) nil (catch clojure.lang.ExceptionInfo e (:declined (ex-data e)))))

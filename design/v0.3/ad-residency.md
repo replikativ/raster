@@ -208,7 +208,7 @@ Run from the repository root with the JDK and shell function in
 is specific to the comparison host.
 
 ```sh
-bin/core-with-checker ../../design/v0.3/checked_cases.clj
+(cd modules/raster-core && clojure -Srepro -M:test -n raster.compiler.core.checked-jvm-test)
 bin/core-with-checker ../../design/v0.3/checked_ad_cases.clj
 export CUDA_HOME="$HOME/opt/raster-ref/jax/lib/python3.12/site-packages/nvidia/cu13"
 export LD_LIBRARY_PATH="$CUDA_HOME/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"

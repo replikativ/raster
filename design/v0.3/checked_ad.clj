@@ -1,7 +1,7 @@
 (ns checked-ad
   "B2 executable oracle. Instrument the existing resolved interpreter. No new
   source parser, control-flow interpreter or production derivative registry."
-  (:require [checked-frontend :as b]
+  (:require [raster.compiler.core.checked-jvm :as b]
             [checked-linear :as lin]
             [raster.compiler.core.method-entry :as me]
             [raster.compiler.core.resolved :as ir]

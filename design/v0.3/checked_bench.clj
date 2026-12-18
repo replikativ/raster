@@ -3,8 +3,7 @@
   (:require [raster.sci.special :as sci]
             [raster.compiler.core.types :as types]))
 
-(load-file "design/v0.3/checked_frontend.clj")
-(require '[checked-frontend :as b])
+(require '[raster.compiler.core.checked-jvm :as b])
 
 (defn batch [f xs n]
   (let [start (System/nanoTime)

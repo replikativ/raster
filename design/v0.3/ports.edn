@@ -44,7 +44,10 @@
    :tests [raster.ad.core-test raster.ad.jet-test]}
   {:owner :b2/resolved
    :sources [raster.compiler.core.resolved]
-   :tests [raster.compiler.core.resolved-test raster.compiler.core.resolved-dispatch-test]}]
+   :tests [raster.compiler.core.resolved-test raster.compiler.core.resolved-dispatch-test]}
+  {:owner :b2/checked-importer
+   :sources [raster.compiler.core.checked]
+   :tests [raster.compiler.core.checked-test raster.compiler.core.checked-jvm raster.compiler.core.checked-jvm-test]}]
  :pending-splits
  {raster.core "Separate declarations, generated entry points and execution."
   raster.compiler.core.inference "Separate checker evidence, call selection and legacy inference."
