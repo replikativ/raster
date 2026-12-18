@@ -195,11 +195,16 @@
       (is (= written (get-in s [:allocations :ckpt :durable])))
       (is (nil? (r/seal later :ckpt :h1)))
       (let [crashed (r/recover later)]
-        (is (= written (bytes-of crashed :ckpt)))
+        ;; Bytes 4 to 8 were written after the persist. Writeback may have
+        ;; stored them, so they are unknown, not restored.
+        (is (= (into (subvec written 0 4) (repeat 4 nil)) (bytes-of crashed :ckpt)))
+        (is (= (bytes-of crashed :ckpt) (get-in crashed [:allocations :ckpt :durable])))
         (is (nil? (r/retain crashed :ckpt [0 8])))
         (is (nil? (r/attach crashed :ckpt 8 {:kind :owned})))
         (let [back (r/attach crashed :ckpt 8 {:kind :persistent})]
-          (is (some? (r/retain back :ckpt [0 8])))))
+          (is (some? (r/retain back :ckpt [0 4])))
+          (is (nil? (r/retain back :ckpt [0 8])))
+          (is (nil? (r/seal back :ckpt :h1)))))
       (let [[held t] (r/retain s :ckpt [0 1])]
         (is (nil? (r/seal held :ckpt :h1)))
         (is (some? (r/seal (r/release held t) :ckpt :h1))))

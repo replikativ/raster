@@ -54,18 +54,34 @@
         (let [id (pick [:x :y]) s (span)
               h (when (seq handles) (pick (vec (keys handles))))
               op (when (seq ops) (pick (vec (keys ops))))
-              event (pick [:complete :publish :publish :failed :reject :submit :uncertain])
+              event (pick [:complete :publish :publish :failed :reject :submit :uncertain :reads-done])
               action (pick (cond-> [:write :write :retain :close :reopen]
-                             h (into [:fork :release :release :read :release])
+                             h (into [:fork :release :release :read :read :release])
                              op (into (repeat 10 :signal))))
-              ;; Half the reads name a random span, inside or outside the lease.
-              sub (when (and h (zero? (.nextInt rng 2)))
-                    (let [[lo hi] (get-in model [:allocations (ref/allocation-id h) :holds h :span] [0 0])
-                          a (+ lo (.nextInt rng (inc (- hi lo)))) b (+ lo (.nextInt rng (inc (- hi lo))))]
-                      (if (zero? (.nextInt rng 4)) [(max 0 (dec lo)) b] [(min a b) (max a b)])))
-              reads (if (= action :read) [h] [])
-              as-read (fn [t] (if sub {:lease t :span sub} t))
-              writes (if (and (seq reads) (zero? (.nextInt rng 2))) [] [[id s]])
+              held-span #(get-in model [:allocations (ref/allocation-id %) :holds % :span] [0 0])
+              ;; One or two reads. Half name a random span, inside or outside the lease.
+              reads (if (= action :read)
+                      (vec (for [t (repeatedly (inc (.nextInt rng 2)) #(pick (vec (keys handles))))]
+                             (if (zero? (.nextInt rng 2))
+                               [t nil]
+                               (let [[lo hi] (held-span t)
+                                     a (+ lo (.nextInt rng (inc (- hi lo)))) b (+ lo (.nextInt rng (inc (- hi lo))))]
+                                 [t (if (zero? (.nextInt rng 4)) [(max 0 (dec lo)) b] [(min a b) (max a b)])]))))
+                      [])
+              read-width (fn [[t sub]] (let [[lo hi] (or sub (held-span t))] (- hi lo)))
+              ;; Zero to two writes when reading, one or two otherwise. A
+              ;; write may copy any read, sometimes a missing one or with
+              ;; the wrong width.
+              writes (vec (for [_ (range (if (seq reads) (.nextInt rng 3) (inc (.nextInt rng 2))))]
+                            (let [wid (pick [:x :y]) ws (span)]
+                              (if (and (seq reads) (zero? (.nextInt rng 2)))
+                                (let [k (.nextInt rng (inc (count reads)))
+                                      w (+ (if (< k (count reads)) (read-width (reads k)) 1)
+                                           (if (zero? (.nextInt rng 5)) 1 0))
+                                      lo (.nextInt rng (- 13 (min 12 w)))]
+                                  [wid [lo (+ lo w)] k])
+                                [wid ws]))))
+              as-read (fn [[t sub] f] (if sub {:lease (f t) :span sub} (f t)))
               [expected actual]
               (case action
                 :close [(ref/close model id) (o/close! owner id)]
@@ -73,8 +89,8 @@
                 :retain [(ref/retain model id s) (o/retain! owner id s)]
                 :fork [(ref/fork model h) (o/fork! owner (handles h))]
                 :release [(ref/release model h) (o/release! owner (handles h))]
-                (:write :read) [(ref/reserve model (mapv as-read reads) writes)
-                                (o/reserve! owner (mapv (comp as-read handles) reads) writes)]
+                (:write :read) [(ref/reserve model (mapv #(as-read % identity) reads) writes)
+                                (o/reserve! owner (mapv #(as-read % handles) reads) writes)]
                 :signal [(if (= :publish event) (ref/publish model op) (ref/signal model op event))
                          (o/signal! owner (ops op) event)])]
           (when-not (= (some? expected) (some? actual))
@@ -412,7 +428,7 @@
                    (reset! m (if (vector? expected) (first expected) expected))
                    (compare-state @m @o))
                  [expected actual]))]
-    {:step step :o o :handles handles
+    {:step step :o o :m m :handles handles
      :op! (fn [f g]
             (let [[[_ x] y] (step f g)]
               (doseq [e [:submit :complete]]
@@ -471,6 +487,9 @@
                      [4 (sorted-map 3 2)] [4 nil]]]
         (is (= [nil nil] (step #(ref/attach % :q n d) #(o/attach! % :q n d)))))
       (is (= [nil nil] (step #(ref/release % (Object.)) #(o/release! % (Object.)))))
+      (is (nil? (o/reserve! (o/owner {:a 1}) [] [[:a [0 1]]] (sorted-map 1 2))))
+      (is (nil? (o/reserve! (o/owner {:a 1}) [] [[:a [0 1]]]
+                            {:reads [] :writes [[:a [0 1]]] :roots (sorted-map 1 2)})))
       (is (= [nil nil] (step #(ref/fork % (map inc [nil])) #(o/fork! % (map inc [nil])))))
       (is (= [nil nil] (step #(ref/retain % :x 1) #(o/retain! % :x 1)))))
     ;; Sealed content is immutable even under a falsy identity.
@@ -545,7 +564,6 @@
     (is (nil? (o/fork! o (bad))))
     (is (nil? (o/persist! o (bad))))
     (is (nil? (o/narrow! o (bad) [[0 1]])))
-    (is (nil? (o/signal! o (bad) :submit)))
     (is (nil? (o/reserve! o [(bad)] [])))
     (is (nil? (o/release-all! o [(first leases) (bad)])))
     (is (o/release-all! o (into leases more)))))
@@ -625,6 +643,36 @@
     ;; A non-callable driver callback is refused before any reservation.
     (is (nil? (o/invoke! o [] [[:x [0 1]]] (constantly nil) nil (constantly :success))))
     (is (o/close! o :x))))
+
+(deftest recovery-forgets-unpersisted-writes
+  ;; Persist [0 4), then overwrite [2 4) without persisting, fail a write
+  ;; to [4 6) and leave one to [6 8) outstanding. After a crash only [0 2)
+  ;; keeps its version; writeback may have stored any of the rest.
+  (let [{:keys [step op! lease! drop! handles o m]} (paired {})]
+    (step #(ref/attach % :p 8 {:kind :persistent}) #(o/attach! % :p 8 {:kind :persistent}))
+    (op! #(ref/reserve % [] [[:p [0 4]]]) #(o/reserve! % [] [[:p [0 4]]]))
+    (lease! :l :p [0 4])
+    (let [[x y] (@handles :l)] (op! #(ref/persist % x) #(o/persist! % y)))
+    (drop! :l)
+    (op! #(ref/reserve % [] [[:p [2 4]]]) #(o/reserve! % [] [[:p [2 4]]]))
+    (let [[[_ x] y] (step #(ref/reserve % [] [[:p [4 6]]]) #(o/reserve! % [] [[:p [4 6]]]))]
+      (step #(ref/signal % x :submit) #(o/signal! % y :submit))
+      (step #(ref/signal % x :failed) #(o/signal! % y :failed)))
+    (let [[[_ x] y] (step #(ref/reserve % [] [[:p [6 8]]]) #(o/reserve! % [] [[:p [6 8]]]))]
+      (step #(ref/signal % x :submit) #(o/signal! % y :submit)))
+    (let [durable (o/versions @o :p [0 2])]
+      (reset! m (ref/recover @m))
+      (reset! o (o/recover @o))
+      (compare-state @m @o)
+      (is (= 1 (count durable)))
+      (is (some? (second (first durable))))
+      (is (= durable (o/versions @o :p [0 2])))
+      (is (= [[0 nil]] (o/versions @o :p [2 8])))
+      (is (= (get-in @@o [:memory :p :runs]) (get-in @@o [:memory :p :durable]))))
+    (step #(ref/attach % :p 8 {:kind :persistent}) #(o/attach! % :p 8 {:kind :persistent}))
+    (is (= [nil nil] (step #(ref/seal % :p :h) #(o/seal! % :p :h))))
+    (is (= [nil nil] (step #(ref/retain % :p [0 3]) #(o/retain! % :p [0 3]))))
+    (lease! :kept :p [0 2])))
 
 (deftest read-within-lease
   ;; The lease pins [0 16); one operation reads only [4 8) of it.

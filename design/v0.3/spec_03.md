@@ -486,6 +486,12 @@ the exercise.
 
 ## 13. Boundary review of the memory experiments (2026-12-17)
 
+Review: four rounds by Codex found the defects fixed below. A fifth Codex
+round could not run (usage limit until 2026-12-21). An independent Claude
+review of `c0f5675b` found no unsafe admission or divergence within the
+contract and reported the recovery gap, fixed below. §8a still requires
+the cross-family review before acceptance.
+
 This is the §8a review at the end of the resident and external memory
 experiments: [resident model](resident-model.md), [execution](execution.md)
 and [external memory](external-memory.md). It checks whether this spec still
@@ -513,7 +519,8 @@ The input contract:
 * Spans are fixed-precision `[lo hi]` with `0 <= lo <= hi`, so width
   arithmetic cannot overflow. Sorted maps are refused as requests and
   descriptors. `persist!` accepts only a lease. `invoke!` refuses
-  non-callable driver callbacks before reserving.
+  non-callable driver callbacks before reserving; callbacks must accept
+  the arity they are called with.
 * The owner's leases and operations are opaque tokens, checked by type
   before any lookup. The oracle's handles are data by design; it checks
   their shape and owner before lookup.
@@ -532,8 +539,17 @@ Every byte of a write used to carry the same version. After a partial copy,
 two different bytes compared equal, and a persistent root could seal with
 durable bytes that differ from its visible bytes. Owned versions now record
 the byte's offset in its write, like imported content. Sealed roots refuse
-writes by origin, not by the truthiness of their content identity. Both
-fixes apply to oracle and owner, with regressions that fail without them.
+writes by origin, not by the truthiness of their content identity.
+
+### Fixed: recovery forgets unpersisted writes
+
+Recovery used to restore each persistent byte's durable version. A write
+completed, failed or outstanding after the last persist may already have
+reached the file through writeback, so two roots could report equal
+versions over unequal bytes, and the root could seal at once. Such bytes
+now become unknown in both views and cannot be read or sealed until
+rewritten. All three fixes apply to oracle and owner, with regressions that
+fail without them.
 
 ### Destinations
 

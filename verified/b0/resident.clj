@@ -40,8 +40,11 @@
 
 (defn- plain-map? [m] (and (map? m) (not (sorted? m))))
 
-(defn- ticket? [t]
-  (and (vector? t) (= 3 (count t)) (vector? (first t)) (= 2 (count (first t)))))
+(defn- ticket?
+  "A handle of this executor: [[owner id] generation serial]."
+  [s t]
+  (and (vector? t) (= 3 (count t)) (vector? (first t)) (= 2 (count (first t)))
+       (identical? (:owner s) (nth (nth t 0) 0)) (int? (nth t 1)) (int? (nth t 2))))
 
 (defn- change [s id f]
   (when-let [a (get-in s [:allocations id])]
@@ -100,7 +103,7 @@
           [(assoc-in next [:allocations id :holds ticket :stamps] stamps) ticket])))))
 
 (defn held [s ticket]
-  (when (ticket? ticket)
+  (when (ticket? s ticket)
    (let [a (get-in s [:allocations (allocation-id ticket)])
         {:keys [phase span stamps] :as h} (get-in a [:holds ticket])]
     (when (and (= :held phase) (= stamps (apply subvec (:bytes a) span))) h))))
@@ -109,7 +112,7 @@
   (when-let [h (held s ticket)] (retain s (allocation-id ticket) (:span h))))
 
 (defn release [s ticket]
-  (when (ticket? ticket)
+  (when (ticket? s ticket)
     (change s (allocation-id ticket) #(m/step % ticket :release))))
 
 (defn- width [[lo hi]] (- hi lo))
@@ -120,7 +123,7 @@
   for a subspan of it. The handle pins the version; the read is the range
   one operation accesses. Any other map is refused."
   [s r]
-  (let [[t span] (cond (ticket? r) [r nil]
+  (let [[t span] (cond (ticket? s r) [r nil]
                        (and (plain-map? r) (= 2 (count r)) (contains? r :lease) (contains? r :span))
                        (when-let [span (parse-span (get r :span))] [(get r :lease) span]))]
     (when-let [{[hlo hhi] :span stamps :stamps} (held s t)]
@@ -269,11 +272,22 @@
         (update-in s [:allocations id] assoc :origin :sealed :sealed cid :bytes c :durable c)))))
 
 (defn recover
-  "Process restart. Every address, handle and operation is gone. Persistent
-  roots keep only durable bytes. Volatile contents are lost."
+  "Process restart. Every address, handle and operation is gone. A byte of
+  a persistent root keeps its durable stamp only if its visible stamp
+  equals it and no write was outstanding over it. Writeback may already
+  have stored a later or partial write, so every other byte becomes
+  unknown, in both views. Volatile contents are lost."
   [s]
   (-> s
       (assoc :ops {})
       (update :allocations update-vals
-              (fn [a] (assoc a :holds {} :open? false
-                             :bytes (or (:durable a) (blank (:size a))))))))
+              (fn [{:keys [durable bytes holds size] :as a}]
+                (let [writing (set (for [{:keys [mode span]} (vals holds) :when (= mode :write)
+                                         i (apply range span)]
+                                     i))
+                      kept (when durable
+                             (mapv (fn [i] (when (and (= (bytes i) (durable i)) (not (writing i)))
+                                             (durable i)))
+                                   (range size)))]
+                  (cond-> (assoc a :holds {} :open? false :bytes (or kept (blank size)))
+                    durable (assoc :durable kept)))))))

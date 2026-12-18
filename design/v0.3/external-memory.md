@@ -123,9 +123,12 @@ operation reads a leased range. Its completion makes those visible bytes
 durable. Sealing requires an open persistent root without outstanding
 handles or operations, fully initialized and fully durable. It replaces
 every version with the supplied content identity, normally a hash computed
-by the application. A restart keeps only durable bytes of persistent
-roots and the content of sealed roots. Every address, handle and operation
-is gone.
+by the application. A restart keeps the content of sealed roots and, of a
+persistent root, each byte that nothing wrote after it became durable.
+Writeback may already have stored a later or partial write, so a byte
+written after its last persist, or under a write outstanding at the crash,
+becomes unknown in both the visible and durable views. It cannot be read or
+sealed until rewritten. Every address, handle and operation is gone.
 
 Only sealed content may be advertised to other processes, stores or
 workers. A durable but unsealed checkpoint can be restarted from locally,

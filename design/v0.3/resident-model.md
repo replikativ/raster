@@ -122,7 +122,9 @@ and fragmentation before selecting production data structures.
 
 [The differential suite](d2/owner_test.clj) compares admission, byte stamps,
 generation, serial, open state and active use counts on two allocations for
-12 seeded traces of 500 actions each. Reads and copies name whole leases,
+12 seeded traces of 500 actions each. Operations carry up to two reads and
+two writes, copies name any read by position, and `:reads-done` retires
+several reads. Reads and copies name whole leases,
 contained subspans and spans leaving the lease. Some copy destinations have
 the wrong width. Targeted cases cover a partial copy that must not seal
 with stale durable bytes, malformed reads, writes, spans, handles and
@@ -132,7 +134,8 @@ spans mutated through their backing array after admission, and read, write
 and placement collections that change between traversals or during a
 retried transaction, including inputs that change the owner on first
 traversal to force a retry. Every input is parsed once before the
-transaction; see the input contract in [spec §13](spec_03.md). It exercises writes near Long/MAX_VALUE,
+transaction; see the input contract in [spec §13](spec_03.md). A recovery case checks that bytes written after their last persist, by a
+completed, failed or outstanding write, become unknown. It exercises writes near Long/MAX_VALUE,
 races reversed multi-buffer reservations, duplicate publication and concurrent
 release against reserve. It injects preparation, submission and wait failures
 as well as a drained failure. The schedule affects assertion counts. The

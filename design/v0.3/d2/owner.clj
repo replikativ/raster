@@ -442,15 +442,34 @@
           (let [c (sorted-map 0 {:content cid :offset 0})]
             [(update-in s [:memory id] assoc :origin :sealed :sealed cid :runs c :durable c) true]))))))
 
+(defn- dirty
+  "Spans where runs and durable differ, plus outstanding write spans. Both
+  maps continue versions between their change points, so equality at a
+  segment's start holds for the whole segment."
+  [{:keys [runs durable size writes]}]
+  (let [points (vec (into (sorted-set size) (filter #(< % size)) (concat (keys runs) (keys durable))))]
+    (concat (for [[p q] (partition 2 1 points)
+                  :when (not= (value-at runs p) (value-at durable p))]
+              [p q])
+            (map vec writes))))
+
 (defn recover
-  "A new owner after a process restart. Only durable bytes survive. o must
+  "A new owner after a process restart. A byte keeps its durable version
+  only if nothing wrote it since it became durable. Writeback may already
+  have stored a later or partial write, so any other byte of a persistent
+  root becomes unknown, in both views. Volatile contents are lost. o must
   be an owner."
   [o]
   (atom (-> @o
             (assoc :ops {} :leases {})
             (update :memory update-vals
-                    (fn [a] (assoc a :uses {} :writes (sorted-map) :shared (sorted-map 0 0) :open? false
-                                   :runs (or (:durable a) (sorted-map 0 nil))))))))
+                    (fn [{:keys [durable size] :as a}]
+                      (let [kept (if durable
+                                   (reduce #(put %1 size %2 nil) durable (dirty a))
+                                   (sorted-map 0 nil))]
+                        (cond-> (assoc a :uses {} :writes (sorted-map) :shared (sorted-map 0 0) :open? false
+                                       :runs kept)
+                          durable (assoc :durable kept))))))))
 
 (defn invoke!
   "Synchronous driver boundary. Preparation cannot touch device contents.
@@ -458,6 +477,7 @@
   invalidates writes and retires the operation. No callback runs twice."
   ([o reads writes prepare! submit! await!] (invoke! o reads writes prepare! submit! await! nil))
   ([o reads writes prepare! submit! await! expected]
+   ;; Callbacks must accept the arity they are called with (precondition).
    (when-let [op (and (ifn? prepare!) (ifn? submit!) (ifn? await!)
                       (reserve! o reads writes expected))]
      (let [prepared (try (prepare!)
