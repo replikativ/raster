@@ -18,27 +18,72 @@
             [raster.compiler.core.method-entry :as me]
             [raster.compiler.core.op-descriptor :as op]
             [raster.compiler.core.util :as util]
-            [raster.compiler.passes.scalar.inline.callee :as callee]))
+            [raster.compiler.passes.scalar.inline.callee :as callee])
+  (:import [java.lang.reflect Method Modifier]))
+
+(def ^:private pure-static-owners
+  "Classes whose static methods over primitives are functions of their operands."
+  #{Math StrictMath})
+
+(defn- static-methods [^Class owner method arity]
+  (filter #(and (= method (.getName ^Method %)) (= arity (.getParameterCount ^Method %))
+                (Modifier/isStatic (.getModifiers ^Method %)))
+          (.getMethods owner)))
+
+(defn- primitive-type? [^Class c] (and (.isPrimitive c) (not= Void/TYPE c)))
+
+(defn- primitive-static?
+  "`Owner/method` of a pure owner whose every overload of this arity (at least
+   one operand) takes and returns primitives."
+  [owner method arity]
+  (let [ms (when (and (class? owner) (pure-static-owners owner) (pos? arity))
+             (static-methods owner method arity))]
+    (boolean (and (seq ms)
+                  (every? #(and (primitive-type? (.getReturnType ^Method %))
+                                (every? primitive-type? (.getParameterTypes ^Method %)))
+                          ms)))))
+
+(defn- primitive-conversion?
+  "A one-operand function whose inline form is one static call on its operand,
+   all of whose one-parameter overloads return the same primitive type."
+  [v]
+  (let [{:keys [inline inline-arities]} (when (var? v) (meta v))
+        form (when (and inline (or (nil? inline-arities) (inline-arities 1))) (inline 'x))]
+    (when (and (seq? form) (= '. (first form)) (seq? (nth form 2 nil))
+               (= '[x] (vec (rest (nth form 2)))))
+      (let [owner (resolve (second form))
+            returns (when (class? owner)
+                      (set (map #(.getReturnType ^Method %)
+                                (static-methods owner (name (first (nth form 2))) 1))))]
+        (and (= 1 (count returns)) (primitive-type? (first returns)))))))
 
 (defn primitive-expression?
-  "True when `body` is a pure expression built only from `params`, literals and
-   host scalar operations (`op/scalar-op?` that are not dispatch calls). An
-   interface call, a binding, control flow or an effect is not primitive."
-  [body params]
-  (letfn [(primitive? [x]
-            (cond
-              (symbol? x) (contains? params x)
-              (or (number? x) (boolean? x) (char? x) (nil? x)) true
-              (seq? x) (let [head (first x)]
-                         (and (symbol? head)
-                              (op/scalar-op? head)
-                              (not (op/undevirtualized-call? head))
-                              (every? primitive? (rest x))))
-              :else false))]
-    (and (seq? body) (primitive? body) (not (util/effectful? body)))))
+  "True when `body` is a pure expression built only from `params`, literals,
+   host scalar operations (`op/scalar-op?` that are not dispatch calls), static
+   calls of a pure owner over primitives and primitive conversions. Symbols in
+   heads resolve in `ns`. An interface call, a binding, control flow or an
+   effect is not primitive."
+  ([body params] (primitive-expression? body params *ns*))
+  ([body params ns]
+   (letfn [(primitive-head? [head arity]
+             (or (and (op/scalar-op? head) (not (op/undevirtualized-call? head)))
+                 (let [resolve-in #(try (ns-resolve ns %) (catch Exception _ nil))]
+                   (if-let [owner (some-> (namespace head) symbol resolve-in)]
+                     (primitive-static? owner (name head) arity)
+                     (and (= 1 arity) (primitive-conversion? (resolve-in head)))))))
+           (primitive? [x]
+             (cond
+               (symbol? x) (contains? params x)
+               (or (number? x) (boolean? x) (char? x) (nil? x)) true
+               (seq? x) (let [head (first x)]
+                          (and (symbol? head)
+                               (primitive-head? head (count (rest x)))
+                               (every? primitive? (rest x))))
+               :else false))]
+     (and (seq? body) (primitive? body) (not (util/effectful? body))))))
 
-(defn- admit-primitive-body [{:keys [params body]}]
-  (primitive-expression? body (set (map #(symbol (name %)) params))))
+(defn- admit-primitive-body [{:keys [params body metadata]}]
+  (primitive-expression? body (set (map #(symbol (name %)) params)) (or (:ns metadata) *ns*)))
 
 (def ^:private walked-body-keys
   [:raster.core/deftm-walked-body-typed :raster.core/deftm-walked-body])
@@ -67,13 +112,21 @@
         (and (= '. head) (nil? more) (seq? method) (= 'invk (first method)))
         [target (rest method)]))))
 
+(defn- operation-callee?
+  "A scalar operation (`callee/canonical-callee`) or a declared carrier
+   conversion (descriptor `:conversion` facet), which the inliner treats as an
+   ordinary helper but a lowered loop calls as an operation."
+  [implementation]
+  (and (qualified-symbol? implementation)
+       (boolean (or (callee/canonical-callee implementation)
+                    (:conversion (op/get-op-descriptor (callee/recursion-key implementation)))))))
+
 (defn- expand-call
   "The primitive body of the selected method of `implementation` applied to
    `arguments`, or nil when the callee is not a scalar operation or its body is
    not primitive. Arguments are evaluated once, in order, before the body."
   [implementation arguments call-meta]
-  (when (and (qualified-symbol? implementation)
-             (callee/canonical-callee implementation))
+  (when (operation-callee? implementation)
     (when-let [{:keys [params tags walked-body return-tag]}
                (let [read (volatile! nil)
                      resolved (callee/try-resolve-deftm
@@ -114,8 +167,7 @@
               (if-let [[implementation arguments] (operation-call rebuilt)]
                 (if-let [body (expand-call implementation arguments (meta x))]
                   (do (vswap! expanded inc) body)
-                  (do (when (and (qualified-symbol? implementation)
-                                 (callee/canonical-callee implementation))
+                  (do (when (operation-callee? implementation)
                         (vswap! kept inc))
                       rebuilt))
                 rebuilt))

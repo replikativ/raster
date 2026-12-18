@@ -211,6 +211,45 @@ Found in 1.4, open:
   `cumsum` do not stage, each for a core gap recorded here (lazy-JIT
   cost of `raster.numeric` calls; the `scan` registry key).
 
+Slice 1 gate work (2026-12-18). The gate is not met: `dot-product` and
+`cumsum` do not stage, both for the lazy-JIT cost below.
+
+- **Done: boxed operations.** `:scalar-operations` now treats a static
+  call of `Math` or `StrictMath` over primitives and a primitive cast as
+  primitive code, by structure and reflection, with no operator names.
+  87 of 93 admitted operation and carrier pairs expand (62 before). Kept:
+  `trunc` and `flipsign` at both carriers (an `if` in the body) and the
+  two identity conversions, which staging replaces by their operand. A
+  test asserts that set exactly. Allocation of the staged `float-sum` is
+  56 bytes per call at 1,024 and at 4,096 floats (152 before); it never
+  grew with the length, because the JIT removed the box.
+- **Done: the `scan` directive by Var name.** The five built-in directives
+  are also registered under their `raster.core/…` names, so a namespace
+  with its own `scan` writes `raster.core/scan`. A test workload written
+  that way stages and equals the lazy JIT.
+- **Open: the lazy JIT keeps `raster.numeric` calls as interface calls.**
+  Its chain (`bytecode.clj:5232`) has no step that expands scalar
+  operations; each call reloads the Var root, calls an interface that
+  returns `Object`, and unboxes. Measured cost against host arithmetic at
+  4,096 doubles: `dot-product` +21 %, `cumsum` and `cumprod` +70 %
+  (15,900 ns against 9,250 ns, load 2.2). So these three keep host
+  arithmetic and do not stage. The fix is not local. Options: (a) move
+  the expansion (`inline/operation.clj`, `callee.clj`, about 540 lines)
+  into raster-core and run it in the lazy JIT, about 0.4 ms per body,
+  which changes one float test's expectation and ends live redefinition
+  of `raster.numeric` methods under compiled callers; (b) bind typed
+  calls through a call site with a primitive return, which keeps
+  redefinition; cost not measured; (c) leave it and let `compile-aot`
+  and the staged route be the fast paths. To be decided with the user.
+- **A literal seed of another carrier declines** with `:seed-carrier`.
+  The walker narrows a bare `0.0` seed to the carrier of the first array
+  operand also in a non-generic method over floats, so for
+  `(reduce! [a 0.0] [xs] (n/+ a (n/to-double xs)))` the lazy JIT and the
+  checked method differed (`31.619999408721924` against
+  `31.61999977566302`). Owed to core: one rule for the seed.
+- Today's `cumsum` is not bitwise stable on a NaN plus NaN step between
+  interpreted and compiled runs (`7ff8…` against `fff8…`). Not fixed.
+
 Slice 1 review (Opus, 2026-12-18) and its fixes:
 
 - **Fixed.** The validator refuses a NaN literal that is not the canonical

@@ -139,6 +139,12 @@
         extent (root same (first (shape (first ports))))
         {:keys [region checks lambda result-dtype selected]} (compile-step program (= :scan kind))
         allocated (:dtype (values (first ports)))
+        ;; The walker narrows a literal seed to the carrier of the first
+        ;; array operand; the checker keeps the literal's own. Until core
+        ;; has one rule, a literal seed of another carrier is not staged.
+        _ (decline! (or (symbol? init) (nil? init)
+                        (= (ir/literal-dtype init) allocated))
+                    :seed-carrier {:seed init :elements allocated})
         ;; The lazy JIT allocates a map's rows like its first operand
         ;; (core's broadcast, against the declared type). Until it allocates
         ;; by the checked element type, a carrier change is not staged.

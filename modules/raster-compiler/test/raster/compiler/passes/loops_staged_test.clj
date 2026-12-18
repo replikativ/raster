@@ -27,6 +27,16 @@
   [dtype k off]
   (let [pool (specials dtype)] (mapv #(pool (mod (+ off (* 5 %)) (count pool))) (range k))))
 
+(defmacro ^:private scan
+  "Shadows the directive's bare name, as raster.par's own IR form does."
+  [& _]
+  (throw (ex-info "not the scan directive" {})))
+
+(r/deftm prefix-sum
+  "The directive by its Var, raster.core/scan, beside a local `scan`."
+  [xs :- (Array double)] :- (Array double)
+  (r/scan [a 0.0] [xs] (n/+ a xs)))
+
 (def ^:private gated
   [[#'w/chain (fn [xs k] [(xs :double k 0) (xs :double k 1)])]
    [#'w/two-maps (fn [xs k] [(xs :double k 0) (xs :double k 1)])]
@@ -34,7 +44,8 @@
    [#'par/sum (fn [xs k] [(xs :double k 0)])]
    [#'par/norm (fn [xs k] [(xs :double k 0)])]
    [#'w/float-sum (fn [xs k] [(xs :float k 0)])]
-   [#'w/narrowed-sum (fn [xs k] [(conj (xs :double k 0) 3e38 3e38)])]])
+   [#'w/narrowed-sum (fn [xs k] [(conj (xs :double k 0) 3e38 3e38)])]
+   [#'prefix-sum (fn [xs k] [(xs :double k 0)])]])
 
 (deftest workloads-equal-the-lazy-jit
   (doseq [[v args] gated
@@ -43,7 +54,9 @@
     (doseq [values [finite special] k [0 1 17]
             :let [xs (lt/native program (args values k))]]
       (is (= (lt/bits [(apply v xs)]) (lt/bits [(apply f xs)])) (str v " " k " " (args values k)))))
-  ;; A staging decline is returned unchanged.
+  ;; A staging decline is returned unchanged. par/cumsum declines with
+  ;; :checker: its bare `scan` is raster.par's IR form, not the directive.
+  (is (= :checker (:declined (stage/stage #'par/cumsum {:dtype :double}))))
   (doseq [v [#'par/dot-product #'par/cumsum]]
     (is (= (stage/stage v {:dtype :double}) (jvm/compile-staged v :dtype :double)) (str v))))
 
@@ -104,12 +117,19 @@
 (deftest no-boxing-in-the-loop
   ;; Per call: the boxed return value and the argument seq, independent of
   ;; the length. axpy allocates its result array (32,784 bytes at 4,096).
+  ;; float-sum's two conversions are primitive code: 56 bytes, against 152
+  ;; when each kept call boxed its result.
   (let [xs (double-array (w/values 4096 0)) ys (double-array (w/values 4096 1))
+        floats #(float-array (map float (w/values % 0)))
+        float-sum (:fn (jvm/compile-staged #'w/float-sum :dtype :double))
         sum (allocated-per-call (:fn (jvm/compile-staged #'par/sum :dtype :double)) [xs])
-        axpy (allocated-per-call (:fn (jvm/compile-staged #'par/axpy :dtype :double)) [0.3 xs ys])]
-    (println "allocated bytes per call: sum" sum "axpy" axpy)
+        axpy (allocated-per-call (:fn (jvm/compile-staged #'par/axpy :dtype :double)) [0.3 xs ys])
+        [short long] (map #(allocated-per-call float-sum [(floats %)]) [1024 4096])]
+    (println "allocated bytes per call: sum" sum "axpy" axpy "float-sum" short long)
     (is (< sum 128))
-    (is (< 32784 axpy (+ 32784 256)))))
+    (is (< 32784 axpy (+ 32784 256)))
+    (is (< short 128))
+    (is (< long 128))))
 
 (r/deftm shifted [xs :- (Array double)] :- (Array double)
   (broadcast [xs] (n/+ xs 2.0)))

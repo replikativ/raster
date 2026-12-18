@@ -283,3 +283,9 @@
                            (if (= 1 (count transformed))
                              (first transformed)
                              (list* 'do transformed)))))
+
+;; Each built-in is also a stub Var in raster.core, the Var the checker types. The
+;; walker resolves a qualified head to its Var's symbol, so the directives are found
+;; under that name too. A namespace with its own `scan` (raster.par) writes raster.core/scan.
+(doseq [directive '[broadcast reduce! scan stencil! muladd]]
+  (register-typed-macro! (symbol "raster.core" (name directive)) (get-typed-macro directive)))

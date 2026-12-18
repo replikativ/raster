@@ -36,6 +36,8 @@
   (broadcast [xs] (n/to-double xs)))
 (r/deftm narrow [xs :- (Array double)] :- (Array float)
   (broadcast [xs] (n/to-float xs)))
+(r/deftm widened-seed [xs :- (Array float)] :- Double
+  (reduce! [a 0.0] [xs] (n/+ a (n/to-double xs))))
 (r/deftm rounded [x :- Double] :- Float
   (n/to-float x))
 (r/deftm rounded-sum [xs :- (Array double)] :- Float
@@ -210,6 +212,13 @@
   ;; whose carrier differs from its elements stages (float-sum, narrowed-sum).
   (is (= {:declined :carrier-change :kind :map :dtype :double :allocated :float} (stage #'widen)))
   (is (= {:declined :carrier-change :kind :map :dtype :float :allocated :double} (stage #'narrow))))
+
+(deftest literal-seed-of-another-carrier-declines
+  ;; The checked method folds in double. The lazy JIT does not return that
+  ;; fold (the walker narrows the 0.0 seed to the element carrier).
+  (let [xs (mapv float (w/values 17 0))]
+    (is (not= (reduce #(+ %1 (double %2)) 0.0 xs) (widened-seed (float-array xs)))))
+  (is (= {:declined :seed-carrier :seed 0.0 :elements :float} (stage #'widened-seed))))
 
 (deftest conversion-admission
   ;; A conversion site is admitted only for the one generic function that
