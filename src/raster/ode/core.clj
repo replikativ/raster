@@ -117,17 +117,17 @@
                        (->RK4Cache (n/similar u0) (n/similar u0) (n/similar u0)
                                    (n/similar u0) (n/similar u0))))
 
-(deftm make-cache [alg :- DP5, u0] :- DP5Cache
+(deftm make-cache (All [T] [alg :- DP5, u0 :- (Array T)] :- DP5Cache
   (->DP5Cache (n/similar u0) (n/similar u0) (n/similar u0)
               (n/similar u0) (n/similar u0) (n/similar u0)
               (n/similar u0) (n/similar u0) (n/similar u0)
-              (:atol alg) (:rtol alg)))
+              (:atol alg) (:rtol alg))))
 
-(deftm make-cache [alg :- Tsit5, u0] :- Tsit5Cache
+(deftm make-cache (All [T] [alg :- Tsit5, u0 :- (Array T)] :- Tsit5Cache
   (->Tsit5Cache (n/similar u0) (n/similar u0) (n/similar u0)
                 (n/similar u0) (n/similar u0) (n/similar u0)
                 (n/similar u0) (n/similar u0) (n/similar u0)
-                (:atol alg) (:rtol alg)))
+                (:atol alg) (:rtol alg))))
 
 ;; ================================================================
 ;; perform-step! — core dispatch on cache type.
@@ -1307,12 +1307,12 @@
    atol :- Double, rtol :- Double]
   :implements AdaptiveCache)
 
-(deftm make-cache [alg :- Vern7, u0] :- Vern7Cache
+(deftm make-cache (All [T] [alg :- Vern7, u0 :- (Array T)] :- Vern7Cache
   (->Vern7Cache (n/similar u0) (n/similar u0) (n/similar u0)
                 (n/similar u0) (n/similar u0) (n/similar u0)
                 (n/similar u0) (n/similar u0) (n/similar u0)
                 (n/similar u0) (n/similar u0) (n/similar u0)
-                (:atol alg) (:rtol alg)))
+                (:atol alg) (:rtol alg))))
 
 ;; Time fractions (c1=0, c9=c10=1 implicit)
 (def ^:private ^:const vern7-c2 0.005)
