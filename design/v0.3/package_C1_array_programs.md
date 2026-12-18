@@ -250,6 +250,57 @@ Slice 1 gate work (2026-12-18). The gate is not met: `dot-product` and
 - Today's `cumsum` is not bitwise stable on a NaN plus NaN step between
   interpreted and compiled runs (`7ff8…` against `fff8…`). Not fixed.
 
+Research for 2.2 (2026-12-18; probes in `.internal/c1/h_probe*.clj`):
+
+- **In the gated library no array region sits syntactically under a host
+  `loop`.** DP5's regions are in the loop-free `dp5-step!`, between
+  effectful calls (`f`, `acopy!`), and reach the solver loop by inlining.
+  Regions under `if` occur only in `clip-grad-norm!`, under `dotimes`
+  only in `dense-backward-dW-into!`. No gated method carries an array
+  across loop iterations; all of them write caller-owned arrays in place.
+- **The module DP5 fixture does not pass the checker** (`muladd` outside
+  a `deftm` body, record field access typed `Any`, `Fn` arguments,
+  `acopy!`, `make-cache`). No checked route can stage it until core's
+  checker covers these. `muladd` yields a host `Math/fma`; a staged
+  region must keep `fma` (`raster.math/fma` exists) to stay bitwise equal.
+- **The checked AST has what staging needs** for regions under `:loop`
+  and `:if`: `tc/array-region` is a per-node test and operands are locals
+  of the host binders. Missing: an island case in the importer and in the
+  resolved region IR; a selection rule for array-valued sites; `stage`
+  cases for host control; a lowering of the resolved region to
+  `:sequential`.
+- **Three shapes for host control.** (a) Islands in walker-route code:
+  each staged region is spliced as `:sequential` loops into the form the
+  C2 route produces; about 300–450 lines; the host part keeps the
+  walker's selection and the loop is not data. (b) Host control in the
+  checked route (spec value V3): the importer's resolved region is the
+  spine and array programs are equations in its blocks; single selection
+  and the loop as data for storage and for C3; more than 1,000 lines,
+  mostly checker and importer coverage (records, `Fn` calls, effectful
+  array calls, inlining of callees). (c) Control inside V2: duplicates
+  (b) and breaks the pure-equation contract. Both (a) and (b) start with
+  the same step: islands in the importer, the resolved IR and `stage`,
+  run by the interpreters. Choice between (a) and (b): open, with the
+  user.
+- **DP5's per-stage arrays** are passed to the user's `f`, which may
+  retain them, so the reuse rule's escape condition fails on every route.
+  Closing that C2 item needs a borrowing contract on `Fn` parameters.
+- **Destinations.** `resource-semantics.md` says a write into a caller's
+  array is a declared write, not reuse; the layout review's wording
+  "under the reuse rule" was wrong and is corrected here. A destination
+  is a frontend fact on a V2 result (the result is placed in a named
+  input, which the program declares as written), verified separately:
+  only the destination's own lane may be read as old contents, the write
+  covers the whole extent, no later reader of the old contents, and a
+  runtime identity guard against another input aliasing it. All gated
+  writers (`sgd-step!`, `fill`, `dense-backward-dx-into!`, DP5's
+  `utilde`, Adam with three results) fit this. `effect-map` is needed
+  only for masked or indexed writes, whose users are in the finite-volume
+  code (D1), so it moves to D1's roadmap row.
+- The bitwise reference is the lazy JIT. The C2 note "bitwise equal
+  AOT/lazy at t=100" was an observation of one run; the module test
+  asserts t=0.05 and t=1 only.
+
 Notes from 2.1:
 
 - A valid program cannot reach the `:extent` refusal: the validator makes
