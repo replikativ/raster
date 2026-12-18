@@ -2,8 +2,10 @@
 
 Implements [spec](spec_03.md) §5.1 (V2–V4), R2, R3, R4, R6, R8 and the
 compiler half of the G1 row "MLP and LeNet train step". Follows the
-[porting process](porting.md). **Status: draft.** The decisions below are
-proposed and not yet confirmed.
+[porting process](porting.md). **Status: draft.** Confirmed by the user on
+2026-12-18: decision 1, on the condition recorded under "Inherited
+functionality", and ordered reductions by default with reassociation as an
+explicit permission (decision 5). The rest is proposed.
 
 ## Measured starting point (2026-12-18, JDK 25, tree at `01404953`)
 
@@ -73,11 +75,49 @@ fixture).
    materialized. `storage` places what is. Taking an operand's storage
    follows the [reuse rule](resource-semantics.md#when-may-a-result-take-the-storage-of-its-operand)
    and is checked by `storage/verify!` before the planner may propose it.
-7. **V3 and V4 are facts on the same program**, produced by passes on the
-   [runner](../../modules/raster-compiler/src/raster/compiler/pass.clj):
-   iteration domains, partitioning, lane width, synchronization. C1 adds
-   no further program language for the JVM. Whether the GPU needs
-   `ParallelProgram` and `SegOp` as separate values is decided in D1.
+7. **V3 and V4 stay separate values where the program changes shape.**
+   V3 (`ParallelProgram`) is the ordered spine of values and equations
+   that carries scheduled operations. V4 (`SegOp`) is an equation after
+   the execution strategy is chosen: its index space, its level, and its
+   phases (a parallel reduction becomes a per-block phase and a combine
+   phase; a parallel scan becomes three). A phase split is a different
+   program, not an annotation, so V4 is not reduced to facts. On the JVM
+   the strategy is one thread and one phase, so C1 produces only that
+   case: a V4 value with one phase and a lane width. The multi-phase
+   forms, launch geometry and device limits arrive with D1. The V3 spine
+   and the V2 program may be one record if the validator can state both
+   contracts; that is decided in slice 1 with the code in hand.
+
+## Inherited functionality
+
+Growing the small IR must not close off what the inherited compiler does.
+Two rules follow.
+
+**No restriction in the IR's shape, only in its admitted set.** Today's
+limits (rank ≤ 1, concrete extents, one precision, two operations, no
+effects, no views) are checks in the validator. Each is lifted by adding
+a case with its evidence, never by a second IR. Slice 1 reviews the
+record layout against the list below before any code moves, so that
+rank, layout, effects, aliasing, placement and multi-phase lowering each
+have a place to go.
+
+**Every inherited family is on the roadmap with a package.** A family is
+retired from the root tree only when its workload passes on the new path.
+
+| Family (inherited source) | Returns in |
+| --- | --- |
+| `broadcast`, `reduce!`, `scan`, `gather`, `scatter!` | C1 slices 1–3 |
+| Map–map, map–reduce, write–read and scan fusion (`typed_soac_fusion`, `write_read_fuse`) | C1 slice 2 |
+| JVM SIMD (`par_simd`, `segop_simd`) | C1 slice 3 |
+| Contraction, matrix bodies, BLAS (`contract_route`, `contraction_schedule`, `matrix_body_plan`) | C1 slice 4 |
+| Loop lifting of scalar loops into array forms (`loop_lift`) | C1, after slice 2 |
+| Reverse AD of all of the above; train step | C3 |
+| Product and keyed reductions (`product_reduction_*`, `reduce-by-key`, `segmented_weighted_reduction_*`) | C3 with Foerster, which uses them |
+| Stencils (`segstencil_body`), PDE step | D1, with the G1 stencil row |
+| `collect!`, `atomic-add!`, `active-ids!`, RNG fills | D3, with SMC resampling |
+| Multi-phase reductions and scans, launch geometry (`segop_lower_pass`, `segred_body`, `segscan_body`) | D1 |
+| Attention, paged KV, quantized bodies | D1–D5, as schedules or registered intrinsics (R6) |
+| Resident and distributed plans (`typed_soac_resident`, `distributed_plan`, `amr_plan`) | D2, E2 |
 
 ## Slices
 
@@ -95,9 +135,7 @@ move `par_simd_test` and the typed fold tests off the root JVM branch.
 
 * The GPU values V5–V9 (D1, D2).
 * Reverse AD beyond what already runs on the ordered IR (C3).
-* Stencils, `reduce-by-key`, `collect!`, `atomic-add!`, RNG fills and the
-  attention and quantization families. Each returns as a V2 form or a
-  registered intrinsic with its first gated workload.
+* The families listed for later packages under "Inherited functionality".
 
 ## Still owed in this brief
 
