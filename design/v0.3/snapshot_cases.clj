@@ -9,6 +9,7 @@
             [clojure.test :refer [deftest is run-tests testing]]
             [d2.owner :as mem]
             [host-transfer :as ht]
+            [paged-access :as access]
             [kv-snapshot :as kv]
             [paged-device :as pd]
             [paged-fixture :as fx]
@@ -31,15 +32,18 @@
 (defn- refusal [f] (:declined (ex-data (try (f) nil (catch Exception e e)))))
 
 (defn- build!
-  "Interleaved pages, a fork sharing two full pages and a partial page,
-  then a copy-on-write of the partial page."
+  "Two routes, one over two runs of pages, a fork sharing two full pages and
+  a partial page, then a copy-on-write of the partial page."
   [ctx p]
   (pool/allocate! p :a 0)
   (pool/allocate! p :b 50)
   (fx/run! ctx p prefill [{:id :a :tokens (subvec a 0 6)}])
-  (fx/run! ctx p prefill [{:id :b :tokens (subvec b 0 6)}])
-  (doseq [j (range 6 9)]
-    (fx/run! ctx p decode [{:id :a :tokens [(a j)]} {:id :b :tokens [(b j)]} nil]))
+  ;; Block the page :a would grow into, so its pages form two runs.
+  (let [blocker (pool/take-pages! p 1 (peek (:pages (pool/route p :a))))]
+    (fx/run! ctx p prefill [{:id :b :tokens (subvec b 0 6)}])
+    (doseq [j (range 6 9)]
+      (fx/run! ctx p decode [{:id :a :tokens [(a j)]} {:id :b :tokens [(b j)]} nil]))
+    (pool/return-pages! p ctx blocker))
   (pool/fork! p ctx :a :c)
   (fx/run! ctx p decode [nil nil {:id :c :tokens [40]}]))
 
@@ -80,7 +84,8 @@
               (testing "fresh routes store every chunk"
                 (is (= [3 0] [(:fresh ea) (:reused ea)]))
                 (is (= [3 0] [(:fresh eb) (:reused eb)]))
-                ;; Pages 0 and 1 are consecutive, page 4 is not: two runs.
+                ;; The blocked page splits :a into two runs: one download each.
+                (is (= 2 (count (access/runs (:page-size config) (:pages (pool/route p :a)) 9))))
                 (is (= (* 2 roots) (:downloads ea))))
               (testing "a fork stores only its own tail, without reading the prefix"
                 (is (= [1 2] [(:fresh ec) (:reused ec)]))
@@ -247,10 +252,13 @@
       (when (routes :b) (is (= 50 (:start (pool/route p :b)))))
       (when aligned?
         (testing "pages freed and rewritten by another route lose residency"
-          (pool/drop! p ctx :a)
-          (pool/drop! p ctx :c)
-          (pool/allocate! p :z 0)
-          (fx/run! ctx p prefill [{:id :z :tokens [60 61 62 63 64 65]}])
+          (let [freed (set (concat (pool/drop! p ctx :a) (pool/drop! p ctx :c)))
+                other (remove freed (:free @p))]
+            ;; Only freed pages are free, so the new route must reuse them.
+            (swap! p update :free #(reduce disj % other))
+            (pool/allocate! p :z 0)
+            (fx/run! ctx p prefill [{:id :z :tokens [60 61 62 63 64 65]}])
+            (swap! p update :free into other))
           (is (some (set (:pages (stats :a))) (:pages (pool/route p :z))) "a freed page was reused")
           (let [s (ht/restore! ctx p :a2 (routes :a) packs (assoc opts :ring ring))]
             (is (zero? (:shared s)))

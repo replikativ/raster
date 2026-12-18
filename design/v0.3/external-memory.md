@@ -185,6 +185,32 @@ Restore, append, fork, copy-on-write and drop all use this step. A route of
 63 contiguous pages over 16 roots holds 16 leases instead of 1,008, and a
 decode step over it admits 16 reads.
 
+Page choice therefore decides the lease count, and the pool chooses pages
+to keep runs few (`paged-pool/choose`, a pure function of the free set and
+the routes):
+
+* every request first continues the route's last run;
+* a restore takes the smallest free run that holds the rest whole, or the
+  largest run and repeats;
+* an append starts the largest free run, or that run's middle when another
+  route's last page could grow into its start, so routes growing together
+  do not interleave;
+* a copy-on-write continues the run before the copied tail page.
+
+[page_choice_cases.clj](page_choice_cases.clj) checks that choices are free
+and distinct and that requests continue their run. It also checks the rules
+above. It simulates decode lanes appending one page each per round to a
+64-page pool. With three, four or eight lanes, filling 70%, 94% and 88% of
+the pool, every route stays one run. Taking the first free page instead
+gives every page its own run in the same cases. At 98% occupancy three
+lanes hold at most three runs each.
+Removing the middle rule or continuation fails these checks.
+
+```sh
+clojure -Srepro -Sdeps '{:paths ["src" "modules/raster-core/src" "modules/raster-compiler/src" "design/v0.3"]}' \
+  -M design/v0.3/page_choice_cases.clj
+```
+
 ### Content-addressed store
 
 [kv_snapshot.clj](kv_snapshot.clj) stores routes as chunks, packs and route
@@ -364,9 +390,9 @@ The cases also cover the following refusals and recoveries:
 * unregistration while a DMA read is outstanding;
 * close while pinned.
 
-OpenCL realizes the inherited path only and runs 771 assertions. CUDA runs
+OpenCL realizes the inherited path only and runs 772 assertions. CUDA runs
 both export realizations and all four restore realizations, with direct
-both coalesced and per page, in 1,956 assertions. After every step and
+both coalesced and per page, in 1,957 assertions. After every step and
 restore, each route must hold exactly its canonical run leases, all live in
 D2. These deliberate defects
 were each detected:
@@ -523,9 +549,9 @@ clojure -J-Xmx1g -Sdeps '{:paths ["verified" "design/v0.3"]}' -M -m d2.owner-tes
   `fsync` and instead verify packs found after a crash, which content
   identities allow. O_DIRECT writes are untried: they need 4096-aligned
   pieces and leave the page cache cold for the next restore.
-* A route whose pages are scattered still holds one lease per page and
-  root. Page choice decides the lease count, so allocating restores and
-  appends contiguously matters.
+* Page choice keeps runs few but does not move pages. A pool that is
+  nearly full or fragmented by drops leaves routes over many runs, and
+  compaction would need copies under D2.
 * Freed pages lose their residency at once. Keeping clean freed pages as a
   cache would let a restore after an eviction share them.
 * Export recognizes only chunks the pool recorded as resident. A page

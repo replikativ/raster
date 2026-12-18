@@ -355,7 +355,9 @@
                                 [[] #{}] chunks)))
                  (vec (repeat (count chunks) nil)))
         needed (quot (+ n page-size -1) page-size)
-        fresh (pool/take-pages! p (- needed (count (filter some? shared))))
+        ;; Fresh pages continue the shared page before the first fresh one.
+        j0 (count (take-while some? (concat shared (repeat nil))))
+        fresh (pool/take-pages! p (- needed (count (filter some? shared))) (when (pos? j0) (shared (dec j0))))
         pages (loop [j 0 fresh (seq fresh) out []]
                 (if (= j needed) out
                     (if-let [pg (get shared j)]

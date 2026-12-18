@@ -87,10 +87,14 @@
       ;; Rewrite the same descriptor to restore the y buffers' provenance.
       (check-pools! ctx p))
     ;; Dropping :a frees its private pages, and :b reuses one.
-    (let [freed (set (pool/drop! p ctx :a))]
+    (let [freed (set (pool/drop! p ctx :a))
+          other (remove freed (:free @p))]
       (is (= 2 (count freed)))
       (check-pools! ctx p)
+      ;; Only freed pages are free, so :b must reuse one.
+      (swap! p update :free #(reduce disj % other))
       (doseq [token [5 3 8 1]] (run! ctx p decode [nil nil {:id :b :tokens [token]}]))
+      (swap! p update :free into other)
       (is (some freed (get-in @p [:routes :b :pages]))))
     (is (= [3 7 4 9 2 8 1 6 4 5 3 8 1] (pool/tokens p :b)))
     ;; A route at full capacity is refused without consuming pages.

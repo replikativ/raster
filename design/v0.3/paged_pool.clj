@@ -96,11 +96,52 @@
       (free-pages! p ctx freed)
       freed)))
 
-(defn- take-page! [p]
-  (let [page (first (:free @p))]
-    (check (some? page) :capacity)
-    (swap! p update :free disj page)
-    page))
+(defn- free-runs
+  "Maximal runs of consecutive free pages, as [start length]."
+  [free]
+  (reduce (fn [acc pg]
+            (let [[start n] (peek acc)]
+              (if (and start (= pg (+ start n))) (conj (pop acc) [start (inc n)]) (conj acc [pg 1]))))
+          [] free))
+
+(defn- tails
+  "Pages a route may grow from: every route's last page."
+  [s]
+  (set (keep (comp peek :pages) (vals (:routes s)))))
+
+(defn choose
+  "Page choice only: n free pages for one route, as few runs as possible,
+  since a route holds one lease per run and root. `after` is the page the
+  route continues from, if any. A request continues that run first. The rest
+  fits the smallest free run that holds it whole. When none does, it fills
+  the largest run and repeats. An append (`grow?`) also needs room after
+  it, so it starts the largest free run instead, or that run's middle when
+  another route's last page could grow into its start."
+  [s n after grow?]
+  (check (<= n (count (:free s))) :capacity)
+  (loop [n n free (:free s) after after out []]
+    (if (zero? n)
+      out
+      (let [runs (free-runs free)
+            [start len] (or (when (and after (contains? free (inc after)))
+                              [(inc after) (count (take-while free (iterate inc (inc after))))])
+                            (if grow?
+                              (let [[start len :as r] (apply max-key second (reverse runs))]
+                                (if (and (contains? (tails s) (dec start)) (> len 1))
+                                  [(+ start (quot len 2)) (- len (quot len 2))]
+                                  r))
+                              (or (first (sort-by second (filter #(<= n (second %)) runs)))
+                                  (apply max-key second (reverse runs)))))
+            k (min n len)
+            pgs (range start (+ start k))]
+        (recur (- n k) (reduce disj free pgs) (last pgs) (into out pgs))))))
+
+(defn- take-chosen!
+  "Remove chosen pages from the free set. Nothing is published yet."
+  [p n after grow?]
+  (let [pages (choose @p n after grow?)]
+    (swap! p update :free #(reduce disj % pages))
+    pages))
 
 (defn- copy-on-write!
   "A shared partial tail page cannot receive private rows. Copy the used rows
@@ -110,7 +151,7 @@
         old (peek pages)
         used (- (count tokens) (* (:page-size config) (dec (count pages))))
         lo (* old (page-bytes ctx)) hi (+ lo (* used 4 (:d config)))
-        fresh (take-page! p)
+        fresh (first (take-chosen! p 1 (peek (pop pages)) true))
         dst (* fresh (page-bytes ctx))
         ;; The copy reads an exact lease of the tail rows, under the run's.
         sources (or (mem/retain-all! owner (mapv #(vector % [lo hi]) (roots ctx)))
@@ -145,11 +186,7 @@
     (let [copies (if (shared-tail?) (copy-on-write! p ctx id) 0)
           {:keys [pages start]} (get-in @p [:routes id])
           needed (- (quot (+ end page-size -1) page-size) (count pages))
-          fresh (loop [acc []]
-                  (if (= needed (count acc)) acc
-                      (recur (conj acc (try (take-page! p)
-                                            (catch Throwable e
-                                              (swap! p update :free into acc) (throw e)))))))
+          fresh (take-chosen! p needed (peek pages) true)
           pages (into pages fresh)
           slot (fn [t] {:logical-page (quot t page-size) :physical-page (pages (quot t page-size))
                         :page-offset (rem t page-size)})
@@ -227,12 +264,10 @@
 (defn route [p id] (get-in @p [:routes id]))
 
 (defn take-pages!
-  "Remove n free pages for a restore. Nothing is published yet."
-  [p n]
-  (let [pages (vec (take n (:free @p)))]
-    (check (= n (count pages)) :capacity)
-    (swap! p update :free #(reduce disj % pages))
-    pages))
+  "Remove n free pages for a restore, chosen contiguously where possible,
+  continuing from page `after` if given. Nothing is published yet."
+  ([p n] (take-pages! p n nil))
+  ([p n after] (take-chosen! p n after false)))
 
 (defn return-pages!
   "Give back pages of a failed restore after poisoning them, so a partial
