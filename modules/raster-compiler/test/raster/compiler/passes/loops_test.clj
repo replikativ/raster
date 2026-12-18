@@ -123,3 +123,62 @@
                        (and (str/starts-with? lib "raster.compiler.core.") (core-source? lib))))]
     (is (some #{"raster.compiler.passes.loops"} raster))
     (is (empty? (remove allowed? raster)) (pr-str (remove allowed? raster)))))
+
+(def ^:private slice-1
+  '[raster.compiler.ir.ordered raster.compiler.ir.scalar-op raster.compiler.passes.stage
+    raster.compiler.passes.loops raster.compiler.passes.forward raster.compiler.passes.reverse
+    raster.compiler.passes.derivative raster.compiler.passes.scan-fusion
+    raster.compiler.passes.checkpoint raster.compiler.passes.workgroup])
+
+(def ^:private exceptions
+  "Requires against R2's direction, as [from to], each with its reason."
+  '{[raster.compiler.ir.scalar-op raster.compiler.backend.intrinsics]
+    "the operation table sits in raster-core's backend until it is an op-descriptor facet (owed since 1.1)"
+    [raster.compiler.passes.stage raster.core]
+    "resolve-deftm-var, the one resolver of a deftm Var to its method and specialization"
+    [raster.compiler.passes.stage raster.compiler.core.tc-extensions]
+    "the TypedClojure extension: staging reads the checker's array-region expansion"
+    [raster.compiler.passes.derivative raster.numeric]
+    "the rules name raster.numeric operations, which the validator admits only once loaded"
+    [raster.compiler.passes.scan-fusion raster.compiler.pass]
+    "the closed pipeline runner of the module root, a leaf over clojure.set"})
+
+(defn- layer
+  "R2 layers. A namespace outside raster.* is a library, outside R2."
+  [lib]
+  (let [lib (str lib) starts? #(str/starts-with? lib %)]
+    (cond (starts? "raster.compiler.ir.") :ir
+          (starts? "raster.compiler.passes.") :passes
+          (or (starts? "raster.compiler.support.")
+              (and (starts? "raster.compiler.core.") (core-source? lib))) :core
+          (starts? "raster.") :other
+          :else :library)))
+
+(def ^:private may-require {:ir #{:ir :core :library} :passes #{:ir :passes :core :library}})
+
+(defn- lib-names [spec]
+  (cond (symbol? spec) [spec]
+        (or (empty? (rest spec)) (keyword? (second spec))) [(first spec)]
+        :else (map #(symbol (str (first spec) "." (if (sequential? %) (first %) %))) (rest spec))))
+
+(defn- requires
+  "The static requires of a namespace's ns form, and the namespace of each
+  quoted symbol its source passes to requiring-resolve or resolve."
+  [lib]
+  (let [text (slurp (io/resource (str (-> (str lib) (str/replace "." "/") (str/replace "-" "_")) ".clj")))
+        [_ _ & clauses] (read-string text)]
+    (concat (for [clause clauses :when (and (seq? clause) (#{:require :use} (first clause)))
+                  spec (rest clause) :when (not (keyword? spec))
+                  lib (lib-names spec)]
+              lib)
+            (map (comp symbol second) (re-seq #"\((?:requiring-)?resolve\s+'([^\s/()]+)/" text)))))
+
+(deftest layers
+  ;; R2 over every namespace slice 1 added or changed: ir requires ir and
+  ;; raster-core's compiler core and support; passes also passes.
+  (let [edges (for [from slice-1 to (requires from)] [from to])
+        allowed? (fn [[from to :as edge]]
+                   (or (contains? exceptions edge) ((may-require (layer from)) (layer to))))]
+    (is (= (set slice-1) (set (map first edges))))
+    (is (empty? (remove allowed? edges)) (pr-str (remove allowed? edges)))
+    (is (= (set (keys exceptions)) (set (filter exceptions edges))) "an unused exception")))

@@ -2,6 +2,7 @@
   "Seeded reverse AD. A step pullback is a scalar SSA region. A recurrent
   pullback is an ordinary scan in the opposite direction."
   (:require [raster.compiler.ir.ordered :as ir]
+            [raster.compiler.ir.scalar-op :as scalar-op]
             [raster.compiler.passes.derivative :as derivative]))
 
 (defn- names [prefix n] (mapv #(symbol (str prefix %)) (range n)))
@@ -32,7 +33,7 @@
   "A cotangent is [value] when present, or [value presence] otherwise.
   Never use numerical addition with zero as a substitute for absence."
   [dtype bind [a ma] [b mb]]
-  (let [sum (bind dtype 'raster.numeric/+ a b)
+  (let [sum (bind dtype scalar-op/accumulation a b)
         both (if mb (bind dtype 'select mb sum a) sum)
         value (if ma (bind dtype 'select ma both b) both)]
     (if (and ma mb) [value (bind dtype 'select ma (one dtype) mb)] [value])))

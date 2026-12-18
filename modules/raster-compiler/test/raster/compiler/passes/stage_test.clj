@@ -3,6 +3,7 @@
             [raster.core :as r :refer [broadcast reduce!]]
             [raster.numeric :as n]
             [raster.par :as par]
+            [raster.compiler.core.op-descriptor :as descriptor]
             [raster.compiler.core.tc-extensions :as tc]
             [raster.compiler.ir.ordered :as ir]
             [raster.compiler.ir.scalar-op :as scalar-op]
@@ -30,6 +31,15 @@
   (n/+ (reduce! [a 0.0] [xs] (n/+ a xs)) (n/to-double 3)))
 (r/deftm host-root [xs :- (Array double)] :- Double
   (Math/sqrt (reduce! [a 0.0] [xs] (n/+ a xs))))
+
+(r/deftm widen [xs :- (Array float)] :- (Array double)
+  (broadcast [xs] (n/to-double xs)))
+(r/deftm narrow [xs :- (Array double)] :- (Array float)
+  (broadcast [xs] (n/to-float xs)))
+(r/deftm rounded [x :- Double] :- Float
+  (n/to-float x))
+(r/deftm rounded-sum [xs :- (Array double)] :- Float
+  (rounded (reduce! [a 0.0] [xs] (n/+ a xs))))
 
 (def ^:private stage s/stage)
 (defn- reason [thunk]
@@ -190,3 +200,29 @@
     (is (every? #(instance? Float %) g))
     (is (< (abs (- dy fd)) (* 1e-3 (max 1.0 (abs fd)))))
     (is (< (abs (- dy (reduce + (map #(* (double %1) (double %2)) dir g)))) 1e-4))))
+
+(deftest lazy-jit-allocates-like-the-first-operand
+  (is (= (class (float-array 0)) (class (widen (float-array [0.5])))))
+  (is (= (class (double-array 0)) (class (narrow (double-array [0.5]))))))
+
+(deftest carrier-change-declines
+  ;; Until core's broadcast allocates by the checked element type. A fold
+  ;; whose carrier differs from its elements stages (float-sum, narrowed-sum).
+  (is (= {:declined :carrier-change :kind :map :dtype :double :allocated :float} (stage #'widen)))
+  (is (= {:declined :carrier-change :kind :map :dtype :float :allocated :double} (stage #'narrow))))
+
+(deftest conversion-admission
+  ;; A conversion site is admitted only for the one generic function that
+  ;; declares its target, the one the lowering calls.
+  (let [registry @#'descriptor/descriptor-registry
+        before @registry]
+    (is (= :operation (:declined (stage #'rounded-sum))))
+    (try
+      (descriptor/register-op-descriptor! `rounded {:conversion :float})
+      (is (nil? (scalar-op/converter :float)))
+      (is (= {:declined :conversion :op `rounded :tags '[double] :return-tag 'float}
+             (stage #'rounded-sum)))
+      (is (= :conversion (:declined (stage #'w/narrowed-sum))))
+      (finally (reset! registry before))))
+  (is (= 'raster.numeric/to-float (scalar-op/converter :float)))
+  (is (nil? (:declined (stage #'w/narrowed-sum)))))

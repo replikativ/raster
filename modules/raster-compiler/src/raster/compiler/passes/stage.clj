@@ -32,7 +32,8 @@
   tag; checked/specialize requires the result slot's tag to equal the
   selected signature's :return-tag, so the slot tag is read. A declared
   conversion is `convert` between two floating carriers, and its operand
-  when both are one."
+  when both are one; the op must be the `scalar-op/converter` of its
+  target, the one generic function the lowering calls for it."
   [tags {:keys [var entry result]}]
   (let [op (some-> var symbol)
         ret (tags result)
@@ -40,7 +41,8 @@
         evidence {:op op :tags (:tags entry) :return-tag ret}]
     (if-let [to (scalar-op/conversion op)]
       (let [[from & more] (:tags entry)]
-        (decline! (and (carriers from) (empty? more) (= to dtype)) :conversion evidence)
+        (decline! (and (carriers from) (empty? more) (= to dtype) (= op (scalar-op/converter to)))
+                  :conversion evidence)
         (if (= from ret)
           first
           #(list 'convert {:from (carriers from) :to to} (first %))))
@@ -84,10 +86,22 @@
     (decline! (and (= :local (:op node)) id) :unbound)
     id))
 
+(defn- selected
+  "The checker's selection at an admitted site, keyed as the lowering
+  looks the method up: `scalar-op/method` of :op at :dtype, or
+  `scalar-op/conversion-method` of :conversion."
+  [tags {:keys [var entry result implementation]}]
+  (let [op (symbol var)
+        to (scalar-op/conversion op)]
+    (cond-> {:op op :implementation implementation :typed-impl (:typed-impl entry)}
+      to (assoc :conversion {:from (carriers (first (:tags entry))) :to to})
+      (not to) (assoc :dtype (carriers (tags result))))))
+
 (defn- compile-step [program scan?]
   (let [{:keys [region sites tags]} (checked/specialize program)
         ops (update-vals sites (partial operation tags))]
     {:region region
+     :selected (mapv (partial selected tags) (vals sites))
      :checks (mapv (fn [{:keys [args] :as site}]
                      (let [check (checked/selection-check site)
                            zeros (mapv #(ir/literal (carriers %) 0) args)]
@@ -123,7 +137,13 @@
                          (or (not (symbol? init)) (= [] (shape init)))) :operands)
         same (unify same (map (comp first shape) ports))
         extent (root same (first (shape (first ports))))
-        {:keys [region checks lambda result-dtype]} (compile-step program (= :scan kind))
+        {:keys [region checks lambda result-dtype selected]} (compile-step program (= :scan kind))
+        allocated (:dtype (values (first ports)))
+        ;; The lazy JIT allocates a map's rows like its first operand
+        ;; (core's broadcast, against the declared type). Until it allocates
+        ;; by the checked element type, a carrier change is not staged.
+        _ (decline! (or (= kind :reduce) (= result-dtype allocated)) :carrier-change
+                    {:kind kind :dtype result-dtype :allocated allocated})
         i (count equations)
         id (symbol (str "e" i))
         row (symbol (str "row" i))
@@ -137,6 +157,7 @@
                     (-> s
                         (assoc :same same)
                         (update :checks into checks)
+                        (update :selected into selected)
                         (update :regions conj region)
                         (update :equations conj equation)
                         (cond-> carry (assoc-in [:values final] (tensor result-dtype []))
@@ -168,7 +189,7 @@
         program (checked/import-open-body [] (assoc node :args (mapv :node operands)) nil outer)
         ids (into {} (map (juxt (comp :atom :binding) :id)) staged)
         args (mapv ids (:captures program))
-        {:keys [region checks lambda result-dtype]} (compile-step program false)
+        {:keys [region checks lambda result-dtype selected]} (compile-step program false)
         [_ params [_ locals [result]]] lambda
         i (count equations)
         out (symbol (str "val" i))
@@ -176,7 +197,7 @@
                        (list 'scalar {:index 'i :extent 1} args [] lambda))
         alias (when (empty? locals) (some (fn [[p a]] (when (= p result) a)) (map vector params args)))]
     (vswap! state (fn [s]
-                    (cond-> (update s :checks into checks)
+                    (cond-> (-> s (update :checks into checks) (update :selected into selected))
                       (not alias) (-> (update :regions conj region)
                                       (update :equations conj equation)
                                       (assoc-in [:values out] (tensor result-dtype []))))))
@@ -227,10 +248,10 @@
                                (tensor (carriers tag) [])
                                (tensor (array-carriers tag) [(symbol (str "n" i))])))
                            tags)
-        state (volatile! {:same {} :regions [] :equations [] :checks []
+        state (volatile! {:same {} :regions [] :equations [] :checks [] :selected []
                           :values (zipmap inputs ports)})
         result (expression state env body)
-        {:keys [regions equations values checks same]} @state
+        {:keys [regions equations values checks same selected]} @state
         {:keys [shape dtype]} (values result)
         _ (decline! (and (seq equations) (not (some #{result} inputs))
                          (= dtype (get (if (empty? shape) carriers array-carriers) (:return-tag owner))))
@@ -244,7 +265,7 @@
                  (decline! (checked/current-lookups? source) :stale-lookup)
                  (doseq [check checks] (check)))]
     (guard!)
-    (cond-> {:guard! guard! :regions regions :program program}
+    (cond-> {:guard! guard! :regions regions :program program :selected selected}
       (= 1 (count regions)) (assoc :region (first regions)))))
 
 (defn- method-var
@@ -262,8 +283,9 @@
   the deftm Var `source`. Scalar arguments and fold results are rank-zero
   ports. A declared conversion (`raster.numeric/to-double`, `to-float`)
   between float and double is `convert`. Returns {:program :guard!
-  :regions} (and :region for one), or {:declined reason …} when the
-  method is outside the staged fragment. Call :guard! before using the
+  :regions :selected} (and :region for one), or {:declined reason …} when the
+  method is outside the staged fragment. :selected is the checker's
+  method per call site (see `selected`). Call :guard! before using the
   program as a live specialization; bind
   sizes with ir/bind-sizes or ir/infer-sizes. `source` is a deftm Var,
   generic or backing; `:dtype` (:double or :float) selects the overload or

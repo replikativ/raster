@@ -1,8 +1,10 @@
 (ns raster.compiler.ir.carriers-test
   "Programs that mix :float and :double values. Only `convert` changes a carrier."
   (:require [clojure.test :refer [deftest is]]
+            [clojure.walk :as walk]
             [raster.compiler.ir.ordered :as ir]
             [raster.compiler.ir.ordered-test :as o]
+            [raster.compiler.ir.scalar-op :as scalar-op]
             [raster.compiler.passes.checkpoint :as cp]
             [raster.compiler.passes.forward :as f]
             [raster.compiler.passes.reverse :as r]
@@ -172,3 +174,37 @@
     (is (= :segmented kind))
     (is (= (* n 4) full-bytes))
     (is (= (+ (* 8 checkpoints) (* 4 block)) array-bytes))))
+
+(defn- with-lambda [[tag facts [eq] outs] l]
+  (list tag facts [(apply list (assoc (vec eq) 3 (apply list (assoc (vec (nth eq 3)) 4 l))))] outs))
+
+(defn- with-identity [[tag facts [eq] outs] x]
+  (list tag facts [(apply list (assoc (vec eq) 3 (apply list (assoc-in (vec (nth eq 3)) [1 :identities] [x]))))] outs))
+
+(deftest literal-refusals
+  ;; The lowering embeds a literal as a number and the bytecode writes the
+  ;; carrier's canonical NaN, so only that NaN is a literal.
+  (let [nan (Double/longBitsToDouble (unchecked-long 0x7ff8000000000abc))
+        negative (Double/longBitsToDouble (unchecked-long 0xfff8000000000000))
+        nanf (Float/intBitsToFloat (unchecked-int 0x7fc00abc))
+        region #(with-lambda (fold 2) (list 'lambda '[a x] (list 'region % '[a])))]
+    (is (nil? (reason (with-identity (fold 2) ##NaN))))
+    (is (nil? (reason (region [(list 'let-value 'w :float (list 'raster.numeric/* 'x (float ##NaN)))]))))
+    (doseq [p [(with-identity (fold 2) nan)
+               (with-identity (fold 2) negative)
+               (region [(list 'let-value 'w :double (list 'raster.numeric/+ 'a nan))])
+               (region [(list 'let-value 'w :float (list 'raster.numeric/* 'x nanf))])
+               (region [(list 'let-value 'w :double (list 'select nanf 'a 'a))])]]
+      (is (= :carrier (reason p)) (pr-str p)))))
+
+(deftest name-refusals
+  ;; Bound names are simple symbols; a qualified one names a Var.
+  (let [symbolic (let [[tag facts body outs] (walk/postwalk-replace {2 'n} (fold 2))]
+                   (list tag (assoc facts :sizes '[n]) body outs))]
+    (is (nil? (reason symbolic)))
+    (doseq [[from to] '{x p/x s p/s e p/e a p/a w p/w i p/i n p/n}]
+      (is (= :name (reason (walk/postwalk-replace {from to} symbolic))) (str from)))))
+
+(deftest nullary-operation-refusal
+  (with-redefs [scalar-op/operation (fn [op] (when (= op 'raster.numeric/+) {:op op :key :add :arity 0}))]
+    (is (= :arity (reason (with-lambda (fold 2) '(lambda [a x] (region [] [(raster.numeric/+)]))))))))

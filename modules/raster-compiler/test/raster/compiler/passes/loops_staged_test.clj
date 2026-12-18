@@ -2,31 +2,47 @@
   "Staged deftm methods compiled through the sequential lowering, against
   the lazy JIT."
   (:require [clojure.test :refer [deftest is]]
-            [raster.core :as r :refer [broadcast]]
+            [raster.core :as r :refer [broadcast reduce!]]
             [raster.numeric :as n]
             [raster.par :as par]
+            [raster.compiler.ir.scalar-op :as scalar-op]
             [raster.compiler.jvm :as jvm]
             [raster.compiler.passes.loops-test :as lt]
             [raster.compiler.passes.stage :as stage]
             [raster.compiler.passes.stage-workloads :as w])
   (:import [java.lang.management ManagementFactory]))
 
+(defn- finite
+  "k values of carrier dtype from offset off; finite and not exact sums."
+  [dtype k off]
+  (cond->> (w/values k off) (= :float dtype) (mapv float)))
+
+(def ^:private specials
+  {:double [##NaN -0.0 0.0 ##Inf ##-Inf 4.9e-324 1e300 -1.7e308 0.37 -2.5 3e38 -1e-310 1.25]
+   :float (mapv unchecked-float [##NaN -0.0 0.0 ##Inf ##-Inf 1.4e-45 3e38 -3.4e38 0.37 -2.5 2e19 -1e-40 1.25])})
+
+(defn- special
+  "k values of carrier dtype from offset off: NaN, signed zeros and
+  infinities, subnormals and magnitudes near the carrier's range."
+  [dtype k off]
+  (let [pool (specials dtype)] (mapv #(pool (mod (+ off (* 5 %)) (count pool))) (range k))))
+
 (def ^:private gated
-  [[#'w/chain (fn [k] [(w/values k 0) (w/values k 1)])]
-   [#'w/two-maps (fn [k] [(w/values k 0) (w/values k 1)])]
-   [#'par/axpy (fn [k] [0.3 (w/values k 0) (w/values k 1)])]
-   [#'par/sum (fn [k] [(w/values k 0)])]
-   [#'par/norm (fn [k] [(w/values k 0)])]
-   [#'w/float-sum (fn [k] [(mapv float (w/values k 0))])]
-   [#'w/narrowed-sum (fn [k] [(conj (w/values k 0) 3e38 3e38)])]])
+  [[#'w/chain (fn [xs k] [(xs :double k 0) (xs :double k 1)])]
+   [#'w/two-maps (fn [xs k] [(xs :double k 0) (xs :double k 1)])]
+   [#'par/axpy (fn [xs k] [(first (xs :double 1 3)) (xs :double k 0) (xs :double k 1)])]
+   [#'par/sum (fn [xs k] [(xs :double k 0)])]
+   [#'par/norm (fn [xs k] [(xs :double k 0)])]
+   [#'w/float-sum (fn [xs k] [(xs :float k 0)])]
+   [#'w/narrowed-sum (fn [xs k] [(conj (xs :double k 0) 3e38 3e38)])]])
 
 (deftest workloads-equal-the-lazy-jit
   (doseq [[v args] gated
           :let [{f :fn :keys [program declined] :as compiled} (jvm/compile-staged v :dtype :double)]]
     (is (nil? declined) (pr-str v compiled))
-    (doseq [k [0 1 17]
-            :let [xs (lt/native program (args k))]]
-      (is (= (lt/bits [(apply v xs)]) (lt/bits [(apply f xs)])) (str v " " k))))
+    (doseq [values [finite special] k [0 1 17]
+            :let [xs (lt/native program (args values k))]]
+      (is (= (lt/bits [(apply v xs)]) (lt/bits [(apply f xs)])) (str v " " k " " (args values k)))))
   ;; A staging decline is returned unchanged.
   (doseq [v [#'par/dot-product #'par/cumsum]]
     (is (= (stage/stage v {:dtype :double}) (jvm/compile-staged v :dtype :double)) (str v))))
@@ -36,6 +52,43 @@
     (is (= {:reason :size :size 'n0 :lengths [2 3] :inputs '[a0 a1]}
            (try (f (double-array 2) (double-array 3)) nil
                 (catch clojure.lang.ExceptionInfo e (ex-data e)))))))
+
+(r/deftm added [xs :- (Array double) ys :- (Array double)] :- (Array double)
+  (broadcast [xs ys] (n/+ xs ys)))
+(r/deftm dotted [xs :- (Array double) ys :- (Array double)] :- Double
+  (reduce! [a 0.0] [xs ys] (n/+ a (n/* xs ys))))
+
+(defn- outcome [f & args]
+  (try (let [y (apply f args)] (if (double? y) y (vec y)))
+       (catch clojure.lang.ExceptionInfo e (ex-data e))
+       (catch ArrayIndexOutOfBoundsException _ :out-of-bounds)))
+
+(deftest equal-lengths-are-the-contract
+  ;; The compiled entry checks the size equality staging records. The lazy
+  ;; JIT iterates over the first operand: shorter, it returns a value;
+  ;; longer, it reads past the second.
+  (let [short (double-array [1.0 2.0]) long (double-array [1.0 2.0 4.0])
+        size {:reason :size :size 'n0 :inputs '[a0 a1]}]
+    (doseq [v [#'added #'dotted]
+            :let [{f :fn} (jvm/compile-staged v)]]
+      (is (= (assoc size :lengths [2 3]) (outcome f short long)) (str v))
+      (is (= (assoc size :lengths [3 2]) (outcome f long short)) (str v)))
+    (is (= [2.0 4.0] (outcome added short long)))
+    (is (= :out-of-bounds (outcome added long short)))
+    (is (= 5.0 (outcome dotted short long)))
+    (is (= :out-of-bounds (outcome dotted long short)))))
+
+(deftest selected-methods-are-the-lowered-methods
+  ;; At every call site the lowering's exact lookup finds the method the
+  ;; checker selected.
+  (doseq [[v] gated
+          :let [{:keys [selected declined]} (stage/stage v {:dtype :double})]]
+    (is (and (nil? declined) (seq selected)) (str v))
+    (doseq [{:keys [op dtype conversion typed-impl implementation] :as site} selected
+            :let [m (if conversion (scalar-op/conversion-method conversion) (scalar-op/method op dtype))]]
+      (is (some? typed-impl) (pr-str v site))
+      (is (identical? typed-impl (get-in m [:entry :typed-impl])) (pr-str v site))
+      (is (= (str implementation "-impl") (str (:implementation-op m))) (pr-str v site)))))
 
 (defn- allocated-per-call [f args]
   (let [bean (ManagementFactory/getThreadMXBean)

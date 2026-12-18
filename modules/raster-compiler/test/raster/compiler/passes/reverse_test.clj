@@ -2,6 +2,7 @@
   (:require [clojure.test :refer [deftest is]]
             [raster.compiler.ir.ordered :as ir]
             [raster.compiler.ir.ordered-test :as fixture]
+            [raster.compiler.ir.scalar-op :as scalar-op]
             [raster.compiler.passes.forward :as f]
             [raster.compiler.passes.reverse :as r]))
 
@@ -295,3 +296,14 @@
       (doseq [seeds [[1.0 0.5 xs -2.0] [-2.0 0.0 xs 1.0]]]
         (is (= (delayed keep args seeds) (delayed replay args seeds))))))
   (is (= [:retain] (mapv :mode (r/delayed-options (indexed-program 3) {})))))
+
+(deftest one-accumulation-operation
+  ;; Cotangents and the interpreter's scatter-add accumulate with the one
+  ;; operation scalar-op names. Rebinding it reaches both.
+  (is (= 'raster.numeric/+ scalar-op/accumulation))
+  (let [heads #(set (keep (fn [x] (when (seq? x) (first x))) (tree-seq coll? seq (nth % 2))))]
+    (is (not (contains? (heads (r/vjp (fixture/example 3))) 'raster.numeric/-)))
+    (with-redefs [scalar-op/accumulation 'raster.numeric/-]
+      (is (contains? (heads (r/vjp (fixture/example 3))) 'raster.numeric/-))
+      (is (= [[-2.0 -2.0 1.0] [-1.0 4.0 0.0 0.0]]
+             (ir/interpret (indexed-program 3) [[1.0 -2.0 3.0 4.0] [1 1 0]]))))))

@@ -26,6 +26,16 @@
 (defn- matches? [dtype x]
   (case dtype :float (instance? Float x) :double (double? x) false))
 
+(defn- canonical?
+  "Not NaN, or the canonical NaN of its carrier: the lowering embeds a
+  literal as a number and the bytecode writes that NaN."
+  [x]
+  (if (instance? Float x)
+    (or (not (Float/isNaN x)) (= 0x7fc00000 (Float/floatToRawIntBits x)))
+    (or (not (Double/isNaN x)) (= 0x7ff8000000000000 (Double/doubleToRawLongBits x)))))
+
+(defn- literal-of? [dtype x] (and (matches? dtype x) (canonical? x)))
+
 (defn convert-value
   "Exact widening, or round to nearest-even as the JVM's d2f."
   [{:keys [to]} x]
@@ -111,14 +121,14 @@
   (letfn [(check! [types x d]
             (cond (symbol? x) (do (require! (contains? types x) :unbound [id x])
                                   (require! (= d (types x)) :carrier [id x]))
-                  (real-literal? x) (require! (matches? d x) :carrier id)
+                  (real-literal? x) (require! (literal-of? d x) :carrier id)
                   :else
                   (let [[op & args] x]
                     (case op
                       select (let [[flag & arms] args]
                                (require! (= 3 (count args)) :arity [id op])
                                (cond (symbol? flag) (require! (contains? types flag) :unbound [id flag])
-                                     (real-literal? flag) nil
+                                     (real-literal? flag) (require! (canonical? flag) :carrier id)
                                      :else (check! types flag d))
                                (doseq [a arms] (check! types a d)))
                       convert (let [[{:keys [from to] :as attrs} y] args]
@@ -127,6 +137,7 @@
                                 (check! types y from))
                       (let [{:keys [arity]} (scalar-op/operation op)]
                         (require! arity :operation [id op])
+                        (require! (pos? arity) :arity [id op])
                         (require! (= arity (count args)) :arity [id op])
                         (require! (scalar-op/accepts? op d) :operation-dtype [id op])
                         (doseq [a args] (check! types a d)))))))]
@@ -198,7 +209,7 @@
         (require! (every? #(and (bound %) (= [] (:shape (values %)))) captures) :capture id)
         (when fold?
           (require! (and (= dtypes (subvec out 0 n))
-                         (every? (fn [[d x]] (if (symbol? x) (= d (:dtype (values x))) (matches? d x)))
+                         (every? (fn [[d x]] (if (symbol? x) (= d (:dtype (values x))) (literal-of? d x)))
                                  (map vector dtypes identities))) :carrier id))
         (check-region! lambda index (parameter-dtypes values eq) out id)))
     (into bound results)))
@@ -217,13 +228,25 @@
                    (not-any? declared names)
                    (every? #(dimension? declared %) (filter symbol? dims))) :size :program)))
 
+(defn- names
+  "The names a program binds: inputs, sizes, equation ids, results, and
+  the index, parameters and locals of each lambda."
+  [[_ {:keys [inputs sizes]} body]]
+  (concat inputs (when (sequential? sizes) sizes)
+          (mapcat (fn [[_ id results [_ attrs _ _ [_ params [_ locals]]]]]
+                    (concat [id] results (when (contains? attrs :index) [(:index attrs)])
+                            params (map second locals)))
+                  body)))
+
 (defn validate!
-  "Return the original program after structural, lexical and shape checks."
+  "Return the original program after structural, lexical and shape checks.
+  Every bound name is a simple symbol; operation heads are qualified."
   [program]
   (require! (and (seq? program) (dialect/valid? OrderedSOAC program)) :grammar :program)
   (let [[_ {:keys [values inputs equations effects] :as facts} body outs] program
         ids (mapv second body)]
     (require! (and (map? values) (map? equations) (vector? inputs) (every? map? (vals values))) :facts :program)
+    (require! (every? simple-symbol? (names program)) :name :program)
     (check-sizes! facts body)
     (require! (and (= #{} effects) (every? symbol? inputs) (unique? inputs)
                    (every? (partial tensor? (set (sizes program))) (vals values))
@@ -284,7 +307,7 @@
         (assoc env (first results)
                (if (= kind 'gather)
                  (mapv data indices)
-                 (reduce-kv (fn [v i g] (update v g #((:apply algebra) 'raster.numeric/+ [% (data i)] dtype)))
+                 (reduce-kv (fn [v i g] (update v g #((:apply algebra) scalar-op/accumulation [% (data i)] dtype)))
                             (vec (repeat groups zero)) indices))))
       scalar (into env (zipmap results (region lambda dtypes sources algebra)))
       (let [initial (mapv #(if (symbol? %) (env %) %) identities)

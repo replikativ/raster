@@ -211,6 +211,42 @@ Found in 1.4, open:
   `cumsum` do not stage, each for a core gap recorded here (lazy-JIT
   cost of `raster.numeric` calls; the `scan` registry key).
 
+Slice 1 review (Opus, 2026-12-18) and its fixes:
+
+- **Fixed.** The validator refuses a NaN literal that is not the canonical
+  NaN of its carrier (the lowering lost the payload), a bound name that is
+  not a simple symbol (it crashed the compiler without a decline), and an
+  operation of arity 0. Staging admits a conversion only through the one
+  generic function that declares its target carrier
+  (`scalar-op/converter`). The operation cotangents and `scatter-add`
+  accumulate with is named once (`scalar-op/accumulation`). The layer test
+  reads the requires of all ten IR and pass namespaces of the slice and
+  lists five exceptions by name. The lazy-JIT comparison also runs on NaN,
+  signed zeros, infinities and subnormals, and a test checks that the
+  lowering's method is the checker's selection at every site of the gate
+  workloads (`stage` returns `:selected`).
+- **A map that changes carrier declines** with `:carrier-change`. For
+  `(broadcast [xs] (n/to-double xs))` over floats declared
+  `(Array double)`, the lazy JIT returns a `float[]`: core's `broadcast`
+  allocates like the first operand, against the declared type. The staged
+  program is right, but the routes would disagree. Owed to core; a fold
+  whose carrier differs from its elements is not affected.
+- **Equal lengths are the contract of the compiled entry.** All array
+  operands of one operation share a size, and the entry throws
+  `{:reason :size}` otherwise. The lazy JIT iterates over the first
+  operand's length: a shorter first operand returns a value, a longer one
+  throws an index error. Both behaviours are pinned in a test. Proposed,
+  not yet confirmed by the user.
+- **For slice 4:** sizes are read from array lengths, so a flat rank-2
+  array cannot fix two sizes; it needs shape arguments.
+- **For the owed operations:** `scalar-op/method` looks a method up by one
+  carrier. Comparisons that produce flags, `pow` with an integer exponent
+  and float `round` and `clamp` need a lookup keyed by a tag vector.
+- Layer exceptions now listed in the test: `ir.scalar-op` to
+  `backend.intrinsics`; `passes.stage` to `raster.core` and to the
+  TypedClojure extension; `passes.derivative` to `raster.numeric`;
+  `passes.scan-fusion` to `raster.compiler.pass`.
+
 Found in 1.3e, both open:
 
 - **`raster.numeric` calls cost time in the lazy JIT.** `dot-product`

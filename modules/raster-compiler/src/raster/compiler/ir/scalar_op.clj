@@ -68,14 +68,25 @@
     (let [tag (scalar-tag dtype)]
       (exact-method op (vec (repeat arity tag)) tag))))
 
-(defn conversion-method
-  "The method of the declared conversion to `to` (the generic function with
-  that :conversion facet) taking `from`, as `method` returns it. Nil unless
-  exactly one loaded generic declares the conversion."
-  [{:keys [from to]}]
+(defn converter
+  "The generic function that spells a conversion to carrier `to`: the one
+  loaded generic declaring `{:conversion to}`, or nil when none or several
+  do. A call site converts to `to` only through it, from either carrier,
+  including `to` itself (where the conversion is its operand)."
+  [to]
   (let [ops (filter #(= to (conversion %)) (descriptor/registered-op-descriptors))]
-    (when (= 1 (count ops))
-      (exact-method (first ops) [(scalar-tag from)] (scalar-tag to)))))
+    (when (= 1 (count ops)) (first ops))))
+
+(defn conversion-method
+  "The method of the `converter` of `to` taking `from`, as `method` returns it."
+  [{:keys [from to]}]
+  (when-let [op (converter to)]
+    (exact-method op [(scalar-tag from)] (scalar-tag to))))
+
+(def accumulation
+  "The operation that cotangents (`passes.reverse`) and the interpreter's
+  `scatter-add` accumulate with."
+  'raster.numeric/+)
 
 (defn apply-op
   "Invoke the source operation. The result must already have the carrier
