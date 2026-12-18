@@ -13,9 +13,10 @@
    run as sequential loops, as in the lazy JIT. Buffer fusion, SOAC fusion, SIMD
    and device backends are not on this route.
 
-   An ordered program (V2) enters the same route late: `raster.compiler.passes.loops`
-   lowers it to `:sequential` loops, and only the tail of the route (scalar
-   operations, hoist, bytecode) runs on them (`compile-program`)."
+   An ordered program (V2) enters the same route late: `raster.compiler.passes.fusion`
+   composes it, `raster.compiler.passes.loops` lowers it to `:sequential` loops, and
+   only the tail of the route (scalar operations, hoist, bytecode) runs on them
+   (`compile-program`). The unfused lowering is `loops/lower` itself."
   (:require [clojure.pprint :as pp]
             [raster.compiler.backend.jvm.loader :as loader]
             [raster.compiler.core.closure :as closure]
@@ -25,6 +26,7 @@
             [raster.compiler.ir.par :as par]
             [raster.compiler.ir.scalar-dialects :as dialects]
             [raster.compiler.pass :as pass]
+            [raster.compiler.passes.fusion :as fusion]
             [raster.compiler.passes.loops :as loops]
             [raster.compiler.passes.parallel.materialize :as materialize]
             [raster.compiler.passes.region-copy :as region-copy]
@@ -159,16 +161,7 @@
       (do (check-dialect! :sequential form :loops)
           (assoc lowered :form (:form (pass/run sequential-route {:form form} {} nil)))))))
 
-(defn compile-program
-  "Compile a valid ordered program (V2) to a JVM function of its inputs, in
-  order: primitive arrays for tensors, primitive scalars for rank zero.
-  Sizes are read from the array lengths on each call; a length that breaks
-  a recorded equality throws ex-info {:reason :size :size :lengths
-  :inputs}. One output is returned as itself (primitive scalar or array);
-  several outputs are returned as a persistent vector, boxing scalars at
-  that boundary only. Returns the function, or the decline map of
-  `raster.compiler.passes.loops/lower`."
-  [program]
+(defn- compile-fused [program]
   (me/call-with-definition-inputs
    (fn []
      (let [{:keys [form parameters param-env return-tag dtype declined] :as lowered}
@@ -179,21 +172,39 @@
                             {:dtype dtype :param-env param-env :return-tag return-tag
                              :source-ns (the-ns 'raster.compiler.jvm)})))))))
 
+(defn compile-program
+  "Compile a valid ordered program (V2) to a JVM function of its inputs, in
+  order: primitive arrays for tensors, primitive scalars for rank zero.
+  The program is fused first (`raster.compiler.passes.fusion`). Sizes are
+  read from the array lengths on each call; a length that breaks a
+  recorded equality throws ex-info {:reason :size :size :lengths :inputs}.
+  One output is returned as itself (primitive scalar or array); several
+  outputs are returned as a persistent vector, boxing scalars at that
+  boundary only. Returns the function, or the decline map of
+  `raster.compiler.passes.loops/lower`."
+  [program]
+  (compile-fused (fusion/fuse program)))
+
 (defn compile-staged
   "Stage the deftm Var `f-var` (`raster.compiler.passes.stage/stage`), run
-  its guard, and compile the program with `compile-program`. Returns {:fn
-  :program}, or the decline of staging, guard or lowering as data. The
-  stager runs the TypedClojure checker, an optional dependency resolved on
-  first use, so that requiring this namespace does not load the checker."
+  its guard, fuse and compile the program. Returns {:fn :program :fusion}:
+  the fused program and the :decisions and :removed of `fusion/inspect`;
+  or the decline of staging, guard or lowering as data. The stager runs
+  the TypedClojure checker, an optional dependency resolved on first use,
+  so that requiring this namespace does not load the checker."
   [f-var & {:keys [dtype]}]
   (let [stage (requiring-resolve 'raster.compiler.passes.stage/stage)
         {:keys [program guard! declined] :as staged} (stage f-var {:dtype dtype})]
     (if declined
       staged
-      (let [compiled (try (guard!) (compile-program program)
-                          (catch clojure.lang.ExceptionInfo e
-                            (if (contains? (ex-data e) :declined) (ex-data e) (throw e))))]
-        (if (map? compiled) compiled {:fn compiled :program program})))))
+      (try (guard!)
+           (let [{fused :program :as fusion} (fusion/inspect program)
+                 compiled (compile-fused fused)]
+             (if (map? compiled)
+               compiled
+               {:fn compiled :program fused :fusion (select-keys fusion [:decisions :removed])}))
+           (catch clojure.lang.ExceptionInfo e
+             (if (contains? (ex-data e) :declined) (ex-data e) (throw e)))))))
 
 (defn route-form
   "The form the route hands to hoisting, without compiling it."

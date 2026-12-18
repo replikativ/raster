@@ -251,7 +251,7 @@ for mixed derivatives, repeated arguments, inactive carries and zero trips.
 
 Functional combinators are the primary source of recurrence structure.
 Recovering equivalent structure from imperative loops is a separate frontend
-optimization for porting code. The [scan pass](../../modules/raster-compiler/src/raster/compiler/passes/scan_fusion.clj)
+optimization for porting code. The [fusion pass](../../modules/raster-compiler/src/raster/compiler/passes/fusion.clj)
 works on validated equations and needs no source pattern recognition.
 The joint experiment runs it automatically before lowering. The inherited
 public compiler and its combinator entry points are unchanged.
@@ -375,7 +375,7 @@ Try this in the joint REPL. The loss is the sum of squared elementwise sums.
 Inspect the composition of a prefix sum, pointwise square and left fold.
 
 ```clojure
-(require '[raster.compiler.passes.scan-fusion :as scans])
+(require '[raster.compiler.passes.fusion :as scans])
 (def prefix (example/prefix-loss 608))
 (select-keys (scans/inspect prefix) [:decisions :removed])
 ;; Both consumers join prefix. The eliminated rows are [row squares].

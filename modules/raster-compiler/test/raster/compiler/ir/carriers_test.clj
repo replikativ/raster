@@ -8,7 +8,7 @@
             [raster.compiler.passes.checkpoint :as cp]
             [raster.compiler.passes.forward :as f]
             [raster.compiler.passes.reverse :as r]
-            [raster.compiler.passes.scan-fusion :as fusion]
+            [raster.compiler.passes.fusion :as fusion]
             [raster.compiler.passes.workgroup :as wg]))
 
 (defn- value [dtype shape] (assoc (o/tensor shape) :dtype dtype))

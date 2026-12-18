@@ -1,8 +1,9 @@
-(ns raster.compiler.passes.scan-fusion-test
+(ns raster.compiler.passes.fusion-test
   (:require [clojure.test :refer [deftest is]]
+            [clojure.walk]
             [raster.compiler.ir.ordered :as ir]
             [raster.compiler.ir.ordered-test :as fixture]
-            [raster.compiler.passes.scan-fusion :as fusion]
+            [raster.compiler.passes.fusion :as fusion]
             [raster.compiler.passes.forward :as f]
             [raster.compiler.passes.reverse :as r]))
 
@@ -114,3 +115,98 @@
       (is (= '[y] removed))
       (is (= (bits (ir/interpret p args)) (bits (ir/interpret program args))))
       (is (= program (fusion/fuse program))))))
+
+;; Map producers. Programs over sizes n and m, inputs x y [n], z [m],
+;; start [] and idx [n] (long); regions with short operation names.
+
+(def ^:private ops '{+ raster.numeric/+ * raster.numeric/* - raster.numeric/-})
+
+(defn- over [extent] {:index 'i :extent extent})
+
+(defn- fold [order accs inits]
+  (assoc (over 'n) :order order :accumulators accs :identities inits :dtypes (mapv (constantly :double) inits)))
+
+(defn- shapes [[_ results kind {:keys [extent identities groups]}]]
+  (map-indexed (fn [j r] [r (if (or (#{'reduce 'scalar} kind) (< j (count identities))) [] [(or extent groups)])])
+               results))
+
+(defn- program [body outputs]
+  (let [values (into '{x [n] y [n] z [m] start [] idx [n]} (mapcat shapes) body)]
+    (list 'soac-program
+          {:inputs '[x y z start idx] :effects #{} :sizes '[n m]
+           :values (-> (update-vals values fixture/tensor) (assoc-in '[idx :dtype] :long))
+           :equations (zipmap (map first body) (repeat {:effects #{} :aliases {}}))}
+          (mapv (fn [[id results kind attrs arrays captures params outs]]
+                  (list '= id results
+                        (if (= 'gather kind)
+                          (list kind attrs arrays [])
+                          (list kind attrs arrays captures
+                                (list 'lambda params (list 'region [] (clojure.walk/postwalk-replace ops outs)))))))
+                body)
+          outputs)))
+
+(def ^:private sum-xy ['e0 '[a] 'map (over 'n) '[x y] [] '[x y] '[(+ x y)]])
+(def ^:private square-sum ['e2 '[s] 'reduce (fold :left '[r] [0.5]) '[b] [] '[r b] '[(+ r (* b b))]])
+
+(def cases
+  "Each program, the reason per equation, the kinds after fusion and the
+  values no longer materialized."
+  {:map-map-map
+   [(program [sum-xy ['e1 '[b] 'map (over 'n) '[a x] [] '[a x] '[(* a x)]]
+              ['e2 '[c] 'map (over 'n) '[b a] [] '[b a] '[(- b a)]]] '[c])
+    [:no-producer :compose :compose] '[map] '[a b]]
+   :map-map-reduce
+   [(program [sum-xy ['e1 '[b] 'map (over 'n) '[a x] [] '[a x] '[(* a x)]] square-sum] '[s])
+    [:no-producer :compose :compose] '[reduce] '[a b]]
+   :map-scan-reduce
+   [(program [sum-xy ['e1 '[t u] 'scan (fold :left '[c] '[start]) '[a] [] '[c a] '[(+ c a) (* c a)]]
+              ['e2 '[s] 'reduce (fold :left '[r] [-0.0]) '[u y] [] '[r u y] '[(+ r (* u y))]]] '[s t])
+    [:no-producer :compose :compose] '[reduce] '[a u]]
+   :two-consumers
+   [(program [sum-xy ['e1 '[b] 'map (over 'n) '[a] [] '[a] '[(* a a)]]
+              ['e2 '[s] 'reduce (fold :left '[r] [0.0]) '[a] [] '[r a] '[(+ r a)]]] '[b s])
+    [:no-producer :compose :compose] '[scan] '[a]]
+   :map-is-output
+   [(program [sum-xy (assoc square-sum 4 '[a] 6 '[r a] 7 '[(+ r (* a a))])] '[s a])
+    [:no-producer :compose] '[scan] '[]]
+   ;; c joins the latest group (b's); a stays a row of its own map.
+   :two-groups
+   [(program [sum-xy ['e1 '[b] 'map (over 'n) '[y] [] '[y] '[(* y 3.0)]]
+              ['e2 '[c] 'map (over 'n) '[a b] [] '[a b] '[(- a b)]]] '[c])
+    [:no-producer :no-producer :compose] '[map map] '[b]]
+   ;; A consumer reads arrays of its own extent only: a group over m never
+   ;; meets one over n, so :extent is never reached by a valid program.
+   :two-extents
+   [(program [sum-xy ['e1 '[b] 'map (over 'm) '[z] [] '[z] '[(* z z)]]
+              ['e2 '[c] 'map (over 'n) '[a] [] '[a] '[(+ a 1.0)]]
+              ['e3 '[d] 'map (over 'm) '[b z] [] '[b z] '[(* b z)]]] '[c d])
+    [:no-producer :no-producer :compose :compose] '[map map] '[a b]]
+   ;; A scalar has no extent and starts its own group. It does not block
+   ;; the join of b; d captures its result, produced after the anchor.
+   :scalar-between
+   [(program [sum-xy ['e1 '[g] 'scalar (over 1) '[start] [] '[v] '[(* v v)]]
+              ['e2 '[b] 'map (over 'n) '[a] [] '[a] '[(+ a a)]]
+              ['e3 '[d] 'map (over 'n) '[a] '[g] '[a v] '[(* a v)]]] '[b d g])
+    [:no-producer :no-producer :compose :capture] '[map scalar map] '[]]
+   ;; The maps take the scan's right order; the left fold does not join.
+   :direction
+   [(program [sum-xy ['e1 '[t u] 'scan (fold :right '[c] [0.5]) '[a] [] '[c a] '[(* c a) (+ c a)]]
+              ['e2 '[s] 'reduce (fold :left '[r] [0.0]) '[u] [] '[r u] '[(+ r u)]]] '[s t])
+    [:no-producer :compose :direction] '[scan reduce] '[a]]
+   ;; Indexed operations neither join nor are joined in this step.
+   :gather
+   [(program [sum-xy ['e1 '[p] 'gather {:groups 'n} '[a idx] [] nil nil]
+              ['e2 '[b] 'map (over 'n) '[p] [] '[p] '[(* p p)]]] '[b])
+    [:no-producer :consumer :no-producer] '[map gather map] '[]]})
+
+(deftest map-producers
+  (doseq [[label [p reasons kinds removed]] cases
+          :let [{:keys [program decisions] :as result} (fusion/inspect p)]]
+    (is (= reasons (mapv :reason decisions)) (pr-str label))
+    (is (= kinds (mapv #(first (nth % 3)) (nth program 2))) (pr-str label))
+    (is (= removed (:removed result)) (pr-str label))
+    ;; An array result is a visible value; a group without carries has no order.
+    (doseq [[_ _ ids [_ attrs]] (nth program 2)]
+      (is (every? (set (concat (last program) (mapcat #(nth (last %) 2) (nth program 2))))
+                  (drop (count (:identities attrs)) ids)) (pr-str label))
+      (is (= (contains? attrs :order) (contains? attrs :identities)) (pr-str label)))))

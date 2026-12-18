@@ -10,6 +10,8 @@
             [raster.compiler.ir.sizes-test :as sz]
             [raster.compiler.jvm :as jvm]
             [raster.compiler.passes.forward :as f]
+            [raster.compiler.passes.fusion :as fusion]
+            [raster.compiler.passes.fusion-test :as ft]
             [raster.compiler.passes.reverse :as r]
             [raster.compiler.passes.reverse-test :as rt]))
 
@@ -77,6 +79,28 @@
               (is (equal-to-interpreter? program result k adversarial?) (pr-str label pass k adversarial?))))))
     (is (<= 30 @compiled))))
 
+(deftest fused-equals-unfused
+  ;; Interpreted and compiled, bitwise, against the unfused program and its
+  ;; unfused lowering (`loops/lower` through the route's tail); one
+  ;; compilation of each, extents 0 1 2 7, finite and special values.
+  (doseq [[label make] (merge programs (update-vals ft/cases (comp constantly first)))
+          [pass transform] [[:primal identity] [:jvp f/jvp] [:vjp r/vjp]]
+          :when (not (and (= label :roots) (not= pass :primal)))
+          :let [p (make 13)
+                program (transform (if (ir/concrete? p) (sz/abstract p) p))
+                fused (fusion/fuse program)
+                reference (#'jvm/compile-fused program)
+                compiled (jvm/compile-program program)]]
+    (is (= (map? reference) (map? compiled)) (pr-str label pass compiled))
+    (doseq [k [0 1 2 7] adversarial? [false true]
+            :let [args (arguments program k adversarial?)
+                  expected (bits (ir/interpret program args))]]
+      (is (= expected (bits (ir/interpret fused args))) (pr-str label pass k adversarial?))
+      (when (fn? compiled)
+        (is (= expected (bits (outputs program (apply reference (native program args))))
+               (bits (outputs program (apply compiled (native program args)))))
+            (pr-str label pass k adversarial?))))))
+
 (deftest refusals
   (let [compiled (jvm/compile-program (symbolic #(o/quotients :double %)))]
     (is (= {:reason :size :size 'n :lengths [2 3] :inputs '[x y]}
@@ -127,7 +151,7 @@
 (def ^:private slice-1
   '[raster.compiler.ir.ordered raster.compiler.ir.scalar-op raster.compiler.passes.stage
     raster.compiler.passes.loops raster.compiler.passes.forward raster.compiler.passes.reverse
-    raster.compiler.passes.derivative raster.compiler.passes.scan-fusion
+    raster.compiler.passes.derivative raster.compiler.passes.fusion
     raster.compiler.passes.checkpoint raster.compiler.passes.workgroup])
 
 (def ^:private exceptions
@@ -140,7 +164,7 @@
     "the TypedClojure extension: staging reads the checker's array-region expansion"
     [raster.compiler.passes.derivative raster.numeric]
     "the rules name raster.numeric operations, which the validator admits only once loaded"
-    [raster.compiler.passes.scan-fusion raster.compiler.pass]
+    [raster.compiler.passes.fusion raster.compiler.pass]
     "the closed pipeline runner of the module root, a leaf over clojure.set"})
 
 (defn- layer

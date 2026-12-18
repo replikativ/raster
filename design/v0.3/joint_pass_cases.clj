@@ -4,7 +4,7 @@
             [raster.compiler.passes.stage :as checked] [raster.gpu.ocl-runtime :as ocl]
             [raster.compiler.passes.reverse :as reverse-ad]
             [raster.compiler.passes.workgroup :as tree] [workgroup-probe :as wg] [joint-schedule :as schedule]
-            [raster.compiler.passes.scan-fusion :as scans]
+            [raster.compiler.passes.fusion :as scans]
             [raster.compiler.ir.ordered :as ordered] [raster.compiler.passes.forward :as forward]
             [joint :as j] [joint-resident :as resident] [joint-ordered :as backend]
             [joint-runner :as runner] [joint-cases :as cases] [joint-plan :as jp]
@@ -145,11 +145,14 @@
             (cases/devices (jp/plan graph {:fuse? fuse?}) [args] 1 [expected])))))))
 
 (deftest shared-pointwise-values
+  ;; V2 fusion composes these maps and the fold into one equation, so the
+  ;; graph planner's sharing is exercised on the unfused lowering.
   (doseq [n [1 7 608]]
-    (let [graph (bridge/lower (forward/jvp (ordered-probe/loss n)))
+    (let [graph (bridge/lower-unfused (forward/jvp (ordered-probe/loss n)))
           plan (jp/plan graph)
           args (mapv #(vec (repeat n %)) [1.0 -0.25 0.25 0.5])
           expected [[(* n 0.5625)] [(* n 1.125)]]]
+      (cases/devices (jp/plan (bridge/lower (forward/jvp (ordered-probe/loss n)))) [args] 1 [expected])
       (is (= 2 (:scratch plan)))
       (is (some #(> (count ((:users plan) %)) 1) (keys (:owners plan))))
       (is (empty? (:owners (jp/plan graph {:fuse? false}))))

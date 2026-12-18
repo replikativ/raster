@@ -3,7 +3,7 @@
   (:require [joint :as j] [joint-plan :as jp]
             [raster.compiler.passes.reverse :as rev] [checked-ad :as ad]
             [raster.compiler.passes.checkpoint :as cp] [joint-passes :as passes]
-            [raster.compiler.passes.scan-fusion :as scans]
+            [raster.compiler.passes.fusion :as scans]
             [raster.compiler.ir.ordered :as ordered]))
 
 (defn- pack-rows

@@ -146,6 +146,7 @@ move `par_simd_test` and the typed fold tests off the root JVM branch.
 | 1.3d Mixed carriers with explicit conversion | Done 2026-12-18 in the IR and the passes; not reachable from source yet. A program may mix `float` and `double` values. `(convert {:from f :to t} x)` is the only form that changes a carrier; every other mismatch is refused with `:carrier`. Tangents and cotangents take their primal's carrier, and a conversion transposes to the opposite conversion. Scan fusion and checkpoint sizing handle mixed programs; the workgroup planner and the experimental C lowering refuse them (`:domain`, `:mixed-carrier`). Staging produces no `convert`, and `par.clj` is unchanged (below). 274 source and 200 test lines |
 | 1.3e Conversions and trailing scalar code from source | Done 2026-12-18. The source spelling of a conversion is the generic functions `raster.numeric/to-double` and `to-float`, declared with a `:conversion` descriptor facet. Staging maps a site to `convert`, or to its operand when both carriers are one (the guard is kept); a `long` source declines with `:conversion`. `to-float` on a `Double` now rounds as `d2f` and no longer throws out of range. A call of an admitted operation over rank-zero staged values becomes one `scalar` equation, through the same import, selection and guard path as a region. `par/sum` and `par/norm` are spelled with `raster.numeric` (24 lazy-JIT results bitwise unchanged) and stage at `:double`. `par/dot-product` is unchanged and still declines (below). 118 source and 80 test lines |
 | 1.4 Sequential JVM lowering, R2 test | Done 2026-12-18. `raster.compiler.passes.loops/lower` turns a program into one sequential loop per equation (`scalar`, `map`, `reduce`, `scan`; any carries, both orders, mixed carriers). `raster.compiler.jvm/compile-program` compiles it and `compile-staged` stages, guards, lowers and compiles a Var; `compile-aot` is unchanged. About 30 programs (IR fixtures and their jvp and vjp) are bitwise equal to the interpreter at extents 0, 1, 2, 7 with one compilation each. `chain`, `two-maps`, `axpy`, `sum`, `norm` and the two mixed workloads are bitwise equal to the lazy JIT at three extents. `gather` and `scatter-add` decline with `:lowering`, a free size with `:free-size`. At 4,096 doubles `compile-staged` equals `compile-aot` in time (`sum` 3,729 against 3,689 ns, `axpy` 2,638 against 2,625 ns; one run, load 2.5); `sum` allocates 66 bytes per call. 300 source and 206 test lines |
+| 2.1 Map–map and map–reduce fusion | Done 2026-12-18. `passes.scan-fusion` is now `passes.fusion`: a consumer joins the group of the latest producer of its arrays when that group starts with a `map` or a `scan`. The kind of a fused equation follows from its members: no carries, a `map`; carries and no visible row, a `reduce` (left only, as the validator admits); otherwise a `scan`. Only an output or a value read outside its group stays an array. `compile-program` and `compile-staged` fuse before lowering, with no flag; `compile-staged` returns the decisions under `:fusion`. Fused equals unfused bitwise, interpreted and compiled, at extents 0, 1, 2, 7 on finite and special values, for all fixtures and their jvp and vjp. Gate met: compiled `chain` allocates 88 bytes per call at 4,096 doubles (no array), `two-maps` 32,848 (one array of 32,784). Time at 4,096 doubles (one run, load 1.4): `chain` 3,600 ns fused against 6,188 unfused, 6,035 `compile-aot`, 11,069 lazy JIT; `two-maps` 2,551 against 5,110, 5,032 and 10,960. 31 net source and 170 test lines |
 
 Owed to core, found in 1.3c (the lineage gap found there is closed, see
 "Core gaps, second pass"). The typed
@@ -248,6 +249,21 @@ Slice 1 gate work (2026-12-18). The gate is not met: `dot-product` and
   `31.61999977566302`). Owed to core: one rule for the seed.
 - Today's `cumsum` is not bitwise stable on a NaN plus NaN step between
   interpreted and compiled runs (`7ff8…` against `fff8…`). Not fixed.
+
+Notes from 2.1:
+
+- A valid program cannot reach the `:extent` refusal: the validator makes
+  every array operand share its consumer's extent. The check stays as a
+  guard.
+- A consumer of arrays from two groups joins the later one, and the other
+  value stays a row of its own loop. Fusing again then merges the two
+  groups, so the pass is not idempotent there. To be settled when fusion
+  runs to a fixed point.
+- A right-ordered fold with no visible row stays a `scan` without rows,
+  because the validator admits only a left `reduce`.
+- The joint experiment's `shared-pointwise-values` test now feeds its
+  graph planner the unfused lowering: V2 fusion leaves it nothing to
+  share.
 
 Core gaps, second pass (2026-12-18):
 

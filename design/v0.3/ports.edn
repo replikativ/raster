@@ -83,9 +83,9 @@
           {:owner :c1/loops
            :sources [raster.compiler.passes.loops]
            :tests [raster.compiler.passes.loops-test raster.compiler.passes.loops-staged-test]}
-          {:owner :c1/scan-fusion
-           :sources [raster.compiler.passes.scan-fusion]
-           :tests [raster.compiler.passes.scan-fusion-test]}
+          {:owner :c1/fusion
+           :sources [raster.compiler.passes.fusion]
+           :tests [raster.compiler.passes.fusion-test]}
           {:owner :c1/checkpoint
            :sources [raster.compiler.passes.checkpoint]
            :tests [raster.compiler.passes.checkpoint-test]}

@@ -9,8 +9,8 @@
             [raster.compiler.passes.forward :as f]
             [raster.compiler.passes.reverse :as r]
             [raster.compiler.passes.reverse-test :as rt]
-            [raster.compiler.passes.scan-fusion :as fusion]
-            [raster.compiler.passes.scan-fusion-test :as st]
+            [raster.compiler.passes.fusion :as fusion]
+            [raster.compiler.passes.fusion-test :as st]
             [raster.compiler.passes.workgroup :as wg]
             [raster.compiler.passes.workgroup-test :as wt]
             [raster.compiler.storage :as storage]))

@@ -142,6 +142,31 @@
     (is (< short 128))
     (is (< long 128))))
 
+(defn- shape [{:keys [program fusion]}]
+  (let [[_ {:keys [inputs values]} body] program]
+    {:kinds (mapv #(first (nth % 3)) body)
+     :arrays (vec (sort (remove (set inputs) (filter #(seq (:shape (values %))) (keys values)))))
+     :reasons (mapv :reason (:decisions fusion))}))
+
+(deftest slice-2-fusion-gate
+  ;; map then reduce: one reduce, no array besides the inputs, and a
+  ;; small constant per call (the boxed result and the argument seq; 88 to
+  ;; 112 bytes measured, the spread is warm-up, not length). The smallest
+  ;; array it could allocate, 1,024 doubles, is 8,208 bytes. map then map:
+  ;; one map whose result is the one array (32,784 bytes at 4,096 doubles).
+  (let [chain (jvm/compile-staged #'w/chain)
+        two-maps (jvm/compile-staged #'w/two-maps)
+        args #(vector (double-array (w/values % 0)) (double-array (w/values % 1)))
+        [short long] (map #(allocated-per-call (:fn chain) (args %)) [1024 4096])
+        maps (allocated-per-call (:fn two-maps) (args 4096))]
+    (println "allocated bytes per call: chain" short long "two-maps" maps)
+    (is (= {:kinds '[reduce] :arrays [] :reasons [:no-producer :compose]} (shape chain)))
+    (is (= {:kinds '[map] :arrays '[row1] :reasons [:no-producer :compose]} (shape two-maps)))
+    (is (= '[reduce scalar] (:kinds (shape (jvm/compile-staged #'par/norm :dtype :double)))))
+    (is (< short 128))
+    (is (< long 128))
+    (is (< 32784 maps (+ 32784 256)))))
+
 (r/deftm shifted [xs :- (Array double)] :- (Array double)
   (broadcast [xs] (n/+ xs 2.0)))
 
