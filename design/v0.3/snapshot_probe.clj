@@ -25,20 +25,20 @@
         pages (pool/take-pages! p (quot tokens page-size))
         row (* 4 d) pb (* row page-size)]
     (pool/install! p ctx :r
-                   {:start 0 :tokens (vec (range tokens)) :pages pages
-                    :leases (into {} (for [[i root] (map-indexed vector (kv/roots config))
-                                           :let [data (float-array (* tokens d))
-                                                 _ (dotimes [k (alength data)] (aset data k (float (Math/sin (+ i k)))))
-                                                 lease (first (dev/invoke! rt owner [] [[root [0 (* tokens row)]]]
-                                                                           #((:upload-range! rt) (buffers root) data
-                                                                             {:elements (alength data)})
-                                                                           (constantly :success) nil))
-                                                 parts (mem/narrow! owner lease (mapv #(vector (* % pb) (* (inc %) pb)) pages))]
-                                           [pg t] (map vector pages parts)]
-                                       [[root pg] [[(* pg pb) (* (inc pg) pb)] t]]))})))
+                   {:start 0 :tokens (vec (range tokens)) :pages pages :known []
+                    :held (vec (for [[i root] (map-indexed vector (kv/roots config))
+                                :let [data (float-array (* tokens d))
+                                      _ (dotimes [k (alength data)] (aset data k (float (Math/sin (+ i k)))))
+                                      lo (* (first pages) pb)]]
+                            ;; The pages are consecutive, so one upload per root.
+                            [[root [lo (+ lo (* tokens row))]]
+                             (first (dev/invoke! rt owner [] [[root [lo (+ lo (* tokens row))]]]
+                                                 #((:upload-range! rt) (buffers root) data
+                                                   {:elements (alength data) :dst-element (quot lo 4)})
+                                                 (constantly :success) nil))]))})))
 
 (defn- discard! [{:keys [owner]} p id]
-  (doseq [[_ t] (vals (:leases (pool/route p id)))] (mem/release! owner t))
+  (doseq [t (vals (:leases (pool/route p id)))] (mem/release! owner t))
   (swap! p (fn [s] (-> s (update :free into (:pages (get-in s [:routes id])))
                        (update :routes dissoc id)
                        (update :refs #(apply dissoc % (:pages (get-in s [:routes id]))))))))
@@ -83,9 +83,9 @@
                       (when ring (ht/free-ring! ctx ring))
                       (kv/close-pack! ctx (if private? (ht/unregister! ctx h) h))
                       {:open open-ms :register reg-ms :transfer (ms ns) :wall wall :gbs (gbs bytes ns)
-                       :transfers transfers :native (ms (:native @clock 0)) :emit (ms (:emit @clock 0))}))))
+                       :transfers transfers :native (ms (:native @clock 0)) :install (ms (:install @clock 0))}))))
         med (fn [k] (nth (sort (map k runs)) (quot reps 2)))]
-    (into {} (for [k [:open :register :transfer :wall :gbs :native :emit]] [k (med k)]))))
+    (into {} (for [k [:open :register :transfer :wall :gbs :native :install]] [k (med k)]))))
 
 (defn- median-ms [reps f] (nth (sort (repeatedly reps #(second (time-ms f)))) (quot reps 2)))
 
@@ -148,9 +148,10 @@
                   v1w (try (verify s1 1 false) (finally (kv/close-store! s1)))
                   ;; Every chunk is resident in :r, so a restore only shares.
                   h (kv/open-pack! ctx store pack-cid {})
-                  share! #(let [r (ht/restore! ctx p :s route {pack-cid h} {:realization :pageable})]
+                  share! #(let [r (ht/restore! ctx p :s route {pack-cid h} {:realization :pageable})
+                                n (count (:leases (pool/route p :s)))]
                             (pool/drop! p ctx :s)
-                            r)
+                            (assoc r :leases n))
                   shared (share!)
                   _ (dotimes [_ 20] (share!))
                   share-ms (median-ms 9 share!)]
@@ -162,10 +163,10 @@
                 (println (format "export, %s download, %d hash threads: %.1f ms" (name download) threads t)))
               (println (format "open+verify, 8 threads warm %.1f ms cold %.1f ms; 1 thread warm %.1f ms"
                                v8w v8c v1w))
-              (println (format "restore with every chunk resident (and drop), median of 9: %.2f ms, %d pages shared, %d transfers"
-                               share-ms (:shared shared) (:transfers shared)))
+              (println (format "restore with every chunk resident (and drop), median of 9: %.2f ms, %d pages shared, %d transfers, %d leases"
+                               share-ms (:shared shared) (:transfers shared) (:leases shared)))
               (discard! ctx p :r)
-              (println "| Realization | Transfers | Cache | Open ms | Register ms | Transfer ms | GB/s | Restore wall ms | Native ms | Narrow ms |")
+              (println "| Realization | Transfers | Cache | Open ms | Register ms | Transfer ms | GB/s | Restore wall ms | Native ms | Install ms |")
               (println "|---|---:|---|---:|---:|---:|---:|---:|---:|---:|")
               (doseq [opts (case provider
                              "opencl" [{:realization :inherited}]
@@ -178,7 +179,7 @@
                             r (restore-runs ctx p store route path opts cold? 5)]]
                 (println (format "| %s | %s | %s | %.1f | %.1f | %.2f | %.2f | %.1f | %.2f | %.2f |"
                                  (name (:realization opts)) (if coalesce? 16 1008) (if cold? "cold" "warm")
-                                 (:open r) (:register r) (:transfer r) (:gbs r) (:wall r) (:native r) (:emit r))))))))
+                                 (:open r) (:register r) (:transfer r) (:gbs r) (:wall r) (:native r) (:install r))))))))
       (finally
         (kv/close-store! store)
         (delete-tree dir)

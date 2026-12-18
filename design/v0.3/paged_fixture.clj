@@ -41,9 +41,18 @@
             (component l token which i)))
     out))
 
+(defn check-leases!
+  "Every route holds exactly one live lease per canonical run and root."
+  [{:keys [owner] :as ctx} p]
+  (doseq [[id {:keys [pages tokens leases]}] (:routes @p)]
+    (is (= (pool/views ctx pages (count tokens)) (set (keys leases))) (str "runs of " id))
+    (is (every? (fn [[view t]] (= view (get-in @owner [:leases t]))) leases) (str "live leases of " id))))
+
 (defn check-pools!
-  "Test oracle only: downloads outside D2 while no work is outstanding."
-  [{:keys [rt buffers config]} p]
+  "Test oracle only: downloads outside D2 while no work is outstanding.
+  Also checks the route leases."
+  [{:keys [rt buffers config] :as ctx} p]
+  (check-leases! ctx p)
   (doseq [[id expected] (expected-pools config p)]
     (let [actual ((:buffer->array rt) (buffers id))]
       (is (= (map #(Float/floatToRawIntBits %) expected) (map #(Float/floatToRawIntBits %) actual))

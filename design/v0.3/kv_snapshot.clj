@@ -423,7 +423,7 @@
         n (count tokens)
         rows-of (fn [j] (min page-size (- n (* j page-size))))
         t0 (System/nanoTime)
-        _ (check (= (set (keys leases)) (set (for [root (roots config) page pages] [root page]))) :route)
+        _ (check (= (set (keys leases)) (pool/views ctx pages n)) :route)
         known (mapv #(pool/chunk-at p ctx (pages %) (rows-of %) (:chunks @store)) (range (count pages)))
         fresh (vec (remove known (range (count pages))))
         pack (when (seq fresh) (write-pack! ctx r rows-of fresh store download))

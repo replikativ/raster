@@ -3,10 +3,15 @@
   copy-on-write, prospective routes, commit and rollback. Raster only checks
   the access set and completion. Single caller."
   (:require [d2.owner :as mem]
+            [paged-access :as access]
             [paged-device :as pd]))
 
 (defn- check [ok reason]
   (when-not ok (throw (ex-info "Invalid page pool operation" {:declined reason}))))
+
+;; A route holds one lease per root and canonical run (paged-access/runs) of
+;; its used rows, as {[root span] lease}. Every change of pages or tokens
+;; goes through settle, so derived reads always name held leases exactly.
 
 (defn make [physical-pages]
   (atom {:free (apply sorted-set (range physical-pages)) :refs {} :routes {}
@@ -16,6 +21,46 @@
   (for [l (range (:layers config)) kind [:k :v]] (pd/root kind l)))
 
 (defn- page-bytes [{:keys [config]}] (* 4 (:d config) (:page-size config)))
+
+(defn views
+  "The [root span] of every lease a route over `pages` with n used tokens
+  holds."
+  [{:keys [config] :as ctx} pages n]
+  (let [row (* 4 (:d config))]
+    (set (for [root (roots ctx) [lo hi] (access/runs (:page-size config) pages n)]
+           [root [(* lo row) (* hi row)]]))))
+
+(defn- union
+  "Per root, the union of spans as sorted disjoint intervals."
+  [views]
+  (update-vals (group-by first views)
+               (fn [vs] (reduce (fn [acc [lo hi]]
+                                  (let [[plo phi] (peek acc)]
+                                    (if (and phi (<= lo phi)) (conj (pop acc) [plo (max phi hi)]) (conj acc [lo hi]))))
+                                [] (sort (map second vs))))))
+
+(defn covers?
+  "Does the union of `views` contain every span of `targets`?"
+  [views targets]
+  (let [u (union views)]
+    (every? (fn [[root [lo hi]]] (some (fn [[a b]] (<= a lo hi b)) (u root))) targets)))
+
+(defn- settle
+  "Hold exactly the leases of a route over `pages` with n tokens. `held`
+  ([[root span] lease]) passes to the route. Every run must lie in the
+  union of held spans and `known`, spans whose content the caller has
+  established otherwise. Missing runs are retained in one transaction while
+  everything held is still held, so they read the same versions. Then the
+  rest is released. Refused before any change unless covered."
+  [{:keys [owner] :as ctx} pages n held known]
+  (let [target (views ctx pages n)
+        kept (reduce (fn [m [view t]] (if (and (target view) (not (m view))) (assoc m view t) m)) {} held)
+        extra (vec (for [[view t] held :when (not (identical? t (kept view)))] t))
+        missing (vec (remove kept target))]
+    (check (covers? (concat (map first held) known) target) :coverage)
+    (let [ts (if (seq missing) (or (mem/retain-all! owner missing) (check false :retain)) [])]
+      (check (mem/release-all! owner extra) :release)
+      (into kept (map vector missing ts)))))
 
 (defn tokens [p id] (get-in @p [:routes id :tokens]))
 
@@ -28,8 +73,8 @@
   [p {:keys [owner]} src dst]
   (let [r (get-in @p [:routes src])]
     (check (and r (not (get-in @p [:routes dst]))) :fork)
-    (let [leases (update-vals (:leases r) (fn [[span t]] [span (mem/fork! owner t)]))]
-      (check (every? (comp some? second) (vals leases)) :stale)
+    (let [leases (update-vals (:leases r) #(mem/fork! owner %))]
+      (check (every? some? (vals leases)) :stale)
       (swap! p (fn [s] (-> s (assoc-in [:routes dst] (assoc r :leases leases))
                            (update :refs #(reduce (fn [m pg] (update m pg inc)) % (:pages r)))))))))
 
@@ -44,7 +89,7 @@
 (defn drop! [p {:keys [owner] :as ctx} id]
   (let [{:keys [pages leases] :as r} (get-in @p [:routes id])]
     (check r :drop)
-    (check (mem/release-all! owner (mapv second (vals leases))) :release)
+    (check (mem/release-all! owner (vec (vals leases))) :release)
     (let [refs (reduce (fn [m pg] (update m pg dec)) (:refs @p) pages)
           freed (filterv #(zero? (refs %)) (distinct pages))]
       (swap! p (fn [s] (-> s (update :routes dissoc id) (assoc :refs (apply dissoc refs freed)))))
@@ -60,25 +105,29 @@
 (defn- copy-on-write!
   "A shared partial tail page cannot receive private rows. Copy the used rows
   of every slab to a fresh page and switch only this route to it."
-  [p {:keys [owner] :as ctx} id]
-  (let [{:keys [pages leases]} (get-in @p [:routes id])
+  [p {:keys [owner config] :as ctx} id]
+  (let [{:keys [pages tokens leases]} (get-in @p [:routes id])
         old (peek pages)
+        used (- (count tokens) (* (:page-size config) (dec (count pages))))
+        lo (* old (page-bytes ctx)) hi (+ lo (* used 4 (:d config)))
         fresh (take-page! p)
+        dst (* fresh (page-bytes ctx))
+        ;; The copy reads an exact lease of the tail rows, under the run's.
+        sources (or (mem/retain-all! owner (mapv #(vector % [lo hi]) (roots ctx)))
+                    (do (swap! p update :free conj fresh) (check false :retain)))
         moved (try
-                (into {} (for [root (roots ctx)
-                               :let [[[lo hi] t] (leases [root old])
-                                     dst (* fresh (page-bytes ctx))]]
-                           [[root fresh] [[dst (+ dst (- hi lo))]
-                                          (pd/copy-rows! ctx t root [lo hi] [dst])]]))
-                (catch Throwable e (swap! p update :free conj fresh) (throw e)))]
-    (doseq [root (roots ctx)] (check (mem/release! owner (second (leases [root old]))) :release))
+                (into {} (for [[root t] (map vector (roots ctx) sources)]
+                           [[root [dst (+ dst (- hi lo))]] (pd/copy-rows! ctx t root [lo hi] [dst])]))
+                (catch Throwable e (swap! p update :free conj fresh) (throw e))
+                (finally (check (mem/release-all! owner sources) :release)))
+        pages (conj (pop pages) fresh)
+        leases (settle ctx pages (count tokens) (concat leases moved) [])]
     (swap! p (fn [s]
                (-> s
                    (update-in [:refs old] dec)
                    (assoc-in [:refs fresh] 1)
-                   (update-in [:routes id :pages] #(conj (pop %) fresh))
-                   (update-in [:routes id :leases]
-                              #(merge (apply dissoc % (for [root (roots ctx)] [root old])) moved)))))
+                   (assoc-in [:routes id :pages] pages)
+                   (assoc-in [:routes id :leases] leases))))
     1))
 
 (defn prepare!
@@ -129,43 +178,28 @@
                                       (roots ctx)))
                    fresh))))
 
-(defn- coalesce
-  "Holding both parts excludes writers, so the union is the same version."
-  [{:keys [owner]} existing root [lo hi] token]
-  (if-let [[[elo ehi] et] existing]
-    (do (check (= ehi lo) :gap)
-        (let [joined (mem/retain! owner root [elo hi])]
-          (check (and joined (mem/release! owner et) (mem/release! owner token)) :coalesce)
-          [[elo hi] joined]))
-    [[lo hi] token]))
-
 (defn commit!
-  "Publish all lanes of one completed invocation together."
+  "Publish all lanes of one completed invocation. Each route settles its
+  previous leases and its published writes into its new runs."
   [p ctx pendings lanes published]
   (let [owner-of (into {} (for [{:keys [lane]} lanes s (get-in lane [:reservation :slots])]
                             [(:physical-page s) (:continuation-id lane)]))
-        page-bytes (page-bytes ctx)]
-    ;; D2 calls happen once each, so build the state first and then replace it.
-    (reset! p
-           ((fn [s]
-             (let [s (reduce (fn [s {:keys [id fresh tokens]}]
-                               (-> s (update-in [:routes id :pages] into fresh)
-                                   (update-in [:routes id :tokens] into tokens)
-                                   (update :refs #(reduce (fn [m pg] (assoc m pg 1)) % fresh))))
-                             s pendings)]
-               (reduce (fn [s [[root [lo hi]] token]]
-                         (let [page (quot lo page-bytes)
-                               id (owner-of page)
-                               path [:routes id :leases [root page]]]
-                           (assoc-in s path (coalesce ctx (get-in s path) root [lo hi] token))))
-                       s published)))
-            @p))))
+        pb (page-bytes ctx)
+        by-lane (group-by (fn [[[_ [lo]] _]] (owner-of (quot lo pb))) published)]
+    (doseq [{:keys [id fresh] :as pending} pendings
+            :let [r (get-in @p [:routes id])
+                  pages (into (:pages r) fresh)
+                  tokens (into (:tokens r) (:tokens pending))
+                  leases (settle ctx pages (count tokens) (concat (:leases r) (by-lane id)) [])]]
+      (swap! p (fn [s] (-> s (assoc-in [:routes id :pages] pages)
+                           (assoc-in [:routes id :tokens] tokens)
+                           (assoc-in [:routes id :leases] leases)
+                           (update :refs #(reduce (fn [m pg] (assoc m pg 1)) % fresh))))))))
 
 (defn lease-for
   "Any held lease with exactly this span pins the same bytes."
   [p]
-  (let [index (into {} (for [r (vals (:routes @p)) [[root _] [span t]] (:leases r)]
-                         [[root span] t]))]
+  (let [index (into {} (for [r (vals (:routes @p)) [view t] (:leases r)] [view t]))]
     (fn [view] (index view))))
 
 (defn step!
@@ -213,16 +247,17 @@
                          (update :resident #(apply dissoc % pages)))))))
 
 (defn install!
-  "Publish a restored route. `leases` maps [root page] to [span lease] for
-  every page, as commit! produces for appended rows."
-  [p ctx id {:keys [start tokens pages leases]}]
+  "Publish a restored route. `held` ([[root span] lease]) passes to the
+  route and must cover its rows together with `known`, the spans of shared
+  pages whose content was checked by residency. Settles to the route's runs."
+  [p ctx id {:keys [start tokens pages held known]}]
   (check (and (not (get-in @p [:routes id])) (nat-int? start) (seq tokens)
               (= (count pages) (quot (+ (count tokens) (:page-size (:config ctx)) -1)
-                                     (:page-size (:config ctx))))
-              (= (set (keys leases)) (set (for [root (roots ctx) page pages] [root page]))))
+                                     (:page-size (:config ctx)))))
          :install)
-  (swap! p (fn [s] (-> s (assoc-in [:routes id] {:pages pages :tokens tokens :start start :leases leases})
-                       (update :refs #(reduce (fn [m pg] (update m pg (fnil inc 0))) % pages))))))
+  (let [leases (settle ctx pages (count tokens) held known)]
+    (swap! p (fn [s] (-> s (assoc-in [:routes id] {:pages pages :tokens tokens :start start :leases leases})
+                         (update :refs #(reduce (fn [m pg] (update m pg (fnil inc 0))) % pages)))))))
 
 ;; Residency. A hint, never trusted: an entry records the D2 versions of the
 ;; rows it names, and is honoured only while they are unchanged. Any write,

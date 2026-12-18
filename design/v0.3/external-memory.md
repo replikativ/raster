@@ -158,6 +158,33 @@ layout and the identities, not the encoding of the manifest.
 
 ## Provider realizations
 
+### Route leases
+
+A route pins its rows in every K and V root with leases, so no write can
+change them while it exists. The partition of those rows into leases is
+canonical. `paged-access/runs` splits a route's used rows into maximal runs
+of physically contiguous pages in logical order, and the pool holds exactly
+one lease per run and root, as `{[root span] lease}`. The access
+derivation computes a submission's reads with the same function from the
+rows before the submission. D2 admits a read only as a held lease with
+exactly the read's span, so every derived read names a route lease without
+cutting or joining. Appended rows are written as maximal spans per lane.
+
+Every change of a route's pages or length goes through one step, `settle`:
+
+* the leases handed in (the route's old leases, a submission's published
+  writes, a copy-on-write's copies or a restore's transfers) must cover
+  every new run, together with spans whose content the caller has
+  established otherwise, such as resident chunks a restore shares;
+* the missing runs are retained in one transaction while everything handed
+  in is still held, so they pin the same versions;
+* everything not kept is released in one transaction.
+
+Bytes stay pinned throughout, since a retain happens before any release.
+Restore, append, fork, copy-on-write and drop all use this step. A route of
+63 contiguous pages over 16 roots holds 16 leases instead of 1,008, and a
+decode step over it admits 16 reads.
+
 ### Content-addressed store
 
 [kv_snapshot.clj](kv_snapshot.clj) stores routes as chunks, packs and route
@@ -244,23 +271,21 @@ stale bytes, however the hints are maintained. Export and restore record
 hints, and freeing a page discards them.
 
 When chunk and page sizes agree, restore shares every chunk still resident
-in a routed page, as a fork shares pages. It retains the rows of each root
-in one transaction, all or none. Appending into a shared partial page goes
-through the existing copy-on-write. Other chunks are transferred into fresh
-pages. Chunk and page sizes may differ. Transfers are cut at page
-boundaries, and pieces landing in one page are joined into one lease.
+in a routed page, as a fork shares pages. Appending into a shared partial
+page goes through the existing copy-on-write. Other chunks are transferred
+into fresh pages. Chunk and page sizes may differ, and transfers are cut at
+page boundaries.
 
 ### Restore realizations
 
 [host_transfer.clj](host_transfer.clj) restores a route. It shares the
 resident chunks and plans transfers for the rest into fresh pool pages:
 one transfer per contiguous run of the same pack and root, or one per
-piece, and cut at page boundaries. A realization runs the plan. Each
-published lease is narrowed to one lease per page, as appended rows hold,
-and pieces landing in one page are joined. Then the route is installed. On
-failure every lease is released, shared leases included, and fresh pages
-are poisoned before they return. A page whose poison is refused is
-withheld.
+piece, and cut at page boundaries. A realization runs the plan. Every
+transfer must lie within the route's rows. The published transfer leases
+and the shared pages' rows then settle into the route's runs. On failure
+every lease is released and fresh pages are poisoned before they return. A
+page whose poison is refused is withheld.
 
 | Realization | Completion facts | Notes |
 |---|---|---|
@@ -339,19 +364,26 @@ The cases also cover the following refusals and recoveries:
 * unregistration while a DMA read is outstanding;
 * close while pinned.
 
-OpenCL realizes the inherited path only and runs 707 assertions. CUDA runs
+OpenCL realizes the inherited path only and runs 771 assertions. CUDA runs
 both export realizations and all four restore realizations, with direct
-both coalesced and per page, in 1,804 assertions. These deliberate defects
+both coalesced and per page, in 1,956 assertions. After every step and
+restore, each route must hold exactly its canonical run leases, all live in
+D2. These deliberate defects
 were each detected:
 
 * a device offset one row off;
 * ring slot reuse without waiting for its event, which D2 refuses;
 * export reading the wrong root;
-* a wrong page mapping for ring chunks, where narrowing is refused;
+* a wrong page mapping for ring chunks, refused by per-page narrowing
+  before route leases became runs (not rerun since);
 * residency trusted without comparing versions, which the reallocation
   case catches;
-* a transfer cut that ignores page boundaries, which install refuses in
-  the scattered 2-row session;
+* a transfer cut that ignores page boundaries, which the span check
+  refuses in the scattered 2-row session;
+* a restore that skips its last transfer, which settling refuses for
+  incomplete coverage;
+* settling without retaining missing runs, and reads derived row by row
+  instead of as runs, both refused for a missing read lease;
 * a piece hashed from the wrong offset within staging;
 * a ring export consuming a slot before its event, which the busy stream
   exposes.
@@ -409,28 +441,31 @@ The inherited download allocates pinned memory and synchronizes on every
 call, as the inherited restore does. A fork's export downloads and hashes
 nothing: it writes only the route file. A restore in which every chunk is
 resident shares 63 pages with no transfers. Restoring and dropping it
-takes 15 ms. Almost all of that is one lease per page and root on the way
-in and out (see below).
+takes 3.6 ms, and the route holds 16 leases, one per root. With a lease per
+page and root, it took 15 ms.
 
 Restore with 16 coalesced transfers:
 
 | Realization | Warm restore | Cold restore | Registration, warm / cold |
 |---|---:|---:|---:|
 | Inherited | 65 ms, 1.0 GB/s | 99 ms | |
-| Pageable | 15.6 ms, 4.2 GB/s | 51 ms | |
+| Pageable | 11.4 ms, 5.8 GB/s | 67 ms | |
 | Staged, 4 × 2 MiB ring | 22 ms, 3.0 GB/s | 58 ms | |
-| Direct, private mapping | 11.5 ms, 5.7 GB/s | 11.4 ms | 21 / 46 ms |
+| Direct, private mapping | 8.4 ms, 7.9 GB/s | 8.0 ms | 29 / 59 ms |
 
-With 1008 per-page transfers, inherited takes 1,249 ms, pageable 88 ms,
-staged 161 ms and direct 69 ms.
+With 1008 per-page transfers, inherited takes 1,332 ms, pageable 77 ms,
+staged 160 ms and direct 70 ms. The pageable and direct rows come from the
+latest run, with run leases and a load average of 5. The inherited and
+staged rows come from an earlier, quieter run.
 
 * **Inherited.** The per-call pinned allocation dominates, at 1.2 ms per
   transfer.
 * **One-shot restore.** Pageable is fastest on this machine. Direct
   registration copies more than direct DMA saves.
 * **Repeated restore.** Direct wins when the same pack is restored again
-  while registered. Of its 11.5 ms, the DMA takes about 5.5 ms, near the
-  link ceiling, and narrowing to per-page leases about 5 ms.
+  while registered. Of its 8.4 ms, the DMA takes about 6 ms, near the link
+  ceiling. Settling the transfer leases into the route's 16 run leases
+  takes 0.3 ms, where narrowing to per-page leases took about 5 ms.
 * **Staged.** The single-threaded host copy and the bookkeeping run
   serially, so the ring does not beat the driver's internal staging here.
   Its value is an explicit, plannable bound on pinned memory.
@@ -446,10 +481,11 @@ differential suite checks after every step that the indices equal those
 derived from the uses, and two index mutations were detected. The same
 restore now takes 69 ms.
 
-Sharing and dropping a route take one lease per page and root.
-`retain-all!` admits a set of leases in one transition, all or none, and
+Settling and dropping a route take several leases at once. `retain-all!`
+admits a set of leases in one transition, all or none, and
 `release-all!` releases a set, refusing stale or duplicate leases. Dropping
-the probe route fell from about 13 ms to 4 ms. A scripted case checks that
+the probe route, then with a lease per page and root, fell from about 13 ms
+to 4 ms. A scripted case checks that
 a batch equals its sequential retains and that one conflicting, stale or
 duplicate lease leaves the owner unchanged.
 
@@ -487,10 +523,9 @@ clojure -J-Xmx1g -Sdeps '{:paths ["verified" "design/v0.3"]}' -M -m d2.owner-tes
   `fsync` and instead verify packs found after a crash, which content
   identities allow. O_DIRECT writes are untried: they need 4096-aligned
   pieces and leave the page cache cold for the next restore.
-* Shared and narrowed pages cost one lease per page and root, about 6 µs
-  each, even when retained and released in one batch. A fully shared
-  restore spends most of its time there. Run-length leases need derived
-  reads per run in the pool.
+* A route whose pages are scattered still holds one lease per page and
+  root. Page choice decides the lease count, so allocating restores and
+  appends contiguously matters.
 * Freed pages lose their residency at once. Keeping clean freed pages as a
   cache would let a restore after an eviction share them.
 * Export recognizes only chunks the pool recorded as resident. A page

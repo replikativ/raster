@@ -326,12 +326,6 @@
               [] pieces)
       (vec pieces))))
 
-(defn- page-pieces
-  "A transfer's pool span cut at page boundaries, as [page span]."
-  [pb [lo hi]]
-  (for [pg (range (quot lo pb) (inc (quot (dec hi) pb)))]
-    [pg [(max lo (* pg pb)) (min hi (* (inc pg) pb))]]))
-
 (defn route-packs
   "The packs a restore of `route` would read, given the chunks it reuses."
   [route]
@@ -341,9 +335,10 @@
   "Install route manifest `route` as route `id` of page pool p. When chunk
   and page sizes agree, a chunk still resident in a routed page is shared,
   as a fork shares pages. Every other chunk is transferred into fresh pages
-  from the open packs in `packs` (cid to handle). Published leases are cut
-  to one lease per page. On failure every lease is released and fresh pages
-  are poisoned before they return."
+  from the open packs in `packs` (cid to handle). The published transfer
+  leases pass to the pool, which settles them into one lease per run and
+  root. On failure every lease is released and fresh pages are poisoned
+  before they return."
   [{:keys [owner config] :as ctx} p id route packs
    {:keys [realization coalesce? ring share?] :or {coalesce? true share? true}}]
   (let [{:keys [d page-size]} config
@@ -368,46 +363,26 @@
                       (recur (inc j) (next fresh) (conj out (first fresh))))))
         rows-of (fn [j] (min page-size (- n (* j page-size))))
         js (vec (remove #(get shared %) (range (count chunks))))
-        parts (volatile! {})
-        emit! (fn [{dst :root :keys [pool]} lease]
-                (timed :emit
-                       #(let [cut (page-pieces pb pool)
-                              ts (or (mem/narrow! owner lease (mapv second cut)) (refuse :narrow))]
-                          (vswap! parts (fn [m] (reduce (fn [m [[pg span] t]] (update m [dst pg] (fnil conj []) [span t]))
-                                                        m (map vector cut ts)))))))
+        held (volatile! [])
+        emit! (fn [{dst :root :keys [pool]} lease] (vswap! held conj [[dst pool] lease]))
         items (cond->> (timed :plan #(plan ctx route packs pages js coalesce?))
                 (= realization :staged) (split (:slot-bytes ring)))
         t0 (System/nanoTime)]
     (try
-      ;; Shared pages are retained in one transaction, all or none.
-      (timed :share
-             #(let [views (vec (for [[j pg] (map-indexed vector shared) :when pg root (kv/roots config)]
-                                 [root pg [(* pg pb) (+ (* pg pb) (* row (rows-of j)))]]))
-                    ts (or (mem/retain-all! owner (mapv (fn [[root _ span]] [root span]) views)) (refuse :share))]
-                (vswap! parts into (map (fn [[root pg span] t] [[root pg] [[span t]]]) views ts))))
       ((or (realizations realization) (refuse :realization)) ctx items ring emit!)
       (let [ns (- (System/nanoTime) t0)
-            ;; Pieces of one page from different transfers become one lease.
-            leases (timed :join #(into {}
-                         (for [[[root pg :as k] ps] @parts]
-                           (let [ps (sort-by ffirst ps)
-                                 lo (ffirst (first ps)) hi (second (first (peek (vec ps))))]
-                             (check (every? (fn [[[_ a] [b]]] (= a b)) (partition 2 1 (map first ps))) :gap)
-                             (if (= 1 (count ps))
-                               [k (first ps)]
-                               (let [t (or (mem/retain! owner root [lo hi]) (refuse :join))]
-                                 (doseq [[_ x] ps] (mem/release! owner x))
-                                 [k [[lo hi] t]]))))))]
-        (vreset! parts (update-vals leases vector))
-        (doseq [[[root pg] [[lo hi]]] leases]
-          (check (= [lo hi] [(* pg pb) (+ (* pg pb) (* row (rows-of (.indexOf ^java.util.List pages pg))))]) :span))
+            ;; Residency established the content of shared pages' rows.
+            known (for [[j pg] (map-indexed vector shared) :when pg root (kv/roots config)]
+                    [root [(* pg pb) (+ (* pg pb) (* row (rows-of j)))]])]
+        (check (pool/covers? (pool/views ctx pages n) (map first @held)) :span)
         (timed :install #(pool/install! p ctx id {:start (route "start-position") :tokens (vec (route "token-ids"))
-                                 :pages pages :leases leases}))
+                                                  :pages pages :held @held :known known}))
+        (vreset! held [])
         (when aligned?
           (timed :note #(doseq [j js] (pool/note-chunk! p ctx (pages j) (rows-of j) (get-in chunks [j "cid"])))))
         {:pages pages :shared (count (filter some? shared)) :transfers (count items) :ns ns
          :bytes (reduce + (map (comp width :file) items))})
       (catch Throwable e
-        (doseq [ps (vals @parts) [_ t] ps] (mem/release! owner t))
+        (mem/release-all! owner (mapv second @held))
         (pool/return-pages! p ctx fresh)
         (throw e)))))

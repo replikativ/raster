@@ -35,17 +35,40 @@
        :pages pages :length token-count :start start-position
        :prefix before :written-pages (set (map :physical-page slots))})))
 
+(defn- merge-adjacent
+  "Join spans, in order, where one ends exactly where the next begins."
+  [spans]
+  (reduce (fn [acc [lo hi]]
+            (let [[plo phi] (peek acc)]
+              (if (= phi lo) (conj (pop acc) [plo hi]) (conj acc [lo hi]))))
+          [] spans))
+
+(defn runs
+  "The physical rows [lo hi) of a route's first `used` tokens, as maximal
+  physically contiguous runs in logical order. This is the canonical
+  partition: derived reads use it, and the pool holds one lease per run
+  and root, so every derived read names a held lease exactly."
+  [page-size pages used]
+  (merge-adjacent (for [[i page] (map-indexed vector pages)
+                        :let [n (min page-size (- used (* i page-size)))]
+                        :when (pos? n)]
+                    [(* page page-size) (+ (* page page-size) n)])))
+
 (defn- intervals
-  "Split at page boundaries. An appended row is a write even when the
-  subsequent attention operation reads it within this submission."
+  "Reads are the canonical runs of the rows before this submission. Writes
+  are the appended rows, joined where pages are physically contiguous. An
+  appended row is a write even when the subsequent attention operation
+  reads it within this submission."
   [page-size {:keys [pages prefix length]}]
-  (for [[i page] (map-indexed vector pages)
-        :let [base (* page page-size) logical (* i page-size)
-              used (min page-size (- length logical))
-              old (max 0 (min used (- prefix logical)))]
-        [mode lo hi] [[:reads 0 old] [:writes old used]]
-        :when (< lo hi)]
-    [mode [(+ base lo) (+ base hi)]]))
+  (concat (for [span (runs page-size pages prefix)] [:reads span])
+          (for [span (merge-adjacent
+                      (for [[i page] (map-indexed vector pages)
+                            :let [base (* page page-size) logical (* i page-size)
+                                  used (min page-size (- length logical))
+                                  old (max 0 (min used (- prefix logical)))]
+                            :when (< old used)]
+                        [(+ base old) (+ base used)]))]
+            [:writes span])))
 
 (defn specialize
   "A fixed lane vector contains nil for inactive decode lanes. A prefill

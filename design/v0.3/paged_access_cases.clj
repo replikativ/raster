@@ -25,10 +25,12 @@
 
 (deftest footprint
   ;; Enumerate logical tokens independently of the interval splitter.
-  (doseq [page-size [1 2 3 4 7] before (range (* 3 page-size))
+  ;; Scattered pages, and pages that are physically contiguous in part.
+  (doseq [layout [[4 1 5 0] [1 2 3 5] [0 1 2 3]]
+          page-size [1 2 3 4 7] before (range (* 3 page-size))
           rows (range 1 (inc page-size))]
     (let [g (assoc geometry :rows rows :page-size page-size)
-          pages (subvec [4 1 5 0] 0 (inc (quot (+ before rows -1) page-size)))
+          pages (subvec layout 0 (inc (quot (+ before rows -1) page-size)))
           lane (work g :a 11 before pages)
           r (access/specialize g [lane])
           physical (vec (take (+ before rows) (mapcat #(range (* % page-size) (* (inc %) page-size)) pages)))
@@ -36,6 +38,12 @@
                      (set (for [[id [_ width]] (:slabs g) t tokens i (range width)]
                             [id (+ (* t width) i)])))]
       (is (= (subvec physical before) (get-in r [:descriptor :slots])))
+      ;; Reads are exactly the canonical runs, so the pool's run leases match.
+      (doseq [[id [_ width]] (:slabs g)]
+        (is (= (for [[lo hi] (access/runs page-size pages before)] [id [(* width lo) (* width hi)]])
+               (filter #(= id (first %)) (:reads r))))
+        (let [ws (sort (map second (filter #(= id (first %)) (:writes r))))]
+          (is (not-any? (fn [[[_ a] [b _]]] (= a b)) (partition 2 1 ws)) "writes are maximal")))
       (is (= (expected (take before physical)) (bytes-of (:reads r))))
       (is (= (expected (drop before physical)) (bytes-of (:writes r)))))))
 
