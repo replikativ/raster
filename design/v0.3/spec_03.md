@@ -620,3 +620,37 @@ The application stand-ins are tested but carry no gate. Throughput numbers
 in [external memory](external-memory.md) are local measurements, not G2
 baselines. Ansatz covers per-byte reservation counting, not the interval
 owner, positional versions or the read rule.
+
+## 14. Goal and boundary principle (2026-12-17)
+
+**Goal.** Raster is a numerical compiler that can be read and changed end
+to end from the REPL, and that plans, adapts and executes compute workloads
+from one machine up to a data center or scientific cluster. It must also be
+as easy to pick up as Julia: the typed-dispatch DSL works alone.
+
+**Boundary principle.** A module boundary exists where code needs something
+outside the JVM: a native library, a toolchain or hardware. Everything else
+is layered inside one pure-JVM body and the layering is enforced by the R2
+test. This refines §3. It adds no modules.
+
+| Needs only the JVM | Needs something external |
+|---|---|
+| Dispatch, numerics, lazy JIT, forward AD (loadable alone) | BLAS and LAPACK (OpenBLAS) |
+| Checked frontend, scalar and array passes, reverse AD | CPU-C emission (a C compiler) |
+| JVM SIMD through the Vector API | CUDA, OpenCL and Level Zero providers |
+| Storage planning, the portable execution planner | WASM for ClojureScript (to be revisited) |
+| The memory owner: versions, leases, reservations, recovery | Stores for snapshots (in `pretrained-rstr`) |
+
+Consequences:
+
+* The planner and the memory owner are data and pure JVM code. They do not
+  live behind a GPU dependency. This answers §13 questions 1 and 2: a
+  CPU-only workload uses off-heap memory and planning without any provider.
+* A provider is small: compile, allocate, copy, launch, wait (§5.2). Device
+  facts enter the compiler as data.
+* HotSpot C2 vectorizes less than LLVM. The pure-JVM path is the portable
+  baseline with explicit SIMD. Native backends are the performance path,
+  each optional.
+* "Loadable alone" is a load-time property, checked by G4: requiring the
+  DSL loads no compiler namespace. Whether the pure-JVM layers ship as one
+  artifact or several is a packaging decision, deferred.
