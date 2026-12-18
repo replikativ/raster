@@ -41,6 +41,13 @@
   (if (= lo hi) []
       (into [[0 (value-at runs lo)]] (for [[s v] (subseq runs > lo < hi)] [(- s lo) v]))))
 
+(defn versions
+  "The versions of [lo hi) of a root, relative to lo. Equal versions imply
+  equal bytes, because every write gets a fresh ticket and content
+  versions name immutable bytes."
+  [o id span]
+  (when-let [runs (get-in @o [:memory id :runs])] (pieces runs span)))
+
 (defn- initialized? [runs span]
   (every? (comp some? second) (pieces runs span)))
 
@@ -120,6 +127,16 @@
 
 (defn retain! [o id span] (commit! o #(retain % id span)))
 
+(defn retain-all!
+  "Retain several [id span] views in one transaction: all leases, in
+  order, or none."
+  [o views]
+  (commit! o (fn [s]
+               (loop [s s vs (seq views) out []]
+                 (if-let [[id span] (first vs)]
+                   (when-let [[s t] (retain s id span)] (recur s (next vs) (conj out t)))
+                   [s out])))))
+
 (defn fork! [o lease]
   (commit! o (fn [s] (when-let [[id span] (get-in s [:leases lease])]
                        (retain s id span)))))
@@ -146,6 +163,16 @@
 (defn release! [o lease]
   (commit! o (fn [s] (when-let [[id] (get-in s [:leases lease])]
                        [(-> s (update :leases dissoc lease) (drop-use id lease)) true]))))
+
+(defn release-all!
+  "Release several leases in one transaction: all, or none if any is stale."
+  [o leases]
+  (commit! o (fn [s]
+               (when (and (every? #(get-in s [:leases %]) leases) (apply distinct? nil leases))
+                 [(reduce (fn [s l] (let [[id] (get-in s [:leases l])]
+                                      (-> s (update :leases dissoc l) (drop-use id l))))
+                          s leases)
+                  true]))))
 
 (defn- width [[lo hi]] (- hi lo))
 

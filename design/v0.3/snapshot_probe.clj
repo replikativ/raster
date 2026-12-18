@@ -66,25 +66,38 @@
 
 (defn- restore-runs
   "Median of reps. Cold runs evict before mapping, so restore pays the reads."
-  [ctx p path {:keys [realization] :as opts} cold? reps]
+  [ctx p store route path {:keys [realization] :as opts} cold? reps]
   (let [private? (= :direct realization)
+        pack-cid (first (ht/route-packs route))
         runs (doall
               (for [_ (range reps)]
                 (do (when cold? (evict! path))
-                    (let [[snap open-ms] (time-ms #(kv/open! ctx path {:verify? false :mapping (if private? :private :read-only)}))
-                          [snap reg-ms] (if private? (time-ms #(ht/register! ctx snap)) [snap 0.0])
+                    (let [[h open-ms] (time-ms #(kv/open-pack! ctx store pack-cid {:mapping (if private? :private :read-only)}))
+                          [h reg-ms] (if private? (time-ms #(ht/register! ctx h)) [h 0.0])
                           ring (when (= :staged realization) (ht/make-ring! ctx 4 (* 2 1024 1024)))
                           clock (atom {})
-                          [{:keys [ns bytes transfers]} wall] (binding [ht/*clock* clock]
-                                                                (time-ms #(ht/restore! ctx p :r snap (assoc opts :ring ring))))]
+                          [{:keys [ns bytes transfers]} wall]
+                          (binding [ht/*clock* clock]
+                            (time-ms #(ht/restore! ctx p :r route {pack-cid h} (assoc opts :ring ring :share? false))))]
                       (discard! ctx p :r)
                       (when ring (ht/free-ring! ctx ring))
-                      (let [snap (if private? (ht/unregister! ctx snap) snap)]
-                        (kv/close! ctx snap))
+                      (kv/close-pack! ctx (if private? (ht/unregister! ctx h) h))
                       {:open open-ms :register reg-ms :transfer (ms ns) :wall wall :gbs (gbs bytes ns)
                        :transfers transfers :native (ms (:native @clock 0)) :emit (ms (:emit @clock 0))}))))
         med (fn [k] (nth (sort (map k runs)) (quot reps 2)))]
     (into {} (for [k [:open :register :transfer :wall :gbs :native :emit]] [k (med k)]))))
+
+(defn- median-ms [reps f] (nth (sort (repeatedly reps #(second (time-ms f)))) (quot reps 2)))
+
+(defn- temp-dir [base]
+  (if base
+    (Files/createTempDirectory (java.nio.file.Path/of base (make-array String 0)) "kvsnap-probe"
+                               (make-array FileAttribute 0))
+    (Files/createTempDirectory "kvsnap-probe" (make-array FileAttribute 0))))
+
+(defn- delete-tree [dir]
+  (doseq [f (iterator-seq (.iterator (Files/list dir)))] (Files/delete f))
+  (Files/delete dir))
 
 (defn -main [provider & [only]]
   (let [[runtime target] (case provider
@@ -93,22 +106,47 @@
         rt @(requiring-resolve runtime)
         ;; Default tmpdir is often tmpfs, where eviction and force mean nothing.
         base (System/getenv "KVSNAP_DIR")
-        dir (if base
-              (Files/createTempDirectory (java.nio.file.Path/of base (make-array String 0)) "kvsnap-probe"
-                                         (make-array FileAttribute 0))
-              (Files/createTempDirectory "kvsnap-probe" (make-array FileAttribute 0)))]
+        dir (temp-dir base) dir1 (temp-dir base)
+        store (kv/store dir {:hash-threads 8})
+        store1 (kv/store dir1 {:hash-threads 1})]
     (try
       (pd/with-pool rt target config
         (fn [ctx]
           (let [p (pool/make (:physical-pages config))]
             (fill! ctx p)
-            (let [{:keys [path bytes ms cid]} (kv/export! ctx p :r dir)
-                  _ (discard! ctx p :r)
-                  _ (evict! path)
-                  [_ cold-hash] (time-ms #(let [s (kv/open! ctx path {})] (kv/close! ctx s)))
-                  [_ warm-hash] (time-ms #(let [s (kv/open! ctx path {})] (kv/close! ctx s)))]
-              (println (format "snapshot %.1f MiB, export %.1f ms (%.2f GB/s), open+verify cold %.1f ms warm %.1f ms"
-                               (/ bytes 1048576.0) ms (gbs bytes (* ms 1e6)) cold-hash warm-hash))
+            (let [e1 (kv/export! ctx p :r store1)
+                  e8 (kv/export! ctx p :r store)
+                  _ (pool/fork! p ctx :r :f)
+                  [ef fork-ms] (time-ms #(kv/export! ctx p :f store))
+                  route (kv/read-route store config (:route e8))
+                  pack-cid (first (ht/route-packs route))
+                  path (.resolve dir (str pack-cid ".kvpack"))
+                  bytes (Files/size path)
+                  verify (fn [s threads cold?]
+                           (median-ms 3 #(do (when cold? (evict! path))
+                                             (let [h (kv/open-pack! ctx s pack-cid {})]
+                                               (try (kv/verify! s h (range (count ((:manifest h) "chunks"))))
+                                                    (finally (kv/close-pack! ctx h)))))))
+                  v8w (verify store 8 false) v8c (verify store 8 true)
+                  s1 (kv/store dir {:hash-threads 1})
+                  v1w (try (verify s1 1 false) (finally (kv/close-store! s1)))
+                  ;; Every chunk is resident in :r, so a restore only shares.
+                  h (kv/open-pack! ctx store pack-cid {})
+                  share! #(let [r (ht/restore! ctx p :s route {pack-cid h} {:realization :pageable})]
+                            (pool/drop! p ctx :s)
+                            r)
+                  shared (share!)
+                  _ (dotimes [_ 20] (share!))
+                  share-ms (median-ms 9 share!)]
+              (kv/close-pack! ctx h)
+              (pool/drop! p ctx :f)
+              (println (format "pack %.1f MiB; export with 1 hash thread %.1f ms, with 8 %.1f ms; fork export %.1f ms (%d fresh, %d reused)"
+                               (/ bytes 1048576.0) (:ms e1) (:ms e8) fork-ms (:fresh ef) (:reused ef)))
+              (println (format "open+verify, 8 threads warm %.1f ms cold %.1f ms; 1 thread warm %.1f ms"
+                               v8w v8c v1w))
+              (println (format "restore with every chunk resident (and drop), median of 9: %.2f ms, %d pages shared, %d transfers"
+                               share-ms (:shared shared) (:transfers shared)))
+              (discard! ctx p :r)
               (println "| Realization | Transfers | Cache | Open ms | Register ms | Transfer ms | GB/s | Restore wall ms | Native ms | Narrow ms |")
               (println "|---|---:|---|---:|---:|---:|---:|---:|---:|---:|")
               (doseq [opts (case provider
@@ -119,11 +157,11 @@
                       coalesce? [true false]
                       cold? [false true]
                       :let [opts (assoc opts :coalesce? coalesce?)
-                            r (restore-runs ctx p path opts cold? 5)]]
+                            r (restore-runs ctx p store route path opts cold? 5)]]
                 (println (format "| %s | %s | %s | %.1f | %.1f | %.2f | %.2f | %.1f | %.2f | %.2f |"
                                  (name (:realization opts)) (if coalesce? 16 1008) (if cold? "cold" "warm")
                                  (:open r) (:register r) (:transfer r) (:gbs r) (:wall r) (:native r) (:emit r))))))))
       (finally
-        (doseq [f (iterator-seq (.iterator (Files/list dir)))] (Files/delete f))
-        (Files/delete dir)
+        (kv/close-store! store) (kv/close-store! store1)
+        (delete-tree dir) (delete-tree dir1)
         (shutdown-agents)))))

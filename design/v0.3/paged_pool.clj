@@ -9,7 +9,8 @@
   (when-not ok (throw (ex-info "Invalid page pool operation" {:declined reason}))))
 
 (defn make [physical-pages]
-  (atom {:free (apply sorted-set (range physical-pages)) :refs {} :routes {}}))
+  (atom {:free (apply sorted-set (range physical-pages)) :refs {} :routes {}
+         :resident {} :holders {}}))
 
 (defn- roots [{:keys [config]}]
   (for [l (range (:layers config)) kind [:k :v]] (pd/root kind l)))
@@ -38,12 +39,12 @@
   (doseq [page pages id (roots ctx)
           :let [lo (* page (page-bytes ctx))]]
     (pd/poison! ctx id [lo (+ lo (page-bytes ctx))]))
-  (swap! p update :free into pages))
+  (swap! p (fn [s] (-> s (update :free into pages) (update :resident #(apply dissoc % pages))))))
 
 (defn drop! [p {:keys [owner] :as ctx} id]
   (let [{:keys [pages leases] :as r} (get-in @p [:routes id])]
     (check r :drop)
-    (doseq [[_ t] (vals leases)] (check (mem/release! owner t) :release))
+    (check (mem/release-all! owner (mapv second (vals leases))) :release)
     (let [refs (reduce (fn [m pg] (update m pg dec)) (:refs @p) pages)
           freed (filterv #(zero? (refs %)) (distinct pages))]
       (swap! p (fn [s] (-> s (update :routes dissoc id) (assoc :refs (apply dissoc refs freed)))))
@@ -208,7 +209,8 @@
                  (let [lo (* page (page-bytes ctx))]
                    (try (pd/poison! ctx id [lo (+ lo (page-bytes ctx))]) true
                         (catch clojure.lang.ExceptionInfo _ false))))]
-    (swap! p update :free into (filter (fn [page] (every? #(clean? % page) (roots ctx))) pages))))
+    (swap! p (fn [s] (-> s (update :free into (filter (fn [page] (every? #(clean? % page) (roots ctx))) pages))
+                         (update :resident #(apply dissoc % pages)))))))
 
 (defn install!
   "Publish a restored route. `leases` maps [root page] to [span lease] for
@@ -220,4 +222,32 @@
               (= (set (keys leases)) (set (for [root (roots ctx) page pages] [root page]))))
          :install)
   (swap! p (fn [s] (-> s (assoc-in [:routes id] {:pages pages :tokens tokens :start start :leases leases})
-                       (update :refs #(reduce (fn [m pg] (assoc m pg 1)) % pages))))))
+                       (update :refs #(reduce (fn [m pg] (update m pg (fnil inc 0))) % pages))))))
+
+;; Residency. A hint, never trusted: an entry records the D2 versions of the
+;; rows it names, and is honoured only while they are unchanged. Any write,
+;; including the poison of a freed page, gives those rows new versions.
+
+(defn- capture [{:keys [owner config] :as ctx} page rows]
+  (let [lo (* page (page-bytes ctx))]
+    (into {} (for [root (roots ctx)]
+               [root (mem/versions owner root [lo (+ lo (* rows 4 (:d config)))])]))))
+
+(defn note-chunk!
+  "The first `rows` rows of `page` hold chunk `cid`, as of now."
+  [p ctx page rows cid]
+  (let [versions (capture ctx page rows)]
+    (swap! p (fn [s] (-> s (assoc-in [:resident page rows] {:chunk cid :versions versions})
+                         (update-in [:holders [cid rows]] (fnil conj #{}) page))))))
+
+(defn chunk-at
+  "The chunk held by the first rows of page, if its versions are unchanged."
+  [p ctx page rows]
+  (when-let [{:keys [chunk versions]} (get-in @p [:resident page rows])]
+    (when (= versions (capture ctx page rows)) chunk)))
+
+(defn resident-page
+  "A routed page whose first rows still hold chunk cid."
+  [p ctx cid rows]
+  (some #(when (and (pos? (get-in @p [:refs %] 0)) (= cid (chunk-at p ctx % rows))) %)
+        (get-in @p [:holders [cid rows]])))

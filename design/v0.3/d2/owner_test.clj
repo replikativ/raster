@@ -302,6 +302,35 @@
                            :else ops)
                      restarts))))))))
 
+(deftest batched-retain-and-release
+  ;; Each batch equals its sequential steps, or changes nothing.
+  (let [o (o/owner {:x 16})
+        [w] (o/invoke! o [] [[:x [0 16]]] (constantly nil) (constantly :e) (constantly :success))
+        _ (o/release! o w)
+        seq-owner (o/owner {:x 16})
+        [w2] (o/invoke! seq-owner [] [[:x [0 16]]] (constantly nil) (constantly :e) (constantly :success))
+        _ (o/release! seq-owner w2)
+        views [[:x [0 4]] [:x [4 8]] [:x [2 6]]]
+        batch (o/retain-all! o views)
+        steps (mapv (fn [[id span]] (o/retain! seq-owner id span)) views)
+        facts #(frequencies (map (fn [u] [(:mode u) (:span u)]) (vals (get-in @% [:memory :x :uses]))))]
+    (is (= 3 (count batch)))
+    (is (= (facts o) (facts seq-owner)))
+    (is (= (mapv (:leases @o) batch) (mapv (:leases @seq-owner) steps)))
+    (let [held (o/reserve! o [] [[:x [8 12]]])
+          before @o]
+      (is (nil? (o/retain-all! o [[:x [0 4]] [:x [10 11]]])) "one conflict refuses the batch")
+      (is (= before @o))
+      (o/signal! o held :reject))
+    (let [before @o]
+      (is (nil? (o/release-all! o [(first batch) (Object.)])) "one stale lease refuses the batch")
+      (is (nil? (o/release-all! o [(first batch) (first batch)])) "duplicates are refused")
+      (is (= before @o)))
+    (is (o/release-all! o batch))
+    (is (empty? (:leases @o)))
+    (is (= {} (get-in @o [:memory :x :uses])))
+    (is (= (sorted-map 0 0) (get-in @o [:memory :x :shared])))))
+
 (deftest external-memory-refinement
   (doseq [seed (range 24)] (external-trace seed 600)))
 

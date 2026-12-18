@@ -171,12 +171,12 @@
     (try (f (assoc ctx :upload! #(upload-arrays! ctx ring %)))
          (finally (free-ring! ctx ring)))))
 
-(defn- inherited [{:keys [rt owner buffers]} {:keys [root segment]} items _ emit!]
-  (doseq [{:keys [file pool] dst :root :as item} items]
-    (let [held (or (mem/retain! owner root file) (refuse :source))]
+(defn- inherited [{:keys [rt owner buffers]} items _ emit!]
+  (doseq [{:keys [file pool src] dst :root :as item} items]
+    (let [held (or (mem/retain! owner (:root src) file) (refuse :source))]
       (try
         (emit! item (first (dev/invoke! rt owner [held] [[dst pool 0]]
-                                        #((:upload-range! rt) (buffers dst) segment
+                                        #((:upload-range! rt) (buffers dst) (:segment src)
                                           {:src-element (quot (first file) 4)
                                            :dst-element (quot (first pool) 4)
                                            :elements (quot (width file) 4)})
@@ -188,16 +188,16 @@
   them before it. `reads-done?` says whether the source is consumed at
   return (pageable) or only at completion (registered DMA)."
   [reads-done?]
-  (fn [{:keys [owner buffers] :as ctx} {:keys [root segment]} items _ emit!]
+  (fn [{:keys [owner buffers] :as ctx} items _ emit!]
     (let [ops (volatile! [])
           event (native! :event-create [])]
       (try
         (try
-          (doseq [{:keys [file pool] dst :root :as item} items]
-            (let [op (reserve-copy! owner root file dst pool)]
+          (doseq [{:keys [file pool src] dst :root :as item} items]
+            (let [op (reserve-copy! owner (:root src) file dst pool)]
               (vswap! ops conj [op item])
               (native! :upload-async [(+ (:device-pointer (buffers dst)) (first pool))
-                                      (.asSlice ^MemorySegment segment (long (first file)) (long (width file)))
+                                      (.asSlice ^MemorySegment (:segment src) (long (first file)) (long (width file)))
                                       (width file) (stream)])
               (check (mem/signal! owner op :submit) :submit)
               (when reads-done? (check (mem/signal! owner op :reads-done) :reads-done))))
@@ -208,7 +208,7 @@
         (finally (native! :event-destroy [event]))))))
 
 (defn- staged
-  [{:keys [owner buffers] :as ctx} {:keys [root segment]} items {:keys [slots slot-bytes events] :as ring} emit!]
+  [{:keys [owner buffers] :as ctx} items {:keys [slots slot-bytes events] :as ring} emit!]
   (check ring :ring)
   (let [pending (volatile! (vec (repeat slots nil)))
         live (volatile! #{})
@@ -220,13 +220,13 @@
                     (vswap! pending assoc i nil)
                     (emit! item (publish op))))]
     (try
-      (doseq [[k {:keys [file pool] dst :root :as item}] (map-indexed vector items)
+      (doseq [[k {:keys [file pool src] dst :root :as item}] (map-indexed vector items)
               :let [i (rem k slots) lo (* i slot-bytes) n (width file)]]
         (check (<= n slot-bytes) :chunk)
         (settle! i)
         ;; Host copy into the slot. Complete when the copy returns.
-        (let [host (reserve! (reserve-copy! owner root file (:root ring) [lo (+ lo n)]))
-              _ (MemorySegment/copy ^MemorySegment segment (long (first file))
+        (let [host (reserve! (reserve-copy! owner (:root src) file (:root ring) [lo (+ lo n)]))
+              _ (MemorySegment/copy ^MemorySegment (:segment src) (long (first file))
                                     ^MemorySegment (:segment ring) (long lo) (long n))
               _ (check (mem/signal! owner host :submit) :submit)
               slot (publish host)
@@ -242,59 +242,138 @@
       (doseq [i (range slots)] (settle! i))
       (catch Throwable e (drain! ctx @live e)))))
 
-(defn- direct [ctx snap items ring emit!]
-  (check (:pin snap) :unregistered)
-  ((streamed false) ctx snap items ring emit!))
+(defn- direct [ctx items ring emit!]
+  (check (every? (comp :pin :src) items) :unregistered)
+  ((streamed false) ctx items ring emit!))
 
 (def realizations
   {:inherited inherited :pageable (streamed true) :staged staged :direct direct})
 
-(defn- chunks
-  "Split transfers at multiples of the slot size. The slot size is a whole
-  number of pool pages, so every chunk boundary is a page boundary."
-  [{:keys [config]} slot-bytes items]
-  (let [pb (* 4 (:d config) (:page-size config))]
-    (check (zero? (rem slot-bytes pb)) :slot-size)
-    (mapcat (fn [{[flo fhi] :file [plo] :pool :keys [pages] :as item}]
-              (for [o (range 0 (- fhi flo) slot-bytes)
-                    :let [m (min slot-bytes (- fhi flo o))]]
-                (assoc item :file [(+ flo o) (+ flo o m)] :pool [(+ plo o) (+ plo o m)]
-                       :pages (subvec pages (quot o pb) (quot (+ o m pb -1) pb)))))
-            items)))
+(defn- split
+  "Split transfers into pieces of at most slot-bytes."
+  [slot-bytes items]
+  (mapcat (fn [{[flo fhi] :file [plo] :pool :as item}]
+            (for [o (range 0 (- fhi flo) slot-bytes)
+                  :let [m (min slot-bytes (- fhi flo o))]]
+              (assoc item :file [(+ flo o) (+ flo o m)] :pool [(+ plo o) (+ plo o m)])))
+          items))
 
 (defn plan
-  "Transfers for restoring snapshot `snap` into `pages`."
-  [{:keys [config]} {:keys [manifest]} pages coalesce?]
-  (vec (for [slab (manifest "slabs")
-             item (kv/copy-plan config pages (manifest "tokens") (slab "offset") coalesce?)]
-         (assoc item :root (kv/slab-root slab)))))
+  "Transfers restoring the chunks `js` of a route into `pages`, root by
+  root. A chunk's rows are cut at pool page boundaries, so chunk and page
+  sizes may differ. Coalescing joins pieces contiguous in both the pack and
+  the pool."
+  [{:keys [config]} route packs pages js coalesce?]
+  (let [{:keys [d page-size]} config
+        row (* 4 d) P page-size
+        C (route "chunk-tokens")
+        roots (kv/roots config)
+        pieces (for [i (range (count roots))
+                     :let [root (roots i)]
+                     j js
+                     :let [{:strs [pack index rows]} (get-in route ["chunks" j])
+                           src (or (packs pack) (refuse :pack {:pack pack}))
+                           [off] ((kv/chunk-ranges config (:manifest src) (:starts src) index) i)
+                           t0 (* j C)]
+                     ;; The chunk's first token, then every page boundary inside it.
+                     ta (take-while #(< % (+ t0 rows)) (iterate #(* P (inc (quot % P))) t0))
+                     :let [tb (min (+ t0 rows) (* P (inc (quot ta P))))
+                           lo (+ (* (pages (quot ta P)) P row) (* (rem ta P) row))
+                           flo (+ off (* (- ta t0) row))]]
+                 {:root root :src src :file [flo (+ flo (* (- tb ta) row))] :pool [lo (+ lo (* (- tb ta) row))]})]
+    (if coalesce?
+      (reduce (fn [acc {:keys [root src file pool] :as x}]
+                (let [y (peek acc)]
+                  (if (and y (= root (:root y)) (identical? src (:src y))
+                           (= (second (:file y)) (first file)) (= (second (:pool y)) (first pool)))
+                    (conj (pop acc) (assoc y :file [(first (:file y)) (second file)]
+                                           :pool [(first (:pool y)) (second pool)]))
+                    (conj acc x))))
+              [] pieces)
+      (vec pieces))))
+
+(defn- page-pieces
+  "A transfer's pool span cut at page boundaries, as [page span]."
+  [pb [lo hi]]
+  (for [pg (range (quot lo pb) (inc (quot (dec hi) pb)))]
+    [pg [(max lo (* pg pb)) (min hi (* (inc pg) pb))]]))
+
+(defn route-packs
+  "The packs a restore of `route` would read, given the chunks it reuses."
+  [route]
+  (set (map #(% "pack") (route "chunks"))))
 
 (defn restore!
-  "Install snapshot `snap` as route `id` of page pool p in fresh pages.
-  Each transfer's published lease is narrowed to one lease per page, as
-  appended rows hold. On failure every lease is released and the pages
-  are poisoned before they return to the free list."
-  [{:keys [owner config] :as ctx} p id {:keys [manifest] :as snap}
-   {:keys [realization coalesce? ring] :or {coalesce? true}}]
-  (let [n (manifest "tokens")
-        P (:page-size config)
-        pages (pool/take-pages! p (quot (+ n P -1) P))
-        leases (volatile! {})
-        emit! (fn [{dst :root :as item} lease]
-                (timed :emit #(let [spans (kv/page-spans config item)
-                      parts (or (mem/narrow! owner lease spans) (refuse :narrow))]
-                  (vswap! leases into (map (fn [pg span t] [[dst pg] [span t]]) (:pages item) spans parts)))))
-        items (cond->> (plan ctx snap pages coalesce?)
-                (= realization :staged) (chunks ctx (:slot-bytes ring)))
+  "Install route manifest `route` as route `id` of page pool p. When chunk
+  and page sizes agree, a chunk still resident in a routed page is shared,
+  as a fork shares pages. Every other chunk is transferred into fresh pages
+  from the open packs in `packs` (cid to handle). Published leases are cut
+  to one lease per page. On failure every lease is released and fresh pages
+  are poisoned before they return."
+  [{:keys [owner config] :as ctx} p id route packs
+   {:keys [realization coalesce? ring share?] :or {coalesce? true share? true}}]
+  (let [{:keys [d page-size]} config
+        row (* 4 d) pb (* row page-size)
+        n (route "tokens")
+        chunks (route "chunks")
+        aligned? (= page-size (route "chunk-tokens"))
+        ;; A page serves at most one logical page of the route.
+        shared (if (and share? aligned?)
+                 (timed :lookup #(first (reduce (fn [[out used] {:strs [cid rows]}]
+                                  (let [pg (pool/resident-page p ctx cid rows)
+                                        pg (when-not (used pg) pg)]
+                                    [(conj out pg) (conj used pg)]))
+                                [[] #{}] chunks)))
+                 (vec (repeat (count chunks) nil)))
+        needed (quot (+ n page-size -1) page-size)
+        fresh (pool/take-pages! p (- needed (count (filter some? shared))))
+        pages (loop [j 0 fresh (seq fresh) out []]
+                (if (= j needed) out
+                    (if-let [pg (get shared j)]
+                      (recur (inc j) fresh (conj out pg))
+                      (recur (inc j) (next fresh) (conj out (first fresh))))))
+        rows-of (fn [j] (min page-size (- n (* j page-size))))
+        js (vec (remove #(get shared %) (range (count chunks))))
+        parts (volatile! {})
+        emit! (fn [{dst :root :keys [pool]} lease]
+                (timed :emit
+                       #(let [cut (page-pieces pb pool)
+                              ts (or (mem/narrow! owner lease (mapv second cut)) (refuse :narrow))]
+                          (vswap! parts (fn [m] (reduce (fn [m [[pg span] t]] (update m [dst pg] (fnil conj []) [span t]))
+                                                        m (map vector cut ts)))))))
+        items (cond->> (timed :plan #(plan ctx route packs pages js coalesce?))
+                (= realization :staged) (split (:slot-bytes ring)))
         t0 (System/nanoTime)]
     (try
-      ((or (realizations realization) (refuse :realization)) ctx snap items ring emit!)
-      (let [ns (- (System/nanoTime) t0)]
-        (pool/install! p ctx id {:start (manifest "start-position") :tokens (vec (manifest "token-ids"))
-                                 :pages pages :leases @leases})
-        {:pages pages :transfers (count items) :ns ns
+      ;; Shared pages are retained in one transaction, all or none.
+      (timed :share
+             #(let [views (vec (for [[j pg] (map-indexed vector shared) :when pg root (kv/roots config)]
+                                 [root pg [(* pg pb) (+ (* pg pb) (* row (rows-of j)))]]))
+                    ts (or (mem/retain-all! owner (mapv (fn [[root _ span]] [root span]) views)) (refuse :share))]
+                (vswap! parts into (map (fn [[root pg span] t] [[root pg] [[span t]]]) views ts))))
+      ((or (realizations realization) (refuse :realization)) ctx items ring emit!)
+      (let [ns (- (System/nanoTime) t0)
+            ;; Pieces of one page from different transfers become one lease.
+            leases (timed :join #(into {}
+                         (for [[[root pg :as k] ps] @parts]
+                           (let [ps (sort-by ffirst ps)
+                                 lo (ffirst (first ps)) hi (second (first (peek (vec ps))))]
+                             (check (every? (fn [[[_ a] [b]]] (= a b)) (partition 2 1 (map first ps))) :gap)
+                             (if (= 1 (count ps))
+                               [k (first ps)]
+                               (let [t (or (mem/retain! owner root [lo hi]) (refuse :join))]
+                                 (doseq [[_ x] ps] (mem/release! owner x))
+                                 [k [[lo hi] t]]))))))]
+        (vreset! parts (update-vals leases vector))
+        (doseq [[[root pg] [[lo hi]]] leases]
+          (check (= [lo hi] [(* pg pb) (+ (* pg pb) (* row (rows-of (.indexOf ^java.util.List pages pg))))]) :span))
+        (timed :install #(pool/install! p ctx id {:start (route "start-position") :tokens (vec (route "token-ids"))
+                                 :pages pages :leases leases}))
+        (when aligned?
+          (timed :note #(doseq [j js] (pool/note-chunk! p ctx (pages j) (rows-of j) (get-in chunks [j "cid"])))))
+        {:pages pages :shared (count (filter some? shared)) :transfers (count items) :ns ns
          :bytes (reduce + (map (comp width :file) items))})
       (catch Throwable e
-        (doseq [[_ t] (vals @leases)] (mem/release! owner t))
-        (pool/return-pages! p ctx pages)
+        (doseq [ps (vals @parts) [_ t] ps] (mem/release! owner t))
+        (pool/return-pages! p ctx fresh)
         (throw e)))))

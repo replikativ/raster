@@ -158,39 +158,80 @@ layout and the identities, not the encoding of the manifest.
 
 ## Provider realizations
 
-### Snapshot format
+### Content-addressed store
 
-[kv_snapshot.clj](kv_snapshot.clj) implements the format guidance. A header
-region of whole 4096-byte pages holds the magic `RSTRKV02`, the manifest
-length as a little-endian int32 and a Boring manifest. The manifest records
-the format version, dtype, byte order, layout, d, token ids, start position,
-header size and each slab's root, offset and length. One slab per root
-follows, token-major `[token][d]`, starting at a 4096-aligned offset and
-zero-padded to the next one. The file length is a multiple of 4096. The
-identity is the SHA-256 of the whole file, which is also its name.
-Token-major slabs do not depend on the exporter's page size or placement,
-and the cases restore into a pool with a different page size.
+[kv_snapshot.clj](kv_snapshot.clj) stores routes as chunks, packs and route
+manifests.
 
-Export attaches a persistent root and writes the header and padding as one
-host write. It copies each contiguous run of physical pages, so the file
-carries the pool's versions until sealing. It then persists the whole root
-with `force` and hashes it under the same lease. Finally it seals with the
-hash, closes, makes the file read-only, renames it atomically and syncs the
-directory. Exporting the same route twice yields the same identity and no
-new file.
+* **Chunk.** The rows of one logical page across every root. Its identity
+  is the SHA-256 of a geometry tag (dtype, byte order, d, root count, rows)
+  followed by those rows, root by root. Chunks are hashed independently, in
+  parallel.
+* **Pack.** A write-once file of chunks. A header region of whole 4096-byte
+  pages holds the magic `RSTRKP03`, the manifest length as a little-endian
+  int32 and a Boring manifest listing each chunk's identity and rows. One
+  slab per root follows, starting 4096-aligned, with the pack's chunks for
+  that root back to back as `[row][d]` float32. Slabs are zero-padded. The
+  pack's identity is the SHA-256 of its header region. The header commits
+  to every chunk identity and padding must be zero, so the identity fixes
+  every byte. The file is named by it.
+* **Route.** A small Boring file with token ids, the start position and,
+  for every logical page, its chunk identity, pack and index. It is named
+  by the SHA-256 of its bytes.
 
-Import maps the file and checks the magic and the manifest against the
-pool geometry before any transfer. It optionally verifies the hash, then
-attaches a sealed root `[:snapshot cid]`.
+A fork's route refers to its parent's chunks, so a shared prefix is stored
+once. The store's index from chunk to pack location is rebuilt from pack
+headers when the directory is opened.
+
+Export takes the pool's page size as the chunk size. A page whose chunk the
+pool knows (see residency below) and the store holds is referenced without
+being downloaded or hashed. Only the remaining chunks go into a new pack. A
+pack is written through a persistent D2 root:
+
+1. One copy per contiguous run of physical pages.
+2. Parallel chunk hashes, under a lease of the data region.
+3. The header, as a host write.
+4. Persist with `force` over the whole root.
+5. The header hash under the same lease, then seal, close, make the file
+   read-only, rename atomically and sync the directory.
+
+The route file follows the same write, force and rename discipline.
+Exporting an unchanged route again writes nothing and returns the same
+identity.
+
+Opening a pack maps it, checks the magic, the manifest against the pool
+geometry and the header hash against the name, and attaches a sealed root
+`[:pack cid]`. `verify!` hashes chosen chunks in parallel and checks the
+padding.
+
+### Residency
+
+The pool keeps a hint for each page: its first `rows` rows hold chunk
+`cid`, together with the D2 versions of those rows when the hint was
+recorded. A hint is honoured only while the versions are unchanged. Every
+write gets a fresh ticket, including the poison of a freed page, and
+content versions name immutable bytes. So an honoured hint cannot name
+stale bytes, however the hints are maintained. Export and restore record
+hints, and freeing a page discards them.
+
+When chunk and page sizes agree, restore shares every chunk still resident
+in a routed page, as a fork shares pages. It retains the rows of each root
+in one transaction, all or none. Appending into a shared partial page goes
+through the existing copy-on-write. Other chunks are transferred into fresh
+pages. Chunk and page sizes may differ. Transfers are cut at page
+boundaries, and pieces landing in one page are joined into one lease.
 
 ### Restore realizations
 
-[host_transfer.clj](host_transfer.clj) restores a snapshot into fresh pool
-pages. It plans one transfer per contiguous run of physical pages, or one
-per page, and runs a realization. Each published lease is narrowed to one
-lease per page, as appended rows hold, before the route is installed. On
-failure every lease is released and the pages are poisoned before they
-return. A page whose poison is refused is withheld.
+[host_transfer.clj](host_transfer.clj) restores a route. It shares the
+resident chunks and plans transfers for the rest into fresh pool pages:
+one transfer per contiguous run of the same pack and root, or one per
+piece, and cut at page boundaries. A realization runs the plan. Each
+published lease is narrowed to one lease per page, as appended rows hold,
+and pieces landing in one page are joined. Then the route is installed. On
+failure every lease is released, shared leases included, and fresh pages
+are poisoned before they return. A page whose poison is refused is
+withheld.
 
 | Realization | Completion facts | Notes |
 |---|---|---|
@@ -220,38 +261,64 @@ registered directly.
 
 [snapshot_cases.clj](snapshot_cases.clj) builds three routes in one session.
 They have interleaved pages, a fork sharing a partial page and a
-copy-on-write. It exports all three, then restores them in fresh sessions,
-one per realization, in a different order and into different physical
-pages. Each restore is checked three ways.
+copy-on-write. Export is checked by counting downloads:
 
-* For the first and last byte of every restored page, the D2 version is
-  `[:content cid offset]` at the slab offset, and each page is one run.
+* both fresh routes store every chunk, with one download per run and root;
+* the fork stores only its tail, one download per root, and refers to the
+  prefix without reading it;
+* exporting a route again writes nothing and returns the same identity;
+* the store holds exactly three packs.
+
+Each realization then restores the routes in a fresh session, in reverse
+order and into different physical pages. The last route shares its two
+resident prefix pages with the fork's restore, and seven distinct pages
+hold the three routes. Each restore is checked three ways.
+
+* For every restored row, the D2 version is `[:content pack offset]` at
+  that row's slab offset, or the page's own write where it was copied.
 * Every pool byte matches the routes bit for bit, and unrouted bytes stay
   NaN.
 * One more decode step on all three lanes matches the FP64 reference.
 
+Two more sessions use the same store with other page sizes. One uses
+8-row pages, which join the pieces of two chunks per page. The other uses
+2-row pages handed out in interleaved order, which cuts each chunk across
+scattered pages.
+
 The cases also cover the following refusals and recoveries:
 
-* re-export to the same identity;
-* a tampered copy refused under its name;
-* a manifest for another geometry;
+* a flipped chunk byte, refused by that chunk's identity while the other
+  chunks still verify;
+* a flipped header byte, refused at open;
+* nonzero padding;
+* manifests and routes for another geometry;
 * writes to a sealed root;
+* a residency hint after its page is poisoned, and after the page is freed
+  and rewritten by another route;
 * a restore into a page with a conflicting reservation, which rolls back
   and withholds that page;
 * an unregistered source for direct restore;
 * a ring slot rewrite while its device copy is outstanding;
 * unregistration while a DMA read is outstanding;
-* close while pinned;
-* a restore into a pool with page size 8.
+* close while pinned.
 
-OpenCL realizes the inherited path only and runs 280 assertions. CUDA runs
-all four realizations, with direct both coalesced and per page, in 810
-assertions. Four deliberate defects were each detected:
+OpenCL realizes the inherited path only and runs 707 assertions. CUDA runs
+all four realizations, with direct both coalesced and per page, in 1,801
+assertions. These deliberate defects were each detected:
 
-* a device offset one row off (42 failures);
-* ring slot reuse without waiting for its event (D2 refuses the reuse);
-* export reading the wrong root (58 failures);
-* a wrong page mapping for ring chunks (narrowing refused).
+* a device offset one row off;
+* ring slot reuse without waiting for its event, which D2 refuses;
+* export reading the wrong root;
+* a wrong page mapping for ring chunks, where narrowing is refused;
+* residency trusted without comparing versions, which the reallocation
+  case catches;
+* a transfer cut that ignores page boundaries, which install refuses in
+  the scattered 2-row session.
+
+One mutant is equivalent. Export joins consecutive chunks into one copy
+only when the earlier page is full. Every page of a route except the last
+is full, so removing that test changes nothing observable. It stays as a
+statement of the assumption.
 
 ```sh
 design/v0.3/check-snapshot opencl
@@ -261,45 +328,58 @@ KVSNAP_DIR=$HOME/.cache/raster-kvsnap design/v0.3/check-snapshot cuda --probe
 
 ### Throughput
 
-The [probe](snapshot_probe.clj) restores one 1008-token route of 8 layers
-at d = 1024 with 16-token pages, a 63 MiB snapshot. It reports the median of
-five runs. A cold run evicts the file with `posix_fadvise` first. `/tmp` is
-tmpfs on this machine, where `force` and eviction mean nothing, so the probe
-writes to `KVSNAP_DIR` on ext4.
+The [probe](snapshot_probe.clj) exports one 1008-token route of 8 layers
+at d = 1024 with 16-token pages: 63 chunks in one 63 MiB pack. It then
+restores the route, reporting the median of five runs per realization. A
+cold run evicts the pack with `posix_fadvise` first. `/tmp` is tmpfs on this
+machine, where `force` and eviction mean nothing, so the probe writes to
+`KVSNAP_DIR` on ext4. The machine has 12 hardware threads and was shared
+with other work, so the figures vary by roughly 20% between runs.
 
 The measured ceilings on this PCIe Gen3 link are:
 
 * 10.7 GB/s from pinned memory;
 * 6.9 GB/s pageable;
-* 7.2 GB/s for a single-threaded host copy.
+* 7.2 GB/s for a single-threaded host copy;
+* 430 MB/s of SHA-256 per core, because this CPU has no SHA extensions.
 
-With 16 coalesced transfers:
+| Store operation | 1 hash thread | 8 hash threads |
+|---|---:|---:|
+| Export, fresh | 306 ms | 145 ms |
+| Open and verify every chunk, warm | 140 ms | 32 ms |
+| Open and verify every chunk, cold | | 53 ms |
+| Export of a fork, all 63 chunks reused | | 9 ms |
+
+Export with eight threads is bound by the download and the write through
+the mapping. A fork's export downloads and hashes nothing: it writes only
+the route file. Before chunking, export took 335 ms and verification
+143 ms. A restore in which every chunk is resident shares 63 pages with no
+transfers. Restoring and dropping it takes 22 ms. Almost all of that is one
+lease per page and root on the way in and out (see below).
+
+Restore with 16 coalesced transfers:
 
 | Realization | Warm restore | Cold restore | Registration, warm / cold |
 |---|---:|---:|---:|
-| Inherited | 80 ms, 0.83 GB/s | 112 ms | |
-| Pageable | 16.9 ms, 3.9 GB/s | 49 ms | |
-| Staged, 4 × 2 MiB ring | 27 ms, 2.5 GB/s | 56 ms | |
-| Direct, private mapping | 12.4 ms, 5.3 GB/s | 12.1 ms | 23 / 47 ms |
+| Inherited | 65 ms, 1.0 GB/s | 99 ms | |
+| Pageable | 15.6 ms, 4.2 GB/s | 51 ms | |
+| Staged, 4 × 2 MiB ring | 22 ms, 3.0 GB/s | 58 ms | |
+| Direct, private mapping | 11.5 ms, 5.7 GB/s | 11.4 ms | 21 / 46 ms |
 
-With 1008 per-page transfers, inherited takes 1,265 ms, pageable 85 ms,
-staged 171 ms and direct 70 ms.
+With 1008 per-page transfers, inherited takes 1,249 ms, pageable 88 ms,
+staged 161 ms and direct 69 ms.
 
-* **Inherited.** The per-call pinned allocation dominates, at 1.25 ms per
+* **Inherited.** The per-call pinned allocation dominates, at 1.2 ms per
   transfer.
 * **One-shot restore.** Pageable is fastest on this machine. Direct
   registration copies more than direct DMA saves.
-* **Repeated restore.** Direct wins when the same snapshot is restored
-  again while registered, as for a shared prefix. Of its 12 ms, the DMA
-  takes 6 ms at the link ceiling and narrowing to per-page leases about
-  5 ms.
-* **Staged.** The single-threaded host copy (about 9 ms) and the
-  bookkeeping run serially, so the ring does not beat the driver's internal
-  staging here. Its value is an explicit, plannable bound on pinned memory.
-* **Cold reads.** Reading from disk adds about 33 ms for 63 MiB.
-* **Export and verification.** Both are dominated by SHA-256 at 430 MB/s,
-  because this CPU has no SHA extensions. Opening with verification takes
-  143 ms, and export takes 335 ms.
+* **Repeated restore.** Direct wins when the same pack is restored again
+  while registered. Of its 11.5 ms, the DMA takes about 5.5 ms, near the
+  link ceiling, and narrowing to per-page leases about 5 ms.
+* **Staged.** The single-threaded host copy and the bookkeeping run
+  serially, so the ring does not beat the driver's internal staging here.
+  Its value is an explicit, plannable bound on pinned memory.
+* **Cold reads.** Reading from disk adds about 35 ms for 63 MiB.
 
 The first probe exposed a scaling defect in D2 admission, which scanned
 every use of a root. A streamed restore keeps each copy's read on the
@@ -310,6 +390,13 @@ lease spans are coverage counts in coalesced runs, like versions. The
 differential suite checks after every step that the indices equal those
 derived from the uses, and two index mutations were detected. The same
 restore now takes 69 ms.
+
+Sharing and dropping a route take one lease per page and root.
+`retain-all!` admits a set of leases in one transition, all or none, and
+`release-all!` releases a set, refusing stale or duplicate leases. Dropping
+the probe route fell from about 13 ms to 4 ms. A scripted case checks that
+a batch equals its sequential retains and that one conflicting, stale or
+duplicate lease leaves the owner unchanged.
 
 ## Reference model and evidence
 
@@ -341,12 +428,17 @@ clojure -J-Xmx1g -Sdeps '{:paths ["verified" "design/v0.3"]}' -M -m d2.owner-tes
 ## Not yet established
 
 * OpenCL realizes only the inherited path.
-* Snapshots do not share prefixes. Each stores its whole route, and restore
-  does not reuse resident pages with the same content. Per-page chunk
-  identities would provide both. A chunked hash would also spread the hash
-  across cores, and the hash dominates export and verification.
-* Narrowing to per-page leases costs about 5 µs per page. Run-length
-  leases in the pool would remove most of it.
+* Shared and narrowed pages cost one lease per page and root, about 6 µs
+  each, even when retained and released in one batch. A fully shared
+  restore spends most of its time there. Run-length leases need derived reads per run in the pool.
+* Freed pages lose their residency at once. Keeping clean freed pages as a
+  cache would let a restore after an eviction share them.
+* Export recognizes only chunks the pool recorded as resident. A page
+  written by decode is hashed and stored even if an identical chunk exists
+  in the store, since checking would require the hash anyway. The new pack
+  then holds a duplicate that the store index ignores.
+* Packs are never deleted. Garbage collection needs a reachability root
+  set of routes and a protocol against deleting a pack that is open.
 * Address-only pins model registration, but the page-locked budget is not
   modelled. Direct restore pins the whole file. The staging ring is
   bounded.
