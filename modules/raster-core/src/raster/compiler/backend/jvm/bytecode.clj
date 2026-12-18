@@ -3412,8 +3412,13 @@
                             :float  (.fstore code slot)
                             (.astore code slot)))
                         (if slot
+                          ;; A reference local is verified only by the cast above (or the
+                          ;; typed-interface wrapper guard). A tag whose class does not
+                          ;; resolve here emitted no cast, so later uses must cast.
                           (let [new-locs (assoc locs sym (cond-> {:slot slot :type t :hint tag
-                                                          :verified (boolean (and tag (not= tag 'Object)))}
+                                                          :verified (boolean (and tag (not= tag 'Object)
+                                                                                  (or (not= :ref t) reference-class
+                                                                                      (typed-interface? tag))))}
                                                          (= :ref t) (assoc :reference-class (or reference-class Object))))]
                             (retain-binding-context! ctx (count pairs) (dec @binding-idx) sym init locs (get new-locs sym))
                             (retain-reduction-observation! ctx :bound-scope
@@ -3652,9 +3657,6 @@
                                                              (.getMethods cls)))]
                                    (symbol (.getName (.getReturnType ^java.lang.reflect.Method m))))))
                              (catch Exception _ nil))))
-          ;; Skip checkcast when type is guaranteed by local hint
-          ;; (set by typed method params or prior checkcast in let*)
-            type-verified? (and (nil? obj-meta-tag) (some? obj-hint))
             src-ns (or (:source-ns ctx) *ns*)
             cls (when (and obj-tag (pos? (count (str obj-tag))))
                   (or (try (Class/forName (str obj-tag) false member-loader) (catch Exception _ nil))
@@ -3665,7 +3667,13 @@
                       ;; Reuse the compiler's class authority, not a name search.
                       (let [resolved (binding [*ns* src-ns]
                                        (types/tag->check-class (symbol (str obj-tag)) false))]
-                        (when-not (= Object resolved) resolved))))]
+                        (when-not (= Object resolved) resolved))))
+            ;; Skip the cast only when the local's own cast (or a typed
+            ;; parameter) proved a class assignable to the one accessed here.
+            type-verified? (and (nil? obj-meta-tag) (some? obj-hint) cls
+                                (:verified (get locals obj))
+                                (when-let [^Class proven (:reference-class (get locals obj))]
+                                  (.isAssignableFrom ^Class cls proven)))]
         (if-not cls
           (throw (ex-info (str "Cannot resolve class for: (. " obj " " meth-str ")")
                           {:obj obj :method meth-str}))
@@ -3959,7 +3967,10 @@
                 (try (.getField ^Class field-cls jvm-field-name) (catch Exception _ nil)))]
     (if field
       (let [obj-type (emit-form code obj-form locals ctx)
-            _ (when (and (= obj-type :ref) (not (:verified (get locals obj-form))))
+            _ (when (and (= obj-type :ref)
+                         (not (and (:verified (get locals obj-form))
+                                   (when-let [^Class proven (:reference-class (get locals obj-form))]
+                                     (.isAssignableFrom ^Class field-cls proven)))))
                 (.checkcast code (class-desc-of field-cls)))
             ^Class ftype (.getType ^java.lang.reflect.Field field)
             fcd (class-desc-of ftype)]

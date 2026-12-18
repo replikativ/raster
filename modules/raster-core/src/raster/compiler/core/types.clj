@@ -505,6 +505,19 @@
          (catch ClassNotFoundException _ nil))
     (ns-resolve source-ns tag)))
 
+(defn qualify-class-tag
+  "Name a class-valued tag independently of the namespace that reads it.
+   A simple name resolved in its defining namespace becomes the class name.
+   Primitive, array, interface and java.lang tags are already global."
+  [source-ns tag]
+  (if (and (symbol? tag) (nil? (namespace tag)))
+    (let [r (try (ns-resolve source-ns tag) (catch Exception _ nil))]
+      (if (and (class? r) (not (.isPrimitive ^Class r)) (not (.isArray ^Class r))
+               (not= "java.lang" (.getPackageName ^Class r)))
+        (symbol (.getName ^Class r))
+        tag))
+    tag))
+
 (defn tag->check-class
   "Resolve tag to the Class used in instanceof checks. The optional flag
    controls initialization for lookup-only compiler consumers; the default
