@@ -1,6 +1,7 @@
 (ns d2.owner
   "Experimental interval owner. No native calls or callbacks inside transitions.
-  Handles and operation tokens are local capabilities. Nil means refused.
+  Handles and operation tokens are local capabilities of type Token. Nil
+  means refused, including for malformed input.
 
   Runs map a start offset to the version of the bytes from there. A version
   is nil, an owned write {:write [id generation serial] :offset k} or
@@ -9,6 +10,10 @@
   a write keeps the identity of each byte. Copies carry versions to their
   destination. See
   external-memory.md and the b0.resident oracle.")
+
+(deftype Token [])
+
+(defn- token? [x] (instance? Token x))
 
 (defn- allocation [size generation]
   (when-not (and (integer? size) (<= 0 size Long/MAX_VALUE))
@@ -114,13 +119,11 @@
                   (not= mode :write) (update :shared cover span -1)))
     state))
 
-(defn- span-shape? [x]
-  (and (vector? x) (= 2 (count x)) (integer? (x 0)) (integer? (x 1))))
-
-(defn- acquire [state token id span mode]
-  (let [{:keys [size open? serial generation runs] :as a} (get-in state [:memory id])
-        [lo hi] (when (span-shape? span) span)]
-    (when (and open? lo (<= 0 lo hi size)
+(defn- acquire
+  "span is a parsed [lo hi] of longs with 0 <= lo <= hi."
+  [state token id [lo hi :as span] mode]
+  (let [{:keys [size open? serial generation runs] :as a} (get-in state [:memory id])]
+    (when (and open? (<= hi size)
                (not (and (= mode :write) (= :sealed (:origin a))))
                (or (= mode :write) (initialized? runs span))
                (not (conflict? a span mode)))
@@ -130,47 +133,85 @@
 
 ;; Requests
 ;;
-;; Caller collections are traversed once, before the transaction and outside
-;; its retry loop, into checked vectors. Transitions see only those vectors,
-;; so validation, placement and admission agree on the same request.
+;; Every caller input is parsed once, before the transaction and outside its
+;; retry loop, into fresh data rebuilt from scalar fields. Transitions see
+;; only parsed requests, so validation, placement and admission agree on one
+;; request, and no caller code runs inside a transaction. Handles must be
+;; Tokens before any lookup. Spans are fixed-precision [lo hi] with
+;; 0 <= lo <= hi, so width arithmetic cannot overflow. Sorted maps are
+;; refused, since keyword lookup in them can throw. Root IDs are values.
 
-(defn- ordered [f xs]
+(defn- index [x] (when (int? x) (long x)))
+
+(defn- parse-span [x]
+  (when (vector? x)
+    (let [n (count x)]
+      (when (= 2 n)
+        (let [lo (index (nth x 0)) hi (index (nth x 1))]
+          (when (and lo hi (<= 0 lo hi)) [lo hi]))))))
+
+(defn- plain-map? [m] (and (map? m) (not (sorted? m))))
+
+(defn- ordered
+  "Parse an ordered caller collection once: nil, sequential or an eduction."
+  [f xs]
   (when (or (nil? xs) (sequential? xs) (instance? clojure.core.Eduction xs))
     (let [v (mapv f xs)] (when (every? some? v) v))))
 
 (defn- read-request
   "A lease token, or {:lease t :span [lo hi]} for a subspan of it."
   [r]
-  (if (map? r)
-    (when (and (= #{:lease :span} (set (keys r))) (span-shape? (get r :span)))
-      {:lease (get r :lease) :span (get r :span)})
-    {:lease r}))
+  (cond (token? r) {:lease r}
+        (and (plain-map? r) (= 2 (count r)) (contains? r :lease) (contains? r :span))
+        (let [t (get r :lease) span (parse-span (get r :span))]
+          (when (and (token? t) span) {:lease t :span span}))))
 
 (defn- write-request [w]
-  (when (and (vector? w) (#{2 3} (count w)) (span-shape? (w 1))
-             (or (= 2 (count w)) (nat-int? (w 2))))
-    w))
+  (when (vector? w)
+    (let [n (count w)]
+      (when (#{2 3} n)
+        (let [id (nth w 0) span (parse-span (nth w 1)) k (when (= 3 n) (index (nth w 2)))]
+          (when (and span (or (= 2 n) (and k (<= 0 k))))
+            (if k [id span k] [id span])))))))
 
-(defn- view-request [v] (when (and (vector? v) (= 2 (count v)) (span-shape? (v 1))) v))
+(defn- view-request [v]
+  (when (vector? v)
+    (let [n (count v)]
+      (when (= 2 n)
+        (when-let [span (parse-span (nth v 1))] [(nth v 0) span])))))
+
+(defn- roots-request
+  "{id [generation size]} rebuilt from scalars."
+  [roots]
+  (when (plain-map? roots)
+    (let [parsed (mapv (fn [[id d]]
+                         (when (vector? d)
+                           (let [n (count d)]
+                             (when (= 2 n)
+                               (let [g (index (nth d 0)) size (index (nth d 1))]
+                                 (when (and g size) [id [g size]]))))))
+                       roots)]
+      (when (every? some? parsed) (into {} parsed)))))
 
 (defn- request [reads writes expected]
   (let [rs (ordered read-request reads)
         ws (ordered write-request writes)
-        placement (when (map? expected)
+        placement (when (plain-map? expected)
                     (let [er (ordered view-request (get expected :reads))
                           ew (ordered write-request (get expected :writes))
-                          roots (get expected :roots)]
-                      (when (and er ew (map? roots))
-                        {:reads er :writes ew :roots (into {} roots)})))]
+                          roots (roots-request (get expected :roots))]
+                      (when (and er ew roots)
+                        {:reads er :writes ew :roots roots})))]
     (when (and rs ws (or (nil? expected) placement))
       {:reads rs :writes ws :expected placement})))
 
 (defn- retain [s id span]
-  (let [t (Object.)]
+  (let [t (Token.)]
     (when-let [held (acquire s t id span :lease)]
       [(assoc-in held [:leases t] [id span]) t])))
 
-(defn retain! [o id span] (commit! o #(retain % id span)))
+(defn retain! [o id span]
+  (when-let [span (parse-span span)] (commit! o #(retain % id span))))
 
 (defn retain-all!
   "Retain several [id span] views in one transaction: all leases, in
@@ -184,14 +225,15 @@
                    [s out]))))))
 
 (defn fork! [o lease]
-  (commit! o (fn [s] (when-let [[id span] (get-in s [:leases lease])]
-                       (retain s id span)))))
+  (when (token? lease)
+   (commit! o (fn [s] (when-let [[id span] (get-in s [:leases lease])]
+                       (retain s id span))))))
 
 (defn narrow!
   "Atomically exchange an existing lease for ordered disjoint subranges
   of that same version. An empty selection releases the parent."
   [o lease spans]
-  (when (vector? spans)
+  (when-let [spans (when (and (token? lease) (vector? spans)) (ordered parse-span spans))]
     (commit! o
       (fn [s]
         (when-let [[id [lo hi]] (get-in s [:leases lease])]
@@ -199,21 +241,21 @@
                  remaining (seq spans) end lo tokens []]
             (if remaining
               (let [span (first remaining)]
-                (when (and (vector? span) (= 2 (count span)) (every? integer? span)
-                           (<= end (first span)) (< (first span) (second span))
+                (when (and (<= end (first span)) (< (first span) (second span))
                            (<= (second span) hi))
                   (when-let [[next-state token] (retain state id span)]
                     (recur next-state (next remaining) (second span) (conj tokens token)))))
               [state tokens])))))))
 
 (defn release! [o lease]
-  (commit! o (fn [s] (when-let [[id] (get-in s [:leases lease])]
-                       [(-> s (update :leases dissoc lease) (drop-use id lease)) true]))))
+  (when (token? lease)
+    (commit! o (fn [s] (when-let [[id] (get-in s [:leases lease])]
+                         [(-> s (update :leases dissoc lease) (drop-use id lease)) true])))))
 
 (defn release-all!
   "Release several leases in one transaction: all, or none if any is stale."
   [o leases]
-  (when-let [leases (ordered identity leases)]
+  (when-let [leases (ordered #(when (token? %) %) leases)]
    (commit! o (fn [s]
                (when (and (every? #(get-in s [:leases %]) leases) (apply distinct? nil leases))
                  [(reduce (fn [s l] (let [[id] (get-in s [:leases l])]
@@ -257,7 +299,7 @@
       (loop [state s todo (seq requests) accesses [] copies {}]
         (if-let [[mode arg] (first todo)]
           (let [[id span k] arg
-                t (Object.)]
+                t (Token.)]
             (when-let [next-state (acquire state t id span mode)]
               (recur next-state (next todo) (conj accesses [id t])
                      (if k
@@ -265,7 +307,7 @@
                          ;; Capture the source versions at admission.
                          (assoc copies t (pieces (get-in s [:memory sid :runs]) sspan)))
                        copies))))
-          (let [op (Object.)]
+          (let [op (Token.)]
             [(assoc-in state [:ops op] (merge {:phase :reserved :accesses accesses :copies copies} extra))
              op]))))))
 
@@ -280,10 +322,11 @@
 (defn persist!
   "Request durability of a leased range of a writable persistent root."
   [o lease]
-  (commit! o (fn [s]
+  (when (token? lease)
+   (commit! o (fn [s]
                (when-let [[id] (get-in s [:leases lease])]
                  (when (= :persistent (get-in s [:memory id :origin]))
-                   (reserve s {:reads [{:lease lease}] :writes []} {:persist true}))))))
+                   (reserve s {:reads [{:lease lease}] :writes []} {:persist true})))))))
 
 (defn- finish [s op accesses copies persist event]
   (reduce
@@ -325,7 +368,8 @@
   :publish returns owned leases in write order in the same commit.
   :reads-done retires the reads of a submitted operation early."
   [o op event]
-  (commit! o
+  (when (and (token? op) (keyword? event))
+   (commit! o
     (fn [s]
       (when-let [{:keys [phase accesses copies persist] :as entry} (get-in s [:ops op])]
         (case event
@@ -336,7 +380,7 @@
           :reject (when (= phase :reserved) (finish s op accesses copies persist event))
           (:complete :publish :failed) (when (#{:pending :unknown} phase)
                                          (finish s op accesses copies persist event))
-          nil)))))
+          nil))))))
 
 (defn close! [o id]
   (commit! o (fn [s] (let [{:keys [open? uses]} (get-in s [:memory id])]
@@ -352,8 +396,10 @@
 
 (defn attach!
   "Open a root with a declared origin, as b0.resident/attach."
-  [o id size {:keys [kind content]}]
-  (commit! o
+  [o id size descriptor]
+  (when (and (nat-int? size) (plain-map? descriptor))
+   (let [kind (get descriptor :kind) content (get descriptor :content)]
+    (commit! o
     (fn [s]
       (let [old (get-in s [:memory id])]
         (when (and (#{:owned :sealed :persistent} kind)
@@ -370,7 +416,7 @@
                          :persistent (if old
                                        (assoc base :origin :persistent :runs (:runs old) :durable (:durable old))
                                        (assoc base :origin :persistent :durable (sorted-map 0 nil)))))
-             true]))))))
+             true]))))))))
 
 (defn seal!
   "Freeze a fully durable persistent root under a content identity."

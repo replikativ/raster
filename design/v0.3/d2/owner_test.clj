@@ -449,19 +449,29 @@
           #(o/attach! % :s 4 {:kind :sealed :content false}))
     (lease! :s :s [0 4])
     (let [[x y] (@handles :s)]
-      (doseq [span [1 [0] [0 5] [3 1] nil]]
-        (step #(ref/reserve % [{:lease x :span span}] []) #(o/reserve! % [{:lease y :span span}] [])))
+      (doseq [span [1 [0] [0 5] [3 1] nil [-1 1] [0 1N] [Long/MIN_VALUE 0]]]
+        (is (= [nil nil] (step #(ref/reserve % [{:lease x :span span}] [])
+                               #(o/reserve! % [{:lease y :span span}] [])))))
       (step #(ref/reserve % [{:lease (Object.) :span [0 1]}] [])
             #(o/reserve! % [{:lease (Object.) :span [0 1]}] []))
       ;; persist accepts only a lease, and only on a persistent root.
       (is (= [nil nil] (step #(ref/persist % {:lease x :span [0 1]}) #(o/persist! % {:lease y :span [0 1]}))))
       (is (= [nil nil] (step #(ref/persist % x) #(o/persist! % y))))
       ;; Other malformed reads, writes and handles are refused, not thrown.
-      (doseq [r [(sorted-map 3 2) {:lease x} {:lease x :span [0 1] :extra 1}]]
-        (is (= [nil nil] (step #(ref/reserve % [r] []) #(o/reserve! % [r] [])))))
-      (doseq [w [[[:x 1]] [(list :x [0 1])] [[:x [0 1] -1]] [[:x [0 1] 0 1]] {:x [0 1]} #{[:x [0 1]]}]]
+      (doseq [r [(fn [_] (sorted-map 3 2)) #(hash-map :lease %) #(hash-map :lease % :span [0 1] :extra 1)
+                 #(sorted-map :lease % :span [0 1]) (fn [_] (map inc [nil]))]]
+        (is (= [nil nil] (step #(ref/reserve % [(r x)] []) #(o/reserve! % [(r y)] [])))))
+      (doseq [w [[[:x 1]] [(list :x [0 1])] [[:x [0 1] -1]] [[:x [0 1] 0 1]] {:x [0 1]} #{[:x [0 1]]}
+                 [1] [{}] [[:x [0 1]] 1] [[:x [Long/MIN_VALUE 0]]]]]
         (is (= [nil nil] (step #(ref/reserve % [] w) #(o/reserve! % [] w)))))
+      ;; Copy widths are computed only on parsed, non-negative spans.
+      (is (= [nil nil] (step #(ref/reserve % [x] [[:x [Long/MIN_VALUE 0] 0]])
+                             #(o/reserve! % [y] [[:x [Long/MIN_VALUE 0] 0]]))))
+      (doseq [[n d] [[-1 {:kind :owned}] [nil {:kind :owned}] [1N {:kind :owned}]
+                     [4 (sorted-map 3 2)] [4 nil]]]
+        (is (= [nil nil] (step #(ref/attach % :q n d) #(o/attach! % :q n d)))))
       (is (= [nil nil] (step #(ref/release % (Object.)) #(o/release! % (Object.)))))
+      (is (= [nil nil] (step #(ref/fork % (map inc [nil])) #(o/fork! % (map inc [nil])))))
       (is (= [nil nil] (step #(ref/retain % :x 1) #(o/retain! % :x 1)))))
     ;; Sealed content is immutable even under a falsy identity.
     (drop! :s)
@@ -520,6 +530,47 @@
     (o/signal! o op :complete)
     (is (= 1 @n))
     (is (= [[0 {:content :c :offset 0}]] (o/versions o :d [0 1])))))
+
+(deftest handles-are-typed
+  ;; With nine live leases the lease table is a hash map. A lazy sequence
+  ;; passed as a handle must be refused without being hashed or realized.
+  (let [o (o/owner {:a 16})
+        init (o/reserve! o [] [[:a [0 16]]])
+        _ (o/signal! o init :submit)
+        leases (o/signal! o init :publish)
+        more (o/retain-all! o (repeat 9 [:a [0 16]]))
+        bad #(map inc [nil])]
+    (is (= 10 (count (into leases more))))
+    (is (nil? (o/release! o (bad))))
+    (is (nil? (o/fork! o (bad))))
+    (is (nil? (o/persist! o (bad))))
+    (is (nil? (o/narrow! o (bad) [[0 1]])))
+    (is (nil? (o/signal! o (bad) :submit)))
+    (is (nil? (o/reserve! o [(bad)] [])))
+    (is (nil? (o/release-all! o [(first leases) (bad)])))
+    (is (o/release-all! o (into leases more)))))
+
+(deftest requests-are-snapshots
+  ;; A span is rebuilt from its scalars: mutating a caller's backing array
+  ;; after admission changes nothing.
+  (let [o (o/owner {:a 4}) arr (object-array [0 1])
+        op (o/reserve! o [] [[:a (vec arr)]])]
+    (aset arr 0 1) (aset arr 1 2)
+    (o/signal! o op :submit)
+    (o/signal! o op :complete)
+    (is (some? (first (o/versions o :a [0 1]))))
+    (is (nil? (o/retain! o :a [1 2]))))
+  ;; Placement roots are parsed before the transaction. A descriptor that
+  ;; recycles the destination on its first traversal is checked as given.
+  (let [o (o/owner {:a 4}) n (atom 0)
+        roots {:a (eduction (map (fn [g] (when (= 1 (swap! n inc))
+                                           (o/close! o :a) (o/reopen! o :a))
+                                   g))
+                            [0 4])}
+        op (o/reserve! o [] [[:a [0 1]]] {:reads [] :writes [[:a [0 1]]] :roots roots})]
+    (is (= 0 @n))
+    (is (nil? op))
+    (is (some? (o/reserve! o [] [[:a [0 1]]] {:reads [] :writes [[:a [0 1]]] :roots {:a [0 4]}})))))
 
 (deftest read-within-lease
   ;; The lease pins [0 16); one operation reads only [4 8) of it.

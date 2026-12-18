@@ -502,10 +502,17 @@ such as halo reads, tiles or a partial page, need not match how the caller
 partitions its leases. Safety is unchanged: the lease already excludes
 writers over its whole span, and an outstanding read protects its own
 range after the lease is released. A copy's width is the read's width.
-The owner checks and copies caller collections once, before the
-transaction and outside its retry loop. Placement, width checks, generation
-checks and admission all use that copy. Malformed reads, writes and handles
-are refused, never thrown. `persist!` accepts only a lease. The [oracle](../../verified/b0/resident.clj)
+Every input is parsed once, before the transaction and outside its retry
+loop, into fresh data rebuilt from scalar fields: reads, writes, placement
+reads, writes and root generations, batch views and leases, and narrowed
+spans. Spans are fixed-precision `[lo hi]` with `0 <= lo <= hi`, so width
+arithmetic cannot overflow. Handles and operations are opaque tokens,
+checked by type before any lookup. Sorted maps are refused as requests and
+descriptors. Placement, width checks, generation checks and admission use
+only the parsed request, and no caller code runs inside a transaction.
+Malformed input is refused, never thrown, identically in oracle and owner.
+Root IDs remain caller values and must be immutable. `persist!` accepts
+only a lease. The [oracle](../../verified/b0/resident.clj)
 and [D2 owner](d2/owner.clj) implement the same rule.
 
 ### Fixed: versions are positional

@@ -125,10 +125,12 @@ generation, serial, open state and active use counts on two allocations for
 12 seeded traces of 500 actions each. Reads and copies name whole leases,
 contained subspans and spans leaving the lease. Some copy destinations have
 the wrong width. Targeted cases cover a partial copy that must not seal
-with stale durable bytes, malformed reads, writes and handles, a wrapped
-read passed to `persist!`, falsy sealed identities, and read, write and
-placement collections that change between traversals or during a retried
-transaction. It exercises writes near Long/MAX_VALUE,
+with stale durable bytes, malformed reads, writes, spans, handles and
+descriptors, overflowing copy widths, a wrapped read passed to `persist!`,
+falsy sealed identities, lazy sequences as handles in a hashed lease table,
+spans mutated through their backing array after admission, and read, write
+and placement collections that change between traversals or during a
+retried transaction. Every input is parsed once before the transaction. It exercises writes near Long/MAX_VALUE,
 races reversed multi-buffer reservations, duplicate publication and concurrent
 release against reserve. It injects preparation, submission and wait failures
 as well as a drained failure. The schedule affects assertion counts. The
