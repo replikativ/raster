@@ -36,7 +36,7 @@
         (when (and (seq? form) (= 'ns (first form)) (symbol? (second form)))
           (second form))))))
 
-(def source-dirs ["src" "modules/raster-core/src"])
+(def source-dirs ["src" "modules/raster-core/src" "modules/raster-compiler/src"])
 
 (defn- packaged-source-namespaces []
   (->> (mapcat #(file-seq (io/file %)) source-dirs)

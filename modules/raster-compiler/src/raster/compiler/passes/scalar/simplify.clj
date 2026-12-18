@@ -7,7 +7,7 @@
   cannot erase selected operand conversions or result rounding."
   (:require [pattern :refer [rule rule-list simplifier]]
             [pattern.nanopass.dialect :refer [=> dialects]]
-            [raster.compiler.ir.dialects]
+            [raster.compiler.ir.scalar-dialects]
             [raster.compiler.core.op-descriptor :as descriptor]
             [raster.compiler.passes.scalar.effects :as effects]))
 

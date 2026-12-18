@@ -75,4 +75,26 @@
            :tests [raster.compiler.passes.checkpoint-test]}
           {:owner :c1/workgroup
            :sources [raster.compiler.passes.workgroup]
-           :tests [raster.compiler.passes.workgroup-test]}]}]
+           :tests [raster.compiler.passes.workgroup-test]}
+          {:owner :c2/scalar-ir
+           :sources [raster.compiler.ir.scalar-dialects raster.compiler.ir.semantic-fingerprint
+                     raster.compiler.core.scalar-conversion]
+           :tests [raster.compiler.ir.scalar-dialects-test raster.compiler.ir.semantic-fingerprint-test
+                   raster.compiler.scalar-route-isolation-test]}
+          {:owner :c2/effects
+           :sources [raster.compiler.passes.scalar.effects]
+           :tests [raster.compiler.passes.scalar.effects-test]}
+          {:owner :c2/scalar-cleanup
+           :sources [raster.compiler.passes.scalar.cse raster.compiler.passes.scalar.dce]
+           :tests [raster.compiler.passes.scalar.cse-test raster.compiler.passes.scalar.dce-test]}
+          {:owner :c2/region-copy
+           :sources [raster.compiler.passes.region-copy]
+           :tests [raster.compiler.passes.region-copy-test]}
+          {:owner :c2/local-values
+           :sources [raster.compiler.passes.scalar.soa-lower]
+           :tests [raster.compiler.passes.scalar.soa-lower-test]}
+          {:owner :c2/partial-evaluation
+           :sources [raster.compiler.passes.scalar.simplify raster.compiler.passes.scalar.pe
+                     raster.compiler.passes.scalar.rewalk]
+           :tests [raster.compiler.passes.scalar.simplify-test raster.compiler.simplify-test
+                   raster.compiler.pe-test raster.compiler.passes.scalar.rewalk-test]}]}]

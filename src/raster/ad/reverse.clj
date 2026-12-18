@@ -203,6 +203,15 @@
           (identical? (:root approved-grad-acc-definition) (.getRawRoot ^clojure.lang.Var v))
           (= (:metadata approved-grad-acc-definition) (meta v))))))
 
+;; grad-acc ALWAYS returns a fresh value — a passed-through input, a fresh clone it
+;; mutates locally, or numeric/+ — and NEVER mutates a caller-owned buffer, so it is
+;; externally pure. Beichte can't see through the (.isArray)/aclone branches and
+;; defaults it to :io, which would pin a DEAD gradient (e.g. the unused input
+;; gradient dx in a single LoRA/QLoRA train step: value+grad computes every arg's
+;; gradient, but the step only consumes dA/dB) so DCE couldn't drop it, and it then
+;; defeats resident GPU extraction (a non-kernel array op).
+(effects/register-effects! {#'grad-acc :pure})
+
 ;; A common retained tag describes the payload carrier, not its presence, and
 ;; mixed scalar/array operands broadcast to the array, so no single arg decides.
 (op/register-result-type! 'raster.ad.reverse/grad-acc :common-arg-tag)

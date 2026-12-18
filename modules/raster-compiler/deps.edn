@@ -1,6 +1,8 @@
 {:paths ["src"]
  :deps {org.clojure/clojure {:mvn/version "1.12.0"}
-        org.replikativ/pattern {:mvn/version "1.0.452"}}
+        org.replikativ/pattern {:mvn/version "1.0.452"}
+        org.replikativ/beichte {:mvn/version "0.2.13"}
+        raster/raster-core {:local/root "../raster-core"}}
  :aliases
  {:test {:extra-paths ["test"]
          :extra-deps {io.github.cognitect-labs/test-runner

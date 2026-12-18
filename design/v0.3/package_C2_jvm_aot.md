@@ -54,8 +54,15 @@ Not in C2, each with its reason:
    `inline` is 1,939 lines and splits by phase when ported (R8).
 3. Make the effect registry open. Owners register their operations. The
    compiler loads no `dl` namespace (R1).
-4. `local-products` reaches `passes.parallel.scalar-expression-body`. Move
-   only the scalar facts it uses.
+4. `local-products` (300 lines) mixes two responsibilities. Presence
+   refinement and replacement of nonescaping local vectors belong to the
+   scalar route. The projection of an approved accumulation onto addition
+   is an AD client: it requires `raster.ad.accumulation`, and it is the
+   only consumer of the result types that come from the KernelBody lowerer
+   (`scalar-expression-body`, V5). Split it. The scalar part moves to the
+   compiler and asks `normal-return` for presence. The projection stays
+   with AD and installs itself through the registration point of cut 2.
+   No second typing check is written.
 5. The compiler takes hardware as data and never probes a driver (§5.3).
    The JVM route reaches no launch planning. Record the probe in
    `segop` and `opencl-pass/derive-param-types` in `pipeline` as D1

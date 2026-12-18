@@ -1,5 +1,6 @@
 (ns raster.compiler.passes.scalar.dce-test
   (:require [clojure.test :refer [deftest testing is]]
+            [raster.compiler.core.op-descriptor :as descriptor]
             [raster.compiler.passes.scalar.dce :as dce]
             [raster.compiler.passes.scalar.effects :as effects]))
 
@@ -243,6 +244,14 @@
 ;; Declared output buffer of a mutating op (the frozen-weight dW leak)
 ;; ================================================================
 
+;; The contract of a foreign in-place GEMM, declared as raster.linalg.blas declares
+;; dgemm!/dgemm-tn!: argument 2 (C) is the only buffer it writes. The symbols do not
+;; resolve, so effect analysis has no local-only proof for them, as for native code.
+(doseq [op '[foreign.blas/dgemm! foreign.blas/dgemm-tn!]]
+  (descriptor/register-buffer-semantics! op {:allocates? false :in-place-arg 2
+                                             :mutating? true})
+  (descriptor/register-buffer-write! op :accumulate 2))
+
 (deftest declared-output-arg-narrows-mutation-targets-test
   ;; A mutating op that DECLARES its output buffer writes exactly that argument; the
   ;; other operands are read-only. Treating them as mutation targets kept DEAD calls
@@ -250,12 +259,11 @@
   ;; A/B operands are of course live elsewhere. That is how a LoRA backward computed
   ;; full weight gradients for FROZEN weights (7 :tn GEMMs per gemma layer) whose
   ;; value+grad slots nobody ever reads.
-  (require 'raster.linalg.blas)                ;; registers dgemm!'s :in-place-arg 2
   (let [emt @#'dce/extract-mutation-targets]
     (testing "a cblas gemm mutates ONLY its C argument"
-      (is (= '#{dW} (emt '(raster.linalg.blas/dgemm-tn! dy x dW out-f batch in-f 1.0 0.0)))
+      (is (= '#{dW} (emt '(foreign.blas/dgemm-tn! dy x dW out-f batch in-f 1.0 0.0)))
           "dy and x are read-only operands, not mutation targets")
-      (is (= '#{dx} (emt '(raster.linalg.blas/dgemm! dy W dx batch out-f in-f 1.0 0.0)))))
+      (is (= '#{dx} (emt '(foreign.blas/dgemm! dy W dx batch out-f in-f 1.0 0.0)))))
 
     (testing "an undeclared mutating op keeps the conservative any-arg approximation"
       (is (contains? (emt '(some.ns/unknown-mutator! a b c)) 'a))
@@ -266,17 +274,16 @@
   ;;   dW_buf = (alloc)              ; fresh
   ;;   _      = (dgemm-tn! dy x dW_buf …)
   ;; with dy/x live (they feed the gradients we DO read) but dW_buf read by nobody.
-  (require 'raster.linalg.blas)
   (let [form '(let* [dx_buf (clojure.core/double-array 8)
-                     _1 (raster.linalg.blas/dgemm! dy W dx_buf 2 2 2 1.0 0.0)
+                     _1 (foreign.blas/dgemm! dy W dx_buf 2 2 2 1.0 0.0)
                      dW_buf (clojure.core/double-array 8)
-                     _2 (raster.linalg.blas/dgemm-tn! dy x dW_buf 2 2 2 1.0 0.0)]
+                     _2 (foreign.blas/dgemm-tn! dy x dW_buf 2 2 2 1.0 0.0)]
                     dx_buf)
         {:keys [form stats]} (dce/eliminate-dead-bindings form)
         kept (set (map first (partition 2 (second form))))]
     (testing "the foreign GEMM lacks a complete local-only effect proof"
       (is (= :io (:effect (effects/descriptor
-                           '(raster.linalg.blas/dgemm-tn! dy x dW_buf 2 2 2 1.0 0.0)))))
+                           '(foreign.blas/dgemm-tn! dy x dW_buf 2 2 2 1.0 0.0)))))
       (is (contains? kept 'dW_buf))
       (is (contains? kept '_2))
       (is (= 0 (:bindings-removed stats))))

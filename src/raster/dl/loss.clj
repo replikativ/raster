@@ -15,7 +15,8 @@
             [raster.math :as m]
             [raster.numeric :as n]
             [raster.ad.templates :as tmpl]
-            [raster.compiler.core.op-descriptor :as descriptor]))
+            [raster.compiler.core.op-descriptor :as descriptor]
+            [raster.compiler.passes.scalar.effects :as effects]))
 
 ;; ================================================================
 ;; MSE Loss: mean((pred - target)^2)
@@ -248,6 +249,20 @@
                                           [(update ctx :bindings into
                                                    [dp (list 'raster.dl.loss/l1-loss-backward adjoint pred target n)])
                                            [dp nil nil]]))})
+
+;; ================================================================
+;; Effect contracts
+;; ================================================================
+
+;; The forward loss reductions are pure: each reduces over pred/target with no IO
+;; or buffer mutation. Beichte cannot see through the (All [T]) dispatch var to its
+;; reduce! body and would default them to :io, which pins the DEAD value+grad
+;; primal (e.g. the mse-loss forward emitted alongside the gradients but unused when
+;; the caller computes its own loss) so DCE can't drop it, and it then leaks a
+;; resident forward array into a host scalar closure on the GPU-resident path. The
+;; *-backward helpers allocate + aset (:local) and are intentionally not declared.
+(effects/register-effects! {#'mse-loss :pure #'cross-entropy-loss :pure
+                            #'huber-loss :pure #'l1-loss :pure})
 
 ;; ================================================================
 ;; Compiler descriptors for buffer fusion

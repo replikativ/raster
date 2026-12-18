@@ -25,7 +25,7 @@
   3. Names the gradient outputs (one per active param)
   4. Appends SGD weight update calls: (nc/axpy! (- lr) d_Wi Wi)"
   (:require [raster.ad.tangent :as tangent]
-            [raster.compiler.ir.dialects :as dialects]
+            [raster.compiler.ir.scalar-dialects :as dialects]
             [raster.compiler.ir.form :as form]))
 
 (def ^:dynamic *flatten-dtype*

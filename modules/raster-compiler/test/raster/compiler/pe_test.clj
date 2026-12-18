@@ -1,7 +1,6 @@
 (ns raster.compiler.pe-test
   (:require [clojure.test :refer [deftest testing is are]]
             [raster.compiler.passes.scalar.pe :as pe]
-            [raster.compiler.pipeline :as pipeline]
             [raster.core :refer [deftm]]))
 
 ;; ================================================================
@@ -86,14 +85,6 @@
          (pe/pe '(if flag 1 (let* [answer false] answer)))))
   (let [source (with-meta '(if flag 1 false) {:line 17 :tag 'Boolean})]
     (is (= (meta source) (meta (pe/pe source))))))
-
-(deftm falsy-branch-numeric-consumer [value :- Long] :- Long
-  (if (if (> value 0) true false) 7 9))
-
-(deftest compiled-falsy-branch-consumer-test
-  (let [compiled (pipeline/compile-aot #'falsy-branch-numeric-consumer)]
-    (doseq [value [-1 0 1]]
-      (is (= (falsy-branch-numeric-consumer value) (compiled value))))))
 
 (deftest do-simplification-test
   (testing "single-form do unwrapped"

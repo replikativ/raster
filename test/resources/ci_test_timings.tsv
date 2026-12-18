@@ -287,7 +287,7 @@ test/raster/compiler/passes/scalar/resolve_alength_test.clj	15
 test/raster/compiler/passes/scalar/rewalk_test.clj	30
 test/raster/compiler/passes/scalar/scope_capture_test.clj	26
 test/raster/compiler/passes/scalar/simplify_test.clj	94
-test/raster/compiler/passes/scalar/soa_lower_test.clj	678
+test/raster/compiler/passes/scalar/soa_lower_wasm_test.clj	678
 test/raster/compiler/passes/scalar/typed_arithmetic_simplification_test.clj	46
 test/raster/compiler/pe_test.clj	103
 test/raster/compiler/pipeline_e2e_test.clj	7407

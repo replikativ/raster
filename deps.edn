@@ -1,4 +1,4 @@
-{:paths ["src" "modules/raster-core/src"]
+{:paths ["src" "modules/raster-core/src" "modules/raster-compiler/src"]
  ;; Use the official Apache endpoint after repeated repo1.maven.org HTTP 429s in CI.
  ;; The repository id and artifact coordinates are unchanged; Clojars remains a default repo.
  :mvn/repos {"central" {:url "https://repo.maven.apache.org/maven2/"}}

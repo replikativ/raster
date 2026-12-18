@@ -12,7 +12,8 @@
    exceptional control transfer.
 
    The raster context pre-registers raster.numeric and raster.math vars
-   as :pure so beichte doesn't need to analyze their source each time."
+   as :pure so beichte doesn't need to analyze their source each time.
+   Other operation owners declare their contracts with `register-effects!`."
   (:require [beichte.core :as b]
             [beichte.registry :as beichte-registry]
             [clojure.walk :as walk]
@@ -24,7 +25,36 @@
             [raster.compiler.core.util :as util]
             [raster.compiler.ir.form :as form]))
 
-(defonce ^:private raster-context
+;; Effect contracts are owned by the namespaces that define the operations. Core
+;; numerics are declared here because every compiler client loads them; any other
+;; owner (a loss library, the AD runtime) calls `register-effects!` when it loads.
+;; The compiler never loads such an owner to discover its contracts: an operation
+;; that is not loaded cannot appear in a walked program.
+
+(def ^:private effect-levels #{:pure :local :mutation :io})
+
+(defonce ^:private registered-effects
+  ;; Var -> declared effect level, contributed by operation owners.
+  (atom {}))
+
+(declare descriptor-cache)
+
+(defn register-effects!
+  "Declare trusted effect contracts for `entries`, a map of Var to effect level
+   (:pure, :local, :mutation or :io). Owners call this when they load, for
+   operations whose contract Beichte cannot derive from source. A later
+   declaration for the same Var replaces the earlier one."
+  [entries]
+  (doseq [[v effect] entries]
+    (when-not (and (var? v) (contains? effect-levels effect))
+      (throw (ex-info "Effect declarations map Vars to effect levels"
+                      {:reason :invalid-effect-declaration :var v :effect effect}))))
+  (swap! registered-effects merge entries)
+  ;; Cached descriptors were proved against the earlier registry.
+  (.clear ^java.util.Map descriptor-cache)
+  nil)
+
+(defonce ^:private core-entries
   (delay
     (let [;; Register all raster.numeric and raster.math vars as :pure
           pure-entries
@@ -51,64 +81,33 @@
             (catch Exception e
               (binding [*out* *err*]
                 (println "WARNING: effects.clj failed to load raster.arrays -" (.getMessage e)))
-              {}))
-          ;; Register the pure FORWARD loss reductions as :pure. Each is a
-          ;; reduce over pred/target with no IO or buffer mutation, but beichte
-          ;; cannot see through the (All [T]) dispatch var to its reduce! body,
-          ;; so it conservatively defaults them to :io — which wrongly pins the
-          ;; DEAD value+grad primal (e.g. the mse-loss forward emitted alongside
-          ;; the gradients but unused when the caller computes its own loss) so
-          ;; DCE can't drop it, and it then leaks a resident forward array into a
-          ;; host scalar closure on the GPU-resident path. Only the forward
-          ;; reductions are registered — the *-backward helpers allocate + aset
-          ;; (:local), so they are intentionally excluded.
-          loss-entries
-          (try
-            (require 'raster.dl.loss)
-            (let [publics (ns-publics (the-ns 'raster.dl.loss))]
-              (into {} (keep (fn [[sym v]]
-                               (when (contains? '#{mse-loss cross-entropy-loss huber-loss l1-loss} sym)
-                                 [v :pure]))
-                             publics)))
-            (catch Exception e
-              (binding [*out* *err*]
-                (println "WARNING: effects.clj failed to load raster.dl.loss -" (.getMessage e)))
-              {}))
-          ;; Register raster.ad.reverse/grad-acc as :pure. It is the AD gradient-
-          ;; accumulation primitive (nil-safe a+b): it ALWAYS returns a fresh value —
-          ;; a passed-through input, a fresh clone it mutates locally, or numeric/+ —
-          ;; and NEVER mutates a caller-owned buffer, so it is externally pure. beichte
-          ;; can't see through the (.isArray)/aclone branches and defaults it to :io,
-          ;; which wrongly pins a DEAD gradient (e.g. the unused input gradient dx in a
-          ;; single LoRA/QLoRA train step: value+grad computes every arg's gradient, but
-          ;; the step only consumes dA/dB — the dx grad-acc is dead) so DCE can't drop
-          ;; it, and it then defeats resident GPU extraction (a non-kernel array op).
-          ad-entries
-          (try
-            (require 'raster.ad.reverse)
-            (let [publics (ns-publics (the-ns 'raster.ad.reverse))]
-              (into {} (keep (fn [[sym v]]
-                               (when (= 'grad-acc sym) [v :pure]))
-                             publics)))
-            (catch Exception e
-              (binding [*out* *err*]
-                (println "WARNING: effects.clj failed to load raster.ad.reverse -" (.getMessage e)))
-              {}))
-          raster-entries (merge pure-entries array-entries loss-entries ad-entries)
-          reg (b/extend-registry (b/default-registry) raster-entries)]
-      (b/make-context {:registry reg}))))
+              {}))]
+      (merge pure-entries array-entries))))
+
+(defonce ^:private context-cache
+  ;; {:declared registered-effects value, :context Beichte context}
+  (atom nil))
+
+(defn get-raster-context
+  "Return the declared Raster Beichte context. Its registry contains trusted
+   contracts: core numerics plus every owner's registered declarations. Mutable
+   helper analysis must use a fresh context."
+  []
+  (let [core @core-entries
+        declared @registered-effects
+        cached @context-cache]
+    (if (and cached (identical? declared (:declared cached)))
+      (:context cached)
+      (let [registry (b/extend-registry (b/default-registry) (merge core declared))
+            context (b/make-context {:registry registry})]
+        (reset! context-cache {:declared declared :context context})
+        context))))
 
 (defn init-raster-context!
   "Force initialization of the shared Raster Beichte context."
   []
-  @raster-context
+  (get-raster-context)
   nil)
-
-(defn get-raster-context
-  "Return the declared Raster Beichte context. Its registry contains trusted
-   contracts; mutable helper analysis must use a fresh context."
-  []
-  @raster-context)
 
 (defn- collect-locals
   "Collect free non-operator symbols from an expression for beichte's :locals.
@@ -136,7 +135,7 @@
 (defn analyze-var-effect
   "Analyze a var and return its effect level using fresh source evidence."
   [v]
-  (b/analyze-var v (b/make-context {:registry (:registry @raster-context)})))
+  (b/analyze-var v (b/make-context {:registry (:registry (get-raster-context))})))
 
 (defn- semantic-calls
   "Restore walker-devirtualized calls to the source-level operation recorded in
@@ -229,7 +228,7 @@
    Ordinary helpers, macros, special forms and interop need fresh analysis:
    Beichte's analyzed-Var cache is not a complete dependency footprint."
   [expr]
-  (let [registry (:registry @raster-context)]
+  (let [registry (:registry (get-raster-context))]
     (letfn [(proof [node]
               (cond
                 (seq? node)
@@ -277,7 +276,7 @@
   (try
     (let [semantic-expr (semantic-calls expr)
           locals (collect-locals semantic-expr)
-          context (b/make-context {:registry (:registry @raster-context)})
+          context (b/make-context {:registry (:registry (get-raster-context))})
           result (b/analyze-full semantic-expr context locals)
           result (if (map? result)
                    (update result :flags #(or % #{}))
