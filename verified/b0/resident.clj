@@ -17,7 +17,11 @@
 
 (defn content-stamps [cid n] (mapv #(vector :content cid %) (range n)))
 
-(defn executor [sizes]
+(defn executor
+  "A new executor over {id capacity}. Invalid configuration throws."
+  [sizes]
+  (when-not (and (map? sizes) (not (sorted? sizes)) (every? nat-int? (vals sizes)))
+    (throw (ex-info "Invalid capacities" {:sizes sizes})))
   (let [owner (Object.)]
     {:owner owner :ops {} :next 0
      :allocations (into {} (map (fn [[id n]] [id (assoc (fresh (m/allocation [owner id] n)) :origin :owned)])
@@ -62,7 +66,7 @@
   [s id n descriptor]
   (let [old (get-in s [:allocations id])
         {:keys [kind content]} (when (plain-map? descriptor) descriptor)]
-    (when (and (nat-int? n) (#{:owned :sealed :persistent} kind)
+    (when (and (nat-int? n) (keyword? kind) (#{:owned :sealed :persistent} kind)
                (or (nil? old)
                    (and (not (:open? old)) (= n (:size old)) (= kind (:origin old))
                         (or (not= kind :sealed) (= content (:sealed old)))))
@@ -216,8 +220,11 @@
             (assoc-in next [:ops op :tickets] left)
             (update next :ops dissoc op)))))))
 
+(defn- op? [s op]
+  (and (vector? op) (= 2 (count op)) (identical? (:owner s) (nth op 0)) (int? (nth op 1))))
+
 (defn signal [s op event]
-  (when-let [{:keys [tickets copies persist]} (get-in s [:ops op])]
+  (when-let [{:keys [tickets copies persist]} (and (op? s op) (keyword? event) (get-in s [:ops op]))]
     (if (= event :reads-done)
       (reads-done s op)
       (let [spans (mapv #(get-in s [:allocations (allocation-id %) :holds % :span]) tickets)]

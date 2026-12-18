@@ -558,8 +558,17 @@
     (aset arr 0 1) (aset arr 1 2)
     (o/signal! o op :submit)
     (o/signal! o op :complete)
-    (is (some? (first (o/versions o :a [0 1]))))
+    (let [[[_ v]] (o/versions o :a [0 1])]
+      (is (= 0 (:offset v)))
+      (is (some? (:write v))))
     (is (nil? (o/retain! o :a [1 2]))))
+  ;; The oracle also keeps the span it parsed.
+  (let [arr (object-array [0 1])
+        [s op] (ref/reserve (ref/executor {:a 4}) [] [[:a (vec arr)]])]
+    (aset arr 0 1) (aset arr 1 2)
+    (let [done (-> s (ref/signal op :submit) (ref/signal op :complete))]
+      (is (some? (get-in done [:allocations :a :bytes 0])))
+      (is (nil? (get-in done [:allocations :a :bytes 1])))))
   ;; Placement roots are parsed before the transaction. A descriptor that
   ;; recycles the destination on its first traversal is checked as given.
   (let [o (o/owner {:a 4}) n (atom 0)
@@ -571,6 +580,51 @@
     (is (= 0 @n))
     (is (nil? op))
     (is (some? (o/reserve! o [] [[:a [0 1]]] {:reads [] :writes [[:a [0 1]]] :roots {:a [0 4]}})))))
+
+(defn- moving-vector
+  "A two-element vector whose first traversal runs on-first and yields a,
+  and whose later traversals yield b."
+  [a b on-first]
+  (let [n (atom 0)]
+    (proxy [clojure.lang.APersistentVector] []
+      (count [] 2)
+      (nth
+        ([i] (let [k (swap! n inc)]
+               (when (= k 1) (on-first))
+               (nth (if (<= k 2) a b) i)))
+        ([i nf] (.nth ^clojure.lang.Indexed this (int i)))))))
+
+(deftest parsing-precedes-the-transaction
+  ;; Each input changes the owner on its first traversal. Parsed inside the
+  ;; retry loop, it would be traversed again and yield different values.
+  (let [o (o/owner {:a 4 :b 1})
+        init (o/reserve! o [] [[:a [0 4]]])
+        _ (o/signal! o init :submit)
+        [lease] (o/signal! o init :publish)
+        bump #(do (o/close! o :b) (o/reopen! o :b))
+        [part] (o/narrow! o lease [(moving-vector [0 1] [1 2] bump)])]
+    (is (some? (o/reserve! o [part] [] {:reads [[:a [0 1]]] :writes [] :roots {:a [0 4]}})))
+    (is (some? (o/reserve! o [] [[:a [2 3]]]
+                           {:reads [] :writes [[:a [2 3]]]
+                            :roots {:a (moving-vector [0 4] [1 4] bump)}})))))
+
+(deftest operations-and-arguments
+  (let [{:keys [step]} (paired {:x 4})]
+    ;; Nine outstanding operations make the operation table a hash map.
+    (dotimes [i 9] (step #(ref/reserve % [] [[:x [i i]]]) #(o/reserve! % [] [[:x [i i]]])))
+    (is (= [nil nil] (step #(ref/signal % (map inc [nil]) :submit) #(o/signal! % (map inc [nil]) :submit))))
+    (is (= [nil nil] (step #(ref/attach % :k 4 {:kind (map inc [nil])})
+                           #(o/attach! % :k 4 {:kind (map inc [nil])})))))
+  (is (thrown? clojure.lang.ArityException (ref/reserve (ref/executor {:x 1}) [] [] {})))
+  (is (thrown? clojure.lang.ExceptionInfo (ref/executor {:x -1})))
+  (is (thrown? clojure.lang.ExceptionInfo (o/owner {:x -1})))
+  (is (thrown? clojure.lang.ExceptionInfo (o/owner (sorted-map :x 1))))
+  (let [o (o/owner {:x 1})]
+    (doseq [span [[-1 0] [1 0] [0 1N] [0 2] [0 1 2] nil]]
+      (is (nil? (o/versions o :x span))))
+    ;; A non-callable driver callback is refused before any reservation.
+    (is (nil? (o/invoke! o [] [[:x [0 1]]] (constantly nil) nil (constantly :success))))
+    (is (o/close! o :x))))
 
 (deftest read-within-lease
   ;; The lease pins [0 16); one operation reads only [4 8) of it.

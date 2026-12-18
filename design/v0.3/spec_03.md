@@ -502,17 +502,28 @@ such as halo reads, tiles or a partial page, need not match how the caller
 partitions its leases. Safety is unchanged: the lease already excludes
 writers over its whole span, and an outstanding read protects its own
 range after the lease is released. A copy's width is the read's width.
-Every input is parsed once, before the transaction and outside its retry
-loop, into fresh data rebuilt from scalar fields: reads, writes, placement
-reads, writes and root generations, batch views and leases, and narrowed
-spans. Spans are fixed-precision `[lo hi]` with `0 <= lo <= hi`, so width
-arithmetic cannot overflow. Handles and operations are opaque tokens,
-checked by type before any lookup. Sorted maps are refused as requests and
-descriptors. Placement, width checks, generation checks and admission use
-only the parsed request, and no caller code runs inside a transaction.
-Malformed input is refused, never thrown, identically in oracle and owner.
-Root IDs remain caller values and must be immutable. `persist!` accepts
-only a lease. The [oracle](../../verified/b0/resident.clj)
+The input contract:
+
+* Every request is parsed once, before the transaction and outside its
+  retry loop, into fresh data rebuilt from scalar fields: reads, writes,
+  placement reads, writes and root generations, batch views and leases,
+  narrowed spans, attach kinds and version queries. Placement, width
+  checks, generation checks and admission use only the parsed request, so
+  no caller code runs inside a transaction.
+* Spans are fixed-precision `[lo hi]` with `0 <= lo <= hi`, so width
+  arithmetic cannot overflow. Sorted maps are refused as requests and
+  descriptors. `persist!` accepts only a lease. `invoke!` refuses
+  non-callable driver callbacks before reserving.
+* The owner's leases and operations are opaque tokens, checked by type
+  before any lookup. The oracle's handles are data by design; it checks
+  their shape and owner before lookup.
+* A malformed request is refused, never thrown, and oracle and owner refuse
+  the same requests.
+* Preconditions, not refusals: the receiver is an owner, constructors take
+  a map of natural capacities and throw otherwise, root IDs and content
+  identities are immutable values, and caller collections realize without
+  throwing. An exception raised while realizing one propagates before any
+  state changes. The [oracle](../../verified/b0/resident.clj)
 and [D2 owner](d2/owner.clj) implement the same rule.
 
 ### Fixed: versions are positional

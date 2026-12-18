@@ -130,7 +130,9 @@ descriptors, overflowing copy widths, a wrapped read passed to `persist!`,
 falsy sealed identities, lazy sequences as handles in a hashed lease table,
 spans mutated through their backing array after admission, and read, write
 and placement collections that change between traversals or during a
-retried transaction. Every input is parsed once before the transaction. It exercises writes near Long/MAX_VALUE,
+retried transaction, including inputs that change the owner on first
+traversal to force a retry. Every input is parsed once before the
+transaction; see the input contract in [spec §13](spec_03.md). It exercises writes near Long/MAX_VALUE,
 races reversed multi-buffer reservations, duplicate publication and concurrent
 release against reserve. It injects preparation, submission and wait failures
 as well as a drained failure. The schedule affects assertion counts. The

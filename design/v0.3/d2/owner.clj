@@ -16,12 +16,17 @@
 (defn- token? [x] (instance? Token x))
 
 (defn- allocation [size generation]
-  (when-not (and (integer? size) (<= 0 size Long/MAX_VALUE))
+  (when-not (nat-int? size)
     (throw (ex-info "Invalid byte capacity" {:size size})))
   {:size size :generation generation :open? true :serial 0
    :origin :owned :runs (sorted-map 0 nil) :uses {} :writes (sorted-map) :shared (sorted-map 0 0)})
 
-(defn owner [sizes]
+(defn owner
+  "A new owner over {id capacity}. Invalid configuration throws, like the
+  oracle's executor."
+  [sizes]
+  (when-not (and (map? sizes) (not (sorted? sizes)) (every? nat-int? (vals sizes)))
+    (throw (ex-info "Invalid capacities" {:sizes sizes})))
   (atom {:memory (update-vals sizes #(allocation % 0)) :ops {} :leases {}}))
 
 (defn- commit! [owner transition]
@@ -32,18 +37,22 @@
 
 ;; Versions
 
+(declare parse-span)
+
 (defn- shift [v d] (if (map? v) (update v :offset + d) v))
 
 (defn- value-at [runs p]
   (let [[s v] (first (rsubseq runs <= p))] (shift v (- p s))))
 
 (defn stamp-at
-  "The version of byte p in the oracle's per-byte notation."
+  "The version of byte p in the oracle's per-byte notation. runs come from
+  the owner's own state; this is a test helper."
   [runs p]
-  (let [v (value-at runs p)]
+  (when (nat-int? p)
+   (let [v (value-at runs p)]
     (cond (contains? v :content) [:content (:content v) (:offset v)]
           (contains? v :write) [:write (:write v) (:offset v)]
-          :else v)))
+          :else v))))
 
 (defn- pieces
   "The versions of [lo hi) as offsets relative to lo."
@@ -56,7 +65,9 @@
   equal bytes, because every write gets a fresh ticket and content
   versions name immutable bytes."
   [o id span]
-  (when-let [runs (get-in @o [:memory id :runs])] (pieces runs span)))
+  (when-let [[_ hi :as span] (parse-span span)]
+    (let [{:keys [runs size]} (get-in @o [:memory id])]
+      (when (and runs (<= hi size)) (pieces runs span)))))
 
 (defn- initialized? [runs span]
   (every? (comp some? second) (pieces runs span)))
@@ -399,7 +410,9 @@
   [o id size descriptor]
   (when (and (nat-int? size) (plain-map? descriptor))
    (let [kind (get descriptor :kind) content (get descriptor :content)]
-    (commit! o
+    (when (and (keyword? kind) (#{:owned :sealed :persistent} kind)
+               (or (not= kind :sealed) (some? content)))
+     (commit! o
     (fn [s]
       (let [old (get-in s [:memory id])]
         (when (and (#{:owned :sealed :persistent} kind)
@@ -416,7 +429,7 @@
                          :persistent (if old
                                        (assoc base :origin :persistent :runs (:runs old) :durable (:durable old))
                                        (assoc base :origin :persistent :durable (sorted-map 0 nil)))))
-             true]))))))))
+             true])))))))))
 
 (defn seal!
   "Freeze a fully durable persistent root under a content identity."
@@ -430,7 +443,8 @@
             [(update-in s [:memory id] assoc :origin :sealed :sealed cid :runs c :durable c) true]))))))
 
 (defn recover
-  "A new owner after a process restart. Only durable bytes survive."
+  "A new owner after a process restart. Only durable bytes survive. o must
+  be an owner."
   [o]
   (atom (-> @o
             (assoc :ops {} :leases {})
@@ -444,7 +458,8 @@
   invalidates writes and retires the operation. No callback runs twice."
   ([o reads writes prepare! submit! await!] (invoke! o reads writes prepare! submit! await! nil))
   ([o reads writes prepare! submit! await! expected]
-   (when-let [op (reserve! o reads writes expected)]
+   (when-let [op (and (ifn? prepare!) (ifn? submit!) (ifn? await!)
+                      (reserve! o reads writes expected))]
      (let [prepared (try (prepare!)
                          (catch Throwable e (signal! o op :reject) (throw e)))
            result (try
