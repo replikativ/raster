@@ -142,8 +142,15 @@ move `par_simd_test` and the typed fold tests off the root JVM branch.
 | 1.2 Symbolic extents | Done 2026-12-18. A dimension is an integer or a size parameter declared in `:sizes`; sharing a symbol is the equality. `bind-sizes`, `infer-sizes` (the call guard) and `free-sizes` (sizes no input fixes, supplied by the caller; the split pullback of a sum has one). AD and scan fusion commute with binding over 11 fixtures at sizes 0, 1, 2, 3, 7. Checkpoint, workgroup and storage refuse a symbolic program with `:symbolic-extent`. Dimension expressions (`n+1`) are not admitted yet |
 | 1.3a Checked importer into `raster-core` | Done 2026-12-18. `raster.compiler.core.checked` (295 lines: importer, specializer, guard), moved unchanged from B2's experiment file. The differential JVM consumer is test support in the core test tree (`checked-jvm`), outside the jar, so all 21 importer tests (401 assertions) run in the module. Not run: `checked_coverage.clj`, `checked_bench.clj` (Phase A environment) |
 | 1.3b Array bridge into `raster-compiler` | Done 2026-12-18. `raster.compiler.passes.stage` (197 lines). Operation from the selected method; size parameters unified per operation; declines as data. `chain` and `two-maps` stage and equal the lazy JIT bitwise at lengths 0, 1, 17 with one staging. The four `raster.par` helpers decline (below) |
-| 1.3c Library helpers stage | next. Three causes: `raster.par` bodies use `clojure.core` arithmetic (fix the library; host arithmetic stays out of regions); `(All [T])` methods are checked with `Number`/`Object` operands, so staging must run on a specialization; `par/scan` is not the macro the checker extension knows |
+| 1.3c Library helpers stage | Done 2026-12-18, in part. `stage` resolves a generic Var through `core/resolve-deftm-var`, so an `(All [T])` method stages at its `:dtype` specialization. `par/axpy` now uses `raster.numeric` and stages at `:double`. Still declining: `dot-product`, `sum`, `norm`, `scale` (a `Double` accumulator or scalar over `T`: host arithmetic today, and replacing it with `raster.numeric` would round float products to float, so they wait for mixed carriers); `cumsum`, `cumprod` (inside `raster.par` the name `scan` is that namespace's own macro, which the checker rejects) |
+| 1.3d Mixed carriers with explicit conversion | next, before 1.4 |
 | 1.4 Sequential JVM lowering, R2 test | |
+
+Owed to core, found in 1.3c: a derived specialization (for example
+`axpy` at `float`) carries no source lineage, so staging declines it with
+`:stale-source`; only the `double` base specialization stages. The typed
+macro registry is keyed by the bare symbol `scan`, so a namespace that
+defines its own `scan` cannot use the directive.
 
 Owed from 1.3b: the method entry has no return tag, so staging reads it
 from the importer's verified result slot; `raster.numeric/floating-operation`

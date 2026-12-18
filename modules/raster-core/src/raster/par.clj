@@ -776,7 +776,7 @@
   "Compute y + alpha*x element-wise (BLAS axpy)."
   (All [T] [alpha :- T,
             x :- (Array T), y :- (Array T)] :- (Array T)
-       (broadcast [x y] (+ y (* alpha x)))))
+       (broadcast [x y] (n/+ y (n/* alpha x)))))
 
 (deftm scale
   "Scale array x by scalar alpha element-wise, retaining x's element storage type.

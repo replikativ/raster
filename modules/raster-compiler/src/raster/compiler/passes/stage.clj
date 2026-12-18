@@ -4,7 +4,8 @@
   operation over several arrays makes their sizes one; the remaining
   distinct sizes are the program's :sizes. A decline is returned as data.
   A staged program is valid at its guard boundary."
-  (:require [raster.compiler.core.checked :as checked]
+  (:require [raster.core :as core]
+            [raster.compiler.core.checked :as checked]
             [raster.compiler.core.inference :as inf]
             [raster.compiler.core.method-entry :as me]
             [raster.compiler.core.tc-extensions :as tc]
@@ -184,14 +185,26 @@
     (cond-> {:guard! guard! :regions regions :program program}
       (= 1 (count regions)) (assoc :region (first regions)))))
 
+(defn- method-var
+  "The backing method Var of a deftm Var, through the one canonical
+  resolver. A parametric (All [T]) method resolves to its specialization
+  for `dtype`. More than one candidate without a dtype is a decline."
+  [source dtype]
+  (try (core/resolve-deftm-var source {:dtype dtype :on-miss :self})
+       (catch clojure.lang.ExceptionInfo e
+         (decline! false :method {:var source :message (ex-message e)}))))
+
 (defn stage
   "Stage checked array operations and sequential lexical bindings of the
   deftm Var `source`. Scalar arguments and fold results are rank-zero
   ports. Returns {:program :guard! :regions} (and :region for one), or
   {:declined reason …} when the method is outside the staged fragment.
   Call :guard! before using the program as a live specialization; bind
-  sizes with ir/bind-sizes or ir/infer-sizes."
-  [source]
-  (try (stage* source)
-       (catch clojure.lang.ExceptionInfo e
-         (if (contains? (ex-data e) :declined) (ex-data e) (throw e)))))
+  sizes with ir/bind-sizes or ir/infer-sizes. `source` is a deftm Var,
+  generic or backing; `:dtype` (:double or :float) selects the overload or
+  the specialization of a parametric (All [T]) method."
+  ([source] (stage source {}))
+  ([source {:keys [dtype]}]
+   (try (stage* (method-var source dtype))
+        (catch clojure.lang.ExceptionInfo e
+          (if (contains? (ex-data e) :declined) (ex-data e) (throw e))))))

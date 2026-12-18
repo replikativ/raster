@@ -24,7 +24,7 @@
 (r/deftm mixed [xs :- (Array float)] :- Double
   (reduce! [a 0.0] [xs] (n/+ a xs)))
 
-(defn- stage [v] (s/stage (r/resolve-deftm-var v)))
+(def ^:private stage s/stage)
 (defn- reason [thunk]
   (try (thunk) nil (catch clojure.lang.ExceptionInfo e (select-keys (ex-data e) [:declined :at]))))
 (defn- bits [xs] (mapv #(Double/doubleToRawLongBits %) (flatten xs)))
@@ -82,16 +82,26 @@
   ;; The C1 slice-1 gate set. A workload outside the fragment records its reason.
   (let [declined {#'par/dot-product {:declined :descriptor :op :static-call}
                   #'par/norm {:declined :array-expression :op :static-call}
-                  #'par/axpy {:declined :static-signature :op :static-call}
                   #'par/cumsum {:declined :checker :op nil}}]
     (doseq [{v :var args :args} w/workloads
-            :let [{:keys [program guard!] :as staged} (stage v)]]
+            :let [{:keys [program guard!] :as staged} (stage v {:dtype :double})]]
       (if-let [expected (declined v)]
         (is (= expected (select-keys staged [:declined :op])) (str v))
         (do (guard!)
             (doseq [k [0 1 17]
                     :let [xs (args k)]]
               (is (= (bits (jvm v xs)) (bits (ir/interpret program xs))) (str v " " k))))))))
+
+(deftest parametric-methods
+  ;; An (All [T]) method is staged at a specialization. The backing Var
+  ;; and the generic Var with a dtype give the same program.
+  (let [generic (stage #'par/axpy {:dtype :double})
+        backing (stage (r/resolve-deftm-var #'par/axpy {:dtype :double}))]
+    (is (= '[n1] (ir/sizes (:program generic))))
+    (is (= (:program generic) (:program backing))))
+  ;; Owed to core: a derived (non-base) specialization carries no source
+  ;; lineage, so the importer cannot tell that it is current.
+  (is (= :stale-source (:declined (stage #'par/axpy {:dtype :float})))))
 
 (deftest checked-carries
   ;; Execute the actual checker expansion, independently of the IR importer.
