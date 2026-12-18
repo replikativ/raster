@@ -505,18 +505,18 @@
          (catch ClassNotFoundException _ nil))
     (ns-resolve source-ns tag)))
 
-(defn qualify-class-tag
-  "Name a class-valued tag independently of the namespace that reads it.
-   A simple name resolved in its defining namespace becomes the class name.
-   Primitive, array, interface and java.lang tags are already global."
+(defn register-class-tag!
+  "Record the class a simple tag names in its defining namespace, so a reader
+   in another namespace resolves the same tag. Parameter tags are recorded at
+   method registration; this covers a tag that only appears as a return.
+   The tag itself stays the simple name the type registries are keyed by."
   [source-ns tag]
-  (if (and (symbol? tag) (nil? (namespace tag)))
+  (when (and (symbol? tag) (nil? (namespace tag)))
     (let [r (try (ns-resolve source-ns tag) (catch Exception _ nil))]
-      (if (and (class? r) (not (.isPrimitive ^Class r)) (not (.isArray ^Class r))
-               (not= "java.lang" (.getPackageName ^Class r)))
-        (symbol (.getName ^Class r))
-        tag))
-    tag))
+      (when (and (class? r) (not (.isPrimitive ^Class r)) (not (.isArray ^Class r))
+                 (not= "java.lang" (.getPackageName ^Class r)))
+        (swap! tag-class-registry assoc tag r))))
+  tag)
 
 (defn tag->check-class
   "Resolve tag to the Class used in instanceof checks. The optional flag

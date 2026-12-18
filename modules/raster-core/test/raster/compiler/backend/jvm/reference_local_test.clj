@@ -2,6 +2,7 @@
   "A let-bound reference local is proven only by a cast to a resolved class."
   (:require [clojure.test :refer [deftest is]]
             [raster.core :refer [deftm]]
+            [raster.compiler.core.walker :as walker]
             [raster.compiler.backend.jvm.reference-owner-fixture :as owner]))
 
 ;; The selected method's return annotation names Cell by its simple name in
@@ -18,9 +19,22 @@
   (is (= 4.5 (field-through-local 1.5)))
   (is (= 4.5 (keyword-through-local 1.5))))
 
-;; Member access can resolve the simple name through the dispatch registry
-;; (slot-weight takes a Slot). The binding site cannot, so it emits no cast.
-;; The local must then not count as proven. The hint is deliberate here.
+;; The return tag stays the simple name the field registry is keyed by, so
+;; keyword access on the result is a direct field read in either namespace.
+(deftest return-tag-reaches-the-field-registry
+  (doseq [[source-ns form] [['raster.compiler.backend.jvm.reference-owner-fixture
+                             '(let [c (make-cell x)] (:weight c))]
+                            ['raster.compiler.backend.jvm.reference-local-test
+                             '(let [c (owner/make-cell x)] (:weight c))]]]
+    (let [walked (walker/walk-body form {:source-ns (the-ns source-ns)
+                                         :type-env {'x {:tag 'double}}})
+          heads (set (keep #(when (seq? %) (first %)) (tree-seq coll? seq walked)))]
+      (is (contains? heads '.weight) (pr-str source-ns walked))
+      (is (not (contains? heads :weight)) (pr-str source-ns walked)))))
+
+;; opaque-slot declares no return, so the call proves nothing about s. The
+;; hint names a class, and the binding casts to it before member access
+;; trusts it. The hint is deliberate here.
 (deftm hinted-local [x :- Double] :- Double
   (let [^Slot s (owner/opaque-slot x)]
     (.value s)))

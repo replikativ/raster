@@ -3395,7 +3395,10 @@
                                                 (or (try (Class/forName tag-str)
                                                          (catch Exception _ nil))
                                                     (when-let [r (ns-resolve src-ns (symbol tag-str))]
-                                                      (when (class? r) r))))))]
+                                                      (when (class? r) r))
+                                                    ;; A tag its reader cannot resolve names the class
+                                                    ;; its defining namespace recorded for it.
+                                                    (get @types/tag-class-registry tag)))))]
                                   ;; Object is the existing verifier carrier, not a
                                   ;; narrower type proof. Keep all real array/record
                                   ;; casts, but do not emit this no-op instruction.

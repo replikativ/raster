@@ -58,7 +58,8 @@ Not in C2, each with its reason:
    only the scalar facts it uses.
 5. The compiler takes hardware as data and never probes a driver (§5.3).
    The JVM route reaches no launch planning. Record the probe in
-   `segop` as a D1 removal.
+   `segop` and `opencl-pass/derive-param-types` in `pipeline` as D1
+   removals.
 
 ## Regression (first task)
 
@@ -73,8 +74,12 @@ Fixed so far (1,950 → 1,050 µs, lazy JIT 749 µs in the same run):
 * `make-cache` for DP5, Tsit5 and Vern7 left `u0` unannotated. The walker
   does not select a method with an `Object` parameter, so the cache stayed
   dynamic and every field lost its type.
-* A method's return tag named its class by a simple name in the defining
-  namespace. It is now the class name.
+* A method's return tag names its class by a simple name, which only the
+  defining namespace could resolve. That namespace now records the class
+  for the tag, as method registration already does for parameter tags. The
+  tag stays the simple name, because the field and value-type registries
+  are keyed by it. Two namespaces that define the same simple name collide
+  in these registries; keying them by class is owed to V1.
 * A reference local counted as proven although no cast resolved its class.
 
 Open:
@@ -91,7 +96,7 @@ Open:
 | --- | --- |
 | G4 | `(cd modules/raster-compiler && clojure -Srepro -M:test)` with only `raster-core`. Compile the fixtures and assert that `loaded-libs` contains no GPU, WASM, WGSL, `dl` or `ad` namespace |
 | G1 | Module DP5 fixture without `raster-sci` (records, `broadcast`, `reduce!`, an `Fn` argument) bitwise against the lazy JIT at t=1. The `ode.core` DP5 row runs on the root classpath until B3 |
-| G2 | Phase A harness (`-m raster.phase-a record lorenz`) on the new entry, under its load guard. Target ≤ lazy JIT |
+| G2 | Phase A harness (`-m raster.phase-a record lorenz`) on the new entry, under its load guard. The median is at or below the lazy JIT in the same run. A surviving-dispatch warning on a gated workload is a failure |
 | Isolation | `bin/check-ports`, with the new units in [ports.edn](ports.edn) |
 
 Line budget: source 7,500, tests 2,500.

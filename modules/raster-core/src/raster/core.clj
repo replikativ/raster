@@ -251,7 +251,7 @@
                        (:ret-tag (inf/tc-analyze-deftm-body
                                   (or fn-label '<infer>) params annotations body *ns*))
                        (catch Throwable _ nil)))
-        ret-tag (types/qualify-class-tag *ns* (or explicit-ret-tag tc-ret-tag))
+        ret-tag (or explicit-ret-tag tc-ret-tag)
         ;; Validate
         _ (when validate?
             (validate-annotations! (or fn-label "deftm") params tags))
@@ -992,7 +992,8 @@
                           :raster.compiler/host-only
                           ~(boolean (:raster.compiler/host-only (meta fn-name)))))
            ~(when ret-tag
-              `(alter-meta! (var ~mangled) assoc ::return-tag '~ret-tag))
+              `(do (types/register-class-tag! *ns* '~ret-tag)
+                   (alter-meta! (var ~mangled) assoc ::return-tag '~ret-tag)))
            ;; Freeze source correspondence at definition, before any later
            ;; checker or JIT can observe a rebound root under the same name.
            (let [reg# (walked-body-for ~body-registry-key)
@@ -1792,7 +1793,7 @@
         body-forms [body-with-types]
         ;; Compute tags and mangled name
         tags (mapv #(types/annotation->tag %1 %2) concrete-anns params)
-        ret-tag (types/qualify-class-tag source-ns (or (types/annotation->tag concrete-ret nil) 'Object))
+        ret-tag (types/register-class-tag! source-ns (or (types/annotation->tag concrete-ret nil) 'Object))
         mangled (types/mangle fn-name tags)
         mangled-sym (symbol (str mangled))
         fq-mangled (symbol (str (ns-name source-ns)) (str mangled))
