@@ -1,0 +1,195 @@
+(ns raster.compiler.ir.sizes-test
+  (:require [clojure.test :refer [deftest is]]
+            [raster.compiler.dataflow :as flow]
+            [raster.compiler.ir.ordered :as ir]
+            [raster.compiler.ir.ordered-test :as o]
+            [raster.compiler.passes.checkpoint :as cp]
+            [raster.compiler.passes.checkpoint-test :as cpt]
+            [raster.compiler.passes.forward :as f]
+            [raster.compiler.passes.reverse :as r]
+            [raster.compiler.passes.reverse-test :as rt]
+            [raster.compiler.passes.scan-fusion :as fusion]
+            [raster.compiler.passes.scan-fusion-test :as st]
+            [raster.compiler.passes.workgroup :as wg]
+            [raster.compiler.passes.workgroup-test :as wt]
+            [raster.compiler.storage :as storage]))
+
+(def ^:private n 13)
+
+(defn abstract
+  "Replace the integer `from` by size parameter `sym` in every dimension
+  position of a concrete program."
+  ([p] (abstract p n 'n))
+  ([[tag facts body outs] from sym]
+   (let [dim #(if (= from %) sym %)
+         attrs (fn [a] (reduce #(if (contains? %1 %2) (update %1 %2 dim) %1) a [:extent :groups]))]
+     (list tag
+           (-> facts (assoc :sizes [sym]) (update :values update-vals #(update % :shape (partial mapv dim))))
+           (mapv (fn [[q id rs [k a & more]]] (list q id rs (apply list k (attrs a) more))) body)
+           outs))))
+
+(defn- reason [thunk]
+  (try (thunk) nil (catch clojure.lang.ExceptionInfo e (select-keys (ex-data e) [:declined :at]))))
+
+;; Concrete fixtures of the pass tests, as functions of one length.
+(def fixtures
+  {:example o/example
+   :quotients #(o/quotients :float %)
+   :recurrence-left #(rt/recurrence % :left)
+   :recurrence-right #(rt/recurrence % :right)
+   :captured #(#'rt/captured % :right)
+   :indexed #'rt/indexed-program
+   :chain-left #(#'st/chain % :left :left 0.25 '[y b z y a])
+   :chain-right #(#'st/chain % :right :right 'start '[b a])
+   :chain-reduce #(#'st/chain % :left :reduce 0.5 '[b])
+   :product cpt/product
+   :prefix #(wt/prefix % :right)})
+
+(def bindings [0 1 2 3 7])
+
+(deftest validation
+  (let [s (abstract (o/example n))
+        [tag facts body outs] s
+        with-facts #(list tag % body outs)]
+    (is (= s (ir/validate! s)))
+    (is (= ['n] (ir/sizes s)))
+    (is (not (ir/concrete? s)))
+    (is (ir/concrete? (o/example n)))
+    (doseq [[at p] [[:undeclared (with-facts (dissoc facts :sizes))]
+                    [:other (with-facts (assoc facts :sizes '[m]))]
+                    [:duplicate (with-facts (assoc facts :sizes '[n n]))]
+                    [:value-id (abstract (o/example n) n 'y)]
+                    [:equation-id (abstract (o/example n) n 'a)]
+                    [:input (abstract (o/example n) n 't0)]
+                    [:parameter (abstract (o/example n) n 'x)]
+                    [:index (abstract (o/example n) n 's0)]]]
+      (is (= {:declined :size :at :program} (reason #(ir/validate! p))) (name at))))
+  ;; A size that no input fixes is free. The caller supplies it.
+  (let [v (o/tensor '[m]) s (o/tensor [])
+        p (list 'soac-program
+                {:inputs '[c] :effects #{} :sizes '[m]
+                 :values {'c s 'y v} :equations {'e {:effects #{} :aliases {}}}}
+                '[(= e [y] (map {:index i :extent m} [] [c]
+                                (lambda [c] (region [] [c]))))]
+                '[y])]
+    (is (= '[m] (ir/free-sizes p)))
+    (is (= {:declined :size :at 'm} (reason #(ir/infer-sizes p [2.0]))))
+    (is (= {:declined :size :at 'm} (reason #(ir/interpret p [2.0]))))
+    (is (= {'m 3} (ir/infer-sizes p [2.0] {'m 3})))
+    (is (= :size (:declined (reason #(ir/infer-sizes p [2.0] {'k 3})))))
+    (is (= [[2.0 2.0 2.0]] (ir/interpret (ir/bind-sizes p {'m 3}) [2.0]))))
+  ;; Operands of one map with different size parameters.
+  (let [[tag facts body outs] (abstract (o/quotients :double n))]
+    (is (= :operand (:declined (reason #(ir/validate!
+                                         (list tag (-> facts (assoc :sizes '[n k])
+                                                       (assoc-in [:values 'y :shape] '[k]))
+                                               body outs)))))))
+  ;; Indexed operations: :groups must equal the indexed extent.
+  (let [[tag facts body outs] (abstract (abstract (#'rt/indexed-program 5) 4 'g) 5 'n)
+        facts (assoc facts :sizes '[g n])
+        groups (fn [i g]
+                 (update (vec body) i (fn [[q id rs op]]
+                                        (list q id rs (apply list (assoc-in (vec op) [1 :groups] g))))))]
+    (is (ir/validate! (list tag facts body outs)))
+    (doseq [i [0 1]]
+      (is (= :indexed (:declined (reason #(ir/validate! (list tag facts (groups i 'n) outs))))))
+      (is (= :indexed (:declined (reason #(ir/validate! (list tag facts (groups i 4) outs)))))))))
+
+(deftest binding-and-inference
+  (let [s (abstract (o/quotients :double n))]
+    (doseq [k bindings
+            :let [args [(vec (repeat k 1.0)) (vec (repeat k 2.0))]]]
+      (is (= {'n k} (ir/infer-sizes s args)))
+      (is (= (o/quotients :double k) (ir/bind-sizes s (ir/infer-sizes s args)))))
+    (doseq [b [{} {'n 2 'm 2} {'n 2.0} {'n -1} nil]]
+      (is (= :size (:declined (reason #(ir/bind-sizes s b)))) (pr-str b)))
+    (is (= {:declined :size :at 'n} (reason #(ir/infer-sizes s [[1.0 2.0] [1.0 2.0 3.0]]))))
+    (is (= {:declined :size :at 'n} (reason #(ir/interpret s [[1.0 2.0] [1.0 2.0 3.0]]))))
+    (is (= (o/example 4) (ir/bind-sizes (o/example 4) {})))))
+
+(deftest interpretation-at-every-length
+  (doseq [k [0 1 3 7]
+          :let [xs (mapv #(- (* 0.5 %) 1.0) (range k))
+                group (mapv #(mod (* 3 %) 4) (range k))]
+          [fixture args] [[:example [xs]]
+                          [:recurrence-left [xs 0.5 xs]]
+                          [:recurrence-right [xs 0.5 xs]]
+                          [:chain-left [xs -0.0]]
+                          [:chain-right [xs 0.25]]
+                          [:indexed [[1.0 2.0 3.0 4.0] group]]]
+          :let [concrete ((fixtures fixture) k)
+                symbolic (abstract ((fixtures fixture) n))]]
+    (is (= (ir/interpret concrete args) (ir/interpret symbolic args)) (pr-str fixture k))))
+
+(defn- commutes? [pass s k]
+  (let [b {'n k}
+        bound (ir/bind-sizes s b)]
+    (= (pass bound) (ir/bind-sizes (pass s) b))))
+
+(deftest structural-passes-commute-with-binding
+  (doseq [[fixture make] fixtures
+          :let [s (abstract (make n))]
+          [label pass] [[:jvp f/jvp] [:vjp r/vjp] [:fuse fusion/fuse]
+                        [:fuse-vjp (comp fusion/fuse r/vjp)] [:vjp-jvp (comp r/vjp f/jvp)]]
+          k bindings]
+    (is (= (make k) (ir/bind-sizes s {'n k})) (pr-str fixture k))
+    (is (= ['n] (ir/sizes (pass s))) (pr-str fixture label))
+    (is (commutes? pass s k) (pr-str fixture label k)))
+  (doseq [[make wrt] [[(:captured fixtures) '[bias rate]] [(:captured fixtures) []]
+                      [(:recurrence-left fixtures) '[start]] [(:indexed fixtures) '[theta]]]
+          k bindings]
+    (is (commutes? #(r/vjp % {:wrt wrt}) (abstract (make n)) k) (pr-str wrt k))))
+
+(defn- bind-split [split b]
+  (reduce #(update %1 %2 (fn [p] (some-> p (ir/bind-sizes (select-keys b (ir/sizes p))))))
+          split [:combined :forward :backward]))
+
+(deftest linearize-commutes-with-binding
+  (doseq [[fixture make] fixtures
+          :let [s (abstract (make n))]
+          k bindings]
+    (is (= (r/linearize (ir/bind-sizes s {'n k})) (bind-split (r/linearize s) {'n k})) (pr-str fixture k)))
+  ;; The pullback of a sum reads only its seed. No backward input fixes n,
+  ;; so n is a free size of the backward program.
+  (let [sum (fn [m]
+              (list 'soac-program
+                    {:inputs '[x] :effects #{} :values {'x (o/tensor [m]) 'total (o/tensor [])}
+                     :equations {'e {:effects #{} :aliases {}}}}
+                    [(list '= 'e '[total]
+                           (list 'reduce {:index 'i :extent m :order :left :identities [0.0]
+                                          :dtypes [:double] :accumulators '[a]}
+                                 '[x] [] '(lambda [a x] (region [] [(raster.numeric/+ a x)]))))]
+                    '[total]))]
+    (is (= ['n] (ir/sizes (r/vjp (abstract (sum n))))))
+    (is (empty? (:borrowed (r/linearize (sum 3)))))
+    (let [split (r/linearize (abstract (sum n)))]
+      (is (= [] (ir/free-sizes (:forward split))))
+      (is (= '[n] (ir/free-sizes (:backward split))))
+      (doseq [k bindings]
+        (is (= (r/linearize (sum k)) (bind-split split {'n k})) (pr-str k))))))
+
+(deftest planners-need-concrete-extents
+  (let [s (r/vjp (abstract (cpt/product n)))
+        declined (fn [thunk] (:declined (reason thunk)))]
+    (is (= {:kind :declined :reason :symbolic-extent} (cp/plan s 4096)))
+    (is (= :symbolic-extent (declined #(cp/regions s))))
+    (doseq [k [1 7 65]]
+      (is (= (cp/plan (r/vjp (cpt/product k)) 4096) (cp/plan (ir/bind-sizes s {'n k}) 4096)))
+      (is (= (cp/regions (r/vjp (cpt/product k))) (cp/regions (ir/bind-sizes s {'n k}))))))
+  (let [s (abstract (wt/prefix n :left))]
+    (is (= :symbolic-extent (:declined (reason #(wg/plan s :reassociate 4)))))
+    (is (= :symbolic-extent (:declined (reason #(wg/candidates s :reassociate {:max-work-group-size 64} 1 4096)))))
+    (doseq [k [0 5 33]]
+      (is (= (wg/multi-group-plan (wt/prefix k :left) :reassociate 4)
+             (wg/multi-group-plan (ir/bind-sizes s {'n k}) :reassociate 4)))))
+  ;; Storage plans read element counts, never a size parameter.
+  (let [args [[] [0] [1] [0] [2 3]] roots [4 3] material [1 3 4]
+        sizes '[4 n 4 n 4]
+        bound (mapv #(if (= 'n %) 4 %) sizes)
+        intervals (flow/intervals args roots bound material)]
+    (is (= :symbolic-extent (:declined (reason #(flow/intervals args roots sizes material)))))
+    (is (= :symbolic-extent (:declined (reason #(storage/allocate (assoc-in intervals [0 2] 'n) true)))))
+    (is (= :symbolic-extent (:declined (reason #(storage/verify! args roots sizes material
+                                                                 (storage/allocate intervals true))))))
+    (is (= [[1 4 4] [3 5 4] [4 5 4]] intervals))
+    (is (storage/verify! args roots bound material (storage/allocate intervals true)))))

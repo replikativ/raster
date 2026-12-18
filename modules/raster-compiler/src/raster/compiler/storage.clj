@@ -3,8 +3,9 @@
   Borrowed inputs and direct outputs live outside scratch."
   (:import [java.util TreeSet]))
 
-(defn- ensure! [ok]
-  (when-not ok (throw (ex-info "Invalid scratch assignment" {:declined :storage}))))
+(defn- ensure!
+  ([ok] (ensure! ok :storage))
+  ([ok reason] (when-not ok (throw (ex-info "Invalid scratch assignment" {:declined reason})))))
 
 (defn- expire! [^TreeSet active ^TreeSet free buffers i]
   (when-not (.isEmpty active)
@@ -19,6 +20,7 @@
   slot ID. Each assignment enters and leaves the active index at most once."
   [intervals reuse?]
   ;; Mutable indexes are private to this call. Plans remain persistent.
+  (ensure! (not-any? #(symbol? (get % 2)) intervals) :symbolic-extent)
   (let [active (TreeSet.) free (TreeSet.)]
     (loop [todo (seq intervals) previous -1 slots {} buffers []]
       (if todo
@@ -37,6 +39,7 @@
   Never trust claimed lifetimes. A destination is reserved BEFORE reading
   operands, ruling out destructive updates even at a last use."
   [operands roots sizes material {:keys [slots buffers]}]
+  (ensure! (not-any? #(symbol? (get sizes %)) material) :symbolic-extent)
   (ensure! (and (map? slots) (vector? buffers)
                 (= (set material) (set (keys slots)))
                 (= material (vec (sort (distinct material))))

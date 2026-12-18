@@ -37,8 +37,9 @@
 (defn jvp [program]
   (let [[_ {:keys [inputs values] :as facts} body outs] (ir/validate! program)
         dtype (ir/precision facts)
+        sizes (ir/sizes program)
         names (concat inputs (mapcat #(nth % 2) body))
-        available (remove (set names) (map #(symbol (str "t" %)) (range)))
+        available (remove (into (set names) sizes) (map #(symbol (str "t" %)) (range)))
         real (ir/differentiable-inputs facts)
         tangent (zipmap (filter #(= dtype (:dtype (values %))) names) available)
         spare (volatile! (remove (set (keys (:equations facts))) (drop (count tangent) available)))
@@ -61,9 +62,10 @@
         equations (into [] (mapcat lift) body)
         ;; Transformation evidence from a prior optimizer belongs to its
         ;; original equations. Publish only facts justified by this pass.
-        fresh-facts {:inputs (into inputs (map tangent real)) :effects #{}
+        fresh-facts (cond-> {:inputs (into inputs (map tangent real)) :effects #{}
                      :values (into values (for [[id t] tangent] [t (values id)]))
                      :equations (zipmap (map second equations)
                                         (repeat {:effects #{} :aliases {} :provenance {} :attributes {}}))
-                     :provenance {} :attributes {} :diagnostics []}]
+                     :provenance {} :attributes {} :diagnostics []}
+                      (seq sizes) (assoc :sizes sizes))]
     (ir/validate! (list 'soac-program fresh-facts equations (both outs)))))

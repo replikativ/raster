@@ -135,12 +135,13 @@
               (into active ids) active))
           (set wrt) body))
 
-(defn- joint [[_ {:keys [values inputs]} body outs] wrt]
+(defn- joint [[_ {:keys [values inputs] :as program-facts} body outs] wrt]
   (let [dtype (ir/precision {:values values})
         zero (ir/literal dtype 0)
         one (ir/literal dtype 1)
         active (influenced body wrt)
-        reserved (into (set (keys values)) (map second body))
+        sizes (get program-facts :sizes [])
+        reserved (-> (set (keys values)) (into (map second body)) (into sizes))
         counter (volatile! -1)
         fresh (fn [] (loop [] (let [x (symbol (str "r" (vswap! counter inc)))]
                                 (if (reserved x) (recur) x))))
@@ -228,8 +229,9 @@
       (let [forward (reverse (mapv transpose (rseq body)))
             outputs (into outs (map bar wrt))
             equations (into (vec forward) @reverse-body)
-            facts {:values @types :inputs (into inputs seeds) :effects #{}
-                   :equations (zipmap (map second equations) (repeat {:effects #{} :aliases {}}))}]
+            facts (cond-> {:values @types :inputs (into inputs seeds) :effects #{}
+                           :equations (zipmap (map second equations) (repeat {:effects #{} :aliases {}}))}
+                    (seq sizes) (assoc :sizes sizes))]
         (ir/validate! (list 'soac-program facts equations outputs))))))
 
 (defn vjp
@@ -247,12 +249,17 @@
      (joint program wrt))))
 
 (defn- subprogram [facts inputs body outputs]
-  (let [ids (into inputs (mapcat #(nth % 2)) body)]
+  ;; Keep the size parameters this partition mentions. One that no
+  ;; partition input fixes is a free size, supplied by the caller.
+  (let [ids (into inputs (mapcat #(nth % 2)) body)
+        values (select-keys (:values facts) ids)
+        used (set (concat (mapcat :shape (vals values)) (map #(:extent (second (last %))) body)))
+        sizes (filterv used (:sizes facts))]
     (ir/validate!
      (list 'soac-program
-           {:inputs inputs :effects #{}
-            :values (select-keys (:values facts) ids)
-            :equations (select-keys (:equations facts) (map second body))}
+           (cond-> {:inputs inputs :effects #{} :values values
+                    :equations (select-keys (:equations facts) (map second body))}
+             (seq sizes) (assoc :sizes sizes))
            body outputs))))
 
 (defn linearize
@@ -292,8 +299,9 @@
                                 [live body]))
                             [(set (:inputs bf)) suffix] (rseq prefix))
         borrowed (filterv live inputs)
-        facts (merge-with merge (select-keys facts [:values :equations])
-                          (select-keys bf [:values :equations]))]
+        facts (assoc (merge-with merge (select-keys facts [:values :equations])
+                                 (select-keys bf [:values :equations]))
+                     :sizes (ir/sizes program))]
     {:mode :replay :forward program :borrowed borrowed :retained [] :saved [] :seeds seeds
      :backward (subprogram facts (into borrowed seeds) (vec body) gradients)}))
 

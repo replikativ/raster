@@ -16,7 +16,7 @@
            reason (cond
                     (not= producer 'scan) :no-scan
                     (not (#{'map 'scan 'reduce} kind)) :consumer
-                    (not= (:extent attrs) (:extent domain)) :extent
+                    (not (ir/same-dimension? (:extent attrs) (:extent domain))) :extent
                     (and (:order attrs) (not= (:order attrs) (:order domain))) :direction
                     (some #(>= (get owners % -1) source) (:identities attrs)) :initial-state
                     (some #(>= (get owners % -1) source) captures) :capture

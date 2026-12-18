@@ -63,7 +63,7 @@
            :tests [raster.compiler.ir.scalar-op-test]}
           {:owner :c1/ordered-ir
            :sources [raster.compiler.ir.ordered]
-           :tests [raster.compiler.ir.ordered-test]}
+           :tests [raster.compiler.ir.ordered-test raster.compiler.ir.sizes-test]}
           {:owner :c3/ordered-forward
            :sources [raster.compiler.passes.forward]
            :tests [raster.compiler.passes.forward-test]}

@@ -139,8 +139,9 @@ move `par_simd_test` and the typed fold tests off the root JVM branch.
 | Sub-step | State |
 | --- | --- |
 | 1.1 Open region operations | Done 2026-12-18. `ir.scalar-op` admits Raster generic functions with a descriptor (`:infix` and `:fn` kinds; host arithmetic such as `clojure.core/+` is refused). Derivative rules for `+`, `*`, `-`, `/` in `passes.derivative`; an operation without a rule declines AD by name. Laws are an `:algebra` facet on the `:+` and `:*` descriptor rows. Emitted code for existing programs is unchanged (410 recorded pass calls byte-identical). 168 source and 186 test lines |
-| 1.2 Symbolic extents | next |
-| 1.3 Bridge into the module | |
+| 1.2 Symbolic extents | Done 2026-12-18. A dimension is an integer or a size parameter declared in `:sizes`; sharing a symbol is the equality. `bind-sizes`, `infer-sizes` (the call guard) and `free-sizes` (sizes no input fixes, supplied by the caller; the split pullback of a sum has one). AD and scan fusion commute with binding over 11 fixtures at sizes 0, 1, 2, 3, 7. Checkpoint, workgroup and storage refuse a symbolic program with `:symbolic-extent`. Dimension expressions (`n+1`) are not admitted yet |
+| 1.3a Checked importer into `raster-core` | next. The bridge rests on B2's `checked_frontend.clj` (408 lines, experiment code); it is ported first, with its tests |
+| 1.3b Array bridge into `raster-compiler` | Operation mapping from the selected method, replacing `raster.numeric/floating-operation` (hard-codes `+` and `*`) |
 | 1.4 Sequential JVM lowering, R2 test | |
 
 Owed from 1.1: comparisons and flag carriers; unary minus; the operation

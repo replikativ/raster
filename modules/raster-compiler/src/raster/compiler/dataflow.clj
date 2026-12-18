@@ -27,6 +27,8 @@
   their definition. Inline expressions read their operands at consumer time.
   Results are copied out after the last definition."
   [operands roots sizes material]
+  (when (some #(symbol? (sizes %)) material)
+    (throw (ex-info "Intervals need concrete sizes" {:declined :symbolic-extent})))
   (let [stored (set material)
         ends (reduce (fn [ends i]
                        (if-let [end (ends i)]

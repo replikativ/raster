@@ -27,18 +27,23 @@
   "Only replay deterministic floating regions on immutable inputs. The second
   traversal may read forward terminal scalars and private row results."
   [program budget]
-  (if-let [{:keys [extent rows carries] :as facts} (eligible (ir/validate! program))]
+  (if-let [{:keys [extent rows carries] :as facts}
+           (and (ir/concrete? (ir/validate! program)) (eligible program))]
     (let [width (ir/element-bytes (ir/precision (second program)))
           s (smallest extent carries (count rows) width)]
       (if (and (nat-int? budget) (<= (:array-bytes s) budget))
         (assoc (merge facts s) :kind :segmented :full-bytes (*' width extent (count rows)))
         {:kind :declined :reason :array-budget :required (:array-bytes s)}))
-    {:kind :declined :reason :scan-pair}))
+    ;; Segment sizes need numbers. The caller binds size parameters first.
+    {:kind :declined :reason (if (ir/concrete? program) :scan-pair :symbolic-extent)}))
 
 (defn regions
   "Partition checked SSA into single equations and closed adjacent scan
-  pairs. Preserve every externally read result. No motion across equations."
+  pairs. Preserve every externally read result. No motion across equations.
+  Segment sizes need numbers: bind size parameters first."
   [program]
+  (when-not (ir/concrete? program)
+    (throw (ex-info "Checkpoint regions need concrete extents" {:declined :symbolic-extent})))
   (let [[tag facts body outputs] (ir/validate! program)
         last-use (reduce-kv (fn [uses i eq]
                               (reduce #(assoc %1 %2 i) uses (ir/operands eq)))
