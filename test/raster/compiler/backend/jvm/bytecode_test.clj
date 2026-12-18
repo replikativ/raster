@@ -7,14 +7,14 @@
             [raster.ad.reverse]
             [raster.arrays :as arr]
             [raster.numeric :as rn]
-            [raster.compiler.pipeline :as pipeline]
+            [raster.compiler.jvm :as jvm]
             [raster.compiler.passes.scalar.mem-merge :as mm]))
 
 (defn- compile-and-run
   "Compile a deftm var and call it with args."
   [var-ref & {:keys [dtype args] :or {dtype :double args []}}]
   (let [compiled (binding [mm/*disable-mem-merge* true]
-                   (pipeline/compile-aot var-ref :dtype dtype))]
+                   (jvm/compile-aot var-ref :dtype dtype))]
     (apply compiled args)))
 
 ;; ================================================================

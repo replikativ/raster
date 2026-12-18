@@ -1347,7 +1347,7 @@
 ;;     are tagged at their mint site (Π tagged gensym) and the GPU fan-out path
 ;;     reroutes grad-acc to residual-add before the fixpoint edge; resblk/hfuse/
 ;;     attn-block cold + ODE/laws canaries + full suite green without it.
-;; The fixpoint-edge census throw (pipeline/record-fixpoint-census!) guards the
+;; The fixpoint-edge census throw (pipeline/check-gpu-fixpoint-edge!) guards the
 ;; invariant: if either becomes load-bearing again it resurfaces as a loud GPU
 ;; compile error naming the untagged binding, not silent narrowing.
 ;; NB raster.dl.nn/residual-add(+backward) :same-as-first-arg SURVIVED the same

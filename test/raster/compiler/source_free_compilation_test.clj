@@ -22,6 +22,7 @@
             [raster.compiler.passes.parallel.structured-control-route :as structured-route]
             [raster.compiler.passes.parallel.typed-soac-resident :as resident]
             [raster.compiler.pipeline :as pipeline]
+            [raster.compiler.specialization :as spec]
             [raster.dl.gpu-grad-parity :as ze]
             [raster.gpu.device-probe :as opencl]
             [raster.gpu.core :as gpu]
@@ -620,8 +621,8 @@
                           (throw (ex-info "frontend must remain unreachable" {:reason :test-frontend})))
         compilation
         (with-redefs [hardware/descriptor-for synthetic-descriptor
-                      pipeline/deftm-frontend-facts reject-frontend
-                      pipeline/get-walked-body reject-frontend
+                      spec/deftm-frontend-facts reject-frontend
+                      spec/get-walked-body reject-frontend
                       pipeline/run-passes reject-frontend]
           (equation-first/compile-typed
            typed {:target :cuda:source-free

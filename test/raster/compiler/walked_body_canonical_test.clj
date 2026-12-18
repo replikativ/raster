@@ -11,7 +11,7 @@
             [raster.core :as rcore :refer [deftm]]
             [raster.numeric :refer [+ - * /]]
             [raster.arrays :refer [aget aset alength alloc-like]]
-            [raster.compiler.pipeline :as pl]
+            [raster.compiler.specialization :as spec]
             [raster.gpu.core :as gc]
             [raster.ad.reverse :as rev]
             [raster.compiler.core.types :as types]))
@@ -33,7 +33,7 @@
   (testing "dispatch var resolves to the SAME backing ::deftm impl var across callers"
     (let [dv #'wbc-sq
           canon (rcore/resolve-deftm-var dv nil)
-          via-pipeline (#'pl/resolve-deftm-var dv)
+          via-pipeline (#'spec/resolve-deftm-var dv)
           via-gpu (gc/resolve-deftm-var dv)
           via-reverse (rev/resolve-deftm-var dv)]
       (is (:raster.core/deftm (meta canon)) "canonical resolves to a ::deftm impl var")

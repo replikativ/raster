@@ -1,7 +1,6 @@
 (ns raster.compiler.core.hoist
   "Shape propagation and allocation rewriting for terminal buffer hoisting."
-  (:require [raster.compiler.passes.parallel.device :as device]
-            [raster.compiler.core.op-descriptor :as descriptor]
+  (:require [raster.compiler.core.op-descriptor :as descriptor]
             [raster.compiler.core.util :as util]))
 
 (def ^:private free-syms

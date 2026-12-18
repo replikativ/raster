@@ -3,7 +3,8 @@
             [raster.core :refer [deftm]]
             [raster.numeric :as n]
             [raster.sci.distributions :as dist]
-            [raster.compiler.pipeline :as pipeline]))
+            [raster.compiler.backend.jvm.loader :as loader]
+            [raster.compiler.jvm :as jvm]))
 
 ;; Deliberately do not import the record classes into this caller namespace.
 (deftm normal-lp [x :- Double s :- Double] :- Double
@@ -16,7 +17,7 @@
 (deftest inlined-record-field-class-authority
   (doseq [[v exponential?] [[#'normal-lp false] [#'two-record-lp true]]]
     (testing (str (:name (meta v)))
-      (let [compiled (pipeline/compile-aot v :dtype :double)]
+      (let [compiled (jvm/compile-aot v :dtype :double)]
         (doseq [[x s] [[0.5 2.0] [0.75 0.4] [1.25 3.0]]]
           (let [normal (* -0.5 (+ (Math/log (* 2.0 Math/PI))
                                      (* 2.0 (Math/log s))
@@ -30,7 +31,7 @@
         wrong (proxy [clojure.lang.DynamicClassLoader] []
                 (loadClass [name]
                   (if (= name (.getName cls)) String (proxy-super loadClass name))))
-        selected (#'pipeline/retained-compilation-loader
+        selected (loader/retained-compilation-loader
                   wrong *ns* (with-meta 'record-local {:tag cls}) [])]
     (is (not (identical? wrong selected)))
     (is (identical? cls (Class/forName (.getName cls) false selected)))))
@@ -46,7 +47,7 @@
     (is (= (.getName a) (.getName b)))
     (is (not (identical? a b)))
     (is (= :aot-class-identity-conflict
-           (try (#'pipeline/retained-compilation-loader
+           (try (loader/retained-compilation-loader
                  (clojure.lang.DynamicClassLoader.) *ns* nil [a b])
                 nil
                 (catch clojure.lang.ExceptionInfo e (:reason (ex-data e))))))))

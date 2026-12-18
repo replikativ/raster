@@ -6,6 +6,7 @@
             [raster.par :as p]
             [raster.ad.reverse :as reverse]
             [raster.compiler.pipeline :as pipeline]
+            [raster.compiler.passes.scalar.fixpoint :as scalar-fixpoint]
             [raster.compiler.core.value-completion :as completion]
             [raster.ad.inline :as ad-inline]))
 
@@ -138,5 +139,5 @@
     (is (= [call] (vec (#'pipeline/collect-undevirtualized completed))))
     (is (empty? (#'pipeline/collect-undevirtualized literal)))
     (is (= 2 (#'pipeline/count-undevirtualized malformed)))
-    (is (not (#'pipeline/has-undevirtualized-calls? literal)))
-    (is (#'pipeline/has-undevirtualized-calls? completed))))
+    (is (not (#'scalar-fixpoint/has-undevirtualized-calls? literal)))
+    (is (#'scalar-fixpoint/has-undevirtualized-calls? completed))))

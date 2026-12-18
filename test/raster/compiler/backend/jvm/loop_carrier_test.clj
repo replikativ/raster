@@ -8,7 +8,8 @@
             [raster.compiler.backend.jvm.bytecode :as bytecode]
             [raster.compiler.backend.jvm.split :as split]
             [raster.compiler.passes.parallel.descriptors :as descriptors]
-            [raster.compiler.pipeline :as pipeline]))
+            [raster.compiler.jvm :as jvm]
+            [raster.compiler.specialization :as spec]))
 
 (deftm grouped-carry
   (All [T] [src :- (Array T) rows :- Long group :- Long slab :- Long] :- (Array T)
@@ -92,7 +93,7 @@
                    unsplit-double-promoting-weighted-carry]
                   [#'split-double-promoting-weighted-carry
                    split-double-promoting-weighted-carry]]]
-      (let [compiled (pipeline/compile-aot v)]
+      (let [compiled (jvm/compile-aot v)]
         (doseq [gain [1.0 2.0]]
           (is (= [gain] (vec (f input 3 gain))))
           (is (= [gain] (vec (compiled input 3 gain)))))))))
@@ -103,11 +104,11 @@
   (let [input (float-array [1.0e8 1.0 -1.0e8])]
     (doseq [[v f] [[#'unsplit-weighted-carry unsplit-weighted-carry]
                    [#'split-weighted-carry split-weighted-carry]]]
-      (let [compiled (pipeline/compile-aot v)]
+      (let [compiled (jvm/compile-aot v)]
         (doseq [gain [1.0 2.0]]
           (is (= [0.0] (vec (f input 3 gain))))
           (is (= [0.0] (vec (compiled input 3 gain))))))))
-  (let [[_ bindings & body] (first (pipeline/get-walked-body #'split-weighted-carry :float))
+  (let [[_ bindings & body] (first (spec/get-walked-body #'split-weighted-carry :float))
         forms (concat (map second (partition 2 bindings)) body)]
     (is (> (reduce + (map split/estimate-form-size forms)) split/TARGET-SIZE))
     (let [extracted (#'bytecode/split-body-into-helpers
@@ -170,7 +171,7 @@
   (is (= [1.0] (vec (split-explicit-double-carry (float-array [1.0e8 1.0 -1.0e8]) 3))))
   ;; Check the actual extraction predicate rather than requiring first-call
   ;; compilation: this test also runs correctly in an already-warm REPL.
-  (let [[_ bindings & body] (first (pipeline/get-walked-body #'split-contextual-carry :float))
+  (let [[_ bindings & body] (first (spec/get-walked-body #'split-contextual-carry :float))
         forms (concat (map second (partition 2 bindings)) body)]
     (is (some descriptors/par-form? forms))
     (is (> (reduce + (map split/estimate-form-size forms)) split/TARGET-SIZE))))
@@ -179,13 +180,13 @@
   (doseq [[dtype input expected] [[:float (float-array [1.0e8 1.0 -1.0e8]) 0.0]
                                 [:double (double-array [1.0e8 1.0 -1.0e8]) 1.0]]]
     (is (= [expected] (vec (mapped-cancelling-literal-carry input 3))))
-    (is (= [expected] (vec ((pipeline/compile-aot #'mapped-cancelling-literal-carry
+    (is (= [expected] (vec ((jvm/compile-aot #'mapped-cancelling-literal-carry
                                                 :dtype dtype) input 3)))))
   ;; Like an attention score, each Float product/add rounds independently.
   ;; A Double carry would retain nine unit terms and round to 100000008.
   (let [input (float-array (cons 10000.0 (repeat 9 1.0)))]
     (is (= [1.0e8] (vec (mapped-literal-carry input 10))))
-    (is (= [1.0e8] (vec ((pipeline/compile-aot #'mapped-literal-carry :dtype :float) input 10))))))
+    (is (= [1.0e8] (vec ((jvm/compile-aot #'mapped-literal-carry :dtype :float) input 10))))))
 
 (deftm coupled-carry [step :- Double] :- Double
   (loop [a (float 1.0e8) b (float 0.0) i 0]
@@ -205,7 +206,7 @@
         sum))))
 
 (deftest case-reconciles-boxed-loop-branches-with-its-primitive-merge
-  (let [compiled (pipeline/compile-aot #'case-loop-result)]
+  (let [compiled (jvm/compile-aot #'case-loop-result)]
     (doseq [[input expected] [[(double-array [1 2 3]) 6.0] [(double-array 0) 0.0]]
             tag [0 1 2]]
       (let [answer (if (= tag 1) 9.0 expected)]
@@ -230,20 +231,20 @@
 (deftest mapped-float-carry-retains-per-add-rounding
   (let [input (float-array [1.0e8 4.0 1.0 2.0 -1.0e8 -1.0])
         ordinary (grouped-carry input 1 3 2)
-        compiled (pipeline/compile-aot #'grouped-carry :dtype :float)]
+        compiled (jvm/compile-aot #'grouped-carry :dtype :float)]
     (is (= [0.0 5.0] (vec ordinary)))
     (is (= [0.0 5.0] (vec (compiled input 1 3 2))))))
 
 (deftest mapped-double-carry-retains-double-arithmetic
   (let [input (double-array [1.0e8 1.0 -1.0e8])
         ordinary (grouped-carry input 1 3 1)
-        compiled (pipeline/compile-aot #'grouped-carry :dtype :double)]
+        compiled (jvm/compile-aot #'grouped-carry :dtype :double)]
     (is (= [1.0] (vec ordinary)))
     (is (= [1.0] (vec (compiled input 1 3 1))))))
 
 (deftest genuine-recurrence-widening-is-not-truncated
   (is (== 1.5 (widening-carry 0.5 3)))
-  (is (== 1.5 ((pipeline/compile-aot #'widening-carry) 0.5 3))))
+  (is (== 1.5 ((jvm/compile-aot #'widening-carry) 0.5 3))))
 
 (deftest dependent-carry-widening-reaches-a-fixed-point
   (let [pairs [['a '(float 1.0e8)] ['b '(float 0.0)] ['i 0]]
@@ -258,7 +259,7 @@
 
 (deftest coupled-carries-preserve-the-wider-value
   (is (== 200000001.0 (coupled-carry 1.0)))
-  (is (== 200000001.0 ((pipeline/compile-aot #'coupled-carry) 1.0))))
+  (is (== 200000001.0 ((jvm/compile-aot #'coupled-carry) 1.0))))
 
 (deftest branch-width-joins-do-not-forget-earlier-carry-widening
   (is (= [:double :double]

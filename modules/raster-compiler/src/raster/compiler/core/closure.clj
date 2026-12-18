@@ -4,12 +4,12 @@
             [raster.compiler.core.types :as types]
             [raster.compiler.core.op-descriptor :as op]
             [raster.compiler.core.util :as util]
-            [raster.compiler.passes.parallel.device :as device]
             [raster.compiler.ir.form :as form]
             [raster.compiler.backend.jvm.bytecode :as bytecode]
             [raster.compiler.backend.jvm.hoisted :as hoisted]
             [raster.compiler.core.inference :as inf]
             [raster.compiler.passes.scalar.normal-return :as normal-return]
+            [raster.compiler.passes.scalar.validate-types :as validate-types]
             [raster.compiler.core.outline :as outline])
   (:import [java.lang.reflect Method]))
 
@@ -550,9 +550,9 @@
          ;; Becomes a hard error when raster.strict.types=true is set, so silent
          ;; type-loss regressions surface at compile time instead of as runtime
          ;; ClassCastException or megamorphic dispatch overhead.
-         _ ((requiring-resolve 'raster.compiler.passes.scalar.validate-types/report-violations!)
+         _ (validate-types/report-violations!
             :closure/hoist
-            ((requiring-resolve 'raster.compiler.passes.scalar.validate-types/helper-object-params)
+            (validate-types/helper-object-params
              all-fn-specs))
          ;; Typed interface for zero-boxing invocation
          fn-param-tags (mapv tag-for-param fn-params)
@@ -608,29 +608,3 @@
       :helper-map helper-map
       :compute-form compute-form
       :alloc-form (list 'fn clean-params clean-alloc-body)})))
-
-(defn vector-body->typed-array
-  "Transform a let* form body from returning a vector [a b c]
-  to returning a typed array with direct aset.
-  dtype controls the array type (:double, :float, etc.)."
-  [form dtype]
-  (if (form/binding-form? form)
-    (let [[let-sym bindings & body-exprs] form
-          last-expr (last body-exprs)]
-      (if (vector? last-expr)
-        (let [arr-sym (gensym "result_arr_")
-              n (count last-expr)
-              alloc-sym (device/dtype->array-ctor dtype)
-              aset-bindings (vec (mapcat (fn [i sym]
-                                           [(gensym "_") (list 'aset arr-sym (int i) sym)])
-                                         (range) last-expr))
-              new-bindings (vec (concat bindings
-                                        [arr-sym (list alloc-sym n)]
-                                        aset-bindings))
-              new-body (if (= 1 (count body-exprs))
-                         [arr-sym]
-                         (concat (butlast body-exprs) [arr-sym]))]
-          (list* let-sym new-bindings new-body))
-        form))
-    form))
-

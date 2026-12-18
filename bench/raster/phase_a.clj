@@ -5,7 +5,7 @@
             [raster.phase-a-timing :as timing]
             [raster.core :refer [ftm]]
             [raster.dp5-fixture :as dp]
-            [raster.compiler.pipeline :as pipe]
+            [raster.compiler.jvm :as jvm]
             [raster.numeric :as n]
             [raster.ad.forward :as ad]
             [raster.ode.core :as ode]
@@ -36,7 +36,7 @@
 
 (defn- lorenz [record?]
   (let [reference (short-run dp/clj-solve-dp5 dp/clj-lorenz!)
-        aot (delay (pipe/compile-aot #'dp/solve-dp5-aot :simd? false))]
+        aot (delay (jvm/compile-aot #'dp/solve-dp5-aot))]
     (mapv (fn [[label solver rhs]]
             (let [solver (force solver)
                   run (short-run solver rhs)

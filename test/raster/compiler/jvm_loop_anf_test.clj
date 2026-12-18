@@ -8,7 +8,7 @@
             [raster.numeric :as rn]
             [raster.par :as par]
             [raster.compiler.backend.jvm.bytecode :as bc]
-            [raster.compiler.pipeline :as pipeline])
+            [raster.compiler.jvm :as jvm])
   (:import [java.lang.reflect InvocationTargetException]
            [java.lang.classfile ClassFile Instruction Attributes]
            [java.lang.classfile.instruction BranchInstruction]))
@@ -178,7 +178,7 @@
         f (with-redefs-fn {spill (fn [& arguments]
                                   (swap! spills inc)
                                   (apply original arguments))}
-            #(pipeline/compile-aot #'anf-host-mm))
+            #(jvm/compile-aot #'anf-host-mm))
         [m k n] [7 5 3]
         r (java.util.Random. 7)
         A (double-array (repeatedly (* m k) #(.nextGaussian r)))

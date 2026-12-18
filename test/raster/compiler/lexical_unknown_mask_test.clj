@@ -3,7 +3,7 @@
             [raster.compiler.core.inference :as inf]
             [raster.compiler.core.walker :as walker]
             [raster.compiler.passes.scalar.inline.dispatch :as inline-dispatch]
-            [raster.compiler.pipeline :as pipeline]))
+            [raster.compiler.passes.scalar.binding-types :as binding-types]))
 
 (def environments [{'x 'long} {'x {:tag 'long}}])
 
@@ -73,7 +73,7 @@
         (is (nil? (:tag (meta result-binding))))
         (is (nil? (:raster.type/tag (meta result-binding))))
         (is (= "reference" (transformed 1 (fn [] "reference")))))
-      (let [tagged (#'pipeline/tag-binding-types expression env)]
+      (let [tagged (binding-types/tag-binding-types expression env)]
         (is (nil? (:tag (meta (first (second tagged))))))
         (is (nil? (:tag (meta (nth tagged 2)))))))))
 
@@ -82,7 +82,7 @@
         expression (list 'let* ['x '(unknown-source)] use)]
     (doseq [env environments]
       (doseq [projected [(inline-dispatch/resolve-generic-deftm-calls expression env)
-                        (#'pipeline/tag-binding-types expression env)]]
+                        (binding-types/tag-binding-types expression env)]]
         (is (nil? (:tag (meta (last projected)))))
         (is (nil? (:raster.type/tag (meta (last projected)))))))))
 
@@ -94,7 +94,7 @@
       (is (= [nil] (inf/infer-result-tags expression env *ns*))
           "a binder hint does not certify an unknown initializer's return alternatives")
       (doseq [projected [(inline-dispatch/resolve-generic-deftm-calls expression env)
-                        (#'pipeline/tag-binding-types expression env)]]
+                        (binding-types/tag-binding-types expression env)]]
         (is (= 'double (inf/hint-tag (first (second projected)))))))))
 
 (deftest binder-hints-do-not-erase-incompatible-result-alternatives

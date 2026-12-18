@@ -9,6 +9,7 @@
             [raster.compiler.passes.parallel.scalar-expression-body :as scalar-body]
             [raster.compiler.passes.scalar.normal-return :as normal]
             [raster.compiler.passes.scalar.local-products :as products]
+            [raster.compiler.jvm :as jvm]
             [raster.compiler.pipeline :as pipeline]))
 
 (use-fixtures :each
@@ -63,7 +64,7 @@
 
 (deftest selected-throwing-producers-must-retain-the-original-call
   (let [call (selected-call #'throwing-array '[n])
-        compiled (pipeline/compile-aot #'throwing-array-guard :dtype :double)]
+        compiled (jvm/compile-aot #'throwing-array-guard :dtype :double)]
     (is (= :present (normal/presence call)))
     (is (thrown-with-msg? clojure.lang.ExceptionInfo #"negative test input"
                          (throwing-array-guard -1)))
@@ -99,8 +100,9 @@
     (is (= NegativeArraySizeException
            (error-class #(eval source)) (error-class #(eval lowered))
            (error-class #(allocation-guard -1))))
-    (doseq [target [:jvm :c]]
-      (let [compiled (pipeline/compile-aot #'allocation-guard :target target :dtype :double)]
+    (doseq [compile [#(jvm/compile-aot #'allocation-guard :dtype :double)
+                     #(pipeline/compile-aot #'allocation-guard :target :c :dtype :double)]]
+      (let [compiled (compile)]
         (try
           (is (= NegativeArraySizeException (error-class #(compiled -1))))
           (is (= 2 (allocation-guard 0) (compiled 0)))

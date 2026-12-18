@@ -3,7 +3,7 @@
   (:require [clojure.test :refer [deftest is testing]]
             [raster.compiler.backend.jvm.bytecode :as bytecode]
             [raster.compiler.fixtures.checked-casts :as checked-casts]
-            [raster.compiler.pipeline :as pipeline])
+            [raster.compiler.jvm :as jvm])
   (:import (java.lang.reflect InvocationTargetException)))
 
 (def ^:private cases
@@ -261,7 +261,7 @@
 (deftest floating-to-integral-source-casts-are-checked-in-jit-and-aot-bytecode
   (doseq [[source reference] [[#'checked-casts/double-to-int (fn [^double x] (long (int x)))]
                              [#'checked-casts/double-to-long (fn [^double x] (long x))]]]
-    (let [aot (pipeline/compile-aot source :simd? false)]
+    (let [aot (jvm/compile-aot source)]
       (doseq [value [-1.9 -0.0 0.0 1.9 2147483648.0 Double/MAX_VALUE
                      Double/NEGATIVE_INFINITY Double/POSITIVE_INFINITY Double/NaN]
               [tier run] [[:jit @source] [:aot aot]]]
@@ -270,7 +270,7 @@
 
 (deftest explicit-long-to-int-casts-are-checked-in-jit-and-aot-bytecode
   (let [jit checked-casts/declared-narrow-rows!
-        aot (pipeline/compile-aot #'checked-casts/declared-narrow-rows! :simd? false)]
+        aot (jvm/compile-aot #'checked-casts/declared-narrow-rows!)]
     (doseq [[tier f] [[:jit jit] [:aot aot]]]
       (testing (name tier)
         (is (= {:output [Integer/MIN_VALUE]} (map-outcome f Integer/MIN_VALUE)))
@@ -282,7 +282,7 @@
 
 (deftest explicit-unchecked-int-remains-wrapping-in-jit-and-aot-bytecode
   (let [jit checked-casts/checked-prefix-rows!
-        aot (pipeline/compile-aot #'checked-casts/checked-prefix-rows! :simd? false)]
+        aot (jvm/compile-aot #'checked-casts/checked-prefix-rows!)]
     (doseq [[tier f] [[:jit jit] [:aot aot]]]
       (testing (name tier)
         (is (= {:output [Integer/MIN_VALUE]}

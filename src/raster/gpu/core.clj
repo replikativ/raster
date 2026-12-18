@@ -40,6 +40,7 @@
             [raster.compiler.ir.kernel-graph-call :as kgcall]
             [raster.compiler.ir.static-validation :as validation]
             [raster.compiler.pipeline :as pl]
+            [raster.compiler.specialization :as spec]
             [raster.core :as rcore]
             [raster.gpu.measurement :as measurement]
             [raster.gpu.invocation-observation :as observation]
@@ -100,7 +101,7 @@
    Throws if the var has no walked body."
   [v dtype]
   (let [resolved (or (resolve-deftm-var v) v)]
-    (or (try (pl/get-walked-body v dtype)
+    (or (try (spec/get-walked-body v dtype)
              (catch Exception _ nil))
         (:raster.core/deftm-walked-body (meta resolved))
         (rcore/ensure-walked-body! resolved)

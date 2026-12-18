@@ -707,8 +707,7 @@
     (analyze-pipeline-devirtualization #'raster.numeric/+ 'raster.numeric/_plus__m_double_double :gradient)"
   [dispatch-var mangled-sym pipeline-type]
   (require 'raster.compiler.pipeline)
-  (let [resolve-fn (resolve 'raster.compiler.pipeline/resolve-deftm-var)
-        show-fn (resolve 'raster.compiler.pipeline/show-pipeline)
+  (let [show-fn (resolve 'raster.compiler.pipeline/show-pipeline)
         result (show-fn (resolve mangled-sym) pipeline-type)]
     (println (str "=== Devirtualization for " mangled-sym " (" (name pipeline-type) ") ==="))
     (doseq [[stage form] result
@@ -869,7 +868,8 @@
 
 (defn compiled-diagnostics
   "Return diagnostics for a compiled deftm var, or nil if not compiled.
-   Diagnostics are stored by compile-aot and include:
+   Both JVM entries (root `pipeline/compile-aot` and
+   `raster.compiler.jvm/compile-aot`) store them, the last compile winning:
      :helper-map    — {name → {:binding sym, :expr s-expr, :params [...], :return-tag tag}}
      :statics-bytes — byte[] of the compute class (for disassembly)
      :wrapper-bytes — byte[] of the wrapper class
@@ -880,7 +880,7 @@
   Usage:
     (compiled-diagnostics #'raster.mnist-bench/train-step)"
   [f-var]
-  (:raster.compiler.pipeline/compiled-diagnostics (meta f-var)))
+  (:raster.compiler/compiled-diagnostics (meta f-var)))
 
 (defn disassemble-helper
   "Disassemble a specific helper method from a compiled deftm var.

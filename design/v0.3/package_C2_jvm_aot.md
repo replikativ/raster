@@ -93,23 +93,27 @@ Fixed so far (1,950 → 1,050 µs, lazy JIT 749 µs in the same run):
   in these registries; keying them by class is owed to V1.
 * A reference local counted as proven although no cast resolved its class.
 
+Resolved by the `:scalar-operations` step (`inline.operation`), the last
+before hoisting. The inliner keeps a scalar operation with a descriptor as
+a call, so passes and native backends see the operation. The JVM backend
+has no emitter for a descriptor, called the method and received an
+`Object`. The step replaces the call by the selected method's body when
+that body is a pure expression over parameters, literals and host scalar
+operations. Arguments are evaluated once, in order. Any other callee stays
+a call. The inliner's own policy is unchanged.
+
+DP5 on `raster.compiler.jvm/compile-aot` (t=100, one run, load 2–3, not
+G2-grade): 603 µs against 737 µs for the lazy JIT, bitwise equal at t=1.
+
 Open:
 
-* The eight boxing call sites are numeric leaf operations (`min`, `max`,
-  `abs`, `pow`, `sqrt`), two inside the per-element error reduction. The
-  inliner keeps a scalar operation with a descriptor as a call, so that
-  passes and the native backends see the operation and not its body. The
-  JVM backend has no emitter for a descriptor, so it calls the method and
-  receives an `Object` (`:preserve-source-call-results?`, which stays as it
-  is). An experiment that expands these bodies gives 850 µs against 876 µs
-  for the lazy JIT and 1,287 µs unchanged, same run, bitwise equal at t=1
-  (single run on a loaded machine, not G2-grade).
-  Rule for the port: operation identity is kept through the shared passes.
-  The JVM route replaces a scalar operation by its primitive body as its
-  last step before emission. The experiment did this by redefining
-  `inline/canonical-callee`; the port does it as a named step with a
-  dialect.
-* Each `broadcast` allocates a fresh array per stage and step.
+* One box per step remains in the solver loop: `normal-return` cannot
+  prove a `loop*` result present, so the `reduce!` result gets an `Object`
+  carrier. The class test pins the exact count.
+* Outside the loop a split helper still takes `n-dim` as `Object`, because
+  the lowerer does not know `(long (alength u0))` is present.
+* Each `broadcast` allocates a fresh array per stage and step (11
+  `newarray` in the loop). This waits for the reuse rule.
 
 ## Workloads and gates
 
@@ -120,16 +124,31 @@ Open:
 | G2 | Phase A harness (`-m raster.phase-a record lorenz`) on the new entry, under its load guard. The median is at or below the lazy JIT in the same run. A surviving-dispatch warning on a gated workload is a failure |
 | Isolation | `bin/check-ports`, with the new units in [ports.edn](ports.edn) |
 
-Line budget: source 7,500, tests 3,200. The test budget was 2,500. Slices
-1 and 2 moved 2,536 lines of existing unit tests with their sources, and
-the entry and gate tests are still to come.
+Line budget: source 7,500 (used 7,310), tests 3,300 (used 3,211). The
+test budget was 2,500. The slices moved about 2,900 lines of existing unit
+tests with their sources.
 
 ## Removals in the same series
 
-The JVM branch of root `pipeline/compile-aot` (`compile-aot-jvm`) is
-removed. Callers move to the new entry namespace, `raster.compiler.jvm`.
-No compatibility alias. Root `compile-aot` keeps `:target-device` until D
-and `:target :c` until the CPU-C package. The ported pass namespaces leave root `src/`.
+Callers for which the scalar route is equivalent moved to
+`raster.compiler.jvm/compile-aot`: the DP5 and Phase A benches and 17 test
+namespaces. The entry rejects `:simd?`, `:target-device` and `:target`.
+
+The JVM branch of root `pipeline/compile-aot` stays for now. Its remaining
+callers need passes that C2 excludes:
+
+| Callers | Need |
+| --- | --- |
+| `raster.params`, the defmodel train step, `ad/reverse` wrapper compilation, the compiled AD tests | Reverse AD fused with updates (C3) |
+| `par_simd_test`, `dl/*`, `quant/*`, `gpt2`, `gsdm` | SIMD and SOAC fusion (C1, V4) |
+| Dense contraction and typed fold tests | SOAC and BLAS contraction lowering (C1) |
+| `declared_array_storage_test` | `:preserve-declared-array-storage?` |
+| `pipeline_e2e`, `semantic_invariants`, `jit_aot_differential` | Root's own regression tests; equal output on both entries |
+
+The root branch is removed when C1 and C3 land their passes on the new
+entry. Root `compile-aot` keeps `:target-device` until D and `:target :c`
+until the CPU-C package. `pde_test`, `int8_test` and `production_canary`
+were not classified.
 
 ## Next packages
 

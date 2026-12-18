@@ -2,6 +2,7 @@
   (:require [clojure.test :refer [deftest is]]
             [raster.core :refer [deftm defvalue]]
             [raster.compiler.pipeline :as pipeline]
+            [raster.compiler.specialization :as spec]
             [raster.compiler.equation-first :as equation-first]
             [raster.compiler.backend.gpu.opencl-pass :as opencl-pass]
             [raster.compiler.core.hardware :as hardware]
@@ -24,9 +25,9 @@
   (arrays/aget (.values bundle) count))
 
 (deftest shared-specialization-and-storage-facts
-  (is (= :float (:effective-dtype (pipeline/deftm-frontend-facts #'mixed-storage nil)))
+  (is (= :float (:effective-dtype (spec/deftm-frontend-facts #'mixed-storage nil)))
       "implicit dtype retains the existing array-preferred dispatch rule")
-  (let [facts (pipeline/deftm-frontend-facts #'mixed-storage :double)
+  (let [facts (spec/deftm-frontend-facts #'mixed-storage :double)
         options (#'equation-first/compiler-options #'mixed-storage :ocl:frontend-test :double
                  {:preserve-declared-array-storage? true})
         derived (opencl-pass/derive-param-types (:parameters facts)
@@ -43,19 +44,19 @@
     (is (= :double (:dtype options)))))
 
 (deftest frontend-facts-do-not-walk-or-emit
-  (with-redefs [pipeline/get-walked-body (fn [& _] (throw (AssertionError. "frontend facts walked source")))]
+  (with-redefs [spec/get-walked-body (fn [& _] (throw (AssertionError. "frontend facts walked source")))]
     (is (= '[input scale count]
-           (:parameters (pipeline/deftm-frontend-facts #'mixed-storage :double))))))
+           (:parameters (spec/deftm-frontend-facts #'mixed-storage :double))))))
 
 (deftest resident-entry-consumes-shared-facts-before-passes
-  (let [facts (pipeline/deftm-frontend-facts #'mixed-storage :double)
+  (let [facts (spec/deftm-frontend-facts #'mixed-storage :double)
         derived (opencl-pass/derive-param-types (:parameters facts)
                                                 (mapv :tag (:param-specs facts)) :double
                                                 {:preserve-declared-array-storage? true})
         observed (atom nil)
         sentinel (ex-info "observed resident pre-pass boundary" {})]
     (with-redefs [hardware/descriptor-for (constantly nil)
-                  pipeline/get-walked-body (fn [& _] '[(double (raster.arrays/aget input count))])
+                  spec/get-walked-body (fn [& _] '[(double (raster.arrays/aget input count))])
                   pipeline/run-passes (fn [_ _ opts & _]
                                         (reset! observed opts) (throw sentinel))]
       (is (identical? sentinel
@@ -71,27 +72,27 @@
     (is (= (:source-ns facts) (:source-ns @observed)))))
 
 (deftest resident-host-only-admission-precedes-fact-extraction
-  (let [resolved (:resolved-var (pipeline/deftm-frontend-facts #'mixed-storage :double))]
+  (let [resolved (:resolved-var (spec/deftm-frontend-facts #'mixed-storage :double))]
     (with-redefs [hardware/descriptor-for (constantly nil)
                   dispatch/host-only? #(identical? resolved %)
-                  pipeline/deftm-frontend-facts (fn [& _] (throw (AssertionError. "host-only facts extracted")))]
+                  spec/deftm-frontend-facts (fn [& _] (throw (AssertionError. "host-only facts extracted")))]
       (is (= :gpu-compiler-host-only
              (try (pipeline/compile-gpu-program #'mixed-storage :ocl:frontend-test :dtype :double)
                   (catch clojure.lang.ExceptionInfo e (:reason (ex-data e)))))))))
 
 (deftest parametric-facts-use-the-resolved-specialization
   (doseq [dtype [:float :double]]
-    (let [facts (pipeline/deftm-frontend-facts #'generic-scale dtype)
+    (let [facts (spec/deftm-frontend-facts #'generic-scale dtype)
           options (#'equation-first/compiler-options #'generic-scale :ocl:frontend-test dtype {})]
       (is (= dtype (:effective-dtype facts) (:dtype options)))
       (is (= (:parameters facts) (:active-params options)))
       (is (= (:param-env facts) (:param-env options)))
-      (is (= (pipeline/build-param-env (:resolved-var facts) dtype) (:param-env facts)))
+      (is (= (spec/build-param-env (:resolved-var facts) dtype) (:param-env facts)))
       (is (= (mapv :tag (:param-specs facts))
              (mapv (:param-env facts) (:parameters facts)))))))
 
 (deftest aggregate-representation-consumes-shared-facts
-  (let [facts (pipeline/deftm-frontend-facts #'aggregate-read :float)
+  (let [facts (spec/deftm-frontend-facts #'aggregate-read :float)
         representation (equation-first/parameter-representation #'aggregate-read :float)]
     (is (= (:param-specs facts) (:params representation)))
     (is (seq (:soa-env representation)))

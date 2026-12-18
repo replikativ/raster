@@ -2,7 +2,7 @@
   (:require [clojure.test :refer [deftest is]]
             [raster.core :refer [defvalue deftm]]
             [raster.sci.distributions :as dist]
-            [raster.compiler.pipeline :as pipeline]
+            [raster.compiler.jvm :as jvm]
             [raster.compiler.backend.cpu.aot :as aot]
             [raster.compiler.passes.scalar.soa-lower :as sl]
             [raster.compiler.passes.scalar.cse :as cse]
@@ -78,7 +78,7 @@
       (is (= (failure source) (failure (:form (dce/eliminate-dead-bindings (project source)))))))))
 
 (deftest constructed-density-compiles-through-shared-projection
-  (let [compiled (pipeline/compile-aot #'density-buffer :dtype :double)]
+  (let [compiled (jvm/compile-aot #'density-buffer :dtype :double)]
     (doseq [[x s] [[0.5 2.0] [-0.75 0.4]]]
       (let [expected (* -0.5 (+ (Math/log (* 2.0 Math/PI)) (* 2.0 (Math/log s))
                                 (* (/ x s) (/ x s))))]

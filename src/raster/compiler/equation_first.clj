@@ -38,6 +38,7 @@
             [raster.compiler.passes.parallel.typed-soac-resident :as resident]
             [raster.compiler.passes.scalar.soa-lower :as soa-lower]
             [raster.compiler.pipeline :as pipeline]
+            [raster.compiler.specialization :as spec]
             [raster.gpu.schedule :as gpu-schedule]
             [raster.core :as rcore]))
 
@@ -83,7 +84,7 @@
   "Declared aggregate representation, shared by compilation and its cache identity."
   [f-var requested-dtype]
   (let [source-var (physical-function f-var requested-dtype)
-        frontend (pipeline/deftm-frontend-facts source-var requested-dtype)
+        frontend (spec/deftm-frontend-facts source-var requested-dtype)
         param-env (:param-env frontend)
         specs (:param-specs frontend)
         env (soa-lower/soa-param-env specs {:mixed-products? true})
@@ -116,7 +117,7 @@
     (fail! :equation-first-resident-outputs
            "explicit resident outputs are available only for source-free TypedSOAC compilation"
            {:function (function-symbol f-var)}))
-  (let [frontend (pipeline/deftm-frontend-facts f-var requested-dtype)
+  (let [frontend (spec/deftm-frontend-facts f-var requested-dtype)
         parameters (:parameters frontend)
         effective-dtype (:effective-dtype frontend)
         source-ns-symbol (source-namespace-symbol f-var)
@@ -705,7 +706,7 @@
                                                 (dissoc :target :gemm-precision)
                                                 (assoc :schedule reference-schedule
                                                        :target-descriptor target-descriptor)))
-         walked (pipeline/get-walked-body resolved-var (:dtype compiler-options))
+         walked (spec/get-walked-body resolved-var (:dtype compiler-options))
          source (if (= 1 (count walked)) (first walked) (list* 'do walked))
          represented-source (pipeline/run-passes
                              source pipeline/gpu-resident-pre-soa-passes compiler-options)

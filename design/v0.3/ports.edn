@@ -109,4 +109,17 @@
                    raster.compiler.passes.scalar.normal-return-test raster.compiler.core.value-product-test]}
           {:owner :c2/source-owner
            :sources [raster.compiler.backend.jvm.source-owner raster.compiler.core.ordered-call]
-           :tests [raster.compiler.backend.jvm.source-owner-test raster.compiler.core.ordered-call-test]}]}]
+           :tests [raster.compiler.backend.jvm.source-owner-test raster.compiler.core.ordered-call-test]}
+          {:owner :c2/scalar-fixpoint
+           :sources [raster.compiler.passes.scalar.binding-types raster.compiler.passes.scalar.fixpoint]
+           :tests [raster.compiler.passes.scalar.fixpoint-test]}
+          {:owner :c2/scalar-operations
+           :sources [raster.compiler.passes.scalar.inline.operation]
+           :tests [raster.compiler.passes.scalar.inline.operation-test]}
+          {:owner :c2/jvm-closure
+           :sources [raster.compiler.core.closure raster.compiler.core.hoist
+                     raster.compiler.backend.jvm.hoisted raster.compiler.passes.scalar.validate-types]
+           :tests [raster.compiler.backend.jvm.hoisted-test]}
+          {:owner :c2/jvm-entry
+           :sources [raster.compiler.jvm raster.compiler.specialization raster.compiler.backend.jvm.loader]
+           :tests [raster.compiler.jvm-test raster.compiler.dp5-fixture]}]}]

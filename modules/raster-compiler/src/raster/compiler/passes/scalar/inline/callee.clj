@@ -132,6 +132,25 @@
       (intrinsics/canonical (recursion-key callee))
       (when (op/scalar-op? (recursion-key callee)) (recursion-key callee))))
 
+(defn- scalar-result?
+  "Scalar-result helpers may read array inputs without owning array storage. Preserve
+   the declared return fact when distinguishing them from array-returning helpers."
+  [tags return-tag]
+  (or (not-any? types/primitive-array-tags tags)
+      (some? (dtype/dtype-for-scalar-tag
+              (get types/boxed->primitive-tag return-tag return-tag)))))
+
+(defn- inline-site-admits?
+  "The inliner's rule: a decomposable body, or under `*inline-scalar-bodies?*` a bare
+   pure scalar tail of a callee that is not a canonical operation."
+  [{:keys [metadata tags return-tag body]}]
+  (binding [*inline-scalar-bodies?*
+            (and *inline-scalar-bodies?*
+                 (scalar-result? tags return-tag)
+                 (let [callee (symbol (str (:ns metadata)) (str (:name metadata)))]
+                   (not (canonical-callee callee))))]
+    (inlinable-body? body)))
+
 (defn- needs-arg-lift?
   "Evaluate nonconstant expression arguments once before substitution, even when unused.
    Casts are expressions too: checked conversion may throw, and its operand may
@@ -185,86 +204,80 @@
   "Try to extract walked body from a var. Returns {:params :walked-body :tags} or nil.
   Checks both var metadata (normal deftm) and the deref'd value's metadata
   (for value+grad/grad results stored in vars).
-  :tags is the vector of deftm parameter type tags (e.g. ['doubles 'double ...])."
-  [v]
-  (source-owner/assert-portable-source! (meta v))
-  (when (var? v)
-    (source-owner/assert-portable-source! (try (meta @v) (catch Exception _ nil))))
-  (let [;; Materialize the walked body FIRST: ensure-walked-body! lazily walks the
-        ;; deftm and stamps deftm-params/deftm-tags/return-tag/typed-body onto the
-        ;; var. Reading (meta v) before this returns stale meta with no params, so
-        ;; a cold (never-JIT'd) callee like valley.core/chunk-block would fail the
-        ;; guard below even though its body is perfectly inlinable.
-        _ (when (instance? clojure.lang.Var v)
-            (try (rcore/ensure-walked-body! v) (catch Exception _ nil)))
-        metadata (meta v)
-        ;; Also check the fn object's metadata (for value+grad results)
-        val-metadata (when (instance? clojure.lang.Var v)
-                       (try (meta @v) (catch Exception _ nil)))
-        _ (source-owner/assert-portable-source! metadata)
-        _ (source-owner/assert-portable-source! val-metadata)
-        walked-body (or (:raster.core/deftm-walked-body-typed metadata)
-                        (:raster.core/deftm-walked-body metadata)
-                        (:raster.core/deftm-walked-body-typed val-metadata)
-                        (:raster.core/deftm-walked-body val-metadata))
-        params (or (:raster.core/deftm-params metadata)
-                   (:raster.core/deftm-params val-metadata))
-        tags (or (:raster.core/deftm-tags metadata)
-                 (:raster.core/deftm-tags val-metadata))
-        return-tag (or (:raster.core/return-tag metadata)
-                       (:raster.core/return-tag val-metadata))]
-    (when (and walked-body params (not (:no-inline metadata)))
-      (let [effective-wb (if (> (count walked-body) 1)
-                           [(apply list 'do walked-body)]
-                           walked-body)]
-        ;; Scalar-result helpers may read array inputs without owning array storage. Preserve
-        ;; the declared return fact when distinguishing them from array-returning helpers.
-        (when (binding [*inline-scalar-bodies?*
-                        (and *inline-scalar-bodies?*
-                             (or (not-any? types/primitive-array-tags tags)
-                                 (some? (dtype/dtype-for-scalar-tag
-                                         (get types/boxed->primitive-tag return-tag return-tag))))
-                             (let [callee (symbol (str (:ns metadata)) (str (:name metadata)))]
-                               (not (canonical-callee callee))))]
-                (inlinable-body? (first effective-wb)))
-          (let [source-ns-sym (symbol (str (.name (.ns v))))
-                source-ns (try (the-ns source-ns-sym) (catch Exception _ nil))
-                param-set (set (map #(if (symbol? %) % (symbol (name %))) params))
-                ;; Qualify non-primitive tags to fully-qualified class names.
-                ;; e.g. DP5Cache → raster.ode.core.DP5Cache so the bytecode
-                ;; backend can resolve them in any namespace context.
-                prim-tags #{'double 'long 'float 'int 'Double 'Long 'Float 'Integer
-                            'doubles 'floats 'longs 'ints 'objects}
-                qualified-tags
-                (when (and tags source-ns)
-                  (mapv (fn [t]
-                          (if (or (nil? t) (prim-tags t)
-                                  (.contains (str t) "."))
-                            t ;; already qualified or primitive
-                            (if-let [cls (try (ns-resolve source-ns (symbol (str t)))
-                                              (catch Exception _ nil))]
-                              (if (class? cls)
-                                (symbol (.getName ^Class cls))
-                                t)
-                              t)))
-                        tags))
-            ;; Alpha-rename the callee body's INTERNAL binders (let/loop/par
-            ;; induction vars, accumulators) to fresh names on EVERY resolve, so a
-            ;; splice into a caller cannot capture — or be captured by — a same-named
-            ;; caller variable. Without this, e.g. rms-norm!'s `(par/map-void! r ...)`
-            ;; row-index collides with a caller param `r` (LoRA rank) → the lowered
-            ;; loop binder becomes the captured `r` → malformed `(dotimes [(long r) …])`
-            ;; → the index never advances → infinite hang. util/alpha-convert renames
-            ;; only bound vars (params stay free for subst); fresh-like preserves the
-            ;; name prefix + tags, so name-based heuristics and dtype tags survive.
-                hygienic-wb (mapv util/alpha-convert effective-wb)]
-            (if source-ns
-              {:params params
-               :tags (or qualified-tags tags)
-               :return-tag return-tag
-               :walked-body (mapv #(inf/qualify-body-symbols % source-ns param-set)
-                                  hygienic-wb)}
-              {:params params :tags tags :return-tag return-tag :walked-body hygienic-wb})))))))
+  :tags is the vector of deftm parameter type tags (e.g. ['doubles 'double ...]).
+  `admit?` receives {:metadata :params :tags :return-tag :body} and decides whether the
+  body may replace a call (the inliner's rule is `inline-site-admits?`)."
+  ([v admit?]
+   (source-owner/assert-portable-source! (meta v))
+   (when (var? v)
+     (source-owner/assert-portable-source! (try (meta @v) (catch Exception _ nil))))
+   (let [;; Materialize the walked body FIRST: ensure-walked-body! lazily walks the
+         ;; deftm and stamps deftm-params/deftm-tags/return-tag/typed-body onto the
+         ;; var. Reading (meta v) before this returns stale meta with no params, so
+         ;; a cold (never-JIT'd) callee like valley.core/chunk-block would fail the
+         ;; guard below even though its body is perfectly inlinable.
+         _ (when (instance? clojure.lang.Var v)
+             (try (rcore/ensure-walked-body! v) (catch Exception _ nil)))
+         metadata (meta v)
+         ;; Also check the fn object's metadata (for value+grad results)
+         val-metadata (when (instance? clojure.lang.Var v)
+                        (try (meta @v) (catch Exception _ nil)))
+         _ (source-owner/assert-portable-source! metadata)
+         _ (source-owner/assert-portable-source! val-metadata)
+         walked-body (or (:raster.core/deftm-walked-body-typed metadata)
+                         (:raster.core/deftm-walked-body metadata)
+                         (:raster.core/deftm-walked-body-typed val-metadata)
+                         (:raster.core/deftm-walked-body val-metadata))
+         params (or (:raster.core/deftm-params metadata)
+                    (:raster.core/deftm-params val-metadata))
+         tags (or (:raster.core/deftm-tags metadata)
+                  (:raster.core/deftm-tags val-metadata))
+         return-tag (or (:raster.core/return-tag metadata)
+                        (:raster.core/return-tag val-metadata))]
+     (when (and walked-body params (not (:no-inline metadata)))
+       (let [effective-wb (if (> (count walked-body) 1)
+                            [(apply list 'do walked-body)]
+                            walked-body)]
+         (when (admit? {:metadata metadata :params params :tags tags :return-tag return-tag
+                        :body (first effective-wb)})
+           (let [source-ns-sym (symbol (str (.name (.ns v))))
+                 source-ns (try (the-ns source-ns-sym) (catch Exception _ nil))
+                 param-set (set (map #(if (symbol? %) % (symbol (name %))) params))
+                 ;; Qualify non-primitive tags to fully-qualified class names.
+                 ;; e.g. DP5Cache → raster.ode.core.DP5Cache so the bytecode
+                 ;; backend can resolve them in any namespace context.
+                 prim-tags #{'double 'long 'float 'int 'Double 'Long 'Float 'Integer
+                             'doubles 'floats 'longs 'ints 'objects}
+                 qualified-tags
+                 (when (and tags source-ns)
+                   (mapv (fn [t]
+                           (if (or (nil? t) (prim-tags t)
+                                   (.contains (str t) "."))
+                             t ;; already qualified or primitive
+                             (if-let [cls (try (ns-resolve source-ns (symbol (str t)))
+                                               (catch Exception _ nil))]
+                               (if (class? cls)
+                                 (symbol (.getName ^Class cls))
+                                 t)
+                               t)))
+                         tags))
+             ;; Alpha-rename the callee body's INTERNAL binders (let/loop/par
+             ;; induction vars, accumulators) to fresh names on EVERY resolve, so a
+             ;; splice into a caller cannot capture — or be captured by — a same-named
+             ;; caller variable. Without this, e.g. rms-norm!'s `(par/map-void! r ...)`
+             ;; row-index collides with a caller param `r` (LoRA rank) → the lowered
+             ;; loop binder becomes the captured `r` → malformed `(dotimes [(long r) …])`
+             ;; → the index never advances → infinite hang. util/alpha-convert renames
+             ;; only bound vars (params stay free for subst); fresh-like preserves the
+             ;; name prefix + tags, so name-based heuristics and dtype tags survive.
+                 hygienic-wb (mapv util/alpha-convert effective-wb)]
+             (if source-ns
+               {:params params
+                :tags (or qualified-tags tags)
+                :return-tag return-tag
+                :walked-body (mapv #(inf/qualify-body-symbols % source-ns param-set)
+                                   hygienic-wb)}
+               {:params params :tags tags :return-tag return-tag :walked-body hygienic-wb}))))))))
 
 (defn- force-mangled-specialization!
   "Fresh-JVM determinism: a walked body may reference a mangled specialization
@@ -297,9 +310,11 @@
 (defn try-resolve-deftm
   "Try to resolve a symbol to a deftm var with an inlinable walked body.
    When arg-tags are provided, selects the matching overload from multi-method
-   dispatch tables. Without arg-tags, only inlines single-method dispatch."
+   dispatch tables. Without arg-tags, only inlines single-method dispatch.
+   `admit?` replaces the inliner's body admission (see `try-resolve-walked-body`)."
   ([sym] (try-resolve-deftm sym nil))
-  ([sym arg-tags]
+  ([sym arg-tags] (try-resolve-deftm sym arg-tags inline-site-admits?))
+  ([sym arg-tags admit?]
    (when (qualified-symbol? sym)
      (let [name-str (name sym)
            base-sym (if (.endsWith ^String name-str "-impl")
@@ -323,7 +338,7 @@
                 ;; (or finds) a concrete entry whose body has the literal-cast-fn
                 ;; applied (e.g. `0.0` → `(float 0.0)` for T=float).
                 (when-not has-parametric?
-                  (try-resolve-walked-body v))
+                  (try-resolve-walked-body v admit?))
                 (when-let [dispatch-table (:raster.core/dispatch-table (meta v))]
                   (let [all-methods (mapcat identity (vals @dispatch-table))
                       ;; Type-safe overload selection with parametric specialization.
@@ -351,7 +366,7 @@
                                                                    (:tags match))))
                             backing-var (try (resolve backing-sym) (catch Exception _ nil))]
                         (when backing-var
-                          (try-resolve-walked-body backing-var)))))))))))))))
+                          (try-resolve-walked-body backing-var admit?)))))))))))))))
 
 (def ^:private devirt->dispatch
   {'clojure.core/aget 'raster.arrays/aget

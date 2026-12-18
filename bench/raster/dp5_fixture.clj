@@ -19,7 +19,7 @@
 (require '[raster.numeric :as n])
 (require '[raster.arrays :refer [alength aclone acopy!]])
 (require '[raster.ode.core :as ode])
-(require '[raster.compiler.pipeline :as pipeline])
+(require '[raster.compiler.jvm :as jvm])
 
 ;; ================================================================
 ;; Benchmark harness
@@ -229,7 +229,7 @@
            n-warmup n-measure))
 
   ;; 3. Raster compile-aot
-  (let [compiled-fn (pipeline/compile-aot #'solve-dp5-aot :simd? false)]
+  (let [compiled-fn (jvm/compile-aot #'solve-dp5-aot)]
     (report "Raster compile-aot"
       (bench #(compiled-fn lorenz-ftm u0 0.0 100.0 0.01 1e-8 1e-6)
              n-warmup n-measure)))

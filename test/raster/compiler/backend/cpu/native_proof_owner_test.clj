@@ -4,13 +4,14 @@
             [raster.compiler.backend.cpu.aot :as aot]
             [raster.compiler.backend.cpu.codegen :as codegen]
             [raster.compiler.core.method-entry :as method-entry]
-            [raster.compiler.pipeline :as pipeline]))
+            [raster.compiler.pipeline :as pipeline]
+            [raster.compiler.specialization :as spec]))
 
 (def source-definition (Object.))
 (deftm primitive-square [x :- Double] :- Double (clojure.core/* x x))
 
 (deftest native-owner-starts-before-definition-dependent-frontend-analysis
-  (let [reason (with-redefs [pipeline/deftm-frontend-facts
+  (let [reason (with-redefs [spec/deftm-frontend-facts
                              (fn [& _]
                                (is (some? method-entry/*emission-inputs*))
                                (throw (ex-info "stop before compilation" {:reason :frontend-owner-probe})))]
@@ -25,7 +26,7 @@
           failure
           (binding [method-entry/*emission-inputs* inherited]
             (with-redefs [source-definition (Object.)
-                          pipeline/deftm-frontend-facts (fn [& _] {:return-tag 'double})
+                          spec/deftm-frontend-facts (fn [& _] {:return-tag 'double})
                           aot/fused-scalar-form
                           (fn [& _]
                             (is (some? method-entry/*emission-inputs*))

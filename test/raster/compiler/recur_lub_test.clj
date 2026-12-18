@@ -11,7 +11,8 @@
   (:require [clojure.test :refer [deftest is testing]]
             [raster.core :refer [deftm]]
             [raster.arrays :as ra]
-            [raster.compiler.pipeline :as pl]
+            [raster.compiler.jvm :as jvm]
+            [raster.compiler.specialization :as spec]
             [clojure.walk :as w]))
 
 (deftm lub-sum-k [x :- (Array double) n :- Long] :- Double
@@ -27,11 +28,11 @@
     (testing "interpreted path"
       (is (= 4.5 (lub-sum-k xs 3))))
     (testing "compiled path"
-      (is (= 4.5 ((pl/compile-aot #'lub-sum-k) xs 3))))))
+      (is (= 4.5 ((jvm/compile-aot #'lub-sum-k) xs 3))))))
 
 (deftest loop-var-stamp-is-the-lub
   (testing "walked IR stamps the accumulator with the widened type"
-    (let [wb ((deref #'pl/get-walked-body) #'lub-sum-k :double)
+    (let [wb ((deref #'spec/get-walked-body) #'lub-sum-k :double)
           tags (volatile! {})]
       (w/postwalk
        (fn [f]

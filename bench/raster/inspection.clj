@@ -3,7 +3,7 @@
    Run in a fresh JVM. With -Xlog:class+load=info count the DP5 loads too."
   (:require [raster.dp5-fixture :as dp]
             [raster.compiler.passes.scalar.effects :as effects]
-            [raster.compiler.pipeline :as pipe]
+            [raster.compiler.jvm :as jvm]
             [raster.ode.core :as ode]))
 
 (defn -main []
@@ -15,7 +15,7 @@
     (observe :start)
     (prn (effects/descriptor '(raster.ode.core/->DP5 0.1 0.2)))
     (observe :after-inspection)
-    (pipe/compile-aot #'dp/solve-dp5-aot :simd? false)
+    (jvm/compile-aot #'dp/solve-dp5-aot)
     (observe :after-compile)
     (prn :lazy-result (vec (dp/solve-dp5-deftm dp/lorenz-ftm dp/u0 0.0 1.0 0.01 1e-8 1e-6)))
     (when-not (and (identical? original (class (ode/->DP5 1e-8 1e-6)))

@@ -18,6 +18,7 @@
   lowering build on this."
   (:require [clojure.walk :as walk]
             [raster.compiler.pipeline :as pl]
+            [raster.compiler.specialization :as spec]
             [raster.compiler.backend.gpu.c-emit :as ce]
             [raster.compiler.backend.cpu.codegen :as cpu]
             [raster.compiler.backend.cpu.csimd :as csimd]
@@ -177,12 +178,12 @@
   (when-not (boolean? no-alias?)
     (throw (ex-info "Native :no-alias? must be Boolean"
                     {:reason :invalid-native-alias-policy :no-alias? no-alias?})))
-  (let [wb     (pl/get-walked-body f-var dtype)
-        params (pl/get-params f-var dtype)
+  (let [wb     (spec/get-walked-body f-var dtype)
+        params (spec/get-params f-var dtype)
         raw    (if (= 1 (count wb)) (first wb) (list* 'do wb))
         source-ns (or (when (var? f-var) (.ns ^clojure.lang.Var f-var)) *ns*)
-        active (pl/clean-params params)
-        penv   (pl/build-param-env f-var dtype)
+        active (spec/clean-params params)
+        penv   (spec/build-param-env f-var dtype)
         ;; :simd? false always keeps the JVM Vector-API lowering OFF; :keep-par-forms?
         ;; (set when simd?=true) instead PRESERVES par/reduce|map forms so the C
         ;; backend can emit __m256 intrinsics via csimd (vs clang auto-vec only).
@@ -903,7 +904,7 @@
   ;; numerical call. Staging/workspace allocation remains invocation-local.
   (method-entry/call-with-definition-inputs
    (fn []
-  (let [return-tag (:return-tag (pl/deftm-frontend-facts f-var dtype))
+  (let [return-tag (:return-tag (spec/deftm-frontend-facts f-var dtype))
         return-type (some-> return-tag dtype/dtype-for-scalar-tag)
         return-class (get types/tag->java-class return-tag)
         _ (when (or (and return-type (not (contains? #{:int :long :float :double} return-type)))

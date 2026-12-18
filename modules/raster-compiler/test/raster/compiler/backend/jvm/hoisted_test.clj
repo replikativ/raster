@@ -3,7 +3,7 @@
             [raster.compiler.backend.jvm.hoisted :as hoisted]
             [raster.compiler.core.types :as types]
             [raster.compiler.core.closure :as closure]
-            [raster.compiler.pipeline :as pipeline]
+            [raster.compiler.jvm :as jvm]
             [raster.core :refer [deftm]])
   (:import [java.lang.reflect Modifier]
            [java.util.concurrent CountDownLatch TimeUnit]))
@@ -173,7 +173,7 @@
   (clojure.core/< x 0.0))
 
 (deftest public-boolean-result-uses-the-object-callable-abi
-  (let [compiled (pipeline/compile-aot #'boolean-predicate :target :jvm)]
+  (let [compiled (jvm/compile-aot #'boolean-predicate)]
     (doseq [x [-2.0 0.0 3.0 -0.5]]
       (is (= (boolean-predicate x) (compiled x)))
       (is (instance? Boolean (compiled x))))))

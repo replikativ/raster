@@ -12,6 +12,7 @@
   (:require [clojure.test :refer [deftest testing is]]
             [raster.tooling.inspect :as inspect]
             [raster.compiler.pipeline :as pipeline]
+            [raster.compiler.specialization :as spec]
             [raster.dl.diffusion :as diffusion]
             [raster.dl.optim :as optim]
             [raster.spatial.nndescent :as nnd]))
@@ -20,7 +21,7 @@
 ;; to the umap-rstr library's test suite when UMAP was factored out. This gate now
 ;; covers the raster-resident hot kernels (NN-descent).
 
-(def ^:private get-walked-body @#'pipeline/get-walked-body)
+(def ^:private get-walked-body @#'spec/get-walked-body)
 
 (defn- dispatch-counts
   "Walk all walked-body forms of a deftm var and total {:devirtualized :dispatched}.

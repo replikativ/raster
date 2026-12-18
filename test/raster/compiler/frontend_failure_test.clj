@@ -2,7 +2,8 @@
   (:require [clojure.test :refer [deftest is testing]]
             [raster.compiler.core.inference :as inference]
             [raster.compiler.core.walker :as walker]
-            [raster.compiler.pipeline :as pipeline]))
+            [raster.compiler.pipeline :as pipeline]
+            [raster.compiler.specialization :as spec]))
 
 (defn- caught [f]
   (try (f) nil (catch Throwable error error)))
@@ -19,15 +20,15 @@
                   (NullPointerException. "walker implementation")
                   (ex-info "missing type" {:reason :missing-type})
                   (AssertionError. "walker invariant")]]
-    (with-redefs [pipeline/resolve-deftm-var (fn [f & _] f)
+    (with-redefs [spec/resolve-deftm-var (fn [f & _] f)
                   inference/safe-tc-binding-tags (constantly nil)
                   walker/walk-body (fn [& _] (throw marker))]
-      (is (identical? marker (caught #(pipeline/get-walked-body (source true))))))))
+      (is (identical? marker (caught #(spec/get-walked-body (source true))))))))
 
 (deftest source-less-legacy-body-remains-a-separate-admission
-  (with-redefs [pipeline/resolve-deftm-var (fn [f & _] f)
+  (with-redefs [spec/resolve-deftm-var (fn [f & _] f)
                 walker/walk-body (fn [& _] (throw (AssertionError. "source-less body must not walk")))]
-    (is (= [:stale] (pipeline/get-walked-body (source false))))))
+    (is (= [:stale] (spec/get-walked-body (source false))))))
 
 (deftest compilation-uses-the-shared-optional-binding-tag-boundary
   (let [calls (atom [])]
@@ -38,7 +39,7 @@
                                      (is (= :float (:element-dtype opts)))
                                      form)]
       (let [body '[(let [y x] y)]]
-        (is (= body (pipeline/walk-body-with-tc body '[x] '[double] '[Double] *ns* :float))))
+        (is (= body (spec/walk-body-with-tc body '[x] '[double] '[Double] *ns* :float))))
       (is (= 1 (count @calls))))))
 
 (defn- analysis [entry]

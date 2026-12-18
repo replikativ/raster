@@ -3,7 +3,7 @@
             [raster.core :refer [deftm ftm]]
             [raster.numeric :as n]
             [raster.ad.reverse :as rev]
-            [raster.compiler.pipeline :as pipeline]
+            [raster.compiler.jvm :as jvm]
             [raster.sym.fn-algebra :refer [typed-fn D D-reverse partial-d ->Operator]]))
 
 ;; ================================================================
@@ -181,11 +181,11 @@
 
 (deftest D-compiled-value+grad
   (testing "compile-aot on deftm with value+grad"
-    (let [f (pipeline/compile-aot #'f-prime-compiled)]
+    (let [f (jvm/compile-aot #'f-prime-compiled)]
       ;; compiled f'(3) = 27
       (is (< (Math/abs (- (double (f 3.0)) 27.0)) 1e-10))))
   (testing "compiled nested value+grad (second derivative)"
-    (let [f (pipeline/compile-aot #'f-double-prime)]
+    (let [f (jvm/compile-aot #'f-double-prime)]
       ;; compiled f''(3) = 18
       (is (< (Math/abs (- (double (f 3.0)) 18.0)) 1e-10)))))
 
@@ -214,23 +214,23 @@
 
 (deftest D-pipeline-rewrite
   (testing "D in body position compiles through pipeline"
-    (let [f (pipeline/compile-aot #'D-compiled-body)]
+    (let [f (jvm/compile-aot #'D-compiled-body)]
       (is (< (Math/abs (- (double (f 3.0)) 27.0)) 1e-10))))
   (testing "D in let binding compiles through pipeline"
-    (let [f (pipeline/compile-aot #'D-compiled-let)]
+    (let [f (jvm/compile-aot #'D-compiled-let)]
       (is (< (Math/abs (- (double (f 3.0)) 28.0)) 1e-10))))
   (testing "D∘D compiles through pipeline (dynamic intermediate deftm)"
-    (let [f (pipeline/compile-aot #'DD-compiled)]
+    (let [f (jvm/compile-aot #'DD-compiled)]
       (is (< (Math/abs (- (double (f 3.0)) 18.0)) 1e-10))
       (is (< (Math/abs (- (double (f 5.0)) 30.0)) 1e-10))))
   (testing "D∘D∘D compiles through pipeline"
-    (let [f (pipeline/compile-aot #'DDD-compiled)]
+    (let [f (jvm/compile-aot #'DDD-compiled)]
       (is (< (Math/abs (- (double (f 3.0)) 6.0)) 1e-10))))
   (testing "D⁴ compiles through pipeline (zero for cubic)"
-    (let [f (pipeline/compile-aot #'D4-compiled)]
+    (let [f (jvm/compile-aot #'D4-compiled)]
       (is (< (Math/abs (double (f 3.0))) 1e-10))))
   (testing "partial-d compiles through pipeline"
-    (let [f (pipeline/compile-aot #'partial-d-compiled)]
+    (let [f (jvm/compile-aot #'partial-d-compiled)]
       ;; ∂₀(x²+xy)(3,4) = 2x+y = 10
       (is (< (Math/abs (- (double (f 3.0 4.0)) 10.0)) 1e-10)))))
 
@@ -254,16 +254,16 @@
 
 (deftest fn-algebra-compiled
   (testing "(+ (D f) (D g)) compiles through pipeline"
-    (let [f (pipeline/compile-aot #'fn-add-D-compiled)]
+    (let [f (jvm/compile-aot #'fn-add-D-compiled)]
       ;; D(x³)(3) + D(x²)(3) = 27 + 6 = 33
       (is (< (Math/abs (- (double (f 3.0)) 33.0)) 1e-10))))
   (testing "(- (D f) (D g)) compiles"
-    (let [f (pipeline/compile-aot #'fn-sub-D-compiled)]
+    (let [f (jvm/compile-aot #'fn-sub-D-compiled)]
       (is (< (Math/abs (- (double (f 3.0)) (double (fn-sub-D-compiled 3.0)))) 1e-10))))
   (testing "(* (D f) (D g)) compiles"
-    (let [f (pipeline/compile-aot #'fn-mul-D-compiled)]
+    (let [f (jvm/compile-aot #'fn-mul-D-compiled)]
       (is (< (Math/abs (- (double (f 3.0)) (double (fn-mul-D-compiled 3.0)))) 1e-10))))
   (testing "(* scalar (D f)) compiles"
-    (let [f (pipeline/compile-aot #'fn-scalar-D-compiled)]
+    (let [f (jvm/compile-aot #'fn-scalar-D-compiled)]
       ;; 3 * D(x³)(3) = 3 * 27 = 81
       (is (< (Math/abs (- (double (f 3.0)) 81.0)) 1e-10)))))

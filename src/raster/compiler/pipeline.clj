@@ -20,17 +20,15 @@
   compiled function with lazy buffer allocation."
   (:require [clojure.string]
             [clojure.pprint :as pp]
-            [raster.compiler.core.dtype :as dtype]
             [raster.compiler.core.dispatch :as dispatch]
             [raster.compiler.ir.kernel-launch :as klaunch]
             [raster.compiler.passes.scalar.dce :as dce]
-            [raster.compiler.passes.scalar.cse :as cse]
+            [raster.compiler.passes.scalar.fixpoint :as scalar-fixpoint]
             [raster.compiler.passes.scalar.inline :as inline]
             [raster.compiler.passes.scalar.inline.callee :as inline-callee]
             [raster.compiler.passes.scalar.inline.dispatch :as inline-dispatch]
             [raster.compiler.passes.scalar.inline.invk :as inline-invk]
             [raster.compiler.passes.scalar.buffer-fuse :as buffer-fuse]
-            [raster.compiler.passes.scalar.rewalk :as rewalk]
             [raster.compiler.ir.par :as par]
             [raster.compiler.ir.kernel-abi :as kabi]
             [raster.compiler.ir.kernel-artifact :as kart]
@@ -44,7 +42,6 @@
             [raster.compiler.backend.intrinsics :as ix]
             [raster.compiler.backend.gpu.wgsl :as wgsl-emit]
             [raster.compiler.passes.scalar.soa-lower :as soa-lower]
-            [raster.compiler.passes.scalar.local-products :as local-products]
             [raster.compiler.passes.parallel.structured-control-route :as structured-route]
             [raster.compiler.passes.parallel.resident-program-projection :as resident-projection]
             [raster.compiler.passes.parallel.typed-soac-frontend :as typed-soac-frontend]
@@ -65,11 +62,11 @@
             [raster.compiler.passes.scalar.mem-merge :as mem-merge]
             [raster.compiler.passes.scalar.resolve-alength :as resolve-alength]
             [raster.compiler.core.closure :as closure]
+            [raster.compiler.backend.jvm.loader :as loader]
+            [raster.compiler.specialization :as spec]
             [raster.compiler.core.hoist :as hoist]
-            [raster.compiler.core.types :as types]
             [raster.compiler.core.value-completion :as value-completion]
             [raster.compiler.core.op-descriptor :as op]
-            [raster.compiler.core.frontend :as frontend]
             [raster.compiler.core.inference :as inf]
             [raster.compiler.core.macroexpand :as mex]
             [raster.ad.purity :as purity]
@@ -85,7 +82,6 @@
             [raster.compiler.ir.dialects :as dialects]
             [raster.compiler.ir.invariants :as invariants]
             [raster.compiler.ir.form :as form]
-            [raster.compiler.ir.semantic-fingerprint :as semantic-fingerprint]
             [raster.analysis.memory :as mem]
             [clojure.set :as set]
             [raster.compiler.core.method-entry :as me]
@@ -94,132 +90,6 @@
 
 (defn- check-purity! [walked-body active-params warning-meta]
   (purity/validate-for-ad! walked-body active-params warning-meta))
-
-;; ================================================================
-;; Helpers
-;; ================================================================
-
-(defn- resolve-deftm-var
-  "compile-aot's dispatch→impl resolution. Thin wrapper over the canonical
-  raster.core/resolve-deftm-var: dtype-directed overload selection (monomorphizes
-  parametric templates), throws on ambiguity, returns nil when f-var has no
-  dispatch table."
-  ([f-var] (resolve-deftm-var f-var nil))
-  ([f-var dtype]
-   (rcore/resolve-deftm-var f-var {:dtype dtype
-                                   :ambiguity-hint "Specify :dtype to disambiguate."})))
-
-(defn- infer-dtype
-  "Infer dtype from a resolved deftm var's parameter tags — delegates to the
-   shared effective-dtype rule (dtype/infer-dtype-from-tags) so all
-   monomorphized walk seams agree."
-  [resolved-var]
-  (dtype/infer-dtype-from-tags (:raster.core/deftm-tags (meta resolved-var))))
-
-(defn walk-body-with-tc
-  "Walk a deftm body with TC type inference. Used at compilation time
-  (compile-aot, lazy JIT) when concrete types are known.
-  Uses build-param-type-env — single source of truth for type-env.
-
-  `element-dtype` (:float/:double, or nil) is the dtype this body is
-  monomorphized to — threaded to the walker so CONTEXTUAL literal typing
-  narrows untyped floating literals (e.g. a `0.0` loop-accumulator init in a
-  float body → float, not double). ALL monomorphized walk seams must thread
-  it: the definition-time specialization walk (core.clj parametric-specialize!)
-  and the post-AD pe-rewalk (rewalk.clj) already do; omitting it HERE walked
-  float bodies with double accumulator/loop tags that downstream passes then
-  stamped onto loop* forms — silent double/float divergence inside one compile
-  (the GPU emitters' `WARN loop-value-ctype` firings)."
-  [body params tags annotations source-ns element-dtype]
-  (frontend/walk-source body params annotations
-                        {:label '<compile> :source-ns source-ns
-                         :type-env (inf/build-param-type-env params tags annotations)
-                         :element-dtype element-dtype}))
-
-(defn get-walked-body [f-var & [dtype]]
-  (let [resolved (or (resolve-deftm-var f-var dtype) f-var)
-        m (meta resolved)]
-    ;; Always re-walk with TC at compilation time for best type inference.
-    ;; The definition-time walked body (without TC) is used for interpreted
-    ;; dispatch; at compile-aot time we want TC binding tags.
-    (or (when-let [raw-body (or (:raster.core/deftm-source-body m)
-                                (:raster.core/deftm-raw-body m))]
-          (let [params (:raster.core/deftm-params m)
-                tags (:raster.core/deftm-tags m)
-                annotations (or (:raster.core/deftm-annotations m)
-                                ;; Reconstruct annotations from tags for older deftm
-                                (when tags (mapv (fn [t] (if (= t 'Object) nil t)) tags)))
-                src-ns-sym (:raster.core/deftm-source-ns m)
-                src-ns (when src-ns-sym (try (the-ns src-ns-sym) (catch Exception _ *ns*)))
-                ;; Element dtype of the body actually walked: the requested
-                ;; dtype, else the RESOLVED var's own FP tags (a float
-                ;; specialization resolved without an explicit :dtype is still
-                ;; a float body). Same effective-dtype rule the pass pipeline
-                ;; (pe-rewalk) applies to its re-walks of this body.
-                element-dtype (or dtype (infer-dtype resolved))
-                ;; Available source is authoritative. A failed fresh walk is a compiler failure,
-                ;; not permission to execute a stale definition-time body with older type facts.
-                walked (walk-body-with-tc (vec raw-body) params tags annotations src-ns element-dtype)]
-            ;; SSA-normalize let* rebindings (seeded with the params) BEFORE the
-            ;; pass pipeline: a rebinding like `x = (alloc-op x)` otherwise
-            ;; conflates the op's input and freshly-allocated output buffer in
-            ;; materialize/buffer analysis (the output alloc reuses `x`, so the
-            ;; body's read of `x` hits the uninitialized output). Distinct names
-            ;; remove the hazard; non-shadowing bindings are untouched.
-            (when walked
-              (let [param-syms (map #(if (symbol? %) (symbol (name %)) %) params)]
-                (mapv #(util/uniquify-rebindings param-syms %) walked)))))
-        ;; Legacy source-less metadata: use a pre-walked body only when no source was available.
-        (:raster.core/deftm-walked-body-typed m)
-        (:raster.core/deftm-walked-body m)
-        (rcore/ensure-walked-body! resolved)
-        (throw (ex-info "Var has no deftm walked body or raw body" {:var f-var})))))
-
-(defn get-params [f-var & [dtype]]
-  (let [resolved (or (resolve-deftm-var f-var dtype) f-var)]
-    (or (:raster.core/deftm-params (meta resolved))
-        (throw (ex-info "Var has no deftm params" {:var f-var})))))
-
-(defn build-param-env
-  "Build a {sym -> tag} type environment from deftm parameter tags.
-  Maps each param symbol to its walker tag (e.g. 'doubles, 'double, 'longs).
-  Falls back to nil (unknown) for params without tags."
-  [f-var & [dtype]]
-  (let [resolved (or (resolve-deftm-var f-var dtype) f-var)
-        params (:raster.core/deftm-params (meta resolved))
-        tags   (:raster.core/deftm-tags (meta resolved))]
-    (when (and params tags (= (count params) (count tags)))
-      (into {}
-            (map (fn [p t]
-                   [(with-meta (if (symbol? p) p (symbol (name p))) nil)
-                    (symbol t)])
-                 params tags)))))
-
-(defn clean-params
-  "Strip metadata (type hints) from param symbols for eval."
-  [params]
-  (vec (map #(with-meta (if (symbol? %) % (symbol (name %))) nil)
-            params)))
-
-(defn ^:no-doc deftm-frontend-facts
-  "Resolve one source specialization and retain its common frontend facts.
-   Does not walk, schedule, emit or allocate. Parameter tags still come from
-   deftm dispatch metadata; this is not another inference/type registry.
-   Callers retain their own admission policy for a missing source namespace."
-  [f-var requested-dtype]
-  (let [resolved (or (resolve-deftm-var f-var requested-dtype) f-var)
-        metadata (meta resolved)
-        params (get-params resolved requested-dtype)
-        parameters (clean-params params)
-        param-env (build-param-env resolved requested-dtype)
-        effective-dtype (or requested-dtype (infer-dtype resolved) :double)
-        source-ns (or (some-> (:raster.core/deftm-source-ns metadata) find-ns)
-                      (:ns metadata))]
-    {:resolved-var resolved :params params :parameters parameters
-     :param-env param-env
-     :param-specs (mapv (fn [p] {:sym p :tag (get param-env p)}) parameters)
-     :effective-dtype effective-dtype :source-ns source-ns
-     :return-tag (:raster.core/return-tag metadata)}))
 
 ;; ================================================================
 ;; Dialect validation — formal structural invariants via nanopass
@@ -269,92 +139,6 @@
 ;; Pass functions — each takes (form, opts) → form or {:form :stats}
 ;; ================================================================
 
-(defn- normalize-let-body
-  "Normalize a body to a single-result let* form, lifting statement effects into
-   effectful bindings (so order/effects survive DCE and the let*-only dialects).
-   (let [a 1] (effect1) (effect2) result)
-   → (let* [a 1 _eff1 (effect1) _eff2 (effect2)] result)
-   (do (effect1) result)        → (let* [_eff1 (effect1)] result)
-   A multi-statement `do` is the shape a multi-form deftm body walks to (e.g.
-   `(dotimes ...) ret`); without this it reaches the :fixpointed dialect as a bare
-   `do` and fails the let* check (compile-aot of any multi-form kernel)."
-  [form]
-  (util/normalize-let-body form))
-
-(defn- tag-expr-types
-  "Recursively attach :tag metadata to expressions whose type is inferrable.
-   Tags let/let* forms (recurse into bindings), par forms (from init/buffer),
-   and loop forms. Does not descend into opaque calls."
-  [expr env]
-  (cond
-    (not (seq? expr)) (inf/mask-unknown-local expr env)
-    ;; let/let*: tag binding symbols + recurse into init exprs and body
-    (form/binding-form? expr)
-    (let [[head bindings-vec & body] expr
-          pairs (partition 2 bindings-vec)
-          [new-env new-bindings]
-          (reduce
-           (fn [[env acc] [sym init-expr]]
-             (let [tagged-init (tag-expr-types init-expr env)
-                   tag (or (inf/hint-tag sym) (inf/infer-arg-tag tagged-init env))
-                   tagged-sym (cond-> sym
-                                tag (vary-meta assoc :tag tag :raster.type/tag tag)
-                                (util/void-form? tagged-init)
-                                (vary-meta assoc :raster.effect/effectful true))
-                   new-env (assoc env sym tag)]
-               [new-env (conj acc tagged-sym tagged-init)]))
-           [env []]
-           pairs)
-          tagged-body (map #(tag-expr-types % new-env) body)
-          r (apply list head (vec new-bindings) tagged-body)]
-      ;; Preserve original form metadata (source locations, :raster.op/original)
-      (if-let [m (meta expr)]
-        (with-meta r m)
-        r))
-    ;; Other forms: tag the form itself if type is inferrable
-    :else
-    (let [tag (inf/infer-arg-tag expr env)]
-      (if (and tag (not (:tag (meta expr))))
-        (try (with-meta expr (assoc (or (meta expr) {}) :tag tag))
-             (catch Exception _ expr))
-        expr))))
-
-(defn- tag-binding-types
-  "Walk a form and attach :tag metadata to binding symbols and expressions.
-   Entry point that initializes the env from param-env."
-  [form param-env]
-  (tag-expr-types form (or param-env {})))
-
-(defn- carry-void-binding-contracts
-  "Carry statement effects through binding forms nested inside opaque control.
-
-   Type tagging deliberately does not descend into loop bodies, but the fixpoint census sees every
-   nested binder. This pass attaches only the authoritative void contract of the immediate RHS;
-   it performs no type inference and leaves value-producing expressions untouched."
-  [form]
-  (clojure.walk/postwalk
-   (fn [expression]
-     (if-not (form/binding-form? expression)
-       expression
-       (let [[head bindings & body] expression
-             pairs (vec (partition 2 bindings))
-             bindings
-             (vec
-              (mapcat
-               (fn [position [symbol initializer]]
-                 (let [later (concat (map second (subvec pairs (inc position))) body)
-                       unused? (not (contains? (apply set/union #{}
-                                                       (map util/free-syms later))
-                                                symbol))
-                       statement? (or (util/void-form? initializer)
-                                      (and unused? (util/effect-loop-statement? initializer)))]
-                   [(cond-> symbol
-                      statement? (vary-meta assoc :raster.effect/effectful true))
-                    initializer]))
-               (range) pairs))]
-         (with-meta (list* head bindings body) (meta expression)))))
-   form))
-
 (defn- pass-region-copy
   "Spell array region copies (`acopy!`, `System/arraycopy`) in statement position as the
   counted store loops they are, so the loop lifter, the typed frontend and the resident
@@ -363,25 +147,9 @@
   (region-copy/expand-region-copies form :param-env (:param-env opts)))
 
 (defn- pass-lower
-  "Lower compound deftm ops into primitive ops for AD.
-  Stops at rrule template boundaries — ops with templates are kept as calls.
-  Wraps bare expressions in let* for dialect consistency.
-  Converts multi-body let forms into single-body with effect bindings.
-  Tags all binding symbols with inferred types via metadata.
-  (=> :walked :lowered)"
+  "`raster.compiler.passes.scalar.fixpoint/lower`. (=> :walked :lowered)"
   [form opts]
-  (let [;; Normalize multi-body let FIRST — before inlining can drop effects
-        normalized (normalize-let-body form)
-        result (if (:inline? opts)
-                 (with-bindings {#'inline-callee/*param-env* (:param-env opts)}
-                   (inline/lower-to-ad-primitives normalized))
-                 normalized)
-        ;; Ensure result is a let* form (dialect requirement)
-        let-form (if (form/binding-form? result)
-                   result
-                   (list 'let* [] result))]
-    ;; Tag binding symbols with inferred types
-    (tag-binding-types let-form (:param-env opts))))
+  (scalar-fixpoint/lower form opts))
 
 (defn- pass-structured-reduction-fuse
   "Protect proven structured reductions as schedule-neutral internal markers on GPU targets."
@@ -403,138 +171,25 @@
       {:form expanded
        :stats {:expanded? true}})))
 
-(defn- has-undevirtualized-calls?
-  "Check if a form contains qualified raster.* dispatch calls that could be devirtualized."
-  [form]
-  (cond
-    (and (seq? form) (= 'quote (first form))) false
-    (value-completion/canonical-form? form)
-    (has-undevirtualized-calls? (:operand (value-completion/canonical-parts form)))
-    (seq? form)
-    (or (op/undevirtualized-call? (first form))
-        (some has-undevirtualized-calls? form))
-    (vector? form) (some has-undevirtualized-calls? form)
-    :else false))
-
-(defn- ensure-let*-result
-  "Normalize a form to a let* so the flat-let* dialects accept it. A multi-form
-   deftm body walks to a bare `do`, and a single-expression body (a `loop`, `if`,
-   call, …) is also valid IR — but PE collapses the empty `(let* [] …)` wrapper
-   pass-lower adds (pe.clj returns the bare body when all bindings are eliminated),
-   leaving a non-let* top form that fails validation. Re-wrap here (post-PE, so it
-   survives): `do` → effect-binding let*; any other non-binding form → bind the
-   result to a gensym. The final emission (compile!) likewise wraps non-let* forms."
-  [form]
-  (let [norm (normalize-let-body form)]
-    (if (form/binding-form? norm)
-      norm
-      (let [g (gensym "_ret_")] (list 'let* [g norm] g)))))
-
 (def fixpoint-census
-  "Tag-completeness census at the fixpoint edge (Phase 0 of
-  .internal/ad_typed_emission_plan.md). Reset at every pass-fixpoint entry;
-  one entry per iteration plus a :final entry on the finalized form, each
-  {:label :untagged-bindings :untagged-by-head :undevirtualized
-   :undevirtualized-ops}. Tests read this to assert emission-time tagging
-  progress. One compile at a time assumed (plain atom, no per-compile key)."
+  "Tag-completeness census of the last pass-fixpoint (Phase 0 of
+  .internal/ad_typed_emission_plan.md): one entry per iteration plus a :final
+  entry on the finalized form (`raster.compiler.passes.scalar.fixpoint/census-entry`).
+  One compile at a time assumed (plain atom, no per-compile key)."
   (atom []))
 
-(declare record-fixpoint-census!)
-
-(defn- fixpoint-equivalent?
-  "Convergence includes retained type/operation metadata and numeric carriers.
-   Runtime objects have no portable semantic encoding: keep iterating up to the
-   existing cap rather than treating printing, class names or Clojure = as proof."
-  [left right]
-  (try
-    (semantic-fingerprint/equivalent? left right)
-    (catch clojure.lang.ExceptionInfo error
-      (if (= :semantic-fingerprint-unsupported (:reason (ex-data error)))
-        false
-        (throw error)))))
+(declare check-gpu-fixpoint-edge!)
 
 (defn- pass-fixpoint
-  "Fixpoint pass: expand → conditional rewalk → PE+CSE until stable.
-
-  Handles composable AD operators (value+grad, grad) whose inlined bodies
-  contain undevirtualized backward-pass calls. Each iteration:
-  1. Expand (inline deftm/value+grad calls)
-  2. Rewalk newly exposed undevirtualized calls, retaining selected typed calls
-  3. PE+CSE (propagate constants, eliminate redundancy without erasing .invk)
-
-  Converges in 1 iteration for simple AD, N iterations for N-level nesting.
-  Max 5 iterations to prevent divergence.
-  (=> :* :fixpointed)"
+  "The scalar inline fixpoint (`raster.compiler.passes.scalar.fixpoint/fixpoint`).
+  Records its census; on a GPU target the :final form must also pass
+  `check-gpu-fixpoint-edge!`. (=> :* :fixpointed)"
   [form opts]
-  ;; NOTE (plan D2): the former GPU-determinism finalize epilogue (re-tag +
-  ;; resolve-generic-deftm-calls + re-expand at convergence, for cold-JVM
-  ;; AD-emitted generic calls) was DELETED after instrumentation proved it a
-  ;; no-op: 0 activations across the full fresh-JVM suite incl. every resident
-  ;; GPU compile (2026-07-11). Phase-1c emission-time devirtualization
-  ;; obsoleted it — AD-emitted calls now devirtualize at emission, so the
-  ;; resolver never found anything left to do. The fixpoint-edge census throw
-  ;; (record-fixpoint-census!) guards the invariant: a regression shows up as
-  ;; a loud GPU compile error here, not a first-compile-fails flake.
-  ;;
-  ;; POSTSCRIPT (2026-07-12): deleting the epilogue was right, and the census DID
-  ;; do its job — it caught a cold-JVM under-devirtualization (6 undevirtualized
-  ;; raster.dl.nn/rms-norm on a fresh JVM, clean on a warm one). But the bug was
-  ;; never IN the fixpoint: a parametric (All [T]) deftm registers only its
-  ;; `double` specialization at definition time, so the var's TC signature —
-  ;; built from the dispatch TABLE — rejected every float call site, and a body
-  ;; with TC type-errors has ALL its binding types discarded, leaving the call's
-  ;; arg tags nil so try-parametric-specialize! could not fire. Re-expanding here
-  ;; would never have fixed that; declaring the template's float signature up
-  ;; front does (dispatch/parametric-tc-sigs). The census is the messenger.
-  (let [max-iters 5
-        ;; Force simplify mode for the fixpoint — we always want normalize+rewalk
-        opts (assoc opts :simplify? true)]
-    (reset! fixpoint-census [])
-    (loop [current form
-           iter 0
-           total-stats {:fixpoint-iterations 0}]
-      (if (>= iter max-iters)
-        (let [final (-> (ensure-let*-result current)
-                        (tag-binding-types (:param-env opts))
-                        carry-void-binding-contracts)]
-          (record-fixpoint-census! :final final opts)
-          {:form final :stats total-stats})
-        (let [;; Step 1: Expand (inline deftm calls + value+grad AD inlining)
-              expanded (inline/expand-for-backends current 3 (:param-env opts))
-              ;; Local nonescaping value products have the same scalar meaning
-              ;; on JVM, C and accelerators. Preserve escaping objects, exact
-              ;; factory ownership and ordered argument/conversion obligations.
-              expanded (soa-lower/lower-local-constructors
-                        expanded {:source-ns (:source-ns opts)
-                                  :locals (keys (:param-env opts))})
-              ;; Literal presence and nonescaping local products are physical
-              ;; representation facts, shared by JVM/C/GPU. Do not invoke broad
-              ;; arithmetic PE or rewalk merely to remove a known presence arm.
-              expanded (local-products/lower-local-products expanded)
-              ;; Step 2: Normalize + Rewalk only if expand introduced NEW
-              ;; undevirtualized calls (e.g. from composable AD body inlining).
-              ;; Regular expand (compound deftm inlining) produces pre-walked code
-              ;; that should NOT be rewalked — rewalk can change arithmetic behavior.
-              needs-rewalk? (and (not= expanded current)
-                                 (has-undevirtualized-calls? expanded))
-              rewalked (if needs-rewalk?
-                         ;; Retain selected typed-call boundaries. Generic
-                         ;; operator normalization loses operand conversions
-                         ;; and rounding, including inside nested loops/maps.
-                         (let [rw-result (rewalk/pe-rewalk expanded opts)]
-                           (if (map? rw-result) (:form rw-result) rw-result))
-                         expanded)]
-          (if (fixpoint-equivalent? rewalked current)
-            (let [final (-> (ensure-let*-result rewalked)
-                            (tag-binding-types (:param-env opts))
-                            carry-void-binding-contracts)]
-              (record-fixpoint-census! :final final opts)
-              {:form final
-               :stats (assoc total-stats :fixpoint-iterations iter)})
-            (do
-              (record-fixpoint-census! iter rewalked opts)
-              (recur rewalked (inc iter)
-                     (assoc total-stats :fixpoint-iterations (inc iter))))))))))
+  (let [{:keys [census] :as result} (scalar-fixpoint/fixpoint form opts)]
+    (reset! fixpoint-census census)
+    (when (device/gpu-target? (:target-device opts))
+      (check-gpu-fixpoint-edge! (:form result) opts))
+    (dissoc result :census)))
 
 (defn- pass-mode-select
   "Analyze Jacobian structure and annotate form with recommended AD mode.
@@ -592,45 +247,6 @@
     (collect-undevirtualized form)
     (:generic (inf/dispatch-forms form))))
 
-(def ^:dynamic *log-tag-census*
-  "When true (or env RASTER_TAG_CENSUS is set), pass-fixpoint prints the
-  :final tag-census line to *err* when it is nonzero. The fixpoint-census
-  atom is populated regardless."
-  false)
-
-(defn- untagged-binding-pairs
-  "Collect [sym init] for every let* binding whose sym lacks
-  :raster.type/tag. fn* pullback bindings are excluded (closures are never
-  tagged); loop*/dotimes binders are excluded (integer counters/carries are
-  outside the let*-binding typedness contract)."
-  [form]
-  (cond
-    (seq? form)
-    (if (and (= 'let* (first form)) (vector? (second form)))
-      (let [pairs (partition 2 (second form))]
-        (concat (keep (fn [[s e]]
-                        (when (and (symbol? s)
-                                   (nil? (:raster.type/tag (meta s)))
-                                   (not (and (seq? e) (= 'fn* (first e)))))
-                          [s e]))
-                      pairs)
-                (mapcat (fn [[_ e]] (untagged-binding-pairs e)) pairs)
-                (mapcat untagged-binding-pairs (drop 2 form))))
-      (mapcat untagged-binding-pairs form))
-    (vector? form) (mapcat untagged-binding-pairs form)
-    :else nil))
-
-(defn- census-rhs-head
-  "Classification key that makes an untagged binding actionable: the impl
-  symbol for .invk calls (its mangled name shows the chosen dtype), the head
-  symbol for other calls, :vector/:atom otherwise."
-  [e]
-  (cond
-    (and (seq? e) (= '.invk (first e))) (second e)
-    (seq? e) (first e)
-    (vector? e) :vector
-    :else :atom))
-
 (def ^:private census-exempt-int-arith-heads
   "clojure.core integer index/dim arithmetic heads — EXEMPT from the fixpoint-edge
   typedness contract. By convention (CLAUDE.md) integer index/counter/dimension
@@ -662,54 +278,40 @@
   scalar math, aliases, constants) MUST carry :raster.type/tag at the fixpoint
   edge."
   [[binding expression]]
-  (let [head (census-rhs-head expression)]
+  (let [head (scalar-fixpoint/census-rhs-head expression)]
     (or (true? (:raster.effect/effectful (meta binding)))
         (contains? census-exempt-int-arith-heads head)
         (= :vector head)
         (and (contains? #{'loop 'loop*} head)
              (some? (parallel-patterns/match-ordered-product-loop expression))))))
 
-(defn- record-fixpoint-census!
-  "Append one tag-completeness entry to fixpoint-census (Phase 0 of
-  .internal/ad_typed_emission_plan.md).
-
-  Phase 2 (D1) ENFORCEMENT: at the :final entry on a GPU target (the same
-  device/gpu-target? gate pass-late-cleanup's throw uses), typedness is an
+(defn- check-gpu-fixpoint-edge!
+  "Phase 2 (D1) ENFORCEMENT on the :final fixpoint form of a GPU target (the same
+  device/gpu-target? gate pass-late-cleanup's throw uses): typedness is an
   invariant — any NON-EXEMPT untagged binding (see census-exempt-binding?) or any
   surviving undevirtualized raster.* dispatch call THROWS with op frequencies +
   example forms. GPU cannot fall back to IFn.invoke, and a tag lost here is
   guessed downstream (the f32→f64 narrowing hazard) — fail loud at the AD/
-  fixpoint edge instead. CPU targets keep the warn-only census line (printed
-  under *log-tag-census* / RASTER_TAG_CENSUS)."
-  [label form opts]
-  (let [untagged (untagged-binding-pairs form)
-        undevirt (dispatch-diagnostics form opts)
-        non-exempt (remove census-exempt-binding? untagged)
-        entry {:label label
-               :untagged-bindings (count untagged)
-               :untagged-by-head (frequencies (map (comp census-rhs-head second) untagged))
-               :non-exempt-untagged (count non-exempt)
-               :undevirtualized (count undevirt)
-               :undevirtualized-ops (frequencies (map first undevirt))}]
-    (swap! fixpoint-census conj entry)
-    (when (and (= label :final) (device/gpu-target? (:target-device opts)))
-      (when-let [binding
-                 (some (fn [value]
-                         (when (and (symbol? value)
-                                    (= :conditional
-                                       (get-in (meta value) [:raster.ad/residual :kind])))
-                           value))
-                       (tree-seq #(or (seq? %) (vector? %)) seq form))]
-        (throw (ex-info
-                "GPU compilation requires scalar replacement of the conditional AD residual; the selected branch tape is still a host vector"
-                {:reason :ad-conditional-residual-not-lowered
-                 :binding binding :target-device (:target-device opts)
-                 :source-form (get-in (meta binding) [:raster.ad/residual :source-form])}))))
-    (when (and (= label :final)
-               (device/gpu-target? (:target-device opts))
-               (or (seq non-exempt) (seq undevirt)))
+  fixpoint edge instead. CPU targets keep the warn-only census line."
+  [form opts]
+  (let [untagged (scalar-fixpoint/untagged-binding-pairs form)
+        undevirt (collect-undevirtualized form)
+        non-exempt (remove census-exempt-binding? untagged)]
+    (when-let [binding
+               (some (fn [value]
+                       (when (and (symbol? value)
+                                  (= :conditional
+                                     (get-in (meta value) [:raster.ad/residual :kind])))
+                         value))
+                     (tree-seq #(or (seq? %) (vector? %)) seq form))]
+      (throw (ex-info
+              "GPU compilation requires scalar replacement of the conditional AD residual; the selected branch tape is still a host vector"
+              {:reason :ad-conditional-residual-not-lowered
+               :binding binding :target-device (:target-device opts)
+               :source-form (get-in (meta binding) [:raster.ad/residual :source-form])})))
+    (when (or (seq non-exempt) (seq undevirt))
       (let [trunc (fn [f] (let [s (pr-str f)] (subs s 0 (min 200 (count s)))))
-            untagged-heads (frequencies (map (comp census-rhs-head second) non-exempt))
+            untagged-heads (frequencies (map (comp scalar-fixpoint/census-rhs-head second) non-exempt))
             untagged-examples (mapv (fn [[s e]] (trunc (list s '= e))) (take 3 non-exempt))
             undevirt-ops (frequencies (map first undevirt))
             undevirt-examples (mapv trunc (take 3 (distinct undevirt)))]
@@ -731,59 +333,35 @@
                          :untagged-examples untagged-examples
                          :undevirtualized undevirt-ops
                          :undevirtualized-examples undevirt-examples
-                         :target-device (:target-device opts)}))))
-    (when (and (= label :final)
-               (or *log-tag-census* (System/getenv "RASTER_TAG_CENSUS"))
-               (or (pos? (:untagged-bindings entry))
-                   (pos? (:undevirtualized entry))))
-      (binding [*out* *err*]
-        (println (str "TAG-CENSUS fixpoint-final: " (:untagged-bindings entry)
-                      " untagged binding(s) " (pr-str (:untagged-by-head entry))
-                      "; " (:undevirtualized entry) " undevirtualized call(s) "
-                      (pr-str (:undevirtualized-ops entry))))))
-    entry))
+                         :target-device (:target-device opts)}))))))
 
 (defn- pass-late-cleanup
-  "Late CSE + DCE + dispatch resolution after buffer fusion and backward inlining.
-  Eliminates aliases and dead bindings, re-tags binding types (new bindings
-  from fixpoint/buffer-fuse need types), then resolves remaining generic
-  dispatch calls to their mangled implementations.
-  Returns {:form :stats}."
+  "`raster.compiler.passes.scalar.fixpoint/late-cleanup`, after buffer fusion and
+  backward inlining. A dispatch that survives is an error on a GPU target and a
+  warning elsewhere. Returns {:form :stats}."
   [form opts]
   (if-not (form/binding-form? form)
     form
-    (let [cse-result (cse/cse-let form)
-          dce-result (dce/eliminate-dead-bindings (:form cse-result))
-          ;; Re-tag binding types — fixpoint and buffer-fuse may have
-          ;; introduced new bindings without type metadata
-          tagged (tag-binding-types (:form dce-result) (:param-env opts))
-          ;; Resolve any remaining generic dispatch calls
-          resolved (inline-dispatch/resolve-generic-deftm-calls tagged (:param-env opts))
+    (let [{resolved :form :as result} (scalar-fixpoint/late-cleanup form (:param-env opts))
           surviving (dispatch-diagnostics resolved opts)
-          remaining (count surviving)
-          op-freq (frequencies (map first surviving))
-          examples (mapv (fn [f] (let [s (pr-str f)] (subs s 0 (min 200 (count s)))))
-                         (take 3 (distinct surviving)))]
-      (when (pos? remaining)
-        (if (device/gpu-target? (:target-device opts))
+          remaining (count surviving)]
+      (if (device/gpu-target? (:target-device opts))
+        (when (pos? remaining)
           ;; GPU cannot fall back to IFn.invoke — a surviving dispatch emits a call
           ;; to a nonexistent OpenCL function → silent garbage output. Fail loud so
           ;; a mistyped kernel (e.g. double literals/params in a float kernel) is a
           ;; compile error, not wrong tokens at runtime.
-          (throw (ex-info (str remaining " undevirtualized dispatch call(s) cannot lower to GPU C "
-                               "(would miscompile to garbage). Make the kernel type-consistent — "
-                               "cast double literals/params to the element dtype. Surviving ops: "
-                               (pr-str op-freq) " e.g. " (pr-str examples))
-                          {:surviving op-freq :examples examples
-                           :target-device (:target-device opts)}))
-          (binding [*out* *err*]
-            (println (str "WARNING: " remaining " undevirtualized dispatch call(s) survive "
-                          "late-cleanup. "
-                          "Surviving ops: " (pr-str op-freq) " e.g. " (pr-str examples))))))
-      {:form resolved
-       :stats {:cse-aliases (:cse-aliases (:stats cse-result))
-               :bindings-removed (:bindings-removed (:stats dce-result))
-               :undevirtualized-remaining remaining}})))
+          (let [op-freq (frequencies (map first surviving))
+                examples (mapv (fn [f] (let [s (pr-str f)] (subs s 0 (min 200 (count s)))))
+                               (take 3 (distinct surviving)))]
+            (throw (ex-info (str remaining " undevirtualized dispatch call(s) cannot lower to GPU C "
+                                 "(would miscompile to garbage). Make the kernel type-consistent — "
+                                 "cast double literals/params to the element dtype. Surviving ops: "
+                                 (pr-str op-freq) " e.g. " (pr-str examples))
+                            {:surviving op-freq :examples examples
+                             :target-device (:target-device opts)}))))
+        (scalar-fixpoint/warn-surviving-dispatch! surviving))
+      (assoc-in result [:stats :undevirtualized-remaining] remaining))))
 
 (defn- pass-buffer-fuse
   "Buffer fusion: rewrite allocating ops to reuse dead buffers.
@@ -1463,49 +1041,6 @@
                      :preserve-declared-array-storage? preserve-declared-array-storage?
                      :reuse-buffers? reuse-buffers?)))
 
-(defn- retained-compilation-loader
-  "Preserve retained class identities when defining AOT bytecode.
-   A same-named class from a sibling REPL loader is not ABI-compatible."
-  [preferred source-ns form tags]
-  (let [tags (concat tags
-                     (mapcat (fn [node]
-                               (keep #(get (meta node) %) [:tag :raster.type/tag]))
-                             (tree-seq coll? seq form)))
-        classes (binding [*ns* (or source-ns *ns*)]
-                  (->> tags
-                       (keep #(when % (if (class? %) % (types/tag->check-class %))))
-                       (mapcat #(take-while some?
-                                            (iterate (fn [^Class c]
-                                                       (when (.isArray c) (.getComponentType c))) %)))
-                       (remove #(or (= Object %) (.isPrimitive ^Class %)))
-                       distinct vec))
-        conflicts (filter #(> (count (val %)) 1) (group-by #(.getName ^Class %) classes))
-        candidates (distinct (cons preferred (map #(.getClassLoader ^Class %) classes)))
-        visible? (fn [loader ^Class cls]
-                   (try (identical? cls (Class/forName (.getName cls) false loader))
-                        (catch ClassNotFoundException _ false)))]
-    (when (seq conflicts)
-      (throw (ex-info "AOT references incompatible classes with the same binary name"
-                      {:reason :aot-class-identity-conflict
-                       :classes (mapv key conflicts)})))
-    (or (some #(when (and (instance? clojure.lang.DynamicClassLoader %)
-                         (every? (partial visible? %) classes)) %) candidates)
-        ;; Separate REPL branches may each own a legitimate required class.
-        ;; An ordinary child still resolves duplicate names incorrectly. Route
-        ;; these exact, already resolved ABI classes locally; delegate all other
-        ;; classes normally. This is not a new global type registry.
-        (let [by-name (into {} (map (fn [^Class c] [(.getName c) c]) classes))
-              loader (proxy [clojure.lang.DynamicClassLoader] [preferred]
-                       (loadClass
-                         ([name] (or (get by-name name) (proxy-super loadClass name)))
-                         ([name resolve?]
-                          (or (get by-name name) (proxy-super loadClass name resolve?)))))]
-          (when-not (every? (partial visible? loader) classes)
-            (throw (ex-info "AOT loader does not preserve retained class identities"
-                            {:reason :aot-class-loader-visibility
-                             :classes (mapv #(.getName ^Class %) classes)})))
-          loader))))
-
 (defn- compile-aot-jvm
   "JVM/GPU compile-aot: bytecode (SIMD) or GPU (target-device) backend."
   [f-var & {:keys [inline? simd? dtype target-device preserve-declared-array-storage?
@@ -1513,32 +1048,16 @@
             :or {inline? true simd? true}}]
   (me/call-with-definition-inputs
    (fn []
-  (let [;; Use the classloader that defined the target function's defrecord types.
-        ;; Creating a child DCL causes class identity issues: defrecord classes
-        ;; loaded through a child resolve to DIFFERENT Class objects than those
-        ;; in the dispatch table, because Clojure DCL branches can't see each
-        ;; other's defineClass'd classes. Using the same DCL avoids this.
-        ;; The cost is compiled classes can't be GC'd separately — acceptable
-        ;; since users compile a handful of functions, not thousands.
-        parent-cl (let [tcl (.getContextClassLoader (Thread/currentThread))]
-                    (if (instance? clojure.lang.DynamicClassLoader tcl)
-                      tcl
-                      ;; Find a DCL from the f-var's namespace
-                      (let [root (try (.getRawRoot ^clojure.lang.Var f-var)
-                                      (catch Exception _ nil))
-                            var-cl (when root (.getClassLoader (class root)))]
-                        (if (instance? clojure.lang.DynamicClassLoader var-cl)
-                          var-cl
-                          tcl))))]
+  (let [parent-cl (loader/compilation-parent f-var)]
     (binding [me/*compilation-classloader* parent-cl]
-      (let [params (get-params f-var dtype)
-            walked-body (get-walked-body f-var dtype)
-            active-params (clean-params params)
-            param-env (build-param-env f-var dtype)
+      (let [params (spec/get-params f-var dtype)
+            walked-body (spec/get-walked-body f-var dtype)
+            active-params (spec/clean-params params)
+            param-env (spec/build-param-env f-var dtype)
           ;; Get the declared return type from the deftm var
-            resolved-var (or (resolve-deftm-var f-var dtype) f-var)
+            resolved-var (or (spec/resolve-deftm-var f-var dtype) f-var)
             return-tag (:raster.core/return-tag (meta resolved-var))
-            effective-dtype (or dtype (infer-dtype resolved-var)
+            effective-dtype (or dtype (spec/infer-dtype resolved-var)
                               ;; Scalar-only functions (no array params) default to
                               ;; double precision — the JVM's native floating-point type.
                                 :double)
@@ -1550,16 +1069,7 @@
                         (or (when-let [s (:raster.core/deftm-source-ns m)]
                               (try (the-ns s) (catch Exception _ nil)))
                             (when (var? resolved-var) (.ns ^clojure.lang.Var resolved-var))))
-            ;; Param annotations ({sym -> typedclojure annotation}), so the PE
-            ;; re-walk reconstructs the SAME type-env as walk-1 (array :element,
-            ;; (Fn ...) :fn-info) instead of a tag-only env that under-devirtualizes.
-            param-annotations (let [m (meta resolved-var)
-                                    ps (:raster.core/deftm-params m)
-                                    anns (or (:raster.core/deftm-annotations m)
-                                             (when-let [tags (:raster.core/deftm-tags m)]
-                                               (mapv (fn [t] (if (= t 'Object) nil t)) tags)))]
-                                (when (and ps anns (= (count ps) (count anns)))
-                                  (zipmap (map #(if (symbol? %) % (symbol (name %))) ps) anns)))
+            param-annotations (spec/param-annotations resolved-var)
             ;; Declared parameter types from the SAME shared derivation Path A uses. These are
             ;; source ABI facts, not GPU-only emitter hints: the TypedSOAC frontend needs them on
             ;; JVM AOT as well so an integral array read cannot inherit the ambient floating dtype
@@ -1593,7 +1103,7 @@
                                           ;; it the backend falls back to *ns* and fails with
                                           ;; "Cannot resolve class for (. container leaf)".
                                           source-ns (assoc :source-ns source-ns))
-                             loader (retained-compilation-loader
+                             loader (loader/retained-compilation-loader
                                      parent-cl source-ns form (conj (vec (vals param-env)) return-tag))
                              result (binding [me/*compilation-classloader* loader]
                                       (if (form/binding-form? form)
@@ -1608,7 +1118,7 @@
                                            active-params active-params hoist-opts))))]
                        ;; Store diagnostics on the compiled function's metadata
                          (alter-meta! f-var assoc
-                                      ::compiled-diagnostics
+                                      :raster.compiler/compiled-diagnostics
                                       (dissoc result :fn))
                          (:fn result)))]
         (if target-device
@@ -2080,7 +1590,7 @@
                     {:reason :contraction-equation-dispatch-requires-equation-first
                      :device device-id})))
         gemm-precision (:precision resolved-schedule)
-        resolved-var (or (resolve-deftm-var f-var dtype) f-var)
+        resolved-var (or (spec/resolve-deftm-var f-var dtype) f-var)
         _ (when (dispatch/host-only? resolved-var)
             (throw (ex-info "GPU specialization resolved to an explicitly host-only deftm method"
                             {:reason :gpu-compiler-host-only
@@ -2089,8 +1599,8 @@
                                                  (str (:name (meta resolved-var))))
                                          resolved-var)
                              :device device-id :dtype dtype})))
-        frontend (deftm-frontend-facts resolved-var dtype)
-        walked-body  (get-walked-body f-var dtype)
+        frontend (spec/deftm-frontend-facts resolved-var dtype)
+        walked-body  (spec/get-walked-body f-var dtype)
         active-params (:parameters frontend)
         param-env    (:param-env frontend)
         effective-dtype (:effective-dtype frontend)
@@ -2506,10 +2016,10 @@
   "Front-half for one deftm var → {:name :params :ir :simd?} ready for the wasm
    emitter: walker → forward-passes → soa-lower (value-type SoA → per-field arrays)."
   [f-var dtype name wasm-simd?]
-  (let [resolved      (or (resolve-deftm-var f-var dtype) f-var)
-        walked-body   (get-walked-body f-var dtype)
-        active-params (clean-params (get-params f-var dtype))
-        param-env     (build-param-env f-var dtype)
+  (let [resolved      (or (spec/resolve-deftm-var f-var dtype) f-var)
+        walked-body   (spec/get-walked-body f-var dtype)
+        active-params (spec/clean-params (spec/get-params f-var dtype))
+        param-env     (spec/build-param-env f-var dtype)
         source-ns     (let [m (meta resolved)]
                         (or (when-let [s (:raster.core/deftm-source-ns m)]
                               (try (the-ns s) (catch Exception _ nil)))
@@ -2597,7 +2107,7 @@
    JVM-only — a wasm-SIMD128 path is a later increment)."
   [f-var & {:keys [dtype name wasm-simd?] :or {dtype :double}}]
   (let [root  (wasm-kernel-spec f-var dtype name wasm-simd?)
-        rv    (or (resolve-deftm-var f-var dtype) f-var)
+        rv    (or (spec/resolve-deftm-var f-var dtype) f-var)
         root-rkey (symbol (str (.ns ^clojure.lang.Var rv)) (clojure.core/name (.sym ^clojure.lang.Var rv)))
         ;; transitive discovery of non-inlined (non-intrinsic) deftm callees that
         ;; survive in the IR — recursion guard keeps recursive calls, and (later)
@@ -2662,7 +2172,7 @@
 (defn- get-resolved-param-tags
   "Get parameter tags from a deftm var. Returns vector of tags like ['double 'double ...]."
   [f-var]
-  (let [resolved (or (resolve-deftm-var f-var) f-var)]
+  (let [resolved (or (spec/resolve-deftm-var f-var) f-var)]
     (:raster.core/deftm-tags (meta resolved))))
 
 (defn- all-primitive-params?
@@ -2695,22 +2205,22 @@
             :or {mode :forward
                  simd? true}}]
   (let [inline? (if (nil? inline?) true inline?)
-        params (get-params f-var dtype)
-        active-params (clean-params params)
-        walked-body (get-walked-body f-var dtype)
+        params (spec/get-params f-var dtype)
+        active-params (spec/clean-params params)
+        walked-body (spec/get-walked-body f-var dtype)
         raw-form (if (= 1 (count walked-body))
                    (first walked-body)
                    (list* 'do walked-body))
         passes forward-passes
-        resolved-var (or (resolve-deftm-var f-var dtype) f-var)
-        effective-dtype (or dtype (infer-dtype resolved-var)
+        resolved-var (or (spec/resolve-deftm-var f-var dtype) f-var)
+        effective-dtype (or dtype (spec/infer-dtype resolved-var)
                             ;; Scalar-only functions default to double precision
                             :double)
         source-ns (let [m (meta resolved-var)]
                     (or (when-let [s (:raster.core/deftm-source-ns m)]
                           (try (the-ns s) (catch Exception _ nil)))
                         (when (var? resolved-var) (.ns ^clojure.lang.Var resolved-var))))
-        param-env (build-param-env f-var dtype)
+        param-env (spec/build-param-env f-var dtype)
         ;; Declared parameter types are middle-end facts, not GPU-emitter hints.  Production
         ;; compilation supplies them for every backend; diagnostics must do the same or a
         ;; target-free `show-pipeline` can misclassify proven identity casts as throwing.
@@ -2791,7 +2301,7 @@
   [f-var & {:keys [mode] :or {mode :forward} :as opts}]
   (let [all-opts (merge {:mode mode} opts)
         result (apply show-pipeline f-var (mapcat identity all-opts))
-        resolved (or (resolve-deftm-var f-var (:dtype opts)) f-var)
+        resolved (or (spec/resolve-deftm-var f-var (:dtype opts)) f-var)
         var-name (str (ns-name (:ns (meta resolved))) "/" (:name (meta resolved)))
         source-body (:raster.core/deftm-source-body (meta resolved))
         backend (:backend result)]
@@ -2899,7 +2409,7 @@
     (pipeline/explain-types #'my-fn)
     (pipeline/explain-types #'ode/solve :dtype [DP5 ODEProblem double])"
   [f-var & {:keys [dtype]}]
-  (let [resolved (or (when dtype (resolve-deftm-var f-var dtype)) f-var)
+  (let [resolved (or (when dtype (spec/resolve-deftm-var f-var dtype)) f-var)
         m (meta resolved)
         walked (or (:raster.core/deftm-walked-body-typed m)
                    (:raster.core/deftm-walked-body m)

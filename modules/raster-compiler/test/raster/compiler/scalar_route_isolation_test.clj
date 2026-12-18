@@ -1,8 +1,13 @@
 (ns raster.compiler.scalar-route-isolation-test
-  "G4 for the lifted scalar passes: running each on a small form loads no GPU,
-   driver, WASM, WGSL, deep-learning or reverse-AD namespace."
+  "G4 for the lifted scalar passes and the JVM entry: running each pass on a
+   small form, and compiling fixtures through `raster.compiler.jvm/compile-aot`,
+   loads no GPU, driver, WASM, WGSL, deep-learning or reverse-AD namespace."
   (:require [clojure.string :as str]
             [clojure.test :refer [deftest is]]
+            [raster.core :refer [deftm]]
+            [raster.numeric :as n]
+            [raster.compiler.dp5-fixture :as fx]
+            [raster.compiler.jvm :as jvm]
             [raster.compiler.ir.scalar-dialects :as dialects]
             [raster.compiler.ir.semantic-fingerprint :as fingerprint]
             [raster.compiler.passes.region-copy :as region-copy]
@@ -74,3 +79,13 @@
             "the nonescaping product is replaced by its fields")))
     (is (empty? (filter excluded? (loaded-libs)))
         (str "Loaded: " (vec (sort (filter excluded? (loaded-libs))))))))
+
+(deftm bounded-scale [x :- Double y :- Double] :- Double
+  (n/min (n/abs x) (n/* 2.0 y)))
+
+(deftest jvm-entry-loads-no-device-dl-or-ad-namespace
+  (is (= 2.0 ((jvm/compile-aot #'bounded-scale) -3.0 1.0)))
+  (let [u ((jvm/compile-aot #'fx/solve) fx/lorenz! fx/u0 0.0 0.05 0.01 1e-8 1e-6)]
+    (is (every? #(Double/isFinite %) u)))
+  (is (empty? (filter excluded? (loaded-libs)))
+      (str "Loaded: " (vec (sort (filter excluded? (loaded-libs)))))))

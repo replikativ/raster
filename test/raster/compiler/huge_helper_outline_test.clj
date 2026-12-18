@@ -5,7 +5,7 @@
             [raster.core]
             [raster.compiler.core.outline :as outline]
             [raster.compiler.core.closure :as closure]
-            [raster.compiler.pipeline :as pipeline]))
+            [raster.compiler.jvm :as jvm]))
 
 (defn- chain-pairs
   "n chained double bindings v1..vn over v0, each reading the previous two."
@@ -72,7 +72,7 @@
         name (gensym "huge_loop_")]
     (binding [*ns* (the-ns 'raster.compiler.huge-helper-outline-test)]
       (eval (list 'raster.core/deftm name '[xs :- (Array double)] :- 'Double body)))
-    (let [f (pipeline/compile-aot (ns-resolve 'raster.compiler.huge-helper-outline-test name))
+    (let [f (jvm/compile-aot (ns-resolve 'raster.compiler.huge-helper-outline-test name))
           xs (double-array (map #(Math/sin (double %)) (range 64)))
           expected (reference xs n)
           actual (double (f xs))]
@@ -98,7 +98,7 @@
                           (recur (inc k) v' (- w (* v' 1.0e-3)))))))]
     (binding [*ns* (the-ns 'raster.compiler.huge-helper-outline-test)]
       (eval (list 'raster.core/deftm name '[xs :- (Array double)] :- 'Double body)))
-    (let [f (pipeline/compile-aot (ns-resolve 'raster.compiler.huge-helper-outline-test name))
+    (let [f (jvm/compile-aot (ns-resolve 'raster.compiler.huge-helper-outline-test name))
           xs (double-array [0.3 -0.7])
           expected (reference xs)
           actual (double (f xs))]

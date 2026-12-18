@@ -2,7 +2,7 @@
   (:require [clojure.test :refer [deftest is]]
             [raster.compiler.passes.parallel.scalar-expression-body :as scalar]
             [raster.compiler.passes.scalar.local-products :as products]
-            [raster.compiler.pipeline :as pipeline]
+            [raster.compiler.jvm :as jvm]
             [raster.core :refer [deftm]]
             [raster.numeric :as n]))
 
@@ -42,7 +42,7 @@
     (if (clojure.core/nil? value) 0 1)))
 
 (deftest compiled-presence-retains-the-original-overflow
-  (let [compiled (pipeline/compile-aot #'checked-overflow-presence :dtype :double)
+  (let [compiled (jvm/compile-aot #'checked-overflow-presence :dtype :double)
         invoke #(try (%1) nil (catch Throwable e (class e)))]
     (is (= ArithmeticException (invoke checked-overflow-presence) (invoke compiled)))))
 

@@ -519,4 +519,10 @@
    :loop-lifted      [valid-let*-ordered? validate-let*-ordered]
    :write-read-fused [valid-let*-ordered? validate-let*-ordered]
    :par-fused        [valid-let*-ordered? validate-let*-ordered]
-   :dtype-remapped   [valid-let*-ordered? validate-let*-ordered]})
+   :dtype-remapped   [valid-let*-ordered? validate-let*-ordered]
+   ;; The JVM scalar route after late cleanup: parallel forms materialized, then
+   ;; expanded to sequential closed-core loops, then scalar operations replaced
+   ;; by their primitive bodies.
+   :host-materialized    [valid-let*-ordered? validate-let*-ordered]
+   :sequential           [valid-let*-ordered? validate-let*-ordered]
+   :primitive-operations [valid-let*-ordered? validate-let*-ordered]})

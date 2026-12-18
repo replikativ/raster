@@ -9,6 +9,7 @@
             [raster.compiler.core.dispatch :as dispatch]
             [raster.compiler.equation-artifact :as equation-artifact]
             [raster.compiler.pipeline :as pipeline]
+            [raster.compiler.specialization :as spec]
             [raster.compiler.passes.scalar.inline.callee :as inline-callee]
             [raster.compiler.fixtures.checked-casts :as checked-casts]
             [raster.compiler.fixtures.extrema :as extrema]
@@ -449,7 +450,7 @@
 
 (deftest public-math-request-is-validated-before-source-analysis
   (let [walks (atom 0)]
-    (with-redefs [pipeline/get-walked-body
+    (with-redefs [spec/get-walked-body
                   (fn [& _] (swap! walks inc)
                     (throw (ex-info "unexpected source analysis" {})))]
       (try
@@ -790,7 +791,7 @@
 
 (deftest public-contraction-measured-selectors-cannot-be-silently-ignored
   (doseq [target [ocl-target cuda-target hip-target]]
-    (let [error (with-redefs [pipeline/get-walked-body
+    (let [error (with-redefs [spec/get-walked-body
                              (fn [& _] (throw (AssertionError. "unsupported selector reached lowering")))]
                   (try
                     (equation-first/compile
@@ -944,7 +945,7 @@
             (is (thrown? clojure.lang.ExceptionInfo
                          (scheduled-body/validate-artifact-projection!
                           certificate (assoc artifact :arguments (vec (reverse (:arguments artifact))))))))))
-      (with-redefs [pipeline/get-walked-body
+      (with-redefs [spec/get-walked-body
                     (fn [& _] (throw (ex-info "invalid policy reached semantic compilation" {})))]
         (is (thrown-with-msg? clojure.lang.ExceptionInfo #"unknown compilation"
                              (equation-first/compile #'c-family-elementwise

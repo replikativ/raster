@@ -3,6 +3,7 @@
             [raster.compiler.ir.segmented-weighted-reduction :as swr]
             [raster.compiler.passes.parallel.indexed-attention-recognize :as recognize]
             [raster.compiler.pipeline :as pipeline]
+            [raster.compiler.specialization :as spec]
             [raster.compiler.reference.segmented-weighted-reduction :as reference]
             [raster.dl.array-ops :as array-ops]
             [raster.dl.gsdm :as gsdm]))
@@ -68,7 +69,7 @@
         "clamp and epsilon must not enter the canonical attention emitter")))
 
 (deftest actual-walked-gsdm-body-is-recognized-by-semantic-call-identity
-  (let [walked (first (pipeline/get-walked-body
+  (let [walked (first (spec/get-walked-body
                        #'gsdm/graph-attention-multihead :double))
         plans (recognize/recognize walked)
         plan (first plans)]

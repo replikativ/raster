@@ -1,7 +1,7 @@
 (ns raster.compiler.backend.jvm.untyped-array-test
   (:require [clojure.test :refer [deftest is testing]]
             [raster.core :refer [deftm]]
-            [raster.compiler.pipeline :as pipeline]))
+            [raster.compiler.jvm :as jvm]))
 
 (deftm unknown-read [array :- Object index :- Long] :- Object
   (clojure.core/aget array index))
@@ -57,9 +57,9 @@
 
 (deftest unknown-storage-read-write-matches-clojure-runtime-dispatch
   (doseq [tier [:jit :aot]]
-    (let [read-fn (if (= :jit tier) unknown-read (pipeline/compile-aot #'unknown-read))
-          write-fn (if (= :jit tier) unknown-write! (pipeline/compile-aot #'unknown-write!))
-          void-fn (if (= :jit tier) unknown-write-void! (pipeline/compile-aot #'unknown-write-void!))
+    (let [read-fn (if (= :jit tier) unknown-read (jvm/compile-aot #'unknown-read))
+          write-fn (if (= :jit tier) unknown-write! (jvm/compile-aot #'unknown-write!))
+          void-fn (if (= :jit tier) unknown-write-void! (jvm/compile-aot #'unknown-write-void!))
           runtime-read (deref #'clojure.core/aget)
           runtime-write (deref #'clojure.core/aset)]
       (doseq [{:keys [array value]} (cases)]
@@ -87,9 +87,9 @@
 (deftest unknown-storage-operands-evaluate-once-in-source-order
   (doseq [tier [:jit :aot]]
     (let [read-fn (if (= :jit tier) unknown-read-effects
-                    (pipeline/compile-aot #'unknown-read-effects))
+                    (jvm/compile-aot #'unknown-read-effects))
           write-fn (if (= :jit tier) unknown-write-effects
-                     (pipeline/compile-aot #'unknown-write-effects))
+                     (jvm/compile-aot #'unknown-write-effects))
           trace (atom [])
           array (float-array [1.0 2.0])
           array-fn #(do (swap! trace conj :array) array)
@@ -107,8 +107,8 @@
 
 (deftest retained-array-types-keep-direct-jvm-load-store-paths
   (doseq [tier [:jit :aot]]
-    (let [read-fn (if (= :jit tier) typed-read (pipeline/compile-aot #'typed-read :dtype :float))
-          write-fn (if (= :jit tier) typed-write! (pipeline/compile-aot #'typed-write! :dtype :float))
+    (let [read-fn (if (= :jit tier) typed-read (jvm/compile-aot #'typed-read :dtype :float))
+          write-fn (if (= :jit tier) typed-write! (jvm/compile-aot #'typed-write! :dtype :float))
           array (float-array [1.0 2.0])]
       ;; Finish lazy compilation before replacing runtime array dispatch with tripwires.
       (read-fn array 0)
@@ -121,8 +121,8 @@
 
 (deftest nested-array-arity-does-not-drop-inner-indices-or-values
   (doseq [tier [:jit :aot]]
-    (let [read-fn (if (= :jit tier) nested-read (pipeline/compile-aot #'nested-read))
-          write-fn (if (= :jit tier) nested-write! (pipeline/compile-aot #'nested-write!))
+    (let [read-fn (if (= :jit tier) nested-read (jvm/compile-aot #'nested-read))
+          write-fn (if (= :jit tier) nested-write! (jvm/compile-aot #'nested-write!))
           array (object-array [(float-array [1.0 2.0]) (float-array [3.0 4.0])])]
       (is (= (float 4.0) (read-fn array 1 1)))
       (is (= (float 5.0) (write-fn array 1 1 (float 5.0))))
