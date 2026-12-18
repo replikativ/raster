@@ -152,6 +152,12 @@ Owed to core, found in 1.3c: a derived specialization (for example
 macro registry is keyed by the bare symbol `scan`, so a namespace that
 defines its own `scan` cannot use the directive.
 
+Older root-tree errors seen while checking 1.3c (present with and without
+the `axpy` change): `raster.polymorphic-scalar-dtype-test`
+`leaky-relu-is-element-typed` (a `Float` cast to `Double` in the compiled
+`leaky-relu-backward` at float) and `optimizer-kernels-are-element-typed`
+(no `pow` method for `[Float, Long]`). `raster.par-test` passes.
+
 Owed from 1.3b: the method entry has no return tag, so staging reads it
 from the importer's verified result slot; `raster.numeric/floating-operation`
 and `double-operation` remain for two experiment callers (`checked_ad.clj`,
