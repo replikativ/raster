@@ -111,6 +111,6 @@
               :beichte (str (io/resource "beichte/core.clj"))
               :blas (System/getProperty "raster.openblas.path")
               :vm (System/getProperty "java.vm.name") :jdk (System/getProperty "java.runtime.version")
-              :device (second (re-find #"model name\s+: (.+)" (slurp "/proc/cpuinfo")))
+              :device (second (re-find #"model name\s+: (.+)" (:out (sh/sh "cat" "/proc/cpuinfo"))))
               :start-load load :end-load (timing/idle!) :rows rows}))))
   (shutdown-agents))

@@ -132,6 +132,17 @@ Open:
 | G2 | Phase A harness (`-m raster.phase-a record lorenz`) on the new entry, under its load guard. The median is at or below the lazy JIT in the same run. A surviving-dispatch warning on a gated workload is a failure |
 | Isolation | `bin/check-ports`, with the new units in [ports.edn](ports.edn) |
 
+**G2 result (2026-12-18, `86e0005c`, JDK 25, start load 1.43, end load
+1.30).** Warm medians over 301 samples: AOT 575.8 µs, lazy JIT 708.4 µs,
+type-hinted Clojure 2,123.4 µs. All three made 59 attempted steps and agree
+at t=100 to the last bit or one ulp. The run printed no surviving-dispatch
+warning. It did print the hoist diagnostic for the `n-dim` `Object`
+parameter. AOT and lazy JIT both allocate about 1.15 MB per solve on the
+caller thread; the per-stage arrays are the open item above. The gate as
+written here passes. The spec's G2 (within 5% of `archive/0.2` on the same
+machine, Valhalla JDK) is not evaluated: no 0.2 number for this host is
+recorded in [phase A](phase-a.md).
+
 Line budget: source 7,800 (used 7,683), tests 3,400 (used 3,322). The
 first figures were 7,500 and 2,500. The slices moved about 3,000 lines of
 existing unit tests with their sources, and the review moved
