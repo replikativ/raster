@@ -38,7 +38,7 @@
   "Rebuild one lexical scope by interpreting the old regions over SSA
   names. All transition results read the incoming tuple. Row uses refer
   to the producer's computed expression, never to its next iteration."
-  [dtype members visible]
+  [values members visible]
   (let [[_ id _ [_ domain]] (first members)
         results (mapcat #(nth % 2) members)
         internal (set results)
@@ -48,28 +48,31 @@
         fresh (let [n (volatile! -1)] (fn [] (symbol (str "s" (vswap! n inc)))))
         params (mapv (fn [_] (fresh)) ports)
         locals (volatile! [])
-        bind (fn [op & args]
+        bind (fn [dtype op & args]
                (let [x (fresh)]
                  (vswap! locals conj (list 'let-value x dtype (apply list op args)))
                  x))
-        algebra {:select (partial bind 'select) :apply (fn [op args] (apply bind op args))}
-        step (fn [state [_ _ ids [_ attrs inputs scalars lambda]]]
+        algebra {:select (fn [flag yes no dtype] (bind dtype 'select flag yes no))
+                 :convert (fn [attrs x] (bind (:to attrs) 'convert attrs x))
+                 :apply (fn [op args dtype] (apply bind dtype op args))}
+        step (fn [state [_ _ ids [_ attrs inputs scalars lambda] :as member]]
                (let [init (:identities attrs)
                      k (count init)
                      carries (mapv (fn [_] (fresh)) init)
                      args (into carries (map (:env state)) (into inputs scalars))
-                     row (ir/region lambda args algebra)]
+                     row (ir/region lambda (ir/parameter-dtypes values member) args algebra)]
                  (-> state
                      (update :env into (zipmap ids row))
                      (update :initial into init)
+                     (update :dtypes into (:dtypes attrs))
                      (update :accs into carries)
                      (update :final into (take k ids))
                      (update :rows into (filter visible) (drop k ids)))))
-        {:keys [env initial accs final rows]}
-        (reduce step {:env (zipmap ports params) :initial [] :accs [] :final [] :rows []} members)
+        {:keys [env initial dtypes accs final rows]}
+        (reduce step {:env (zipmap ports params) :initial [] :dtypes [] :accs [] :final [] :rows []} members)
         ids (into final rows)
         attrs {:index 'i :extent (:extent domain) :order (:order domain)
-               :accumulators accs :identities initial :dtypes (vec (repeat (count accs) dtype))}
+               :accumulators accs :identities initial :dtypes dtypes}
         lambda (list 'lambda (into accs params) (list 'region @locals (mapv env ids)))]
     (list '= id ids (list 'scan attrs arrays captures lambda))))
 
@@ -84,7 +87,7 @@
                      (or (next group)
                          (and (= 'scan kind) (seq rows) (not-any? visible rows)))))
         fused (mapv (fn [[i group]]
-                      (if (rewrite? i group) (compose (ir/precision facts) (mapv body group) visible) (body i)))
+                      (if (rewrite? i group) (compose (:values facts) (mapv body group) visible) (body i)))
                     groups)
         retained (into (set (:inputs facts)) (mapcat #(nth % 2)) fused)
         removed (vec (remove retained (mapcat #(nth % 2) body)))

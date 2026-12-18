@@ -18,14 +18,15 @@
                  (println (str ctype " " v "=" expr ";"))
                  v))
         ;; C emission knows two operations. Decline the rest.
-        binary (fn [op [x y]]
+        binary (fn [op [x y] _]
                  (bind (str x (case op
                                 raster.numeric/+ "+" raster.numeric/* "*"
                                 (throw (ex-info "No C lowering" {:declined :operation :op op})))
                             y)))]
-    (let [next-values (ordered/region lambda operands
-                                      {:apply binary
-                                       :select #(bind (choose %1 %2 %3)) :constant literal})
+    ;; The C lowering emits one carrier; callers refuse a mixed program.
+    (let [next-values (ordered/region lambda (repeat (count operands) (keyword ctype)) operands
+                                      {:apply binary :convert (fn [& _] (ad/admit! false :mixed-carrier))
+                                       :select (fn [flag yes no _] (bind (choose flag yes no))) :constant literal})
           k (count ids)]
       (doseq [[row value] (map-indexed vector (drop k next-values))]
         (store! row value))

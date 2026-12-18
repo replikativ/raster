@@ -11,12 +11,13 @@
   "Evaluate the checked regions over symbolic parameters. A carry may
   participate in exactly one binary combine with a carry-free element.
   Keep the element calculation in the original scalar language."
-  [[_ {:keys [inputs values]} body outs]]
+  [[_ {:keys [inputs values] :as facts} body outs]]
   (let [[_ _ results [kind attrs arrays captures lambda]] (peek body)
         {:keys [extent identities order]} attrs
         k (count identities)
         maps (vec (butlast body))]
-    (require! (and (every? #(= :double (:dtype (values %))) inputs)
+    ;; Combine steps and workspace sizes are FP64 throughout.
+    (require! (and (every? #(= :double (:dtype (values %))) inputs) (= :double (ir/single-carrier facts))
                    (#{'scan 'reduce} kind)
                    (every? #(let [s (:shape (values %))] (or (empty? s) (= [extent] s))) inputs)
                    (every? (fn [[_ _ _ [op a]]] (and (= op 'map) (= extent (:extent a)))) maps)
@@ -26,7 +27,7 @@
           locals (volatile! [])
           ;; A tree regroups combine steps, so only an associative and
           ;; commutative operation may combine a carry with an element.
-          call (fn [op [x y :as args]]
+          call (fn [op [x y :as args] dtype]
                  (cond
                    (and (= 2 (count args)) (map? x) (contains? x :old) (not (map? y)))
                    (do (require! (and (scalar-op/law op :associative) (scalar-op/law op :commutative))
@@ -34,14 +35,17 @@
                        {:next (:old x) :op op :element y})
                    (some map? args) (require! false :dependent-carry)
                    :else (let [id (symbol (str "v" (count @locals)))]
-                           (vswap! locals conj (list 'let-value id :double (apply list op args)))
+                           (vswap! locals conj (list 'let-value id dtype (apply list op args)))
                            id)))
           algebra {:select (fn [& _] (require! false :conditional))
+                   :convert (fn [& _] (require! false :mixed-carrier))
                    :apply call}
-          env (reduce (fn [env [_ _ ids [_ _ args scalars f]]]
-                        (into env (zipmap ids (ir/region f (mapv env (into args scalars)) algebra))))
+          env (reduce (fn [env [_ _ ids [_ _ args scalars f] :as eq]]
+                        (into env (zipmap ids (ir/region f (ir/parameter-dtypes values eq)
+                                                         (mapv env (into args scalars)) algebra))))
                       (zipmap inputs params) maps)
-          row (ir/region lambda (into carry (map env (into arrays captures))) algebra)
+          row (ir/region lambda (ir/parameter-dtypes values (peek body))
+                         (into carry (map env (into arrays captures))) algebra)
           updates (subvec row 0 k)
           _ (require! (= (range k) (map :next updates)) :dependent-carry)
           outputs (mapv (fn [id]
@@ -112,8 +116,8 @@
             init (mapv #(if (symbol? %) (env %) %) initial)
             scan? (= :scan kind)
             indices (if (= order :right) (range (dec extent) -1 -1) (range extent))
-            term (fn [i] (ir/region element (mapv #(if (vector? %) (% i) %) args)
-                                    {:apply #(scalar-op/apply-op %1 :double %2)}))
+            term (fn [i] (ir/region element (repeat (count args) :double) (mapv #(if (vector? %) (% i) %) args)
+                                    {:apply #(scalar-op/apply-op %1 %3 %2)}))
             tile (fn [[carry history] ids]
                    (let [rows (reduce (partial level operators scan?) (mapv term ids) offsets)]
                      (if scan?

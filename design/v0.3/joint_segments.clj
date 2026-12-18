@@ -1,6 +1,6 @@
 (ns joint-segments
   "One scheduled operation in the shared C-family emitter."
-  (:require [raster.compiler.ir.ordered :as ir] [joint :as j] [joint-region :as region]))
+  (:require [checked-ad :as ad] [raster.compiler.ir.ordered :as ir] [joint :as j] [joint-region :as region]))
 
 (defn- loop-info [[_ _ ids [_ attrs arrays captures f]] prefix]
   (let [init (:identities attrs)
@@ -18,7 +18,9 @@
 
 (defn emit! [[_ {:keys [inputs values] :as facts} [forward backward] outs]
              {:keys [extent order block checkpoints rows]} sources dst]
-  (let [ctype (name (ir/precision facts))
+  (let [carrier (ir/single-carrier facts)
+        _ (ad/admit! carrier :mixed-carrier)
+        ctype (name carrier)
         a (loop-info forward "forward")
         b (loop-info backward "backward")
         env (zipmap inputs sources)

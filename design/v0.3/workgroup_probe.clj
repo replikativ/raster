@@ -49,7 +49,8 @@
                     "int m=min((size_t)" width ",(size_t)" extent "-b);"
                     "size_t i=" (if (= order :right) (str (dec extent) "-(b+t)") "b+t") ";"
                     "if(t<m){"))
-      (let [xs (ir/region element sources {:constant literal :apply (fn [op [x y]] (bind op x y))})]
+      (let [xs (ir/region element (repeat (count sources) :double) sources
+                         {:constant literal :apply (fn [op [x y] _] (bind op x y))})]
         (doseq [j ids] (println (str (at j "t") "=" (xs j) ";"))))
       (println "} barrier(CLK_LOCAL_MEM_FENCE);")
       (doseq [d offsets]

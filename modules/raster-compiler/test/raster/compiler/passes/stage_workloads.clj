@@ -1,6 +1,6 @@
 (ns raster.compiler.passes.stage-workloads
-  "The six C1 slice-1 workloads. Four are raster.par methods; two are
-  defined here. Each entry builds its arguments for a length n as vectors."
+  "The six C1 slice-1 workloads and par/sum. Five are raster.par methods;
+  two are defined here. Each entry builds its arguments for a length n as vectors."
   (:require [raster.core :as r :refer [broadcast reduce!]]
             [raster.numeric :as n]
             [raster.par :as par]))
@@ -21,6 +21,7 @@
 (def workloads
   [{:var #'par/dot-product :args (fn [n] [(values n 0) (values n 1)])}
    {:var #'par/norm :args (fn [n] [(values n 0)])}
+   {:var #'par/sum :args (fn [n] [(values n 0)])}
    {:var #'par/axpy :args (fn [n] [0.3 (values n 0) (values n 1)])}
    {:var #'par/cumsum :args (fn [n] [(values n 0)])}
    {:var #'chain :args (fn [n] [(values n 0) (values n 1)])}

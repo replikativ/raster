@@ -20,34 +20,38 @@
 
 (defn- slot [i] (symbol (str "s" i)))
 
+(def ^:private carriers '{float :float double :double})
+(def ^:private array-carriers '{floats :float doubles :double})
+
 (defn- operation
   "The region operation of a call site: the generic function's qualified
-  symbol. Admitted when scalar-op admits it at dtype and the selected
-  method is the homogeneous one: its parameter tags (the entry's :tags)
-  and its return tag are the scalar tag of dtype. The entry has no return
-  tag; checked/specialize requires the result slot's tag to equal the
-  selected signature's :return-tag, so the slot tag is read."
-  [dtype tags {:keys [var entry result]}]
-  (let [op (symbol var)
-        tag (symbol (name dtype))
-        ret (tags result)]
-    (decline! (and (scalar-op/operation op) (scalar-op/accepts? op dtype)
-                   (every? #{tag} (:tags entry)) (= tag ret))
+  symbol, at the carrier of its result. Admitted when scalar-op admits it
+  there and the selected method is homogeneous: its parameter tags (the
+  entry's :tags) and its return tag are one floating scalar tag. The entry
+  has no return tag; checked/specialize requires the result slot's tag to
+  equal the selected signature's :return-tag, so the slot tag is read."
+  [tags {:keys [var entry result]}]
+  (let [op (some-> var symbol)
+        ret (tags result)
+        dtype (carriers ret)]
+    (decline! (and op dtype (scalar-op/operation op) (scalar-op/accepts? op dtype)
+                   (every? #{ret} (:tags entry)))
               :operation {:op op :tags (:tags entry) :return-tag ret})
     op))
 
-(defn- transition [dtype {:keys [params body]} ops scan?]
+(defn- transition [tags {:keys [params body]} ops scan?]
   (let [{:keys [bindings exit]} body
         result (slot (second exit))]
     (decline! (= :return (first exit)) :control)
     (list 'lambda (mapv slot params)
           (list 'region
                 (mapv (fn [[id [op arg xs]]]
-                        (list 'let-value (slot id) dtype
-                              (case op
-                                :call (apply list (ops arg) (map slot xs))
-                                :const (do (decline! (ir/real-literal? arg) :constant) arg)
-                                (decline! false :control)))) bindings)
+                        (case op
+                          :call (list 'let-value (slot id) (carriers (tags id))
+                                      (apply list (ops arg) (map slot xs)))
+                          :const (do (decline! (ir/real-literal? arg) :constant)
+                                     (list 'let-value (slot id) (ir/literal-dtype arg) arg))
+                          (decline! false :control))) bindings)
                 (if scan? [result result] [result])))))
 
 (defn- tensor [dtype shape]
@@ -64,17 +68,17 @@
     (decline! (and (= :local (:op node)) id) :unbound)
     id))
 
-(defn- compile-step [dtype program scan?]
-  (decline! (every? #{(symbol (name dtype))} (:tags program)) :scalar-type)
+(defn- compile-step [program scan?]
   (let [{:keys [region sites tags]} (checked/specialize program)
-        ops (update-vals sites (partial operation dtype tags))
-        zero (ir/literal dtype 0)]
+        ops (update-vals sites (partial operation tags))]
     {:region region
      :checks (mapv (fn [{:keys [args] :as site}]
-                     (let [check (checked/selection-check site)]
-                       #(check (vec (repeat (count args) zero)))))
+                     (let [check (checked/selection-check site)
+                           zeros (mapv #(ir/literal (carriers %) 0) args)]
+                       #(check zeros)))
                    (vals sites))
-     :lambda (transition dtype region ops scan?)}))
+     :result-dtype (carriers (tags (second (:exit (:body region)))))
+     :lambda (transition tags region ops scan?)}))
 
 ;; Size equalities as a union-find over size symbols.
 (defn- root [same d] (if-let [p (same d)] (recur same p) d))
@@ -85,7 +89,7 @@
 
 (defn- append-region
   [state env {step :body :keys [elements kind carry]}]
-  (let [{:keys [values equations dtype same]} @state
+  (let [{:keys [values equations same]} @state
         shape #(:shape (values %))
         ports (mapv #(local env (get-in % [:init :args 0])) elements)
         params (into (if carry [carry] []) elements)
@@ -103,7 +107,7 @@
                          (or (not (symbol? init)) (= [] (shape init)))) :operands)
         same (unify same (map (comp first shape) ports))
         extent (root same (first (shape (first ports))))
-        {:keys [region checks lambda]} (compile-step dtype program (= :scan kind))
+        {:keys [region checks lambda result-dtype]} (compile-step program (= :scan kind))
         i (count equations)
         id (symbol (str "e" i))
         row (symbol (str "row" i))
@@ -111,7 +115,7 @@
         results (case kind :map [row] :reduce [final] :scan [final row])
         attrs (cond-> {:index 'i :extent extent}
                 carry (assoc :identities [init] :accumulators [(first (second lambda))]
-                             :order :left :dtypes [dtype]))
+                             :order :left :dtypes [result-dtype]))
         equation (list '= id results (list (symbol (name kind)) attrs ports scalars lambda))]
     (vswap! state (fn [s]
                     (-> s
@@ -119,8 +123,8 @@
                         (update :checks into checks)
                         (update :regions conj region)
                         (update :equations conj equation)
-                        (cond-> carry (assoc-in [:values final] (tensor dtype []))
-                                (not= kind :reduce) (assoc-in [:values row] (tensor dtype [extent]))))))
+                        (cond-> carry (assoc-in [:values final] (tensor result-dtype []))
+                                (not= kind :reduce) (assoc-in [:values row] (tensor result-dtype [extent]))))))
     (peek results)))
 
 (defn- expression [state env node]
@@ -156,23 +160,25 @@
         ast (checked/checked source)
         [{:keys [params body]}] (:methods ast)
         tags (mapv inf/checked-node-tag params)
-        [array-tag scalar-tag dtype] (if (some #{'floats} tags)
-                                       ['floats 'float :float]
-                                       ['doubles 'double :double])
         _ (decline! (and (= :fn (:op ast)) (= 1 (count (:methods ast)))
-                         (not (:variadic? ast)) (some #{array-tag} tags)
-                         (every? #{array-tag scalar-tag} tags) (= tags (:tags owner)))
+                         (not (:variadic? ast)) (some array-carriers tags)
+                         (every? (some-fn array-carriers carriers) tags) (= tags (:tags owner)))
                     :array-signature {:tags tags})
         inputs (mapv #(symbol (str "a" %)) (range (count params)))
         env (reduce (fn [e [p id]] (bind e p id)) {} (map vector params inputs))
-        shapes (map-indexed (fn [i tag] (if (= scalar-tag tag) [] [(symbol (str "n" i))])) tags)
-        state (volatile! {:dtype dtype :same {} :regions [] :equations [] :checks []
-                          :values (zipmap inputs (map (partial tensor dtype) shapes))})
+        ports (map-indexed (fn [i tag]
+                             (if (carriers tag)
+                               (tensor (carriers tag) [])
+                               (tensor (array-carriers tag) [(symbol (str "n" i))])))
+                           tags)
+        state (volatile! {:same {} :regions [] :equations [] :checks []
+                          :values (zipmap inputs ports)})
         result (expression state env body)
         {:keys [regions equations values checks same]} @state
+        {:keys [shape dtype]} (values result)
         _ (decline! (and (seq equations) (not (some #{result} inputs))
-                         (= (if (empty? (:shape (values result))) scalar-tag array-tag)
-                            (:return-tag owner))) :array-result)
+                         (= dtype (get (if (empty? shape) carriers array-carriers) (:return-tag owner))))
+                    :array-result)
         {:keys [sizes values equations]} (symbolic same inputs values equations)
         facts {:inputs inputs :values values :effects #{} :sizes sizes
                :equations (zipmap (map second equations) (repeat {:effects #{} :aliases {}}))}

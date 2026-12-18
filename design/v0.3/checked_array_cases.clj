@@ -125,7 +125,7 @@
         (is (= (fp-bits result) (fp-bits (native plan inputs))))
         (is (str/includes? (plan/source plan :opencl) "__global float *out"))))
     (is (= :arguments (decline #(ir/interpret p [x w 0.0]))))
-    (is (= :precision (decline #(ir/validate! (list 'soac-program
+    (is (= :carrier (decline #(ir/validate! (list 'soac-program
                                                    (assoc-in (second p) [:values 'a1 :dtype] :double)
                                                    (nth p 2) (last p))))))
     (let [layout (backend/delayed p {:wrt ['a0]})]

@@ -4,54 +4,56 @@
   (:require [raster.compiler.ir.ordered :as ir]
             [raster.compiler.passes.derivative :as derivative]))
 
-(defn- lift-region [dtype lambda carry-count array-count index]
+(defn- lift-region [types lambda carry-count array-count index]
   ;; Rebind the entire lexical scope. Never derive a name from a user name.
   (let [counter (volatile! -1)
         fresh (fn [] (loop [] (let [id (symbol (str "s" (vswap! counter inc)))]
                                 (if (= index id) (recur) id))))
         locals (volatile! [])
-        bind (fn [op & args]
+        ;; Every local has the carrier of the binding it differentiates.
+        bind (fn [dtype op & args]
                (let [name (fresh)]
                  (vswap! locals conj (list 'let-value name dtype (apply list op args)))
                  name))
-        choose (partial bind 'select)
-        context {:bind bind :literal (partial ir/literal dtype)}
-        algebra {:select (fn [[flag _] [a da] [b db]]
-                           [(choose flag a b) (choose flag da db)])
-                 :constant (fn [x] [x (ir/literal dtype 0)])
-                 :apply (fn [op pairs]
+        algebra {:select (fn [[flag _] [a da] [b db] dtype]
+                           [(bind dtype 'select flag a b) (bind dtype 'select flag da db)])
+                 :convert (fn [{:keys [to] :as attrs} [x dx]]
+                            [(bind to 'convert attrs x) (bind to 'convert attrs dx)])
+                 :constant (fn [x] [x (ir/literal (ir/literal-dtype x) 0)])
+                 :apply (fn [op pairs dtype]
                           (let [{:keys [jvp]} (derivative/rule! op)
+                                context {:bind (partial bind dtype) :literal (partial ir/literal dtype)}
                                 args (mapv first pairs)
-                                result (apply bind op args)]
+                                result (apply bind dtype op args)]
                             [result (jvp context args (mapv second pairs) result)]))}
         pairs (mapv (fn [_] [(fresh) (fresh)]) (second lambda))
         flatten-ports (fn [xs] (into (mapv first xs) (map second xs)))
         carries (flatten-ports (take carry-count pairs))
         [elements captures] (split-at array-count (drop carry-count pairs))
         parameters (into (into carries (flatten-ports elements)) (flatten-ports captures))
-        values (ir/region lambda pairs algebra)
+        values (ir/region lambda types pairs algebra)
         outputs (into (flatten-ports (take carry-count values))
                       (flatten-ports (drop carry-count values)))]
     [carries (list 'lambda parameters (list 'region @locals outputs))]))
 
 (defn jvp [program]
   (let [[_ {:keys [inputs values] :as facts} body outs] (ir/validate! program)
-        dtype (ir/precision facts)
         sizes (ir/sizes program)
         names (concat inputs (mapcat #(nth % 2) body))
         available (remove (into (set names) sizes) (map #(symbol (str "t" %)) (range)))
         real (ir/differentiable-inputs facts)
-        tangent (zipmap (filter #(= dtype (:dtype (values %))) names) available)
+        tangent (zipmap (filter #(#{:float :double} (:dtype (values %))) names) available)
         spare (volatile! (remove (set (keys (:equations facts))) (drop (count tangent) available)))
         fresh (fn [] (let [id (first @spare)] (vswap! spare rest) id))
         both (fn [ids] (into ids (map tangent ids)))
-        lift-region-op (fn [[_ id results [kind attrs arrays captures lambda]]]
+        lift-region-op (fn [[_ id results [kind attrs arrays captures lambda] :as eq]]
                (let [n (count (:accumulators attrs))
-                     [accs f] (lift-region dtype lambda n (count arrays) (:index attrs))
+                     [accs f] (lift-region (ir/parameter-dtypes values eq) lambda n (count arrays) (:index attrs))
+                     zero #(if (symbol? %) (tangent %) (ir/literal (ir/literal-dtype %) 0))
                      attributes (cond-> attrs
                                   (pos? n) (assoc :accumulators accs)
-                                  (pos? n) (update :identities into (map #(get tangent % (ir/literal dtype 0)) (:identities attrs)))
-                                  (pos? n) (update :dtypes into (repeat n dtype)))]
+                                  (pos? n) (update :identities into (map zero (:identities attrs)))
+                                  (pos? n) (update :dtypes into (:dtypes attrs)))]
                  (list '= id (into (both (subvec results 0 n)) (both (subvec results n)))
                        (list kind attributes (both arrays) (both captures) f))))
         lift (fn [[_ _ results [kind attrs [x indices]] :as eq]]

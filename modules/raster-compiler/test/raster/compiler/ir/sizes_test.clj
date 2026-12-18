@@ -1,6 +1,7 @@
 (ns raster.compiler.ir.sizes-test
   (:require [clojure.test :refer [deftest is]]
             [raster.compiler.dataflow :as flow]
+            [raster.compiler.ir.carriers-test :as c]
             [raster.compiler.ir.ordered :as ir]
             [raster.compiler.ir.ordered-test :as o]
             [raster.compiler.passes.checkpoint :as cp]
@@ -43,7 +44,8 @@
    :chain-right #(#'st/chain % :right :right 'start '[b a])
    :chain-reduce #(#'st/chain % :left :reduce 0.5 '[b])
    :product cpt/product
-   :prefix #(wt/prefix % :right)})
+   :prefix #(wt/prefix % :right)
+   :mixed c/mixed})
 
 (def bindings [0 1 2 3 7])
 
@@ -116,7 +118,8 @@
                           [:recurrence-right [xs 0.5 xs]]
                           [:chain-left [xs -0.0]]
                           [:chain-right [xs 0.25]]
-                          [:indexed [[1.0 2.0 3.0 4.0] group]]]
+                          [:indexed [[1.0 2.0 3.0 4.0] group]]
+                          [:mixed [(mapv float xs) xs 0.75]]]
           :let [concrete ((fixtures fixture) k)
                 symbolic (abstract ((fixtures fixture) n))]]
     (is (= (ir/interpret concrete args) (ir/interpret symbolic args)) (pr-str fixture k))))

@@ -71,7 +71,8 @@
         :fold
         (let [[_ {:keys [inputs values]} body outputs] (ordered/validate! attr)
               [_ _ results [kind attrs]] (first body)]
-          (ad/admit! (and (= dtype (ordered/precision (second attr)))
+          (ad/admit! (ordered/single-carrier (second attr)) :mixed-carrier)
+          (ad/admit! (and (= dtype (ordered/single-carrier (second attr)))
                           (= 1 (count body)) (#{'reduce 'scan} kind) (= outputs results)
                           (= (mapv widths xs) (mapv #(width (values %)) inputs))
                           (<= (:extent attrs) Integer/MAX_VALUE)
@@ -232,7 +233,7 @@
               (ad/admit! (double? zero) :fold-algebra)
               (into [] (mapcat #(if (vector? %) % [%]))
                     (ordered/interpret
-                     a args {:apply (fn [op [x y]]
+                     a args {:apply (fn [op [x y] _]
                                       (case op
                                         raster.numeric/+ (plus x y) raster.numeric/* (times x y)
                                         (throw (ex-info "No fold algebra" {:declined :operation :op op}))))})))

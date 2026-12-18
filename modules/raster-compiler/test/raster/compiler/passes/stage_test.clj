@@ -22,6 +22,8 @@
   (let [unused (broadcast [xs] (n/mod xs xs))]
     (reduce! [a 0.0] [xs] (n/+ a xs))))
 (r/deftm mixed [xs :- (Array float)] :- Double
+  (reduce! [a 0.0] [xs] (n/+ a (double xs))))
+(r/deftm implicit [xs :- (Array float)] :- Double
   (reduce! [a 0.0] [xs] (n/+ a xs)))
 
 (def ^:private stage s/stage)
@@ -71,8 +73,16 @@
          (stage #'modded)))
   ;; A discarded initializer is still an equation of the program.
   (is (= :operation (:declined (stage #'discarded-mod))))
-  ;; Mixed carriers are a later sub-step.
-  (is (= {:declined :scalar-type} (stage #'mixed)))
+  ;; An explicit conversion does not reach staging. The element binding is
+  ;; an Object on the JVM, so (double xs) is RT.doubleCast(Object), which
+  ;; the importer refuses before any site exists. Owed to core.
+  (let [{:keys [declined host]} (stage #'mixed)]
+    (is (= [:static-signature 'doubleCast ["java.lang.Object"]]
+           [declined (:method host) (:operands host)])))
+  ;; An implicit mixed operation selects the [double float] method of +.
+  ;; It is not homogeneous, so it is never silently converted.
+  (is (= {:declined :operation :op 'raster.numeric/+ :tags '[double float] :return-tag 'double}
+         (stage #'implicit)))
   (let [v (r/resolve-deftm-var #'w/chain)
         {:keys [guard!]} (stage #'w/chain)]
     (is (= {:declined :stale-source} (with-redefs-fn {v identity} #(s/stage v))))
@@ -81,6 +91,7 @@
 (deftest workloads
   ;; The C1 slice-1 gate set. A workload outside the fragment records its reason.
   (let [declined {#'par/dot-product {:declined :descriptor :op :static-call}
+                  #'par/sum {:declined :static-signature :op :static-call}
                   #'par/norm {:declined :array-expression :op :static-call}
                   #'par/cumsum {:declined :checker :op nil}}]
     (doseq [{v :var args :args} w/workloads
@@ -101,7 +112,8 @@
     (is (= (:program generic) (:program backing))))
   ;; Owed to core: a derived (non-base) specialization carries no source
   ;; lineage, so the importer cannot tell that it is current.
-  (is (= :stale-source (:declined (stage #'par/axpy {:dtype :float})))))
+  (is (= :stale-source (:declined (stage #'par/axpy {:dtype :float}))))
+  (is (= {:declined :stale-source} (stage #'par/dot-product {:dtype :float}))))
 
 (deftest checked-carries
   ;; Execute the actual checker expansion, independently of the IR importer.

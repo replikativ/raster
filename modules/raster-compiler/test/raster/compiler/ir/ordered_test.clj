@@ -45,7 +45,7 @@
             [[:facts (with-facts (assoc facts :effects #{:io}))]
              [:facts (with-facts (assoc-in facts [:values 'y :ownership] :borrowed))]
              [:facts (with-facts (assoc-in facts [:values 't0 :placement] :device))]
-             [:precision (with-facts (assoc-in facts [:values 'y :dtype] :float))]
+             [:carrier (with-facts (assoc-in facts [:values 'y :dtype] :float))]
              [:effect (with-facts (assoc-in facts [:equations 'a :aliases] {'y 't0}))]
              [:shape (with-facts (assoc-in facts [:values 'y :shape] [3]))]
              [:operand (list tag facts [fold eq] outs)]
@@ -84,8 +84,8 @@
                                                  '[(raster.numeric/+ z x)]))))]
                         '[y]))
         p (program :float (float 1))]
-    (is (= :local-type (reason (program :double (float 1)))))
-    (is (= :literal (reason (program :float 1.0))))
+    (is (= :carrier (reason (program :double (float 1)))))
+    (is (= :carrier (reason (program :float 1.0))))
     (is (thrown? Exception (ir/interpret p [[1.0]])))
     (let [out (ffirst (ir/interpret p [[Float/MAX_VALUE]]))]
       (is (instance? Float out))

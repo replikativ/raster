@@ -143,7 +143,7 @@ move `par_simd_test` and the typed fold tests off the root JVM branch.
 | 1.3a Checked importer into `raster-core` | Done 2026-12-18. `raster.compiler.core.checked` (295 lines: importer, specializer, guard), moved unchanged from B2's experiment file. The differential JVM consumer is test support in the core test tree (`checked-jvm`), outside the jar, so all 21 importer tests (401 assertions) run in the module. Not run: `checked_coverage.clj`, `checked_bench.clj` (Phase A environment) |
 | 1.3b Array bridge into `raster-compiler` | Done 2026-12-18. `raster.compiler.passes.stage` (197 lines). Operation from the selected method; size parameters unified per operation; declines as data. `chain` and `two-maps` stage and equal the lazy JIT bitwise at lengths 0, 1, 17 with one staging. The four `raster.par` helpers decline (below) |
 | 1.3c Library helpers stage | Done 2026-12-18, in part. `stage` resolves a generic Var through `core/resolve-deftm-var`, so an `(All [T])` method stages at its `:dtype` specialization. `par/axpy` now uses `raster.numeric` and stages at `:double`. Still declining: `dot-product`, `sum`, `norm`, `scale` (a `Double` accumulator or scalar over `T`: host arithmetic today, and replacing it with `raster.numeric` would round float products to float, so they wait for mixed carriers); `cumsum`, `cumprod` (inside `raster.par` the name `scan` is that namespace's own macro, which the checker rejects) |
-| 1.3d Mixed carriers with explicit conversion | next, before 1.4 |
+| 1.3d Mixed carriers with explicit conversion | Done 2026-12-18 in the IR and the passes; not reachable from source yet. A program may mix `float` and `double` values. `(convert {:from f :to t} x)` is the only form that changes a carrier; every other mismatch is refused with `:carrier`. Tangents and cotangents take their primal's carrier, and a conversion transposes to the opposite conversion. Scan fusion and checkpoint sizing handle mixed programs; the workgroup planner and the experimental C lowering refuse them (`:domain`, `:mixed-carrier`). Staging produces no `convert`, and `par.clj` is unchanged (below). 274 source and 200 test lines |
 | 1.4 Sequential JVM lowering, R2 test | |
 
 Owed to core, found in 1.3c: a derived specialization (for example
@@ -151,6 +151,25 @@ Owed to core, found in 1.3c: a derived specialization (for example
 `:stale-source`; only the `double` base specialization stages. The typed
 macro registry is keyed by the bare symbol `scan`, so a namespace that
 defines its own `scan` cannot use the directive.
+
+Found in 1.3d, both open:
+
+- **No conversion reaches staging.** An element of a region is bound from
+  `raster.arrays/aget`, whose JVM tag is `Object`. So `(double x)` on an
+  element is the host call `RT.doubleCast(Object)`, and the importer
+  refuses it with `:static-signature` before a site exists. The importer
+  records `:conversion` sites only for the return adaptation of a method.
+  Owed to core: the element binding carries its primitive tag, and a
+  `double` or `float` cast on a primitive operand becomes a recorded
+  exact conversion.
+- **The float folds do not compute what `raster.par` says.** The comment
+  reads "accumulate in Double for stability" and the accumulator is
+  declared `0.0`, but at `T = float` the lazy JIT keeps the whole fold of
+  `dot-product`, `sum` and `norm` in `float` and widens only the result
+  (17 elements: `-519.9755859375` against `-519.9755940963566` in
+  double). No explicit spelling can be bitwise equal to this and also
+  match the declaration, so the three functions are unchanged until the
+  meaning is decided.
 
 Older root-tree errors seen while checking 1.3c (present with and without
 the `axpy` change): `raster.polymorphic-scalar-dtype-test`
@@ -161,7 +180,7 @@ the `axpy` change): `raster.polymorphic-scalar-dtype-test`
 Owed from 1.3b: the method entry has no return tag, so staging reads it
 from the importer's verified result slot; `raster.numeric/floating-operation`
 and `double-operation` remain for two experiment callers (`checked_ad.clj`,
-`checked_array_cases.clj`); mixed carriers decline with `:scalar-type`;
+`checked_array_cases.clj`);
 `norm` (a fold inside `sqrt`) waits for regions inside scalar code (1.4).
 
 Owed from 1.1: comparisons and flag carriers; unary minus; the operation

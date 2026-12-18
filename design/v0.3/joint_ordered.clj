@@ -62,15 +62,17 @@
   "Lower checked V2 to the experimental array backend."
   [program regions]
   (let [[_ {:keys [inputs values] :as facts} body outputs] program]
-    (ad/admit! (or (= :double (ordered/precision facts))
+    (ad/admit! (ordered/single-carrier facts) :mixed-carrier)
+    (ad/admit! (or (= :double (ordered/single-carrier facts))
                    (every? #(= :float (:dtype %)) (vals values))) :precision)
     (j/extend-graph
-     {:nodes [] :dtype (ordered/precision facts)}
+     {:nodes [] :dtype (ordered/single-carrier facts)}
      (fn [emit]
        (let [ids (mapv #(emit :input [] (j/width (values %))) inputs)
              ;; The experimental backend knows two operations. Decline the rest.
-             algebra {:select #(emit :select [%1 %2 %3] nil)
-                      :apply (fn [op args]
+             algebra {:select (fn [flag yes no _] (emit :select [flag yes no] nil))
+                      :convert (fn [& _] (ad/admit! false :mixed-carrier))
+                      :apply (fn [op args _]
                                (emit (case op
                                        raster.numeric/+ :add raster.numeric/* :multiply
                                        (throw (ex-info "No lowering" {:declined :operation :op op})))
@@ -81,7 +83,7 @@
                                 [(emit (if (= kind 'gather) :indexed-gather :indexed-add)
                                        (mapv env arrays) (:groups attrs))]
                                 (map scalar)
-                                (ordered/region lambda
+                                (ordered/region lambda (ordered/parameter-dtypes values equation)
                                                 (into (mapv env arrays)
                                                       (map #(emit :gather [(env %)]
                                                                   (j/projection 1 1 (:extent attrs))))
