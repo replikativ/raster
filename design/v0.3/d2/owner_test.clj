@@ -454,8 +454,15 @@
       (step #(ref/reserve % [{:lease (Object.) :span [0 1]}] [])
             #(o/reserve! % [{:lease (Object.) :span [0 1]}] []))
       ;; persist accepts only a lease, and only on a persistent root.
-      (step #(ref/persist % {:lease x :span [0 1]}) #(o/persist! % {:lease y :span [0 1]}))
-      (step #(ref/persist % x) #(o/persist! % y)))
+      (is (= [nil nil] (step #(ref/persist % {:lease x :span [0 1]}) #(o/persist! % {:lease y :span [0 1]}))))
+      (is (= [nil nil] (step #(ref/persist % x) #(o/persist! % y))))
+      ;; Other malformed reads, writes and handles are refused, not thrown.
+      (doseq [r [(sorted-map 3 2) {:lease x} {:lease x :span [0 1] :extra 1}]]
+        (is (= [nil nil] (step #(ref/reserve % [r] []) #(o/reserve! % [r] [])))))
+      (doseq [w [[[:x 1]] [(list :x [0 1])] [[:x [0 1] -1]] [[:x [0 1] 0 1]] {:x [0 1]} #{[:x [0 1]]}]]
+        (is (= [nil nil] (step #(ref/reserve % [] w) #(o/reserve! % [] w)))))
+      (is (= [nil nil] (step #(ref/release % (Object.)) #(o/release! % (Object.)))))
+      (is (= [nil nil] (step #(ref/retain % :x 1) #(o/retain! % :x 1)))))
     ;; Sealed content is immutable even under a falsy identity.
     (drop! :s)
     (let [[_ w] (step #(ref/reserve % [] [[:s [0 1]]]) #(o/reserve! % [] [[:s [0 1]]]))]
@@ -472,10 +479,47 @@
         reads (eduction (map (fn [_] {:lease lease :span (if (odd? (swap! n inc)) [0 4] [4 8])})) [nil])
         ;; The first traversal yields [0 4); placement names [4 8).
         op (o/reserve! o reads [] {:reads [[:a [4 8]]] :writes [] :roots {:a [0 8]}})]
-    (when op
-      (o/signal! o op :submit)
-      (o/release! o lease)
-      (is (nil? (o/reserve! o [] [[:a [4 8]]]))))))
+    (is (= 1 @n))
+    (is (nil? op))))
+
+(defn- moving
+  "A collection whose first traversal yields a and every later one b."
+  [n a b]
+  (eduction (map (fn [_] (if (= 1 (swap! n inc)) a b))) [nil]))
+
+(deftest requests-are-traversed-once
+  ;; Writes: reservation and width validation must see the same write.
+  (let [{:keys [step lease! handles o]} (paired {:a 4})
+        m (atom 0) n (atom 0)]
+    (step #(ref/attach % :b 1 {:kind :sealed :content false})
+          #(o/attach! % :b 1 {:kind :sealed :content false}))
+    (lease! :b :b [0 1])
+    (let [[x y] (@handles :b)
+          [[_ op]] (step #(ref/reserve % [x] (moving m [:a [0 4] 0] [:a [0 1] 0]))
+                         #(o/reserve! % [y] (moving n [:a [0 4] 0] [:a [0 1] 0])))]
+      (is (= [1 1] [@m @n]))
+      (is (nil? op))))
+  ;; Placement: generations are checked on the views admission reserves.
+  (let [o (o/owner {:a 4}) n (atom 0)
+        _ (o/attach! o :s 4 {:kind :sealed :content false})
+        l (o/retain! o :s [0 4])
+        op (o/reserve! o [l] [] {:reads (moving n [:s [0 4]] [:a [0 4]]) :writes []
+                                 :roots {:a [0 4] :s [42 4]}})]
+    (is (= 1 @n))
+    (is (nil? op)))
+  ;; A retried transaction must not traverse the caller's reads again.
+  (let [o (o/owner {:a 1 :d 1}) n (atom 0)
+        _ (o/attach! o :s 2 {:kind :sealed :content :c})
+        l (o/retain! o :s [0 2])
+        reads (eduction (map (fn [_] (if (= 1 (swap! n inc))
+                                       (do (o/close! o :a) {:lease l :span [0 1]})
+                                       {:lease l :span [1 2]})))
+                        [nil])
+        op (o/reserve! o reads [[:d [0 1] 0]])]
+    (o/signal! o op :submit)
+    (o/signal! o op :complete)
+    (is (= 1 @n))
+    (is (= [[0 {:content :c :offset 0}]] (o/versions o :d [0 1])))))
 
 (deftest read-within-lease
   ;; The lease pins [0 16); one operation reads only [4 8) of it.

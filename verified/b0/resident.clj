@@ -76,9 +76,10 @@
 (defn retain
   "Capture an initialized, currently readable version. Aliases share the same
   byte stamps. Copy them here to make the invariant independently observable."
-  [s id [lo hi :as span]]
+  [s id span]
   (when-let [[next ticket] (acquire s id :lease span)]
-    (let [stamps (vec (subvec (get-in s [:allocations id :bytes]) lo hi))]
+    (let [[lo hi] span
+          stamps (vec (subvec (get-in s [:allocations id :bytes]) lo hi))]
       (when (every? some? stamps)
         [(assoc-in next [:allocations id :holds ticket :stamps] stamps) ticket]))))
 
@@ -92,23 +93,38 @@
   (when-let [h (held s ticket)] (retain s (allocation-id ticket) (:span h))))
 
 (defn release [s ticket]
-  (change s (allocation-id ticket) #(m/step % ticket :release)))
+  (when (ticket? ticket)
+    (change s (allocation-id ticket) #(m/step % ticket :release))))
 
 (defn- width [[lo hi]] (- hi lo))
+
+(defn- span? [x] (and (vector? x) (= 2 (count x)) (every? integer? x)))
 
 (defn read-view
   "A read names a live handle, for its whole span, or {:lease h :span s}
   for a subspan of it. The handle pins the version; the read is the range
-  one operation accesses."
+  one operation accesses. Any other map is refused."
   [s r]
-  (let [t (if (map? r) (:lease r) r)]
+  (let [[t span] (if (map? r)
+                   (when (and (= #{:lease :span} (set (keys r))) (span? (get r :span)))
+                     [(get r :lease) (get r :span)])
+                   [r nil])]
     (when-let [{[hlo hhi] :span stamps :stamps} (held s t)]
-      (let [span (if (map? r) (:span r) [hlo hhi])]
-        (when (and (vector? span) (= 2 (count span)))
-          (let [[lo hi] span]
-            (when (and (integer? lo) (integer? hi) (<= hlo lo hi hhi))
-              {:id (allocation-id t) :span span
-               :stamps (subvec stamps (- lo hlo) (- hi hlo))})))))))
+      (let [[lo hi :as span] (or span [hlo hhi])]
+        (when (<= hlo lo hi hhi)
+          {:id (allocation-id t) :span span
+           :stamps (subvec stamps (- lo hlo) (- hi hlo))})))))
+
+(defn- write? [w]
+  (and (vector? w) (#{2 3} (count w)) (span? (w 1))
+       (or (= 2 (count w)) (nat-int? (w 2)))))
+
+(defn- ordered
+  "Traverse a caller collection once. Order matters, since a copy names a
+  read by position."
+  [xs]
+  (when (or (nil? xs) (sequential? xs) (instance? clojure.core.Eduction xs))
+    (vec xs)))
 
 (defn reserve
   "Reserve a group atomically. Reads must name live handles or subspans of
@@ -117,14 +133,14 @@
   width. No in-place kernels here."
   ([s reads writes] (reserve s reads writes {}))
   ([s reads writes extra]
-   (let [views (mapv #(read-view s %) reads)
+   (let [reads (ordered reads) writes (ordered writes)
+         views (mapv #(read-view s %) reads)
          requests (concat (map (fn [{:keys [id span]}] [id :read span]) views)
                           (map (fn [[id span]] [id :write span]) writes))]
-     (when (and (seq requests) (every? some? views)
+     (when (and reads writes (seq requests) (every? some? views) (every? write? writes)
                 (every? (fn [[_ span k :as w]]
                           (or (= 2 (count w))
-                              (and (= 3 (count w)) (nat-int? k) (< k (count views))
-                                   (vector? span) (= 2 (count span))
+                              (and (< k (count views))
                                    (= (width span) (width (:span (views k)))))))
                         writes))
        (loop [state s tickets [] todo (seq requests)]

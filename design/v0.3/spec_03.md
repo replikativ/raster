@@ -502,8 +502,10 @@ such as halo reads, tiles or a partial page, need not match how the caller
 partitions its leases. Safety is unchanged: the lease already excludes
 writers over its whole span, and an outstanding read protects its own
 range after the lease is released. A copy's width is the read's width.
-Placement compares the same read views that admission reserves, computed
-once. `persist!` accepts only a lease. The [oracle](../../verified/b0/resident.clj)
+The owner checks and copies caller collections once, before the
+transaction and outside its retry loop. Placement, width checks, generation
+checks and admission all use that copy. Malformed reads, writes and handles
+are refused, never thrown. `persist!` accepts only a lease. The [oracle](../../verified/b0/resident.clj)
 and [D2 owner](d2/owner.clj) implement the same rule.
 
 ### Fixed: versions are positional
@@ -531,7 +533,7 @@ fixes apply to oracle and owner, with regressions that fail without them.
 | [paged_pool](paged_pool.clj) | Routes, page choice, `settle` | `pretrained-rstr`, as the application owns page selection (execution.md) |
 | [kv_plan](kv_plan.clj), [kv_device](kv_device.clj) | One chunk per append, recorded afresh | Short-route correctness reference only. Retire once the paged path covers the contiguous G1 row |
 | [training_device](training_device.clj) | Weight rotation across two bindings, output lease retirement, snapshots, allocation closure | Training client of the executor, D5 |
-| [joint_plan](joint_plan.clj), [joint_ordered](joint_ordered.clj) | Delayed storage layout and residual planning for ordered pullbacks | Compiler storage planning, C3. It produces placements; it owns no allocation |
+| [joint_plan](joint_plan.clj), [joint_ordered](joint_ordered.clj) | Delayed storage layout and residual planning for ordered pullbacks; `joint_plan` also emits host C and OpenCL | Storage planning goes to the compiler, C3: it produces placements and owns no allocation. The emitter goes with the C-family backends |
 | [joint_resident](joint_resident.clj) | Ordered pullbacks executed over owned storage | C3 client of the executor |
 | [cuda_ad](cuda_ad.clj) | Split and fused map AD through the owner on CUDA | C3 client of the executor |
 
