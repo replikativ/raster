@@ -68,8 +68,13 @@
      {:nodes [] :dtype (ordered/precision facts)}
      (fn [emit]
        (let [ids (mapv #(emit :input [] (j/width (values %))) inputs)
+             ;; The experimental backend knows two operations. Decline the rest.
              algebra {:select #(emit :select [%1 %2 %3] nil)
-                      :plus #(emit :add [%1 %2] nil) :times #(emit :multiply [%1 %2] nil)}
+                      :apply (fn [op args]
+                               (emit (case op
+                                       raster.numeric/+ :add raster.numeric/* :multiply
+                                       (throw (ex-info "No lowering" {:declined :operation :op op})))
+                                     args nil))}
              bind (fn [env [_ _ results [kind attrs arrays captures lambda] :as equation]]
                     (let [ids (case kind
                                 (gather scatter-add)

@@ -58,6 +58,9 @@
           {:owner :c1/ordered-region
            :sources [raster.compiler.dataflow raster.compiler.storage]
            :tests [raster.compiler.storage-test]}
+          {:owner :c1/scalar-op
+           :sources [raster.compiler.ir.scalar-op]
+           :tests [raster.compiler.ir.scalar-op-test]}
           {:owner :c1/ordered-ir
            :sources [raster.compiler.ir.ordered]
            :tests [raster.compiler.ir.ordered-test]}
@@ -67,6 +70,9 @@
           {:owner :c3/ordered-reverse
            :sources [raster.compiler.passes.reverse]
            :tests [raster.compiler.passes.reverse-test]}
+          {:owner :c3/derivative-rules
+           :sources [raster.compiler.passes.derivative]
+           :tests [raster.compiler.passes.derivative-test]}
           {:owner :c1/scan-fusion
            :sources [raster.compiler.passes.scan-fusion]
            :tests [raster.compiler.passes.scan-fusion-test]}

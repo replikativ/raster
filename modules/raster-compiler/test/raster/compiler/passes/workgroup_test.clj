@@ -67,3 +67,20 @@
     (is (= :local-storage (:declined (tree/launch (tree/plan p :reassociate 16)
                                                    (assoc device :shared-local-memory 64) 1 4096))))
     (is (thrown? Exception (tree/limits-1d (assoc device :max-grid-dimensions [0 1 1]))))))
+
+(deftest non-associative-combine-stays-sequential
+  (let [v (fixtures/tensor [5]) s (fixtures/tensor [])
+        fold (fn [op]
+               (list 'soac-program
+                     {:inputs '[x] :values {'x v 'total s} :effects #{}
+                      :equations {'e {:effects #{} :aliases {}}}}
+                     [(list '= 'e '[total]
+                            (list 'reduce {:index 'i :extent 5 :order :left :identities [0.0]
+                                           :accumulators '[a] :dtypes [:double]}
+                                  '[x] [] (list 'lambda '[a x] (list 'region [] [(list op 'a 'x)]))))]
+                     '[total]))
+        args [[1.0 2.0 3.0 4.0 5.0]]]
+    (is (= {:kind :sequential :reason :operation} (tree/plan (fold 'raster.numeric/-) :reassociate 4)))
+    (is (= [-15.0] (ir/interpret (fold 'raster.numeric/-) args)
+           (tree/interpret (fold 'raster.numeric/-) args :reassociate 4)))
+    (is (= :reduce (:kind (tree/plan (fold 'raster.numeric/+) :reassociate 4))))))

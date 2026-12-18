@@ -1,7 +1,8 @@
 (ns raster.compiler.passes.reverse
   "Seeded reverse AD. A step pullback is a scalar SSA region. A recurrent
   pullback is an ordinary scan in the opposite direction."
-  (:require [raster.compiler.ir.ordered :as ir]))
+  (:require [raster.compiler.ir.ordered :as ir]
+            [raster.compiler.passes.derivative :as derivative]))
 
 (defn- names [prefix n] (mapv #(symbol (str prefix %)) (range n)))
 
@@ -41,15 +42,20 @@
       (let [[needed] (slice primal (map results live))]
         (some #(not= (contains? live %) (contains? needed (params %))) (range k)))))
 
-(defn- transpose-binding [zero one bind contribute env [_ id _ [op x y z]]]
+(defn- transpose-binding [zero one context contribute env [_ id _ [op & args]]]
   (if-let [[dz mask :as bar] (env id)]
-    (let [scale (fn [v] (assoc bar 0 (bind 'raster.numeric/* dz v)))]
-      (case op
-        raster.numeric/+ (-> env (contribute x bar) (contribute y bar))
-        raster.numeric/* (-> env (contribute x (scale y)) (contribute y (scale x)))
-        select (-> env
-                   (contribute y [dz (bind 'select x (or mask one) zero)])
-                   (contribute z [dz (bind 'select x zero (or mask one))]))))
+    (if (= 'select op)
+      (let [[x y z] args
+            bind (:bind context)]
+        (-> env
+            (contribute y [dz (bind 'select x (or mask one) zero)])
+            (contribute z [dz (bind 'select x zero (or mask one))])))
+      ;; The rule supplies the value part. Presence travels with the bar.
+      (let [{:keys [vjp]} (derivative/rule! op)
+            parts (vjp context (vec args) id dz)]
+        (reduce (fn [env [x part]]
+                  (if-some [v (force part)] (contribute env x (assoc bar 0 v)) env))
+                env (map vector args parts))))
     env))
 
 (defn- pull-region [dtype zero one lambda k live optional elements captures]
@@ -59,8 +65,7 @@
                (let [id (symbol (str "v" (count @locals)))]
                  (vswap! locals conj (list 'let-value id dtype (apply list op args)))
                  id))
-        results (ir/region lambda params {:plus (partial bind 'raster.numeric/+)
-                                          :times (partial bind 'raster.numeric/*)
+        results (ir/region lambda params {:apply (fn [op args] (apply bind op args))
                                           :select (partial bind 'select)})
         primal @locals
         active (active-results primal params results k live)
@@ -77,7 +82,8 @@
                        (assoc env x (if-let [old (env x)] (add-bars one bind old bar) bar))
                        env))
         initial (reduce (fn [env i] (contribute env (results i) (seeds i))) {} (sort active))
-        adjoints (reduce (partial transpose-binding zero one bind contribute) initial (rseq primal))
+        context {:bind bind :literal (partial ir/literal dtype)}
+        adjoints (reduce (partial transpose-binding zero one context contribute) initial (rseq primal))
         sums (mapv vector (names "c" (count captures)) (names "b" (count captures)))
         bars (reduce (fn [env [i prior]]
                        (let [x (params i)]

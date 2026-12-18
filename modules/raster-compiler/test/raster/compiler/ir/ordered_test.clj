@@ -1,5 +1,6 @@
 (ns raster.compiler.ir.ordered-test
   (:require [clojure.test :refer [deftest is]]
+            [raster.numeric]
             [raster.compiler.ir.ordered :as ir]))
 
 (defn tensor [shape]
@@ -53,7 +54,16 @@
              [:fold (replace-op 1 #(assoc-in % [1 :accumulators] '[b a]))]
              [:domain (replace-op 1 #(assoc-in % [1 :algebra] [{}]))]
              [:capture (replace-op 0 #(assoc % 3 '[t0]))]
-             [:grammar (region '(lambda [x] (region [] [(clojure.core/+ x x)])))]
+             [:grammar (region '(lambda [x] (region [] [((raster.numeric/+ x x) x)])))]
+             [:operation (region '(lambda [x] (region [] [(clojure.core/+ x x)])))]
+             [:operation (region '(lambda [x] (region [] [(clojure.core/str x x)])))]
+             [:operation (region '(lambda [x] (region [] [(raster.numeric/no-such-op x x)])))]
+             [:operation (region '(lambda [x] (region [] [(raster.numeric/< x x)])))]
+             [:operation (region '(lambda [x] (region [] [(java.lang.Math/sqrt x)])))]
+             [:operation-dtype (region '(lambda [x] (region [] [(raster.numeric/bit-and x x)])))]
+             [:arity (region '(lambda [x] (region [] [(raster.numeric/- x)])))]
+             [:arity (region '(lambda [x] (region [] [(raster.numeric/sqrt x x)])))]
+             [:arity (region '(lambda [x] (region [] [(select x x)])))]
              [:unbound (region '(lambda [x] (region [] [y])))]
              [:unbound (region '(lambda [x] (region [(let-value z :double z)] [z])))]
              [:shadow (region '(lambda [x] (region [(let-value x :double x)] [x])))]
@@ -80,3 +90,51 @@
     (let [out (ffirst (ir/interpret p [[Float/MAX_VALUE]]))]
       (is (instance? Float out))
       (is (= Float/POSITIVE_INFINITY out)))))
+
+(defn quotients
+  "q = (x - y) / y elementwise, then r = fold a <- a / q - q from 1."
+  [dtype n]
+  (let [v (assoc (tensor [n]) :dtype dtype) s (assoc (tensor []) :dtype dtype)]
+    (list 'soac-program
+          {:inputs '[x y] :effects #{} :values {'x v 'y v 'q v 'r s}
+           :equations (zipmap '[a b] (repeat {:effects #{} :aliases {}}))}
+          [(list '= 'a '[q]
+                 (list 'map {:index 'i :extent n} '[x y] []
+                       (list 'lambda '[x y]
+                             (list 'region [(list 'let-value 'd dtype '(raster.numeric/- x y))]
+                                   '[(raster.numeric// d y)]))))
+           (list '= 'b '[r]
+                 (list 'reduce {:index 'i :extent n :order :left :identities [(ir/literal dtype 1)]
+                                :dtypes [dtype] :accumulators '[a]} '[q] []
+                       '(lambda [a q] (region [] [(raster.numeric/- (raster.numeric// a q) q)]))))]
+          '[q r])))
+
+(deftest subtraction-and-division
+  ;; Oracle: clojure.core in double, rounded once to float. Double rounding
+  ;; is innocuous for one IEEE +, -, * or / on float operands.
+  (doseq [dtype [:double :float]
+          :let [cast (partial ir/literal dtype)
+                op (fn [f a b] (cast (f (double a) (double b))))
+                x (mapv cast [0.75 -1.5 2.0 0.3 0.0])
+                y (mapv cast [1.25 1e-3 -0.5 3.0 -4.0])
+                q (mapv #(op / (op - %1 %2) %2) x y)
+                r (reduce #(op - (op / %1 %2) %2) (cast 1) q)
+                [q' r'] (ir/interpret (quotients dtype 5) [x y])]]
+    (is (= (map #(Double/doubleToRawLongBits %) q) (map #(Double/doubleToRawLongBits %) q')) (pr-str dtype q'))
+    (is (= r r'))
+    (is (every? #(instance? (if (= dtype :float) Float Double) %) (conj q' r')))))
+
+(defn roots
+  "An admitted operation that has no derivative rule."
+  [n]
+  (list 'soac-program
+        {:inputs '[x] :effects #{} :values {'x (tensor [n]) 'y (tensor [n])}
+         :equations {'a {:effects #{} :aliases {}}}}
+        [(list '= 'a '[y] (list 'map {:index 'i :extent n} '[x] []
+                                '(lambda [x] (region [] [(raster.numeric/sqrt x)]))))]
+        '[y]))
+
+(deftest admitted-without-derivative-rule
+  (let [p (roots 3)]
+    (is (= [[0.0 2.0 (Math/sqrt 2.0)]] (ir/interpret p [[0.0 4.0 2.0]])))
+    (is (NaN? (ffirst (ir/interpret p [[-1.0 1.0 1.0]]))))))

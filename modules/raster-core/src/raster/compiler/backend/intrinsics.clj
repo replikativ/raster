@@ -23,7 +23,9 @@
      :c       C/OpenCL form — infix string, or {:fn name} (GLSL fn override via :glsl)
      :wgsl    WGSL form — infix string or {:fn name}
      :primitive-fp-total  nonthrowing only after actual primitive FP operand completion;
-                          never a purity, unboxing or generic source-call certificate"
+                          never a purity, unboxing or generic source-call certificate
+     :algebra  laws of the operation in exact arithmetic ({:associative :commutative}); never a
+               permission to reassociate floating-point arithmetic"
   (:require [clojure.string :as str]
             [raster.compiler.core.op-descriptor :as operation]
             [raster.compiler.support.mangled :as mangled]))
@@ -117,9 +119,9 @@
 
 (def table
   {;; binary arithmetic
-   :+ {:arity 2 :kind :infix :primitive-fp-total true :wasm (vt3 :f64.add :f32.add :i32.add) :c "+" :wgsl "+"}
+   :+ {:arity 2 :kind :infix :primitive-fp-total true :algebra {:associative true :commutative true} :wasm (vt3 :f64.add :f32.add :i32.add) :c "+" :wgsl "+"}
    :- {:arity 2 :kind :infix :primitive-fp-total true :wasm (vt3 :f64.sub :f32.sub :i32.sub) :c "-" :wgsl "-"}
-   :* {:arity 2 :kind :infix :primitive-fp-total true :wasm (vt3 :f64.mul :f32.mul :i32.mul) :c "*" :wgsl "*"}
+   :* {:arity 2 :kind :infix :primitive-fp-total true :algebra {:associative true :commutative true} :wasm (vt3 :f64.mul :f32.mul :i32.mul) :c "*" :wgsl "*"}
    :div {:arity 2 :kind :infix :primitive-fp-total true :wasm (vt3 :f64.div :f32.div :i32.div_s) :c "/" :wgsl "/"}
    ;; comparisons (bool result)
    :lt {:arity 2 :kind :cmp :primitive-fp-total true :wasm (vt3 :f64.lt :f32.lt :i32.lt_s) :c "<" :wgsl "<"}

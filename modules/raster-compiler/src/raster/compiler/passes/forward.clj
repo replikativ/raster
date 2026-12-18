@@ -1,7 +1,8 @@
 (ns raster.compiler.passes.forward
   "Source-to-source JVP on closed ordered TypedSOAC. Differentiate every
   floating input. Input and output ports are primals followed by tangents."
-  (:require [raster.compiler.ir.ordered :as ir]))
+  (:require [raster.compiler.ir.ordered :as ir]
+            [raster.compiler.passes.derivative :as derivative]))
 
 (defn- lift-region [dtype lambda carry-count array-count index]
   ;; Rebind the entire lexical scope. Never derive a name from a user name.
@@ -13,15 +14,16 @@
                (let [name (fresh)]
                  (vswap! locals conj (list 'let-value name dtype (apply list op args)))
                  name))
-        add (partial bind 'raster.numeric/+)
-        mul (partial bind 'raster.numeric/*)
         choose (partial bind 'select)
+        context {:bind bind :literal (partial ir/literal dtype)}
         algebra {:select (fn [[flag _] [a da] [b db]]
                            [(choose flag a b) (choose flag da db)])
                  :constant (fn [x] [x (ir/literal dtype 0)])
-                 :plus (fn [[x dx] [y dy]] [(add x y) (add dx dy)])
-                 :times (fn [[x dx] [y dy]]
-                          [(mul x y) (add (mul dx y) (mul x dy))])}
+                 :apply (fn [op pairs]
+                          (let [{:keys [jvp]} (derivative/rule! op)
+                                args (mapv first pairs)
+                                result (apply bind op args)]
+                            [result (jvp context args (mapv second pairs) result)]))}
         pairs (mapv (fn [_] [(fresh) (fresh)]) (second lambda))
         flatten-ports (fn [xs] (into (mapv first xs) (map second xs)))
         carries (flatten-ports (take carry-count pairs))

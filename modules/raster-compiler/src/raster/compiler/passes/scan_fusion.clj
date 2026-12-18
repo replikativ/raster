@@ -52,8 +52,7 @@
                (let [x (fresh)]
                  (vswap! locals conj (list 'let-value x dtype (apply list op args)))
                  x))
-        algebra {:select (partial bind 'select) :plus (partial bind 'raster.numeric/+)
-                 :times (partial bind 'raster.numeric/*)}
+        algebra {:select (partial bind 'select) :apply (fn [op args] (apply bind op args))}
         step (fn [state [_ _ ids [_ attrs inputs scalars lambda]]]
                (let [init (:identities attrs)
                      k (count init)

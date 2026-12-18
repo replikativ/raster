@@ -1,7 +1,8 @@
 (ns raster.compiler.passes.workgroup
   "One workgroup per ordered FP64 problem. Preserve operand order, change
   parentheses only with explicit permission from the invocation."
-  (:require [raster.compiler.ir.ordered :as ir]))
+  (:require [raster.compiler.ir.ordered :as ir]
+            [raster.compiler.ir.scalar-op :as scalar-op]))
 
 (defn- require! [ok reason]
   (when-not ok (throw (ex-info "Workgroup tree unavailable" {:declined reason}))))
@@ -23,17 +24,20 @@
     (let [params (mapv #(symbol (str "x" %)) (range (count inputs)))
           carry (mapv #(hash-map :old %) (range k))
           locals (volatile! [])
-          binary (fn [op x y]
-                   (cond
-                     (and (map? x) (contains? x :old) (not (map? y)))
-                     {:next (:old x) :op op :element y}
-                     (or (map? x) (map? y)) (require! false :dependent-carry)
-                     :else (let [id (symbol (str "v" (count @locals)))]
-                             (vswap! locals conj (list 'let-value id :double (list op x y)))
-                             id)))
+          ;; A tree regroups combine steps, so only an associative and
+          ;; commutative operation may combine a carry with an element.
+          call (fn [op [x y :as args]]
+                 (cond
+                   (and (= 2 (count args)) (map? x) (contains? x :old) (not (map? y)))
+                   (do (require! (and (scalar-op/law op :associative) (scalar-op/law op :commutative))
+                                 :operation)
+                       {:next (:old x) :op op :element y})
+                   (some map? args) (require! false :dependent-carry)
+                   :else (let [id (symbol (str "v" (count @locals)))]
+                           (vswap! locals conj (list 'let-value id :double (apply list op args)))
+                           id)))
           algebra {:select (fn [& _] (require! false :conditional))
-                   :plus (partial binary 'raster.numeric/+)
-                   :times (partial binary 'raster.numeric/*)}
+                   :apply call}
           env (reduce (fn [env [_ _ ids [_ _ args scalars f]]]
                         (into env (zipmap ids (ir/region f (mapv env (into args scalars)) algebra))))
                       (zipmap inputs params) maps)
@@ -85,7 +89,7 @@
   (size-group (analyze program policy) width))
 
 (defn- combine [ops a b]
-  (mapv (fn [op x y] (case op raster.numeric/+ (+ x y) raster.numeric/* (* x y))) ops a b))
+  (mapv (fn [op x y] (scalar-op/apply-op op :double [x y])) ops a b))
 
 (defn- level [ops scan? rows offset]
   (let [n (count rows)]
@@ -107,7 +111,7 @@
             scan? (= :scan kind)
             indices (if (= order :right) (range (dec extent) -1 -1) (range extent))
             term (fn [i] (ir/region element (mapv #(if (vector? %) (% i) %) args)
-                                    {:plus + :times *}))
+                                    {:apply #(scalar-op/apply-op %1 :double %2)}))
             tile (fn [[carry history] ids]
                    (let [rows (reduce (partial level operators scan?) (mapv term ids) offsets)]
                      (if scan?

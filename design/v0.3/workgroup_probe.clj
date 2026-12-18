@@ -14,7 +14,10 @@
   (Double/toHexString x))
 
 (defn- combine [op a b]
-  (str "(" a (case op raster.numeric/+ "+" raster.numeric/* "*") b ")"))
+  (str "(" a (case op
+               raster.numeric/+ "+" raster.numeric/* "*"
+               (throw (ex-info "No OpenCL lowering" {:declined :operation :op op})))
+       b ")"))
 
 (defn- kernel [entry {:keys [width kind operators initial inputs shapes element outputs
                              order extent offsets tiles partials]}]
@@ -46,8 +49,7 @@
                     "int m=min((size_t)" width ",(size_t)" extent "-b);"
                     "size_t i=" (if (= order :right) (str (dec extent) "-(b+t)") "b+t") ";"
                     "if(t<m){"))
-      (let [xs (ir/region element sources {:constant literal :plus (partial bind 'raster.numeric/+)
-                                           :times (partial bind 'raster.numeric/*)})]
+      (let [xs (ir/region element sources {:constant literal :apply (fn [op [x y]] (bind op x y))})]
         (doseq [j ids] (println (str (at j "t") "=" (xs j) ";"))))
       (println "} barrier(CLK_LOCAL_MEM_FENCE);")
       (doseq [d offsets]

@@ -134,6 +134,20 @@ retired from the root tree only when its workload passes on the new path.
 Slice 4 is what the C3 train-step gate needs. Slices 1–3 are enough to
 move `par_simd_test` and the typed fold tests off the root JVM branch.
 
+## Progress
+
+| Sub-step | State |
+| --- | --- |
+| 1.1 Open region operations | Done 2026-12-18. `ir.scalar-op` admits Raster generic functions with a descriptor (`:infix` and `:fn` kinds; host arithmetic such as `clojure.core/+` is refused). Derivative rules for `+`, `*`, `-`, `/` in `passes.derivative`; an operation without a rule declines AD by name. Laws are an `:algebra` facet on the `:+` and `:*` descriptor rows. Emitted code for existing programs is unchanged (410 recorded pass calls byte-identical). 168 source and 186 test lines |
+| 1.2 Symbolic extents | next |
+| 1.3 Bridge into the module | |
+| 1.4 Sequential JVM lowering, R2 test | |
+
+Owed from 1.1: comparisons and flag carriers; unary minus; the operation
+table sits in `raster-core` under `backend.intrinsics`, so `ir.scalar-op`
+reads against R2's direction by name (it becomes an op-descriptor facet);
+the experimental C lowering knows only `+` and `*` and declines the rest.
+
 ## Not in C1
 
 * The GPU values V5–V9 (D1, D2).

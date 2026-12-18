@@ -1,7 +1,9 @@
 (ns raster.compiler.ir.ordered
   "Homogeneous FP32 or FP64 fragment of TypedSOAC. Pointwise regions and bidirectional scans.
-  Immutable tensors with explicit rank-zero captures, no alias promises or implicit effect roots."
-  (:require [pattern.nanopass.dialect :as dialect :refer [def-dialect]]))
+  Immutable tensors with explicit rank-zero captures, no alias promises or implicit effect roots.
+  A region calls operations admitted by `raster.compiler.ir.scalar-op`."
+  (:require [pattern.nanopass.dialect :as dialect :refer [def-dialect]]
+            [raster.compiler.ir.scalar-op :as scalar-op]))
 
 (defn real-literal? [x] (or (double? x) (instance? Float x)))
 
@@ -23,8 +25,7 @@
   (Scalar [s :enforce]
           ?sym ?z
           (select ?s:flag ?s:yes ?s:no)
-          (raster.numeric/+ ?s:a ?s:b)
-          (raster.numeric/* ?s:a ?s:b))
+          (?sym:op (?:* ?s:args)))
   (Local [d :enforce] (let-value ?sym :double ?s) (let-value ?sym :float ?s))
   (Region [r :enforce] (region [(?:* d)] [(?:+ s)]))
   (Lambda [l :enforce] (lambda [(?:* ?sym:parameter)] ?r))
@@ -56,12 +57,20 @@
 (defn- check-region! [[_ params [_ locals results]] index n results-count id dtype]
   (require! (and (= n (count params)) (= results-count (count results))
                  (unique? (conj params index))) :arity id)
-  (letfn [(scope! [env x]
+  (letfn [(call! [[op & args]]
+            (if (= 'select op)
+              (require! (= 3 (count args)) :arity [id op])
+              (let [{:keys [arity]} (scalar-op/operation op)]
+                (require! arity :operation [id op])
+                (require! (= arity (count args)) :arity [id op])
+                (require! (scalar-op/accepts? op dtype) :operation-dtype [id op]))))
+          (scope! [env x]
             (if (symbol? x)
               (require! (env x) :unbound [id x])
               (if (real-literal? x)
                 (require! (matches? dtype x) :literal id)
-                (doseq [arg (rest x)] (scope! env arg)))))]
+                (do (call! x)
+                    (doseq [arg (rest x)] (scope! env arg))))))]
     (let [bound (reduce (fn [env [_ name tag expr]]
                           (require! (= dtype tag) :local-type id)
                           (require! (and (not (env name)) (not= name index)) :shadow [id name])
@@ -160,18 +169,19 @@
 (defn select-value [flag yes no] (if (zero? flag) no yes))
 
 (defn region
-  "Evaluate a checked region with the supplied scalar algebra. Locals
-  evaluate once in order. All results see the same incoming carry."
-  [[_ params [_ locals results]] args {:keys [plus times] :as algebra}]
+  "Evaluate a checked region with the supplied scalar algebra
+  {:apply (fn [op args]) :select :constant}. Locals evaluate once in
+  order. All results see the same incoming carry."
+  [[_ params [_ locals results]] args {apply-op :apply :as algebra}]
   (letfn [(term [env x]
             (cond (symbol? x) (get env x)
                   (real-literal? x) ((get algebra :constant identity) x)
                   :else
-                  (let [[op a b c] x]
-                    (case op
-                      select ((get algebra :select select-value) (term env a) (term env b) (term env c))
-                      ((case op raster.numeric/+ plus raster.numeric/* times)
-                       (term env a) (term env b))))))]
+                  (let [[op & xs] x
+                        vs (mapv #(term env %) xs)]
+                    (if (= 'select op)
+                      (let [[flag yes no] vs] ((get algebra :select select-value) flag yes no))
+                      (apply-op op vs)))))]
     (let [env (reduce (fn [env [_ name _ expr]] (assoc env name (term env expr)))
                       (zipmap params args) locals)]
       (mapv #(term env %) results))))
@@ -189,7 +199,7 @@
         (assoc env (first results)
                (if (= kind 'gather)
                  (mapv data indices)
-                 (reduce-kv (fn [v i g] (update v g (:plus algebra) (data i)))
+                 (reduce-kv (fn [v i g] (update v g #((:apply algebra) 'raster.numeric/+ [% (data i)])))
                             (vec (repeat groups zero)) indices))))
       scalar (into env (zipmap results (region lambda sources algebra)))
       (let [initial (mapv #(if (symbol? %) (env %) %) identities)
@@ -220,11 +230,7 @@
   ([program args algebra]
    (let [[_ {:keys [inputs values] :as facts} body outputs] (validate! program)
          dtype (precision facts)
-         algebra (or algebra
-                     (case dtype
-                       :double {:plus + :times *}
-                       :float {:plus #(unchecked-float (+ %1 %2))
-                               :times #(unchecked-float (* %1 %2))}))
+         algebra (or algebra {:apply (fn [op args] (scalar-op/apply-op op dtype args))})
          algebra (assoc algebra :zero (literal dtype 0))]
      (require! (= (count inputs) (count args)) :arguments :program)
      (doseq [[id arg] (map vector inputs args)

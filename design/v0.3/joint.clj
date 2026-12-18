@@ -231,7 +231,11 @@
       (:segment :fold) (let [args (reduce #(update %1 %2 first) (mapv values xs) (scalar-ports a))]
               (ad/admit! (double? zero) :fold-algebra)
               (into [] (mapcat #(if (vector? %) % [%]))
-                    (ordered/interpret a args {:plus plus :times times})))
+                    (ordered/interpret
+                     a args {:apply (fn [op [x y]]
+                                      (case op
+                                        raster.numeric/+ (plus x y) raster.numeric/* (times x y)
+                                        (throw (ex-info "No fold algebra" {:declined :operation :op op}))))})))
       :add (mapv plus x y)
       :multiply (mapv times x y)
       :indexed-gather (mapv #(x (long %)) y)

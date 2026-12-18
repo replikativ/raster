@@ -17,9 +17,14 @@
                (let [v (str "tmp" (vswap! serial inc))]
                  (println (str ctype " " v "=" expr ";"))
                  v))
-        binary (fn [op x y] (bind (str x op y)))]
+        ;; C emission knows two operations. Decline the rest.
+        binary (fn [op [x y]]
+                 (bind (str x (case op
+                                raster.numeric/+ "+" raster.numeric/* "*"
+                                (throw (ex-info "No C lowering" {:declined :operation :op op})))
+                            y)))]
     (let [next-values (ordered/region lambda operands
-                                      {:plus (partial binary "+") :times (partial binary "*")
+                                      {:apply binary
                                        :select #(bind (choose %1 %2 %3)) :constant literal})
           k (count ids)]
       (doseq [[row value] (map-indexed vector (drop k next-values))]
