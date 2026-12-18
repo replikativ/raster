@@ -624,6 +624,18 @@
   [key]
   (get @walked-body-registry key))
 
+(clojure.core/defn- source-lookups
+  "The Vars the source names in `body` resolve to in `source-ns`. A later
+  checker may see different refers or aliases in this very namespace.
+  Collect only resolved source names. This is conservative for lexical
+  shadows, never dispatch."
+  [source-ns body]
+  (into {} (keep (fn [x]
+                   (when (symbol? x)
+                     (when-let [v (ns-resolve source-ns x)]
+                       (when (var? v) [x v])))))
+        (tree-seq coll? seq body)))
+
 ;; resolve-deftm-var is defined much later (it needs the parametric-monomorphize
 ;; machinery); ensure-walked-body! forward-references it to resolve-first.
 (declare resolve-deftm-var)
@@ -946,14 +958,7 @@
         (swap! walked-body-registry assoc body-registry-key
                {:walked-body (when walked-body (vec walked-body))
                 :walked-body-typed (when walked-body-typed (vec walked-body-typed))
-                ;; A later checker may see different refers or aliases in
-                ;; this very namespace. Collect only resolved source names.
-                ;; This is conservative for lexical shadows, never dispatch.
-                :lookups (into {} (keep (fn [x]
-                                          (when (symbol? x)
-                                            (when-let [v (ns-resolve *ns* x)]
-                                              (when (var? v) [x v])))))
-                               (tree-seq coll? seq body))
+                :lookups (source-lookups *ns* body)
                 :source-body (vec body)})
         `(do
        ;; IFn backward-compat path (boxed). When the bytecode JIT is enabled,
@@ -1926,7 +1931,16 @@
                            ::deftm-walked-body walked-body
                            ::deftm-source-body body-forms
                            ::deftm-annotations concrete-anns
+                           ::deftm-lookups (source-lookups source-ns body-forms)
                            ::deftm-source-ns (ns-name source-ns))
+              ;; The derived method's own source lineage: the template body with
+              ;; T substituted and its concrete annotations. Redefining the
+              ;; template rebuilds this Var's root, so the entry goes stale.
+              (alter-meta! mangled-var assoc ::typed-source-entry
+                           (me/capture-source-entry
+                            mangled-var {:params (vec params) :tags tags :annotations concrete-anns
+                                         :return-tag ret-tag :source-body body-forms
+                                         :source-ns source-ns :typed-interface typed-iface-name}))
                 ;; Bytecode compile: creates invk (typed) + invoke(Object) bridge
                 ;; This is the same path as lazy JIT — no Clojure compiler involved
                 (do-bytecode-upgrade!

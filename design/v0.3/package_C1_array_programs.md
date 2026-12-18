@@ -147,9 +147,8 @@ move `par_simd_test` and the typed fold tests off the root JVM branch.
 | 1.3e Conversions and trailing scalar code from source | Done 2026-12-18. The source spelling of a conversion is the generic functions `raster.numeric/to-double` and `to-float`, declared with a `:conversion` descriptor facet. Staging maps a site to `convert`, or to its operand when both carriers are one (the guard is kept); a `long` source declines with `:conversion`. `to-float` on a `Double` now rounds as `d2f` and no longer throws out of range. A call of an admitted operation over rank-zero staged values becomes one `scalar` equation, through the same import, selection and guard path as a region. `par/sum` and `par/norm` are spelled with `raster.numeric` (24 lazy-JIT results bitwise unchanged) and stage at `:double`. `par/dot-product` is unchanged and still declines (below). 118 source and 80 test lines |
 | 1.4 Sequential JVM lowering, R2 test | Done 2026-12-18. `raster.compiler.passes.loops/lower` turns a program into one sequential loop per equation (`scalar`, `map`, `reduce`, `scan`; any carries, both orders, mixed carriers). `raster.compiler.jvm/compile-program` compiles it and `compile-staged` stages, guards, lowers and compiles a Var; `compile-aot` is unchanged. About 30 programs (IR fixtures and their jvp and vjp) are bitwise equal to the interpreter at extents 0, 1, 2, 7 with one compilation each. `chain`, `two-maps`, `axpy`, `sum`, `norm` and the two mixed workloads are bitwise equal to the lazy JIT at three extents. `gather` and `scatter-add` decline with `:lowering`, a free size with `:free-size`. At 4,096 doubles `compile-staged` equals `compile-aot` in time (`sum` 3,729 against 3,689 ns, `axpy` 2,638 against 2,625 ns; one run, load 2.5); `sum` allocates 66 bytes per call. 300 source and 206 test lines |
 
-Owed to core, found in 1.3c: a derived specialization (for example
-`axpy` at `float`) carries no source lineage, so staging declines it with
-`:stale-source`; only the `double` base specialization stages. The typed
+Owed to core, found in 1.3c (the lineage gap found there is closed, see
+"Core gaps, second pass"). The typed
 macro registry is keyed by the bare symbol `scan`, so a namespace that
 defines its own `scan` cannot use the directive.
 
@@ -249,6 +248,32 @@ Slice 1 gate work (2026-12-18). The gate is not met: `dot-product` and
   `31.61999977566302`). Owed to core: one rule for the seed.
 - Today's `cumsum` is not bitwise stable on a NaN plus NaN step between
   interpreted and compiled runs (`7ff8…` against `fff8…`). Not fixed.
+
+Core gaps, second pass (2026-12-18):
+
+- **Done: a derived specialization carries its source lineage.**
+  `register-parametric-specialization!` now records the lookups and a
+  source entry for the derived method, with its concrete annotations.
+  `par/axpy` stages and compiles at `:float`, bitwise equal to the lazy
+  JIT at lengths 0, 1, 17 on finite and special values. Redefining the
+  generic method makes the old guard decline with `:stale-source`. At
+  `:float`, `sum` and `norm` decline with `:operation` (`[double float]`,
+  the bare `0.0` seed) and `dot-product` with `:descriptor`.
+- **Open: `broadcast` allocates like its first operand.** The walker
+  takes the first array symbol in the body before the body's own type
+  (`walker.clj:1350`). `compile-aot` is worse than the lazy JIT here:
+  `widen` and `narrow` throw `ClassCastException` at the declared return.
+  Allocating by the body's type breaks `par/scale`, which relies on the
+  rule as a narrowing store (`alpha :- S` times `(Array T)` stored at
+  `T`; its test pins a `float[]`). Options: an explicit conversion to `T`
+  in `scale` (no generic spelling exists, the same gap as a zero of `T`);
+  the checker's type of the expression passed to the walker; an explicit
+  store type on the directive (`:like x`, which the walker has for
+  `par/map`). The `:carrier-change` decline stays. To be decided with
+  the seed rule: all three are one question, what a generic method writes
+  for "the element type".
+- Seen, older and not from this work: root `jit-aot-differential-test`
+  has 6 failures and 1 error at `078c24cc`.
 
 Slice 1 review (Opus, 2026-12-18) and its fixes:
 

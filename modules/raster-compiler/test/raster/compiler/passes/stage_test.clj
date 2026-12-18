@@ -127,11 +127,46 @@
         backing (stage (r/resolve-deftm-var #'par/axpy {:dtype :double}))]
     (is (= '[n1] (ir/sizes (:program generic))))
     (is (= (:program generic) (:program backing))))
-  ;; Owed to core: a derived (non-base) specialization carries no source
-  ;; lineage, so the importer cannot tell that it is current.
-  (is (= :stale-source (:declined (stage #'par/axpy {:dtype :float}))))
-  (is (= {:declined :stale-source} (stage #'par/dot-product {:dtype :float})))
-  (is (= {:declined :stale-source} (stage #'par/sum {:dtype :float}))))
+  ;; At float the bare 0.0 seed is a Double to the checker: sum folds a
+  ;; mixed [double float] `+`, dot-product keeps host arithmetic.
+  (is (= {:declined :operation :op 'raster.numeric/+ :tags '[double float] :return-tag 'double}
+         (stage #'par/sum {:dtype :float})))
+  (is (= {:declined :descriptor :op :static-call}
+         (select-keys (stage #'par/dot-product {:dtype :float}) [:declined :op]))))
+
+(defn- raw-bits [xs]
+  (mapv #(if (instance? Float %) [:f (Float/floatToRawIntBits %)] [:d (Double/doubleToRawLongBits %)])
+        (flatten xs)))
+(def ^:private float-specials (mapv unchecked-float [##NaN -0.0 0.0 ##Inf ##-Inf 1.25 -2.5]))
+
+(deftest float-specialization
+  ;; A derived specialization carries its template's lineage with T
+  ;; substituted, so the checker types the float instance.
+  (let [{:keys [program guard!]} (stage #'par/axpy {:dtype :float})
+        special (fn [k off] (mapv #(float-specials (mod (+ off (* 3 %)) (count float-specials))) (range k)))
+        finite (fn [k off] (mapv float (w/values k off)))]
+    (guard!)
+    (is (every? #{:float} (map :dtype (vals (:values (second program))))))
+    (doseq [values [finite special] k [0 1 17]
+            :let [alpha (float 0.3) xs (values k 0) ys (values k 1)
+                  [out] (ir/interpret program [alpha xs ys])]]
+      (is (every? #(instance? Float %) out))
+      (is (= (raw-bits (vec (par/axpy alpha (float-array xs) (float-array ys)))) (raw-bits out))
+          (str k " " xs " " ys)))))
+
+(def ^:private local-axpy-source
+  '(raster.core/deftm local-axpy
+     (All [T] [alpha :- T, x :- (Array T), y :- (Array T)] :- (Array T)
+          (raster.core/broadcast [x y] (raster.numeric/+ y (raster.numeric/* alpha x))))))
+(eval local-axpy-source)
+
+(deftest redefined-template-is-stale
+  ;; Redefining the generic source rebuilds its float specialization.
+  (let [{:keys [guard!]} (stage #'local-axpy {:dtype :float})]
+    (guard!)
+    (binding [*ns* (the-ns 'raster.compiler.passes.stage-test)] (eval local-axpy-source))
+    (is (= {:declined :stale-source} (reason guard!)))
+    (is (nil? (:declined (stage #'local-axpy {:dtype :float}))))))
 
 (deftest checked-carries
   ;; Execute the actual checker expansion, independently of the IR importer.

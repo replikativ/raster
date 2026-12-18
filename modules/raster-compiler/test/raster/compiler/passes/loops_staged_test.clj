@@ -60,6 +60,17 @@
   (doseq [v [#'par/dot-product #'par/cumsum]]
     (is (= (stage/stage v {:dtype :double}) (jvm/compile-staged v :dtype :double)) (str v))))
 
+(deftest float-specialization-equals-the-lazy-jit
+  ;; A derived (All [T]) specialization stages and compiles at its carrier.
+  (let [{f :fn :keys [program declined] :as compiled} (jvm/compile-staged #'par/axpy :dtype :float)]
+    (is (nil? declined) (pr-str compiled))
+    (doseq [values [finite special] k [0 1 17]
+            :let [args [(first (values :float 1 3)) (values :float k 0) (values :float k 1)]
+                  xs (lt/native program args)
+                  y (apply f xs)]]
+      (is (= (class (float-array 0)) (class y)))
+      (is (= (lt/bits [(apply par/axpy xs)]) (lt/bits [y])) (str k " " args)))))
+
 (deftest size-equality-is-checked-on-call
   (let [{f :fn} (jvm/compile-staged #'w/chain)]
     (is (= {:reason :size :size 'n0 :lengths [2 3] :inputs '[a0 a1]}
