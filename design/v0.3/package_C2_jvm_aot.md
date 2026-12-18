@@ -134,10 +134,11 @@ Open:
 
 **G2 result (2026-12-18, `86e0005c`, JDK 25, start load 1.43, end load
 1.30).** Warm medians over 301 samples: AOT 575.8 µs, lazy JIT 708.4 µs,
-type-hinted Clojure 2,123.4 µs. All three made 59 attempted steps and agree
-at t=100 to the last bit or one ulp. The run printed no surviving-dispatch
-warning. It did print the hoist diagnostic for the `n-dim` `Object`
-parameter. AOT and lazy JIT both allocate about 1.15 MB per solve on the
+type-hinted Clojure 2,123.4 µs. All three made 59 attempted steps. AOT and
+lazy JIT are bitwise equal at t=100; the Clojure tier differs in the last
+digit of one component. The run printed no surviving-dispatch warning. An
+earlier run the same day printed the hoist diagnostic for the `n-dim`
+`Object` parameter; this one did not, and I have not found why. AOT and lazy JIT both allocate about 1.15 MB per solve on the
 caller thread; the per-stage arrays are the open item above. The gate as
 written here passes. The spec's G2 (within 5% of `archive/0.2` on the same
 machine, Valhalla JDK) is not evaluated: no 0.2 number for this host is
