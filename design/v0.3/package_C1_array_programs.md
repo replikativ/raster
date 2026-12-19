@@ -437,10 +437,8 @@ Decided with the user (2026-12-19):
   bytecode backend in the first place. The rule for literals is therefore
   the walker's adaptation, written down and implemented by the checker;
   its exact statement follows the research below.
-- **Still open: `raster.numeric` calls in the lazy JIT.** The cost is
-  inherited, not new: on `main` the typed interface also returns `Object`
-  (`src/raster/core.clj:1015`, "interface contract"), and `raster.par`
-  avoided it by spelling its loops with host arithmetic.
+- **`raster.numeric` calls in the lazy JIT**: see the research below. My
+  first reading, "inherited, not new", was wrong for `dot-product`.
 - **Still open: unequal lengths** at the compiled entry.
 
 Research for the literal rule (Opus, 2026-12-19; probes under
@@ -483,6 +481,40 @@ Research for the literal rule (Opus, 2026-12-19; probes under
   importer's carrier lattice with one re-pass for carries, a handler so a
   literal argument to an `(All [T])` callee unifies, the map allocation)
   and 150–250 test lines.
+
+Research for lazy-JIT calls (Opus, 2026-12-19; `.internal/c1/lazy/`,
+interleaved forks, load 2 to 6):
+
+- **`dot-product` is a v0.3 regression.** On `main` a global typed call
+  is an `invokedynamic` site bound to `compute_prim` and relinked by a
+  root watch. `ec96a6c1` (2026-12-16) replaced it with a `Var.getRawRoot`
+  read per call, to select the receiver before the operands and to
+  convert any `Number` a replacement returns (`jvm-float.md`). C2 removes
+  the box; what stays per element is the volatile root read and the
+  receiver check: +7 to +11 % at 4,096, +14 to +18 % at 10⁶.
+- **`cumsum` and `cumprod` never reach the bytecode JIT**, on `main`
+  either. A signature of arrays only gets no typed interface
+  (`types.clj:437`, read at `core.clj:243`); the Clojure compiler
+  compiles the body and boxes the accumulator, 24 bytes per element. The
+  1.3e attribution to interface calls was wrong.
+- **Fix for the first, chosen:** the Var root becomes a call-site
+  constant (`invokedynamic "root"` with a `MutableCallSite` relinked from
+  a root watch); the rest of the v0.3 sequence stays. Prototype: `dot` at
+  host speed at 10⁶ (930–937 µs against 932), 202 assertions of the JVM
+  backend tests pass, redefinition of a same-signature method stays live
+  under hot callers. About 100 lines.
+- **Fix for the second, open:** array-only signatures on the typed
+  interface and the lazy JIT. With both fixes `cumsum` in the
+  `raster.numeric` spelling is within noise of host arithmetic. It ends
+  the definition-time walk that is mechanism 4 of the literal research,
+  so it is decided with the literal rule.
+- Rejected: a primitive-returning interface method (no gain; the box is
+  already removed), `invokestatic` and operation expansion in the lazy
+  JIT (both end live redefinition; no index of lazily compiled callers).
+- Not addressed: about 400 ns and 344 bytes of generic dispatch per REPL
+  call; an already compiled caller does not see a new, more specific
+  method (older than all of this); CLAUDE.md's 1.5 ms first-call latency
+  is stale, measured about 11 ms.
 
 ## Not in C1
 
