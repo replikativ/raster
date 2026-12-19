@@ -546,12 +546,27 @@ Literal rule in the checked route (2026-12-19):
   lazy JIT bitwise at lengths 0, 1, 17 and on special values. Every
   double workload is unchanged. Port gate: compiler 306 tests / 8,159
   assertions, core 259 / 3,583.
-- **Not met: a literal-seeded fold whose operation has no mixed method.**
-  TypedClojure types a fold carry by its seed, so
-  `(reduce! [m 0.0] [xs] (n/max m xs))` at float fails the checker before
-  the importer runs. `nn/softmax` and `nn/cross-entropy` at float decline
-  `:checker` for this reason. The checker's fold expansion has to type a
-  literal-seeded carry from its recurrence. Next.
+- **Literal-seeded fold carries, done.** For a `reduce!` or `scan` whose
+  seed is a literal (`checked/literal-seed`: a constant, a `let`-bound
+  constant or a closed literal term), the checker assumes the carry at
+  the first array's element carrier, reads the step's carrier from the
+  importer (`update-carrier`), and checks once more at a wider carrier
+  when the step is wider. `(reduce! [m 0.0] [xs] (n/max m xs))` at float
+  stages and equals the lazy JIT bitwise. A test asserts that the
+  checker's carry carrier equals the importer's for every such fold.
+  Port gate: compiler 307 / 8,261, core 261 / 3,601. An integer-seeded
+  fold over doubles now checks (double carry); it failed before.
+- **Still not met at float.** `nn/softmax` passes the checker and declines
+  `:initial` in staging: a literal term such as `(n/neg-inf-val 0.0)` is
+  not admitted as a fold seed. `nn/cross-entropy` fails the checker: an
+  `if` with a literal branch is typed `(U Float (Val 0.0))`, so `n/+`
+  falls to `[Number Number]`. A literal operand with a mixed method,
+  `(n/* 0.1 xs)`, is typed `Double` by TypedClojure and corrected only by
+  the importer.
+- **Debt: the rule is patched into the checker per construct** (call
+  arguments, fold carries; `if` branches and operands still open), next
+  to the importer's one pass. To be replaced by one mechanism; design
+  review commissioned 2026-12-19.
 - **Debt: staging models the walker.** `stage/walker-carrier` and
   `literal-route!` predict the carrier the lazy JIT gives each literal and
   decline `:literal-route` (cases `:seed`, `:definition-walk`,

@@ -267,6 +267,13 @@
         (parameter-carriers var ks)
         (at default-carrier))))
 
+(defn carry-carrier
+  "The carrier of a carry seeded by a literal of kind k (`literal-seed`)
+  whose recurrence meets the carriers cs: their join, fitted to the
+  literal. nil when they do not join."
+  [k cs]
+  (some->> (seq (filter rank cs)) join-carriers (fit k)))
+
 (defn- literal-pass
   "One forward pass. `fixed` holds the carriers already decided for literal
   slots and literal-seeded carries. Returns each slot's kind (a carrier, or
@@ -406,10 +413,9 @@
     (let [{:keys [kinds demands carries] :as pass} (literal-pass program opts fixed)]
       (if (seq carries)
         (let [decided (into {} (keep (fn [[s {:keys [kind recurs]}]]
-                                       (when-let [c (join-carriers
-                                                     (concat (demands s)
-                                                             (filter rank (remove lit? (map kinds recurs)))))]
-                                         [s (fit kind c)])))
+                                       (when-let [c (carry-carrier
+                                                     kind (concat (demands s) (remove lit? (map kinds recurs))))]
+                                         [s c])))
                             carries)]
           (recur (merge fixed (if (seq decided)
                                 decided
@@ -432,6 +438,39 @@
                                            [id {:value v :carrier (kinds id) :origin (literals id)
                                                 :term (contains? terms id)}]))
                                  @values)))))))
+
+(defn literal-seed
+  "The kind of a checked seed expression that is a literal by the rule, or
+  nil: a number constant, a `let`-bound one, or a call all of whose
+  operands are literals, such as `(n/neg-inf-val 0.0)`. This is the
+  importer's own decision, read before any carrier is fixed: the
+  expression is imported (`outer` as for import-open-body) and its value's
+  kind taken from one literal pass. The checker types a carry seeded so
+  by its recurrence (`tc-extensions`, check-array); `adapt-literals` then
+  decides the same carrier (`carry-carrier`)."
+  [node outer]
+  (when-let [{:keys [region] :as program}
+             ;; An expression the importer refuses is not a literal.
+             (try (import-open-body [] node nil outer)
+                  (catch clojure.lang.ExceptionInfo _ nil))]
+    (let [[op id] (get-in region [:body :exit])
+          k (when (= :return op) (get (:kinds (literal-pass program {} {})) id))]
+      (when (lit? k) k))))
+
+(defn update-carrier
+  "The carrier the rule gives the update `step` of a fold over the checked
+  parameter bindings `params` (the carry first), the i-th at the carrier
+  (nth cs i) or its checked type when that is nil; nil when the importer
+  refuses the update. With the carry at a carrier c, the carry closes at c
+  when (carry-carrier kind [c (update-carrier …)]) is c: the fixpoint
+  `adapt-literals` decides."
+  [params step outer cs]
+  (try (let [program (import-open-body params step nil outer)
+             slots (get-in program [:region :params])
+             {:keys [region tags]} (adapt-literals program {:carriers (into {} (filter val) (zipmap slots cs))})
+             [op id] (get-in region [:body :exit])]
+         (when (= :return op) (tags id)))
+       (catch clojure.lang.ExceptionInfo _ nil)))
 
 (defn- conversion-site [from to arg result]
   ;; Admit an exact declared conversion only. In particular, do not

@@ -7,7 +7,9 @@
             [raster.core :as r]
             [raster.numeric :as n]
             [raster.compiler.core.checked :as c]
-            [raster.compiler.core.checked-jvm :as b]))
+            [raster.compiler.core.checked-jvm :as b]
+            [raster.compiler.core.inference :as inf]
+            [raster.compiler.core.tc-extensions :as tc]))
 
 ;; Research section A, scalar forms. Generic (-g) at float and at double;
 ;; concrete float (-f) with a declared result.
@@ -118,3 +120,51 @@
   (is (= 2.0 (c/literal-value 2 'double)))
   (is (= {:declined :literal-range :literal 3000000000 :carrier 'int}
          (try (c/literal-value 3000000000 'int) (catch clojure.lang.ExceptionInfo e (ex-data e))))))
+
+;; Fold seeds. The checker types a carry seeded by a literal by its
+;; recurrence; the seed is a literal by the importer's own decision
+;; (c/literal-seed).
+(r/deftm const-seed (All [T] [xs :- (Array T)] :- T (r/reduce! [m 0.0] [xs] (n/max m xs))))
+(r/deftm let-seed (All [T] [xs :- (Array T)] :- T (let [z 0.0] (r/reduce! [m z] [xs] (n/max m xs)))))
+(r/deftm term-seed (All [T] [xs :- (Array T)] :- T (r/reduce! [m (n/neg-inf-val 0.0)] [xs] (n/max m xs))))
+(r/deftm param-seed (All [T] [a :- T, xs :- (Array T)] :- T (r/reduce! [m a] [xs] (n/max m xs))))
+(r/deftm int-seed (All [T] [xs :- (Array T)] :- T (r/reduce! [m 0] [xs] (n/max m xs))))
+
+(defn- carries [v dtype]
+  (let [out (volatile! [])]
+    (letfn [(walk [n]
+              (when (and (map? n) (:op n))
+                (when-let [{:keys [carry recurrence]} (tc/array-region n)]
+                  (vswap! out conj [(inf/checked-node-tag carry) recurrence]))
+                (doseq [k (:children n) :let [x (get n k)]]
+                  (if (vector? x) (run! walk x) (walk x)))))]
+      (walk (c/checked (method v dtype))))
+    @out))
+
+(deftest literal-seeded-carry
+  (doseq [v [#'const-seed #'let-seed #'term-seed] d '[float double]]
+    (is (= [[d d]] (carries v (keyword d))) (str v " " d)))
+  ;; A decimal seed over long elements: the carry is double, and max has no
+  ;; [double long] method. An integer seed takes the element carrier.
+  (is (= :checker (try (c/checked (method #'const-seed :long)) (catch clojure.lang.ExceptionInfo e (:declined (ex-data e))))))
+  (doseq [d '[float double long]]
+    (is (= [[d d]] (carries #'int-seed (keyword d))) (str d)))
+  ;; A parameter seed keeps its own type.
+  (is (= '[[float nil]] (carries #'param-seed :float))))
+
+(deftest literal-seed-is-the-importers-decision
+  (let [ast (c/checked (method #'term-seed :float))
+        seed (volatile! nil)]
+    (letfn [(walk [n]
+              (when (and (map? n) (:op n))
+                (when-let [{:keys [carry]} (tc/array-region n)] (vreset! seed (:init carry)))
+                (doseq [k (:children n) :let [x (get n k)]]
+                  (if (vector? x) (run! walk x) (walk x)))))]
+      (walk ast))
+    (is (= {:lit :decimal} (c/literal-seed @seed {})))
+    (is (= {:lit :decimal} (c/literal-seed (first (:args @seed)) {})))
+    (is (= 'float (c/carry-carrier {:lit :decimal} '[float])))
+    (is (= 'double (c/carry-carrier {:lit :decimal} '[long])))
+    (is (= 'long (c/carry-carrier {:lit :integer} '[long])))
+    (is (= 'double (c/carry-carrier {:lit :decimal} '[float double])))
+    (is (nil? (c/carry-carrier {:lit :decimal} '[Number])))))

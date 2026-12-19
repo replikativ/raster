@@ -18,7 +18,11 @@
             [typed.cljc.checker.check :as cljc-chk]
             [typed.cljc.checker.check.invoke :as invoke]
             [typed.cljc.checker.check.unanalyzed :refer [defuspecial]]
-            [typed.clj.checker.check.unanalyzed :as unan]))
+            [typed.clj.checker.check.unanalyzed :as unan]
+            [clojure.core.typed.util-vars :as uvs]
+            [raster.compiler.core.checked :as checked]
+            [raster.compiler.core.inference :as inf]
+            [raster.compiler.core.types :as types]))
 
 ;; ================================================================
 ;; Annotations for unannotated vars used in deftm bodies
@@ -546,36 +550,129 @@
              (recur (inc ~i) ~@(when acc [step])))
            ~(if store? out acc))))))
 
+(declare array-region)
+
+;; A number literal has no precision of its own: a fold seeded by one takes
+;; the carrier of its update (raster.compiler.core.checked, adapt-literals).
+;; TypedClojure types a loop carry by its initial value, so
+;; `(reduce! [m 0.0] [xs] (n/max m xs))` over floats would carry a Double
+;; into a method that has no [Double Float] arm. A carry whose seed is a
+;; literal (checked/literal-seed) is checked at the element carrier of the
+;; first array instead, fitted to the literal (a decimal literal never takes
+;; an integer carrier). The importer reads the update at that carrier
+;; (checked/update-carrier); when it gives the carry a wider carrier, the
+;; carry is checked once more at that one. The carry keeps an assumed
+;; carrier only where the check closes and the importer's recurrence stays
+;; there, so `adapt-literals` decides the same carrier. Otherwise the fold
+;; is checked as written. The seed is checked on its own; the importer
+;; converts it to the carry's carrier.
+
+(defn- trial
+  "Check under a fresh error log. The checked node, and whether it checked
+  without errors; nil for a checker exception."
+  [check opts]
+  (let [errors (atom [])]
+    (when-let [node (try (check (assoc opts ::uvs/type-errors errors))
+                         (catch clojure.lang.ExceptionInfo _ nil))]
+      [node (empty? @errors)])))
+
+(defn- type-tag [t] (inf/checked-node-tag {u/expr-type (r/ret t)}))
+
+(defn- assuming
+  "opts under which the carry binding `acc` (this symbol object) has the
+  type t, its initial value checked on its own."
+  [opts acc t]
+  (let [check (::cljc-chk/check-expr opts)]
+    (assoc opts ::cljc-chk/check-expr
+           (fn [e expected o]
+             (if (and (= :binding (:op e)) (identical? acc (:form e)))
+               (assoc (check e nil o) u/expr-type (r/ret t))
+               (check e expected o))))))
+
+(defn- outer-bindings
+  "The bindings of the free locals of a checked node, as the importer reads
+  an outer binding (checked/import-open-body). A `let`-bound number is
+  analyzed: the analyzer keeps that initial value unanalyzed."
+  [node opts]
+  (let [check-expr (::cljc-chk/check-expr opts)
+        locals (fn locals [n]
+                 (if (= :local (:op n))
+                   [n]
+                   (mapcat #(let [v (get n %)] (if (vector? v) (mapcat locals v) (locals v)))
+                           (:children n))))]
+    (into {} (map (fn [n]
+                    [(:atom n)
+                     (let [init (:init n)]
+                       (cond-> (assoc n :op :binding)
+                         (and (= :let (:local n)) (= :unanalyzed (:op init)) (number? (:form init)))
+                         (assoc :init (first (trial #(check-expr init nil %) opts)))))]))
+          (locals node))))
+
+(defn- literal-carry
+  "The checked fold with its carry typed by its recurrence, when its seed is
+  a literal and an assumption closes (see above); else nil. The region
+  annotation records the carrier as :recurrence."
+  [kind check [acc init] arrays {:keys [env]} opts]
+  (let [check-expr (::cljc-chk/check-expr opts)
+        alone #(first (trial (fn [o] (check-expr (ana2/unanalyzed % env o) nil o)) opts))
+        seed (alone init)
+        k (when seed (checked/literal-seed seed (outer-bindings seed opts)))
+        element (when k (some-> (alone (first arrays)) u/expr-type r/ret-t array-type->element-type type-tag))
+        region {:kind kind :arity (count arrays)}
+        at (fn [c]
+             (let [acc (vary-meta acc assoc ::carry c)
+                   t (c/RClass-of (symbol (.getName ^Class (types/primitive-info c))) opts)]
+               (when-let [[node closed?] (trial #(check [acc init] (assuming % acc t)) opts)]
+                 (let [node (assoc node ::array-region (assoc region :recurrence c))
+                       {:keys [carry elements body]} (array-region node)
+                       update (or (when body
+                                    (checked/update-carrier (into [carry] elements) body
+                                                            (outer-bindings body opts) [c]))
+                                  (some-> body u/expr-type r/ret-t type-tag))]
+                   [node closed? (checked/carry-carrier k [c update])]))))]
+    (when-let [c0 (when element (checked/carry-carrier k [element]))]
+      (loop [c c0 more 1]
+        (when-let [[node closed? next] (at c)]
+          (cond (and closed? (= next c)) node
+                (and next (not= next c) (pos? more)) (recur next (dec more))))))))
+
 (defn- check-array [kind expr expected opts]
   (let [[_ & args] (:form expr)
         [carry arrays body] (if (= kind :map) (cons nil args) args)
-        form (array-expansion kind carry arrays body)
         check-expr (::cljc-chk/check-expr opts)
-        checked (-> form (ana2/unanalyzed (:env expr) opts)
-                    (ana2/inherit-top-level expr) (check-expr expected opts))]
-    ;; Only the exact, unsliced form has this interpretation. The checker
-    ;; owns the expansion. Consumers get lexical binders, never source names.
-    (if (and (= (count args) (if carry 3 2)) (vector? arrays) (seq arrays)
-             (every? simple-symbol? arrays) (= (count arrays) (count (distinct arrays)))
-             (or (= kind :map) (and (vector? carry) (= 2 (count carry))
-                                    (simple-symbol? (first carry)))))
+        check (fn [carry opts]
+                (-> (array-expansion kind carry arrays body)
+                    (ana2/unanalyzed (:env expr) opts)
+                    (ana2/inherit-top-level expr) (check-expr expected opts)))
+        ;; Only the exact, unsliced form has this interpretation. The checker
+        ;; owns the expansion. Consumers get lexical binders, never source names.
+        exact? (and (= (count args) (if carry 3 2)) (vector? arrays) (seq arrays)
+                    (every? simple-symbol? arrays) (= (count arrays) (count (distinct arrays)))
+                    (or (= kind :map) (and (vector? carry) (= 2 (count carry))
+                                           (simple-symbol? (first carry)))))
+        checked (or (when (and exact? carry)
+                      (literal-carry kind check carry arrays expr opts))
+                    (check carry opts))]
+    (if (and exact? (not (::array-region checked)))
       (assoc checked ::array-region {:kind kind :arity (count arrays)})
       checked)))
 
 (defn array-region
   "Read lexical children from the final checked AST. Analyzer passes can
   replace binding identities after check-array returns. Never retain a
-  separate copy of those children in the producer annotation."
+  separate copy of those children in the producer annotation. A carry
+  typed by its recurrence (a literal seed) has its carrier as :recurrence."
   [node]
-  (when-let [{:keys [kind arity]} (::array-region node)]
+  (when-let [{:keys [kind arity recurrence]} (::array-region node)]
     (let [loop-node (get-in node [:body :ret])
           step (get-in loop-node [:body :ret :then])
           bs (:bindings step)]
       (when (and (= :let (:op node)) (= :loop (:op loop-node)) (= :let (:op step))
                  (= (if (= kind :map) 1 2) (count (:bindings loop-node)))
                  (= (inc arity) (count bs)))
-        {:kind kind :elements (pop bs) :body (:init (peek bs))
-         :carry (second (:bindings loop-node))}))))
+        (cond-> {:kind kind :elements (pop bs) :body (:init (peek bs))
+                 :carry (second (:bindings loop-node))}
+          recurrence (assoc :recurrence recurrence))))))
 
 (defuspecial defuspecial__broadcast
   "Type rule for raster.core/broadcast"

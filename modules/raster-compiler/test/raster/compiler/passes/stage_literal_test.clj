@@ -7,6 +7,9 @@
             [raster.core :as r :refer [broadcast reduce! scan]]
             [raster.numeric :as n]
             [raster.par :as par]
+            [raster.compiler.core.checked :as c]
+            [raster.compiler.core.inference :as inf]
+            [raster.compiler.core.tc-extensions :as tc]
             [raster.compiler.ir.ordered :as ir]
             [raster.compiler.jvm :as jvm]
             [raster.compiler.passes.loops-test :as lt]
@@ -30,18 +33,25 @@
 (r/deftm scan-g (All [T] [xs :- (Array T)] :- (Array T) (scan [a 0.0] [xs] (n/+ a xs))))
 (r/deftm alpha-t (All [T] [alpha :- T, xs :- (Array T)] :- (Array T) (broadcast [xs] (n/* alpha xs))))
 (r/deftm near-range-g (All [T] [xs :- (Array T)] :- (Array T) (broadcast [xs] (n/* -1.0e38 xs))))
+;; A literal seed whose update has no mixed-carrier method (nn/softmax's max
+;; fold): the checker types the carry by its recurrence.
+(r/deftm max-fold-g (All [T] [xs :- (Array T)] :- T (reduce! [m 0.0] [xs] (n/max m xs))))
+(r/deftm max-scan-g (All [T] [xs :- (Array T)] :- (Array T) (scan [m 0.0] [xs] (n/max m xs))))
+;; Two steps, as nn/cross-entropy's floor.
+(r/deftm floor-fold-g (All [T] [xs :- (Array T)] :- T (reduce! [a 0.0] [xs] (n/+ a (n/max 1e-15 xs)))))
 
 ;; Outside the staged fragment for reasons other than literals.
 (r/deftm relu-map-g (All [T] [xs :- (Array T)] :- (Array T) (broadcast [xs] (if (n/> xs 0.0) xs 0.0))))
 (r/deftm const-map-g (All [T] [xs :- (Array T)] :- (Array T) (broadcast [xs] 1.0)))
-;; nn/softmax's max fold: the checker types the carry by its seed (Double),
-;; and max has no [double float] method.
-(r/deftm max-fold-g (All [T] [xs :- (Array T)] :- T (reduce! [m 0.0] [xs] (n/max m xs))))
+(r/deftm max-from-g (All [T] [a :- Double, xs :- (Array T)] :- Double (reduce! [m a] [xs] (n/max m xs))))
+(r/deftm alpha-fold-g (All [T] [alpha :- Double, xs :- (Array T)] :- Double
+                       (reduce! [a 0.0] [xs] (n/+ a (n/* alpha xs)))))
 
 ;; Where the lazy JIT computes something else than the rule.
 (r/deftm let-map-f [xs :- (Array float)] :- (Array float) (let [h 0.1] (broadcast [xs] (n/* h xs))))
 (r/deftm scan-f [xs :- (Array float)] :- (Array float) (scan [a 0.0] [xs] (n/+ a xs)))
 (r/deftm widened-fold [xs :- (Array float)] :- Double (reduce! [a 0.0] [xs] (n/+ a (n/to-double xs))))
+(r/deftm widened-fold-g (All [T] [xs :- (Array T)] :- Double (reduce! [a 0.0] [xs] (n/+ a (n/to-double xs)))))
 (r/deftm alpha-d-fold [alpha :- Double, xs :- (Array float)] :- Double
   (reduce! [a 0.0] [xs] (n/+ a (n/* alpha xs))))
 (r/deftm mixed-lit [xs :- (Array float), ys :- (Array double)] :- Double
@@ -79,7 +89,7 @@
 
 (def ^:private generic
   [#'seed-g #'mulc-g #'mulc-fold-g #'addc-fold-g #'imul-map-g #'let-map-g #'let-fold-g
-   #'halved-g #'scan-g #'near-range-g])
+   #'halved-g #'scan-g #'near-range-g #'max-fold-g #'max-scan-g #'floor-fold-g])
 
 (deftest literals-take-the-element-carrier
   ;; Cases 1-4 and 8 of the research, generic at float and concrete float,
@@ -180,6 +190,72 @@
   ;; A literal-only map body meets nothing: double, against float rows.
   (is (= {:declined :carrier-change :kind :map :dtype :double :allocated :float}
          (s/stage #'const-map-g {:dtype :float})))
-  ;; The checker types a fold carry by its seed, not by its recurrence.
-  (is (= :checker (:declined (s/stage #'max-fold-g {:dtype :float}))))
-  (is (nil? (:declined (s/stage #'max-fold-g {:dtype :double})))))
+  ;; A Double scalar times a float element is a mixed operation, refused
+  ;; before the seed is compared (the checker's carry is double, below).
+  (is (= {:declined :operation :op 'raster.numeric/* :tags '[double float] :return-tag 'double}
+         (s/stage #'alpha-fold-g {:dtype :float}))))
+
+(defn- checker-carries
+  "[kind seed carrier recurrence] of each fold and scan of v at dtype: the
+  checker's type of the carry, and the carrier when it was typed by its
+  recurrence (a literal seed), else nil."
+  [v dtype]
+  (let [out (volatile! [])]
+    (letfn [(walk [n]
+              (when (and (map? n) (:op n))
+                (when-let [{:keys [kind carry recurrence]} (tc/array-region n)]
+                  (when carry
+                    (vswap! out conj [kind (:form (:init carry)) (inf/checked-node-tag carry) recurrence])))
+                (doseq [k (:children n) :let [x (get n k)]]
+                  (if (vector? x) (run! walk x) (walk x)))))]
+      (walk (c/checked (r/resolve-deftm-var v {:dtype dtype :on-miss :self}))))
+    @out))
+
+(defn- adapted-carries
+  "[seed checker-carrier adapted-carrier] of each literal-seeded carry that
+  staging adapts."
+  [v dtype]
+  (let [seen (volatile! []) adapt c/adapt-literals]
+    (with-redefs [c/adapt-literals
+                  (fn [program opts]
+                    (let [adapted (adapt program opts)]
+                      (when-let [{:keys [slot literal]} (:carry opts)]
+                        (when (some? literal)
+                          (vswap! seen conj [literal ((:tags program) slot) ((:tags adapted) slot)])))
+                      adapted))]
+      (s/stage v {:dtype dtype}))
+    @seen))
+
+(deftest literal-seeded-carry-takes-its-recurrence
+  ;; At the element carrier when the update closes there.
+  (doseq [[v kind] [[#'max-fold-g :reduce] [#'max-scan-g :scan] [#'floor-fold-g :reduce]]
+          d '[float double]]
+    (is (= [[kind 0.0 d d]] (checker-carries v (keyword d))) (str v " " d)))
+  (is (= '[[:reduce z float float]] (checker-carries #'let-fold-g :float)))
+  ;; At the wider carrier the update gives it, checked once more.
+  (doseq [v [#'alpha-fold-g #'widened-fold-g] d [:float :double]]
+    (is (= '[[:reduce 0.0 double double]] (checker-carries v d)) (str v " " d)))
+  ;; The importer never changes the carrier of a carry typed so.
+  (doseq [v [#'max-fold-g #'max-scan-g #'floor-fold-g #'alpha-fold-g #'widened-fold-g
+             #'seed-g #'let-fold-g #'halved-g #'scan-g #'mulc-fold-g #'addc-fold-g]
+          d [:float :double]
+          :let [typed (checker-carries v d) adapted (adapted-carries v d)]]
+    (is (= (count typed) (count adapted)) (str v " " d))
+    (doseq [[[_ _ checker recurrence] [_ before after]] (map vector typed adapted)
+            :when recurrence]
+      (is (= recurrence checker before after) (str v " " d))))
+  ;; Not typed so: the checker types the literal operand of (n/* 0.1 xs) by
+  ;; the [Double Float] method, which the importer narrows to float. The
+  ;; carry keeps its seed's type and the importer decides float.
+  (doseq [v [#'mulc-fold-g #'addc-fold-g]]
+    (is (= '[[:reduce 0.0 double nil]] (checker-carries v :float)) (str v))
+    (is (= '[[0.0 double float]] (adapted-carries v :float)) (str v)))
+  ;; A seed that is not a literal keeps its own type: a Double parameter
+  ;; and a float array have no max method.
+  (is (= :checker (:declined (s/stage #'max-from-g {:dtype :float}))))
+  (is (= '[[:reduce a double nil]] (checker-carries #'max-from-g :double)))
+  ;; A literal seed whose update is double: the rule folds in double, the
+  ;; lazy JIT stamps the seed float.
+  (is (= {:declined :literal-route :case :seed :literal 0.0 :carrier 'double :walker 'float}
+         (s/stage #'widened-fold-g {:dtype :float})))
+  (is (nil? (:declined (s/stage #'widened-fold-g {:dtype :double})))))
