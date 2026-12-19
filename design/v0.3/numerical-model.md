@@ -62,6 +62,40 @@ check with a proof covering the values and all paths to that use.
 See the [host audit](host-evidence.md) for implementation coverage and
 known differences.
 
+### Literals
+
+A number literal has no precision of its own. It takes the carrier of the
+value it is combined with: the other operands of its operation, the other
+branch of its `if`, the update of the fold it seeds, the parameter or
+declared result it is passed to. It is rounded to nearest on the way. A
+literal that meets only other literals stays a literal. A literal that
+meets nothing becomes `double` when decimal and `long` when integer. A
+decimal literal never takes an integer carrier.
+
+This keeps code written once type-stable at the element precision: a
+generic method compiled at `float` or below computes there, and no
+constant widens it to `double`.
+
+* A `let`-bound literal stays a literal. Each use adapts on its own.
+* Between operands of different carriers a literal takes the carrier
+  those operands promote to.
+* A finite literal that would become infinite in its carrier, or a nonzero
+  one that would become zero, is refused at compile time.
+* An integer literal adapts to a floating carrier by the exact conversion
+  of that pair.
+* A value is not a literal because it is constant. A `Double` Var, a
+  `:- Double` parameter and a host value passed into a kernel keep their
+  carrier; converting them is an explicit operation (`oftype`, `to-float`).
+* A map's element type is the carrier of its body after adaptation. A
+  declared result type is checked against it. A store does not convert.
+
+The rule is by use, not by method. The inherited walker narrows by method
+and by macro and differs where a literal meets a value that is really
+`double`, in a method over arrays of two carriers, and over integer
+arrays. The checked route declines those programs by name until the
+walker follows the rule or is retired. See the
+[C1 brief](package_C1_array_programs.md) for the probed cases.
+
 ### Structured inputs are a useful first boundary
 
 Raster's [current adapter](../../modules/raster-core/src/raster/compiler/core/params_flatten.clj)
@@ -122,6 +156,16 @@ cover one part of this. The model's revision sum assumes an unchanging registry
 identity, monotonic counters, no wrap and complete invalidation. Use exact
 dependency records in production until these conditions are demonstrated.
 
+A compiled caller may hold the receiver of a late call as a constant only
+while a notification of every change to that binding relinks it before
+the next call. On the JVM the root of an implementation Var is such a
+constant. Replacing a method of the same signature takes effect at the
+next call of an already compiled caller. Two gaps remain against the
+paragraphs above. A new, more specific method is not seen by an already
+compiled caller, because the selected implementation is fixed when the
+caller is compiled. Unbinding a root does not notify, so the caller keeps
+the old root until it is invalidated explicitly.
+
 ## 3. Effects and control
 
 Functional values are the default. Track reads and writes by region, allocation,
@@ -133,6 +177,18 @@ strict unused bindings, branch-local failures, all recur operands, zero trips,
 induction domain and exit. Preserve observable allocation failure and cleanup
 order. Confine private mutation to fresh storage or a proved exclusive interval
 whose previous contents are dead. Explicit mutation must honor aliases.
+
+An array operation may write its result into an array the caller passed
+in. This is a declared write, named on the operation and listed in its
+effects and in those of the program. It is not reuse. Only the writing
+operation and operations before it may read the previous contents. No
+rewrite moves the write above such a read. The entry checks that no input
+read later, no returned value and no other destination is the same array.
+
+All array operands of one operation have the same extent. A compiled
+entry checks this before any work and fails with the sizes. It never
+reads or writes by the length of one operand alone: off the JVM heap no
+bounds check stands behind it.
 
 ## 4. Memory and locality
 

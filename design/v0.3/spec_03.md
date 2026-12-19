@@ -422,6 +422,16 @@ Baseline (G2):
 2. A2 classified the original core references and annotated the GPU rows. Review proposed moves before B1.
 3. Decide `raster-ad` versus AD inside `raster-compiler` at package C3.
 4. Choose the first ownership or replay model after the arithmetic pilot (§7).
+5. C1 decisions of 2026-12-19, stated in the [numerical model](numerical-model.md)
+   (literals, declared destination writes, equal extents, compiled receivers)
+   and tracked in the [C1 brief](package_C1_array_programs.md):
+   host `loop` and `if` around array operations are admitted by the checked
+   frontend and carried in V3, not spliced into walker-route code; a
+   destination is an argument of `broadcast`; masked and indexed writes
+   (`effect-map`) return in D1 with the finite-volume code.
+6. Open from the same work: a compiled caller does not see a new, more
+   specific method (§2 of the numerical model requires it); the walker's
+   literal handling differs from the rule in the cases the C1 brief lists.
 
 ## 12. Proposed revision for the CUDA host (2026-12-15)
 
