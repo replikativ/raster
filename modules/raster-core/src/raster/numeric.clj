@@ -20,7 +20,7 @@
   (:require [raster.core :refer [deftm]]
             [raster.compiler.core.types :as types]
             [raster.compiler.core.inference :as inference]
-            [raster.compiler.core.dispatch :refer [set-reducible!]]
+            [raster.compiler.core.dispatch :as dispatch :refer [set-reducible!]]
             [raster.arrays :refer [aget aset alength aclone]]
             [raster.types.promote :as promote]))
 
@@ -193,7 +193,9 @@
 
 ;; Publish ordinary library methods for primitive mixed arithmetic. Choose
 ;; the common domain once from the built-in rules. Both call paths then
-;; see the same conversions and invoke the same homogeneous method.
+;; see the same conversions and invoke the same homogeneous method. Each
+;; method records that it is a promotion of that method
+;; (dispatch/record-promotion!).
 (defmacro ^:private def-mixed-arithmetic [domains & ops]
   (let [tags (into {} (map (fn [[tag cls]] [cls tag]) types/primitive-info))
         annotation (fn [tag] (symbol (.getSimpleName ^Class (types/primitive-info tag))))]
@@ -209,8 +211,11 @@
               (when-not (and (= [cast cast] (:tags sig)) (types/primitive-info result))
                 (throw (ex-info "Missing primitive arithmetic signature"
                                 {:operation op :arguments [a b] :domain cast})))
-              (list 'deftm op ['x :- (annotation a) 'y :- (annotation b)] :- (annotation result)
-                    (list op (arg a 'x) (arg b 'y))))))))
+              (list 'do
+                    (list 'deftm op ['x :- (annotation a) 'y :- (annotation b)] :- (annotation result)
+                          (list op (arg a 'x) (arg b 'y)))
+                    (list `dispatch/record-promotion! (list 'var op)
+                          (list 'quote [a b]) (list 'quote [cast cast]))))))))
 
 (def-mixed-arithmetic [int long float double] + - * /)
 

@@ -100,7 +100,11 @@
     (is (= rule (reference x y) (jvm x y)))
     (is (not= rule (both x y)))))
 
-(deftest integer-literal-converts-like-l2f
+(deftest integer-literal-rounds-to-nearest-like-l2f
+  ;; The specification: an integer literal adapts to a floating carrier by
+  ;; the conversion of that pair, rounded to nearest. 16777217 at float is
+  ;; 16777216.
+  (is (= (float 16777216) (c/literal-value 16777217 'float)))
   (let [{:keys [program jvm]} (b/prepare (method #'wide-int nil))]
     (is (= [(float 1.6777216E7)]
            (keep (fn [[_ [op v]]] (when (= :const op) v)) (get-in program [:region :body :bindings]))))
@@ -113,10 +117,9 @@
   (let [{:keys [program]} (b/prepare (method #'rounded nil))]
     (is (= [(unchecked-float 0.1)]
            (keep (fn [[_ [op v]]] (when (= :const op) v)) (get-in program [:region :body :bindings])))))
-  ;; Non-finite literals keep their value; an exact integer rounds as l2f.
+  ;; Non-finite literals keep their value.
   (is (= Float/NEGATIVE_INFINITY (c/literal-value ##-Inf 'float)))
   (is (Float/isNaN (c/literal-value ##NaN 'float)))
-  (is (= (float 16777216) (c/literal-value 16777217 'float)))
   (is (= 2.0 (c/literal-value 2 'double)))
   (is (= {:declined :literal-range :literal 3000000000 :carrier 'int}
          (try (c/literal-value 3000000000 'int) (catch clojure.lang.ExceptionInfo e (ex-data e))))))
@@ -168,3 +171,113 @@
     (is (= 'long (c/carry-carrier {:lit :integer} '[long])))
     (is (= 'double (c/carry-carrier {:lit :decimal} '[float double])))
     (is (nil? (c/carry-carrier {:lit :decimal} '[Number])))))
+
+;; Literal terms. A call of literals is a literal term when, for each
+;; carrier its literals fit, the method there returns that carrier. A
+;; conversion of a literal is not one: it is a value of the conversion's
+;; carrier.
+(r/deftm sqrt-term-g (All [T] [x :- T] :- T (n/* (n/sqrt 2.0) x)))
+(r/deftm conversion-operand [y :- Double] :- Double (n/* (n/to-float 0.1) y))
+(r/deftm conversion-seed (All [T] [xs :- (Array T)] :- T (r/reduce! [m (n/to-float 0.0)] [xs] (n/max m xs))))
+(r/deftm conversion-fold [xs :- (Array double)] :- Double (r/reduce! [a (n/to-float 0.0)] [xs] (n/+ a xs)))
+(r/deftm cast-fold [xs :- (Array double)] :- Double (r/reduce! [a (float 0.0)] [xs] (n/+ a xs)))
+
+(defn- literals [v dtype]
+  (set (map (juxt :value :carrier :term) (vals (:literals (:program (b/prepare (method v dtype))))))))
+
+(deftest literal-terms
+  ;; n/sqrt, n/+ and a generic with [Float] and [Double] methods returning
+  ;; their own carrier: terms, taken at the consumer's carrier.
+  (is (= #{[2.0 'float true]} (literals #'sqrt-term-g :float)))
+  (is (= #{[2.0 'double true]} (literals #'sqrt-term-g :double)))
+  (is (= #{[0.1 'float true]} (literals #'call-o-g :float)))
+  (is (= #{[0.1 'float true] [0.2 'float true]} (literals #'constant-term nil)))
+  (equals-lazy-jit #'sqrt-term-g :float)
+  (equals-lazy-jit #'sqrt-term-g :double)
+  ;; (n/to-float 0.1) is a float: its literal meets to-float alone and
+  ;; defaults to double; the product is d2f(0.1)·y in double.
+  (is (= #{[0.1 'double false]} (literals #'conversion-operand nil)))
+  (let [{:keys [jvm]} (b/prepare (method #'conversion-operand nil))]
+    (doseq [y [3.0 -0.7 1e300]]
+      (is (= (* (double (unchecked-float 0.1)) y) (jvm y) (conversion-operand y)))))
+  ;; A seed that converts a literal keeps its carrier: the carry is typed as
+  ;; written, float over float elements; over doubles max has no
+  ;; [float double] method.
+  (is (= '[[float nil]] (carries #'conversion-seed :float)))
+  (is (= :checker (try (c/checked (method #'conversion-seed :double))
+                       (catch clojure.lang.ExceptionInfo e (:declined (ex-data e))))))
+  ;; A float seed over a double fold, as for a host cast: the checker
+  ;; declines it (the recurrence is double, the carry float).
+  (doseq [v [#'conversion-fold #'cast-fold]]
+    (is (= :checker (try (c/checked (method v nil)) (catch clojure.lang.ExceptionInfo e (:declined (ex-data e)))))
+        (str v))))
+
+;; Literal-seeded carries: the least carrier all updates and uses fit, as a
+;; fixpoint over all carries at once.
+(r/deftm two-carries [xf :- Float, yd :- Double, k :- Long] :- Double
+  (loop [i 0 a 0.0 b 0.0]
+    (if (< i k)
+      (if (n/> xf (float 0)) (recur (inc i) (n/+ a b) (n/+ b yd)) (recur (inc i) (n/+ a xf) b))
+      (n/+ a b))))
+(r/deftm two-carries-swapped [xf :- Float, yd :- Double, k :- Long] :- Double
+  (loop [i 0 b 0.0 a 0.0]
+    (if (< i k)
+      (if (n/> xf (float 0)) (recur (inc i) (n/+ b yd) (n/+ a b)) (recur (inc i) b (n/+ a xf)))
+      (n/+ a b))))
+;; The review's c1b: the use (n/to-double a) is also a demand on a.
+(r/deftm two-carries-use [xf :- Float, yd :- Double, k :- Long] :- Double
+  (loop [i 0 a 0.0 b 0.0]
+    (if (< i k)
+      (if (n/> xf (float 0)) (recur (inc i) (n/+ a b) (n/+ b yd)) (recur (inc i) (n/+ a xf) b))
+      (n/+ (n/to-double a) b))))
+;; The review's c1: a recurrence that converts is not a literal.
+(r/deftm converted-recurrence [xf :- Float, yd :- Double, k :- Long] :- Double
+  (loop [i 0 a 0.0 b 0.0]
+    (if (< i k)
+      (if (n/> xf (float 0)) (recur (inc i) (n/+ a xf) b) (recur (inc i) (n/to-double (n/+ a b)) (n/+ b yd)))
+      (n/+ (n/to-double a) b))))
+(r/deftm float-and-double [xf :- Float, yd :- Double, k :- Long] :- Double
+  (loop [i 0 a 0.0 b 0.0]
+    (if (< i k) (recur (inc i) (n/+ a xf) (n/+ b yd)) (n/+ (n/to-double (n/* a xf)) b))))
+(r/deftm float-and-double-swapped [xf :- Float, yd :- Double, k :- Long] :- Double
+  (loop [i 0 b 0.0 a 0.0]
+    (if (< i k) (recur (inc i) (n/+ b yd) (n/+ a xf)) (n/+ (n/to-double (n/* a xf)) b))))
+
+(defn- two-carries-reference
+  "Hand-written: both carries in double."
+  [first-branch? xf yd k]
+  (loop [i 0 a 0.0 b 0.0]
+    (if (< i k)
+      (if (first-branch? xf) (recur (inc i) (+ a b) (+ b yd)) (recur (inc i) (+ a (double xf)) b))
+      [a b])))
+
+(defn- loop-carriers [v]
+  (let [{:keys [program declined]} (b/prepare (method v nil))
+        exits (fn exits [{:keys [bindings exit]}]
+                (concat (mapcat (fn [[_ [op arg]]] (when (= :block op) (exits arg))) bindings)
+                        (case (first exit)
+                          :loop (cons (second exit) (exits (nth exit 3)))
+                          :if (concat (exits (nth exit 2)) (exits (nth exit 3)))
+                          nil)))]
+    (is (nil? declined) (str v " " declined))
+    (mapv (:tags program) (first (exits (get-in program [:region :body]))))))
+
+(deftest literal-seeded-carries-are-a-least-fixpoint
+  (is (= '[long double double] (loop-carriers #'two-carries) (loop-carriers #'two-carries-swapped)
+         (loop-carriers #'two-carries-use) (loop-carriers #'converted-recurrence)))
+  (is (= '[long float double] (loop-carriers #'float-and-double)))
+  (is (= '[long double float] (loop-carriers #'float-and-double-swapped)))
+  (doseq [xf (map unchecked-float [0.1 -0.1 0.37]) yd [0.1 -1.7] k [0 1 2 5]
+          :let [[a b] (two-carries-reference #(> % 0) xf yd k)]]
+    (doseq [v [#'two-carries #'two-carries-swapped]
+            :let [{:keys [jvm reference]} (b/prepare (method v nil))]]
+      (is (= (raw (+ a b)) (raw (jvm xf yd k)) (raw (reference xf yd k)) (raw (v xf yd k))) (str v " " xf " " yd " " k)))
+    (let [{:keys [jvm]} (b/prepare (method #'two-carries-use nil))]
+      (is (= (raw (+ a b)) (raw (jvm xf yd k)) (raw (two-carries-use xf yd k)))))
+    ;; c1 takes the branches the other way round.
+    (let [{:keys [jvm]} (b/prepare (method #'converted-recurrence nil))
+          [a b] (loop [i 0 a 0.0 b 0.0]
+                  (if (< i k)
+                    (if (> xf 0) (recur (inc i) (+ a (double xf)) b) (recur (inc i) (+ a b) (+ b yd)))
+                    [a b]))]
+      (is (= (raw (+ a b)) (raw (jvm xf yd k)) (raw (converted-recurrence xf yd k)))))))

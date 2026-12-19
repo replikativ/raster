@@ -40,6 +40,12 @@
 ;; Two steps, as nn/cross-entropy's floor.
 (r/deftm floor-fold-g (All [T] [xs :- (Array T)] :- T (reduce! [a 0.0] [xs] (n/+ a (n/max 1e-15 xs)))))
 
+;; An integer literal operand outside the typed macros: the walker keeps
+;; it long and selects the call with a long operand.
+(r/deftm int-scale-g (All [T] [xs :- (Array T)] :- T (n/* 2 (reduce! [a 0.0] [xs] (n/+ a xs)))))
+(r/deftm int-max-g (All [T] [xs :- (Array T)] :- T (n/max 3 (reduce! [a 0.0] [xs] (n/+ a xs)))))
+(r/deftm int-pow-g (All [T] [xs :- (Array T)] :- T (n/pow (reduce! [a 0.0] [xs] (n/+ a xs)) 2)))
+
 ;; Outside the staged fragment for reasons other than literals.
 (r/deftm relu-map-g (All [T] [xs :- (Array T)] :- (Array T) (broadcast [xs] (if (n/> xs 0.0) xs 0.0))))
 (r/deftm const-map-g (All [T] [xs :- (Array T)] :- (Array T) (broadcast [xs] 1.0)))
@@ -259,3 +265,29 @@
   (is (= {:declined :literal-route :case :seed :literal 0.0 :carrier 'double :walker 'float}
          (s/stage #'widened-fold-g {:dtype :float})))
   (is (nil? (:declined (s/stage #'widened-fold-g {:dtype :double})))))
+
+(deftest integer-operands
+  ;; (n/* 2 fold): the walker's [long T] method is a registered promotion of
+  ;; [T T] (raster.numeric's mixed arithmetic), so the lazy JIT converts the
+  ;; literal as the rule does.
+  (doseq [d [:float :double]] (equals-lazy-jit #'int-scale-g d))
+  ;; n/max has no [long T] method: the lazy JIT throws at both carriers.
+  (is (thrown? Exception (int-max-g (float-array xf))))
+  (is (thrown? Exception (int-max-g (double-array xd))))
+  (doseq [c '[float double]]
+    (is (= {:declined :literal-route :case :integer-operand :literal 3 :carrier c
+            :op 'raster.numeric/max :walker ['long c]}
+           (s/stage #'int-max-g {:dtype (keyword c)}))
+        (str c)))
+  ;; n/pow has no [float long] method: the lazy JIT throws at float.
+  (is (thrown? Exception (int-pow-g (float-array xf))))
+  (is (= {:declined :literal-route :case :integer-operand :literal 2 :carrier 'float
+          :op 'raster.numeric/pow :walker '[float long]}
+         (s/stage #'int-pow-g {:dtype :float})))
+  ;; At double the lazy JIT runs pow [double long], (Math/pow x (double n)).
+  ;; It is not registered as a promotion of pow [double double], so the
+  ;; program declines although the two would agree.
+  (is (= (Math/pow (reduce + xd) 2.0) (int-pow-g (double-array xd))))
+  (is (= {:declined :literal-route :case :integer-operand :literal 2 :carrier 'double
+          :op 'raster.numeric/pow :walker '[double long]}
+         (s/stage #'int-pow-g {:dtype :double}))))

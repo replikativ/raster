@@ -614,6 +614,33 @@ Review of the literal mechanism (Opus, 2026-12-19;
   `raster.types.promote`); `verify-abi` admits a narrowing `d2f` for a
   declared `Float` over a double body against its own comment (older).
 
+Review defects F1 to F3, fixed 2026-12-19:
+
+- **F1.** A mixed method records on its dispatch-table entry that it is a
+  promotion of the homogeneous method (`dispatch/record-promotion!`,
+  written by `def-mixed-arithmetic`). Staging admits an integer literal
+  outside a typed macro only where the walker's method at `long` is such
+  a promotion; otherwise `:literal-route` case `:integer-operand`.
+  `(n/max 3 fold)` declines at float and double, `(n/pow fold 2)` at
+  float.
+- **Owed:** `(n/pow fold 2)` at double also declines, although the lazy
+  JIT runs it through `pow [Double Long]` and returns the rule's value.
+  That method is a promotion in meaning but not registered as one.
+- **F2.** `checked/literal-term?` is the one definition: a call of
+  literals is a term only if at each carrier its literals fit the method
+  there returns that carrier. `to-float` and `to-double` are not terms.
+  Consequence: `(n/sqrt 2)` with an integer literal is a value, not a
+  term.
+- **F3.** `carry-fixpoint`: all literal-seeded carries rise together to
+  the join of their uses and non-literal recurrences until nothing
+  changes, then the undecided ones default. Tested in both listing
+  orders.
+- `checked.clj` reads the carrier lattice from `raster.types.promote`.
+  Copies that remain: `tc_extensions` (`literal-parameters`,
+  `promote-numeric-types`), `stage.clj` (`tags-of`, `carriers`,
+  `array-carriers`), the domain list of `def-mixed-arithmetic`.
+- Port gate: compiler 308 tests / 8,283 assertions, core 263 / 3,772.
+
 ## Not in C1
 
 * The GPU values V5–V9 (D1, D2).

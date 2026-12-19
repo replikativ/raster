@@ -6,6 +6,7 @@
   A staged program is valid at its guard boundary."
   (:require [raster.core :as core]
             [raster.compiler.core.checked :as checked]
+            [raster.compiler.core.dispatch :as dispatch]
             [raster.compiler.core.dtype :as dtype]
             [raster.compiler.core.inference :as inf]
             [raster.compiler.core.method-entry :as me]
@@ -108,7 +109,13 @@
 ;; literal is float when the method's element dtype is float, and stays
 ;; double when it is double or when the method has no primitive scalar
 ;; annotation (it is walked once at definition, without a dtype). An integer
-;; literal stays long; a mixed long method converts it as the rule does.
+;; literal stays long, and the walker selects its call with a long operand.
+;; That call agrees with the rule only where the method it selects is a
+;; registered promotion of the method the rule selects (dispatch/promotion:
+;; the mixed arithmetic of raster.numeric converts the long by the pair's
+;; conversion, as the rule converts the literal). `n/max`, `n/pow` at float
+;; and a user generic have no such method; the lazy JIT throws or computes
+;; something else, and the program is not staged (:integer-operand).
 ;; Where the rule gives another carrier, the program is not staged.
 
 (defn- walker-carrier [{:keys [dtype]} macro value origin]
@@ -121,6 +128,22 @@
 (defn- route-case [{:keys [definition-walk? mixed?]} wider-seed?]
   (cond wider-seed? :seed definition-walk? :definition-walk mixed? :mixed-arrays :else :operand))
 
+(defn- operand-site
+  "The call site that consumes literal slot id: its op, its operand tags
+  as the walker selects the call (each literal at its walker carrier) and
+  as the rule does. nil when no call consumes it."
+  [route macro {:keys [literals sites tags]} id]
+  (some (fn [{:keys [var arguments]}]
+          (when (and var (some #{id} arguments))
+            {:var var
+             :rule (mapv tags arguments)
+             :walker (mapv (fn [a]
+                             (if-let [{:keys [value origin]} (literals a)]
+                               (walker-carrier route macro value origin)
+                               (tags a)))
+                           arguments)}))
+        (vals sites)))
+
 (defn- consumer-conversion
   "The target carrier of a conversion site that consumes literal slot id."
   [sites id]
@@ -131,21 +154,27 @@
 (defn- literal-route!
   "Decline when the lazy JIT gives a literal of the imported program, or
   the literal seed of its fold, another carrier than the rule. A literal
-  consumed by a conversion only matters by its converted value; an integer
-  operand of a mixed method is converted as the rule converts it. `macro`
-  is the first array's carrier of a broadcast or reduce!; `seed`, when the
-  fold's seed is a literal, {:value :origin :carrier :elements}."
-  [route macro {:keys [literals sites]} seed]
+  consumed by a conversion only matters by its converted value. An integer
+  operand (the walker keeps it long) is admitted where the walker's method
+  is a registered promotion of the rule's (see above), else declined as
+  :integer-operand with the site's op and the walker's operand tags.
+  `macro` is the first array's carrier of a broadcast or reduce!; `seed`,
+  when the fold's seed is a literal, {:value :origin :carrier :elements}."
+  [route macro {:keys [literals sites] :as program} seed]
   (doseq [[id {:keys [value carrier origin term]}] literals
           :let [walker (walker-carrier route macro value origin)]
           :when (not= walker carrier)]
     (let [to (consumer-conversion sites id)
           same (fn [c] (Double/doubleToRawLongBits
                         (double (checked/literal-value (checked/literal-value value c) to))))]
-      (decline! (or (and (integer? value) (= 'long walker) (not term))
-                    (and to (= (same walker) (same carrier))))
-                :literal-route {:case (route-case route false) :literal value
-                                :carrier carrier :walker walker})))
+      (when-not (and to (= (same walker) (same carrier)))
+        (if (and (integer? value) (= 'long walker) (not term))
+          (let [{:keys [var rule] :as site} (operand-site route macro program id)]
+            (decline! (and var (= rule (dispatch/promotion var (:walker site))))
+                      :literal-route {:case :integer-operand :literal value :carrier carrier
+                                      :op (some-> var symbol) :walker (:walker site)}))
+          (decline! false :literal-route {:case (route-case route false) :literal value
+                                          :carrier carrier :walker walker})))))
   (when-let [{:keys [value origin carrier elements]} seed]
     (let [walker (walker-carrier route macro value origin)]
       (decline! (= walker carrier) :literal-route

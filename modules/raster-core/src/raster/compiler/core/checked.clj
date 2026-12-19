@@ -195,10 +195,25 @@
 ;; literals stays one; a literal that meets nothing is `double` (decimal) or
 ;; `long` (integer). A decimal literal never takes an integer carrier.
 
-(def ^:private rank '{int 1 long 2 float 3 double 4})
+;; The carriers and their order are raster.types.promote's lattice: a
+;; carrier is a primitive number tag whose class promotes with Double,
+;; carriers join by promotion, and a carrier is floating when Float
+;; promotes into it.
+
+(defn- carrier? [c]
+  (when-let [cls (types/primitive-info c)]
+    (= Double (promote/promote-type cls Double))))
+
+(def ^:private carriers (filterv carrier? (keys types/primitive-info)))
 
 (def ^:private class-tags
-  (into {} (keep (fn [t] (when-let [c (types/tag->java-class t)] [c t]))) (keys rank)))
+  "The carrier of a host method's primitive parameter class."
+  (into {} (map (juxt types/tag->java-class identity)) carriers))
+
+(def ^:private boxed-tags (into {} (map (juxt types/primitive-info identity)) carriers))
+
+(defn- floating? [c]
+  (let [cls (types/primitive-info c)] (= cls (promote/promote-type cls Float))))
 
 (defn- lit? [k] (map? k))
 
@@ -207,14 +222,15 @@
 (defn- fit
   "The carrier a literal of kind k takes when it meets carrier c."
   [k c]
-  (if (and (= :decimal (:lit k)) (#{'int 'long} c)) 'double c))
+  (if (and (= :decimal (:lit k)) (carrier? c) (not (floating? c))) 'double c))
 
 (defn- join-carriers
-  "One carrier, or the numeric carrier a set of numeric carriers promotes to."
+  "One carrier, or the carrier a set of carriers promotes to."
   [cs]
   (let [cs (distinct cs)]
     (cond (= 1 (count cs)) (first cs)
-          (and (seq cs) (every? rank cs)) (apply max-key rank cs))))
+          (and (seq cs) (every? carrier? cs))
+          (boxed-tags (reduce promote/promote-type (map types/primitive-info cs))))))
 
 (defn literal-value
   "The literal v at carrier c, rounded to nearest (`l2f`, `l2d`, `d2f`).
@@ -252,7 +268,7 @@
         candidates (distinct
                     (for [{:keys [tags]} methods
                           :when (every? true? (map (fn [t k] (if (lit? k)
-                                                               (boolean (and (rank t) (= t (fit k t))))
+                                                               (boolean (and (carrier? t) (= t (fit k t))))
                                                                (= t k)))
                                                    tags ks))]
                       tags))]
@@ -261,7 +277,7 @@
 (defn- operand-carriers
   "Carriers of a call's operands when some are literals."
   [var ks]
-  (let [c (join-carriers (filter rank (remove lit? ks)))
+  (let [c (join-carriers (filter carrier? (remove lit? ks)))
         at (fn [f] (mapv #(if (lit? %) (f %) %) ks))]
     (or (when c (let [args (at #(fit % c))] (when (call-return var args) args)))
         (parameter-carriers var ks)
@@ -272,19 +288,30 @@
   whose recurrence meets the carriers cs: their join, fitted to the
   literal. nil when they do not join."
   [k cs]
-  (some->> (seq (filter rank cs)) join-carriers (fit k)))
+  (some->> (seq (filter carrier? cs)) join-carriers (fit k)))
+
+(defn- literal-term?
+  "A call of literals of kinds ks is itself a literal term when, for each
+  carrier they all fit, the registered method there returns that carrier:
+  `(n/sqrt 2.0)`, `(n/neg-inf-val 0.0)`. A conversion is not one
+  (`(n/to-float 0.0)` is float at double), nor a call no method takes at
+  some carrier. The term then fits each consumer carrier (`settle`)."
+  [var ks]
+  (let [cs (filter (fn [c] (every? #(= c (fit % c)) ks)) carriers)]
+    (boolean (and (seq cs) (every? #(= % (call-return var (vec (repeat (count ks) %)))) cs)))))
 
 (defn- literal-pass
   "One forward pass. `fixed` holds the carriers already decided for literal
   slots and literal-seeded carries. Returns each slot's kind (a carrier, or
   {:lit :decimal|:integer}), the carriers each literal value meets
-  (:demands), the parts of literal-only calls and joins, and the
-  undecided carries with their recurrences."
+  (:demands), the parts of literal terms and joins, and every
+  literal-seeded carry, decided or not, with its seed's kind and its
+  recurrences."
   [{:keys [region tags sites literals]} {:keys [result carry carriers]} fixed]
   (let [kinds (volatile! {}) demands (volatile! {}) parts (volatile! {})
         carries (volatile! {})]
     (letfn [(kind [id] (get @kinds id))
-            (demand! [id c] (when (rank c) (vswap! demands update id (fnil conj #{}) c)))
+            (demand! [id c] (when (carrier? c) (vswap! demands update id (fnil conj #{}) c)))
             (meet! [id c] (let [k (kind id)] (when (lit? k) (demand! id (fit k c)))))
             (literal-kind [ids]
               {:lit (if (some #(= :decimal (:lit (kind %))) ids) :decimal :integer)})
@@ -304,9 +331,9 @@
                   method (do (doseq [[i p] (map vector args (.getParameterTypes ^java.lang.reflect.Method method))]
                                (when-let [c (class-tags p)] (meet! i c)))
                              (tags id))
-                  (and (seq ks) (every? lit? ks) (rank (tags id)))
+                  (and (seq ks) (every? lit? ks) (literal-term? var ks))
                   (do (vswap! parts assoc id {:call var :args args})
-                      {:lit (if (#{'float 'double} (tags id)) :decimal :integer)})
+                      (literal-kind args))
                   (some lit? ks)
                   (let [cs (operand-carriers var ks)]
                     (doseq [[i k c] (map vector args ks cs)] (when (lit? k) (demand! i c)))
@@ -314,13 +341,12 @@
                   (unchanged? args) (tags id)
                   :else (or (call-return var ks) (tags id)))))
             (carry! [s k]
-              (if-let [c (fixed s)]
-                c
-                (do (vswap! carries assoc s {:kind k :recurs []}) k)))
+              (vswap! carries assoc s {:kind k :recurs []})
+              (or (fixed s) k))
             (recur! [s i]
-              (if (lit? (kind s))
-                (vswap! carries update-in [s :recurs] conj i)
-                (meet! i (kind s))))
+              (when (contains? @carries s)
+                (vswap! carries update-in [s :recurs] conj i))
+              (when-not (lit? (kind s)) (meet! i (kind s))))
             (block [{:keys [bindings exit]} ret target]
               (doseq [[id [op arg ids]] bindings]
                 ;; Compute the kind before recording it: a block records its own.
@@ -361,24 +387,20 @@
 
 (defn- settle
   "Decide every remaining literal from the carriers it meets, parents
-  first: a literal-only call is materialized at its consumer's carrier when
-  a method there returns it, a literal join passes the carrier to its
-  branches, and a literal nothing constrains defaults."
+  first: a literal term or a literal join passes its consumer's carrier to
+  its parts (a term returns each carrier its literals fit, `literal-term?`),
+  and a literal nothing constrains defaults."
   [{:keys [kinds demands parts]} fixed]
   (let [demands (volatile! demands) out (volatile! fixed) terms (volatile! #{})]
     (doseq [id (sort > (keys kinds))
             :let [k (kinds id)]
             :when (lit? k)]
-      (let [c (some->> (seq (@demands id)) join-carriers (fit k))
-            pass! (fn [ids cs] (doseq [[i a] (map vector ids cs)]
-                                 (vswap! demands update i (fnil conj #{}) a)))]
+      (let [c (some->> (seq (@demands id)) join-carriers (fit k))]
         (if-let [{:keys [call args join]} (parts id)]
           (do (when call (vswap! terms into args))
               (when c
-                (if call
-                  (let [cs (mapv #(fit (kinds %) c) args)]
-                    (when (= c (call-return call cs)) (pass! args cs)))
-                  (pass! join (map #(fit (kinds %) c) join)))))
+                (doseq [i (or args join)]
+                  (vswap! demands update i (fnil conj #{}) (fit (kinds i) c)))))
           (vswap! out assoc id (or c (default-carrier k))))))
     [@out @terms]))
 
@@ -395,11 +417,40 @@
              :loop [:loop arg a (map-constants f b)]
              exit))})
 
+(defn- carry-fixpoint
+  "The carriers of the literal-seeded carries: the least fixpoint. Every
+  carry starts undecided and rises to the join (`carry-carrier`) of its
+  carrier so far, the demands of its uses while undecided and its
+  non-literal recurrences, all carries at once in each pass, until none
+  changes; then the carries still undecided default, together, and the
+  carries rise again. A carry is never read before another, so the result
+  does not depend on their order. Returns [fixed pass], the last pass
+  under fixed."
+  [program opts]
+  (let [carrier-count (count (:tags program))]
+    (loop [fixed {} passes 0]
+      ;; Each pass raises a carry by one carrier or decides one: finite.
+      (require! (<= passes (* 5 (inc carrier-count))) :literal-carry nil)
+      (let [{:keys [kinds demands carries] :as pass} (literal-pass program opts fixed)
+            risen (into {} (keep (fn [[s {:keys [kind recurs]}]]
+                                   (when-let [c (carry-carrier
+                                                 kind (concat (some-> (fixed s) list) (demands s)
+                                                              (remove lit? (map kinds recurs))))]
+                                     [s c])))
+                        carries)
+            undecided (remove risen (keys carries))]
+        (cond (not= risen (select-keys fixed (keys carries)))
+              (recur (merge fixed risen) (inc passes))
+              (seq undecided)
+              (recur (into fixed (map (fn [s] [s (default-carrier (:kind (carries s)))])) undecided)
+                     (inc passes))
+              :else [fixed pass])))))
+
 (defn adapt-literals
   "Give each literal of an imported program its carrier (see above) and
-  re-type the slots that depend on it. A carry seeded by a literal starts as
-  a literal and takes the carrier of its recurrence: one more pass per
-  decided carry. Options: :result, the declared result carrier (the
+  re-type the slots that depend on it. A carry seeded by a literal takes
+  the least carrier that its updates and uses fit (`carry-fixpoint`).
+  Options: :result, the declared result carrier (the
   consumer of a returned literal); :carry {:slot :literal}, a parameter
   that is a fold carry whose recurrence is the region's result, seeded by
   the number :literal (nil for a value); :carriers {slot carrier}, the
@@ -408,41 +459,30 @@
   {slot {:value :carrier :origin :term}} (:term when the literal was an
   operand of a literal-only call)."
   [{:keys [region tags literals] :as program} opts]
-  (loop [fixed {} passes 0]
-    (require! (<= passes (count tags)) :literal-carry nil)
-    (let [{:keys [kinds demands carries] :as pass} (literal-pass program opts fixed)]
-      (if (seq carries)
-        (let [decided (into {} (keep (fn [[s {:keys [kind recurs]}]]
-                                       (when-let [c (carry-carrier
-                                                     kind (concat (demands s) (remove lit? (map kinds recurs))))]
-                                         [s c])))
-                            carries)]
-          (recur (merge fixed (if (seq decided)
-                                decided
-                                (update-vals carries (comp default-carrier :kind))))
-                 (inc passes)))
-        (let [[fixed terms] (settle pass fixed)
-              {:keys [kinds]} (literal-pass program opts fixed)
-              _ (require! (not-any? lit? (vals kinds)) :literal nil)
-              values (volatile! {})
-              region (update region :body
-                             (partial map-constants
-                                      (fn [id v]
-                                        (if (contains? literals id)
-                                          (do (vswap! values assoc id v)
-                                              (literal-value v (kinds id)))
-                                          v))))]
-          (assoc program :region region
-                 :tags (reduce-kv assoc tags kinds)
-                 :literals (into {} (map (fn [[id v]]
-                                           [id {:value v :carrier (kinds id) :origin (literals id)
-                                                :term (contains? terms id)}]))
-                                 @values)))))))
+  (let [[fixed pass] (carry-fixpoint program opts)
+        [fixed terms] (settle pass fixed)
+        {:keys [kinds]} (literal-pass program opts fixed)
+        _ (require! (not-any? lit? (vals kinds)) :literal nil)
+        values (volatile! {})
+        region (update region :body
+                       (partial map-constants
+                                (fn [id v]
+                                  (if (contains? literals id)
+                                    (do (vswap! values assoc id v)
+                                        (literal-value v (kinds id)))
+                                    v))))]
+    (assoc program :region region
+           :tags (reduce-kv assoc tags kinds)
+           :literals (into {} (map (fn [[id v]]
+                                     [id {:value v :carrier (kinds id) :origin (literals id)
+                                          :term (contains? terms id)}]))
+                           @values))))
 
 (defn literal-seed
   "The kind of a checked seed expression that is a literal by the rule, or
-  nil: a number constant, a `let`-bound one, or a call all of whose
-  operands are literals, such as `(n/neg-inf-val 0.0)`. This is the
+  nil: a number constant, a `let`-bound one, or a literal term
+  (`literal-term?`), such as `(n/neg-inf-val 0.0)` but not
+  `(n/to-float 0.0)`. This is the
   importer's own decision, read before any carrier is fixed: the
   expression is imported (`outer` as for import-open-body) and its value's
   kind taken from one literal pass. The checker types a carry seeded so

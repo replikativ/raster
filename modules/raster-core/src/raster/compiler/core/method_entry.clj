@@ -13,6 +13,8 @@
     :warning-meta     — metadata for warning suppression
     :has-compound-tags — true if any tag is compound
     :mangled-ns       — namespace symbol where mangled defn lives
+    :promotion        — tags of the method this one is a promotion of, when
+                        its registration records it (dispatch/record-promotion!)
 
   Previously a defrecord, now a plain map to avoid classloader conflicts.
   Maps use value equality across classloaders, eliminating ClassCastException

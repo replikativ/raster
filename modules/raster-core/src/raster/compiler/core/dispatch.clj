@@ -872,6 +872,35 @@
   fn-var)
 
 ;; ================================================================
+;; Promotions
+;; ================================================================
+
+(defn record-promotion!
+  "Record on the method of `fn-var` at exactly `tags` that it is a
+  promotion of fn-var's method at `to`: it converts each operand whose tag
+  differs from `to` by the exact conversion of that pair (`l2f`, `l2d`,
+  `i2f`, `f2d`, ...) and applies the method at `to`. Only a registration
+  that builds the method so records it (`raster.numeric`'s mixed
+  arithmetic). The fact belongs to the entry: a method registered again at
+  `tags` does not have it."
+  [fn-var tags to]
+  (let [table (:raster.core/dispatch-table (meta fn-var))]
+    (when-not (some #(= tags (:tags %)) (get @table (count tags)))
+      (throw (ex-info "No method to record as a promotion" {:var fn-var :tags tags})))
+    (swap! table update (count tags)
+           (fn [methods]
+             (with-meta (mapv #(cond-> % (= tags (:tags %)) (assoc :promotion to)) methods)
+               (meta methods))))
+    fn-var))
+
+(defn promotion
+  "The tags of the method that fn-var's method at exactly `tags` is a
+  promotion of (record-promotion!), or nil."
+  [fn-var tags]
+  (some #(when (= tags (:tags %)) (:promotion %))
+        (some-> (meta fn-var) :raster.core/dispatch-table deref (get (count tags)))))
+
+;; ================================================================
 ;; Generic function helpers
 ;; ================================================================
 
