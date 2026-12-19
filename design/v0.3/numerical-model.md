@@ -81,13 +81,33 @@ constant widens it to `double`.
   those operands promote to.
 * A finite literal that would become infinite in its carrier, or a nonzero
   one that would become zero, is refused at compile time.
-* An integer literal adapts to a floating carrier by the exact conversion
-  of that pair.
+* An integer literal adapts to a floating carrier by the conversion of
+  that pair, rounded to nearest (`16777217` at `float` is `16777216`),
+  as a decimal literal is rounded.
+* Where the operands and the parameter disagree, the operands decide: a
+  literal takes the carrier the other operands promote to when the
+  generic has a method there, and otherwise the parameter type that all
+  matching methods agree on.
+* A call whose operands are all literals is itself a literal term, taken
+  at its consumer's carrier, when for each carrier its literals fit the
+  method there returns that carrier (`(n/neg-inf-val 0.0)`, `(n/sqrt
+  2.0)`). A conversion is never a literal term: `(n/to-float 0.0)` is a
+  `float`. A host call of literals (`(Math/sqrt 2.0)`) is a value of its
+  JVM type.
+* A carry seeded by a literal takes the least carrier that all its
+  updates and uses fit. The result does not depend on the order in which
+  they are read.
 * A value is not a literal because it is constant. A `Double` Var, a
   `:- Double` parameter and a host value passed into a kernel keep their
   carrier; converting them is an explicit operation (`oftype`, `to-float`).
 * A map's element type is the carrier of its body after adaptation. A
   declared result type is checked against it. A store does not convert.
+
+One pass decides literals: the importer of the checked route. The
+selection and return checks that follow it are the type check of the
+adapted program. A type checker that runs before it must not reject a
+program because of the JVM class of a number literal, and must not accept
+anything on that ground that the importer does not verify.
 
 The rule is by use, not by method. The inherited walker narrows by method
 and by macro and differs where a literal meets a value that is really

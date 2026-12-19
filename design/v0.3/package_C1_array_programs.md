@@ -577,6 +577,43 @@ Literal rule in the checked route (2026-12-19):
   (`:operation`), a literal-only map body (`:carrier-change`), a decimal
   literal over an integer array (`:checker`).
 
+Review of the literal mechanism (Opus, 2026-12-19;
+`.internal/c1/literal_mechanism_review.md`, prototype
+`.internal/c1/literal_mechanism.patch`):
+
+- **F1, silent route difference.** Staging exempts every integer literal
+  outside a typed macro from `:literal-route`. `(n/max 3 fold)` and
+  `(n/pow fold 2)` at float stage and return a value; the lazy JIT throws
+  "No matching method". The exemption holds only where the walker finds a
+  registered promotion method.
+- **F2, against the specification.** A call of literals is classified as
+  a literal term whenever it returns `float` or `double`, so
+  `(n/to-float 0.0)` counts as a literal and the checker types a carry
+  seeded by it `double`. Nothing wrong stages today.
+- **F3.** Carries are fixed from the recurrences known in one pass. A
+  loop with two literal-seeded carries where one feeds the other declines
+  `:recur-carrier` although the rule types it. No wrong values found.
+- **No single place inside TypedClojure.** Its application takes the
+  first arm in registration order, its loops type a binding by its
+  initial value, and an intersection literal type is `Nothing`. The
+  importer is the one owner; the checker only has to stop failing.
+- **Recommended mechanism**, prototyped (60 tests, 1,703 assertions pass;
+  4 fail, all pinning today's disagreement): in checks made for the
+  checked route only, a number `(Val v)` is a subtype of each carrier `v`
+  fits (R1), and a loop binding seeded by a literal is checked at the
+  narrowest carrier that closes (L). This deletes the
+  `-invoke-special :default` override, which is global and also changes
+  the lazy JIT's binding-tag checks, and the importer round trip for
+  fold carries; about 100 source lines fewer. It makes
+  `nn/cross-entropy`, `(n/* 0.1 xs)` and user loops check at float.
+- **Staging's walker model**: no decimal misprediction found; replace the
+  per-literal prediction by a guard by class (typed entry, one array
+  carrier, every decimal literal at that carrier).
+- Smaller: the carrier lattice is written four times
+  (`checked.clj:198`, `tc_extensions.clj:373`, `stage.clj:102`, next to
+  `raster.types.promote`); `verify-abi` admits a narrowing `d2f` for a
+  declared `Float` over a double body against its own comment (older).
+
 ## Not in C1
 
 * The GPU values V5–V9 (D1, D2).
