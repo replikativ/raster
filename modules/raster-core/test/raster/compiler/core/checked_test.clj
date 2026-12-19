@@ -32,8 +32,10 @@
     (is (= :recur-target
            (failure #(b/import-region (assoc-in ast (conj recur-path :loop-id)
                                                 (get-in ast [:methods 0 :loop-id]))))))
+    ;; The first carry is seeded by the literal 0 and re-typed by its
+    ;; recurrence (adapt-literals); the second is seeded by a value.
     (is (= :loop-carrier
-           (failure #(b/verify-abi (assoc-in program [:tags (first slots)] 'double) (meta v)))))
+           (failure #(b/verify-abi (assoc-in program [:tags (second slots)] 'double) (meta v)))))
     (is (= :recur-carrier
            (failure #(b/verify-abi
                       (assoc-in program [:region :body :exit 3 :exit 2 :exit 1 0]

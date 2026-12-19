@@ -16,6 +16,7 @@
             [typed.cljc.checker.utils :as u]
             [typed.cljc.checker.check-below :as below]
             [typed.cljc.checker.check :as cljc-chk]
+            [typed.cljc.checker.check.invoke :as invoke]
             [typed.cljc.checker.check.unanalyzed :refer [defuspecial]]
             [typed.clj.checker.check.unanalyzed :as unan]))
 
@@ -351,6 +352,94 @@
   (defmethod chk/-invoke-special sym
     [expr expected opts]
     (handler expr expected opts)))
+
+;; ================================================================
+;; Number literals as arguments of Raster generics
+;;
+;; A number literal has no precision of its own (raster.compiler.core.checked
+;; adapts it to the carrier it meets). The checker types it by its JVM class,
+;; so `(addt 0.1 x)` with x a Float matches no arm of a generic whose methods
+;; are [Double Double] and [Float Float]. When no arm accepts the arguments as
+;; typed, a literal argument is checked against the parameter: a decimal
+;; literal fits Float and Double, an integer literal any numeric primitive.
+;; The arm whose literal parameters are the other operands' carrier wins, or
+;; the only arm that fits. Calls that check today are typed exactly as before.
+;; ================================================================
+
+(def ^:private literal-parameters
+  {:decimal '#{java.lang.Float java.lang.Double}
+   :integer '#{java.lang.Integer java.lang.Long java.lang.Float java.lang.Double}})
+
+(defn- literal-class [arg]
+  (let [f (:form arg)]
+    (cond (instance? Double f) :decimal
+          (instance? Long f) :integer)))
+
+(defn- raster-generic? [{:keys [form env]} opts]
+  (when (symbol? form)
+    (let [v (try (ana2/resolve-sym form env opts) (catch Exception _ nil))]
+      (and (var? v) (contains? (meta v) :raster.core/dispatch-table)))))
+
+(defn- arm-accepts? [f types opts]
+  (let [dom (:dom f) n (count types)]
+    (case (:kind f)
+      :fixed (and (= n (count dom)) (every? #(sub/subtype? (first %) (second %) opts) (map vector types dom)))
+      :rest (and (>= n (count dom))
+                 (every? #(sub/subtype? (first %) (second %) opts)
+                         (map vector types (concat dom (repeat (:rest f))))))
+      ;; Other arm kinds are left to the normal application.
+      true)))
+
+(defn- rclass-name [t opts]
+  (let [t (resolve-tc-type t opts)]
+    (when (instance? (resolve 'typed.cljc.checker.type_rep.RClass) t) (:the-class t))))
+
+(defn- literal-arm
+  "The arm a call with literal arguments takes when none accepts it as typed."
+  [arms classes types opts]
+  (let [fits? (fn [f] (and (= :fixed (:kind f)) (= (count types) (count (:dom f)))
+                           (every? (fn [[c t p]]
+                                     (if c
+                                       (contains? (literal-parameters c) (rclass-name p opts))
+                                       (sub/subtype? t p opts)))
+                                   (map vector classes types (:dom f)))))
+        candidates (filter fits? arms)
+        carrier (some-> (promote-numeric-types (keep (fn [[c t]] (when-not c t)) (map vector classes types)) opts)
+                        (rclass-name opts))
+        target (fn [c] (if (and (= :decimal c) (= 'java.lang.Long carrier)) 'java.lang.Double carrier))]
+    (or (when carrier
+          (first (filter (fn [f] (every? (fn [[c p]] (or (nil? c) (= (target c) (rclass-name p opts))))
+                                         (map vector classes (:dom f))))
+                         candidates)))
+        (when (= 1 (count candidates)) (first candidates)))))
+
+(defn- expected-arguments
+  "As the normal application: keep function arguments in checking mode."
+  [ftype n opts]
+  (when-let [fns (when (r/FnIntersection? ftype) (:types ftype))]
+    (when-let [f (when (= 1 (count fns)) (first fns))]
+      (when (and (= :fixed (:kind f)) (= (count (:dom f)) n))
+        (mapv (comp #(when (r/FnIntersection? %) (r/ret %))
+                    #(c/fully-resolve-type % opts))
+              (:dom f))))))
+
+(defmethod chk/-invoke-special :default
+  [{fexpr :fn :keys [args] :as expr} expected opts]
+  (let [classes (mapv literal-class args)
+        check-expr (check-expr-from-opts opts)]
+    (when (and check-expr (some some? classes) (raster-generic? fexpr opts))
+      (let [cfexpr (check-expr fexpr nil opts)
+            ftype (c/fully-resolve-type (r/ret-t (u/expr-type cfexpr)) opts)
+            cargs (mapv #(check-expr %1 %2 opts) args
+                        (or (expected-arguments ftype (count args) opts) (repeat nil)))
+            types (mapv (comp r/ret-t u/expr-type) cargs)
+            arms (when (r/FnIntersection? ftype) (:types ftype))
+            arm (when (and (seq arms) (not-any? #(arm-accepts? % types opts) arms))
+                  (literal-arm arms classes types opts))]
+        (if arm
+          (assoc expr :fn cfexpr :args cargs
+                 u/expr-type (below/maybe-check-below (r/ret (:t (:rng arm))) expected opts))
+          (invoke/normal-invoke expr fexpr args expected {:cfexpr cfexpr :cargs cargs} opts))))))
 
 ;; ================================================================
 ;; Array access with integer-widening for index arguments

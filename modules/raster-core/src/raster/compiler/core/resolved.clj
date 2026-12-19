@@ -18,6 +18,11 @@
   [x]
   (or (nil? x) (boolean? x) (instance? Long x) (instance? Double x)))
 
+(defn- constant?
+  "A literal of the source, or one materialized at a float or int carrier."
+  [x]
+  (or (scalar-literal? x) (instance? Float x) (instance? Integer x)))
+
 (defn validate!
   "Check every branch before executing any operation. No user predicates
   or callbacks are consulted. Return the sites required by this region."
@@ -39,7 +44,7 @@
                          (check (and (slot? id) (not (contains? s id))) :definition pair)
                          (check (vector? op) :operation op)
                          (case (first op)
-                           :const (check (and (= 2 (count op)) (scalar-literal? (second op)))
+                           :const (check (and (= 2 (count op)) (constant? (second op)))
                                          :literal op)
                            :block (do (check (= 2 (count op)) :operation op)
                                       (block s nil (second op)))

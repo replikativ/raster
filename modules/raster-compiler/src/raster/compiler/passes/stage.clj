@@ -6,6 +6,7 @@
   A staged program is valid at its guard boundary."
   (:require [raster.core :as core]
             [raster.compiler.core.checked :as checked]
+            [raster.compiler.core.dtype :as dtype]
             [raster.compiler.core.inference :as inf]
             [raster.compiler.core.method-entry :as me]
             [raster.compiler.core.tc-extensions :as tc]
@@ -75,16 +76,81 @@
 (defn- tensor [dtype shape]
   {:kind :tensor :shape shape :dtype dtype :effects #{} :representation {:kind :plain}})
 
-(defn- bind [env binding id]
+(defn- bind
+  "An env entry is {:binding :id} for a staged value, or {:binding
+  :literal} for a `let`-bound number literal, which each use adapts on its
+  own (the importer re-materializes it)."
+  [env binding id]
   (let [key (:atom binding)]
     (decline! (and (= :binding (:op binding)) (instance? clojure.lang.Atom key)
                    (not (contains? env key))) :binder)
-    (assoc env key {:binding binding :id id})))
+    (assoc env key (if (map? id) (assoc id :binding binding) {:binding binding :id id}))))
 
 (defn- local [env node]
   (let [id (:id (get env (:atom node)))]
     (decline! (and (= :local (:op node)) id) :unbound)
     id))
+
+(defn- literal
+  "The number literal of a constant node or of a local bound to one, or nil."
+  [env node]
+  (case (:op node)
+    :const (when (number? (:val node)) (:val node))
+    :local (:literal (get env (:atom node)))
+    nil))
+
+(def ^:private tags-of '{:float float :double double})
+
+;; The lazy JIT (the walker) adapts literals by four mechanisms, not by the
+;; rule (raster.compiler.core.checked, adapt-literals). A literal of a
+;; `broadcast` or `reduce!` body, or a `reduce!` seed, takes the carrier of
+;; the operation's first array when that is float. Otherwise a decimal
+;; literal is float when the method's element dtype is float, and stays
+;; double when it is double or when the method has no primitive scalar
+;; annotation (it is walked once at definition, without a dtype). An integer
+;; literal stays long; a mixed long method converts it as the rule does.
+;; Where the rule gives another carrier, the program is not staged.
+
+(defn- walker-carrier [{:keys [dtype]} macro value origin]
+  (let [m1? (and (= :float macro) (= :source origin))]
+    (cond m1? 'float
+          (integer? value) 'long
+          (= :float dtype) 'float
+          :else 'double)))
+
+(defn- route-case [{:keys [definition-walk? mixed?]} wider-seed?]
+  (cond wider-seed? :seed definition-walk? :definition-walk mixed? :mixed-arrays :else :operand))
+
+(defn- consumer-conversion
+  "The target carrier of a conversion site that consumes literal slot id."
+  [sites id]
+  (some (fn [{:keys [var arguments]}]
+          (when (and var (some #{id} arguments)) (some-> (symbol var) scalar-op/conversion tags-of)))
+        (vals sites)))
+
+(defn- literal-route!
+  "Decline when the lazy JIT gives a literal of the imported program, or
+  the literal seed of its fold, another carrier than the rule. A literal
+  consumed by a conversion only matters by its converted value; an integer
+  operand of a mixed method is converted as the rule converts it. `macro`
+  is the first array's carrier of a broadcast or reduce!; `seed`, when the
+  fold's seed is a literal, {:value :origin :carrier :elements}."
+  [route macro {:keys [literals sites]} seed]
+  (doseq [[id {:keys [value carrier origin term]}] literals
+          :let [walker (walker-carrier route macro value origin)]
+          :when (not= walker carrier)]
+    (let [to (consumer-conversion sites id)
+          same (fn [c] (Double/doubleToRawLongBits
+                        (double (checked/literal-value (checked/literal-value value c) to))))]
+      (decline! (or (and (integer? value) (= 'long walker) (not term))
+                    (and to (= (same walker) (same carrier))))
+                :literal-route {:case (route-case route false) :literal value
+                                :carrier carrier :walker walker})))
+  (when-let [{:keys [value origin carrier elements]} seed]
+    (let [walker (walker-carrier route macro value origin)]
+      (decline! (= walker carrier) :literal-route
+                {:case (route-case route (not= carrier (tags-of elements))) :literal value
+                 :carrier carrier :walker walker}))))
 
 (defn- selected
   "The checker's selection at an admitted site, keyed as the lowering
@@ -119,37 +185,47 @@
 
 (defn- append-region
   [state env {step :body :keys [elements kind carry]}]
-  (let [{:keys [values equations same]} @state
+  (let [{:keys [values equations same route]} @state
         shape #(:shape (values %))
         ports (mapv #(local env (get-in % [:init :args 0])) elements)
         params (into (if carry [carry] []) elements)
         program (checked/import-open-body params step nil (comp :binding env))
         scalars (mapv (comp :id env) (:captures program))
-        init (when carry
+        seed (when carry (literal env (:init carry)))
+        init (when (and carry (not seed))
                (let [node (:init carry)]
-                 (case (:op node)
-                   :const (do (decline! (ir/real-literal? (:val node)) :initial) (:val node))
-                   :local (local env node)
-                   (decline! false :initial))))
+                 (decline! (= :local (:op node)) :initial)
+                 (local env node)))
         _ (decline! (and (= (boolean carry) (not= kind :map)) (seq ports)
                          (every? #(= 1 (count (shape %))) ports)
                          (every? #(= [] (shape %)) scalars)
-                         (or (not (symbol? init)) (= [] (shape init)))) :operands)
+                         (or (nil? init) (= [] (shape init)))) :operands)
         same (unify same (map (comp first shape) ports))
         extent (root same (first (shape (first ports))))
-        {:keys [region checks lambda result-dtype selected]} (compile-step program (= :scan kind))
         allocated (:dtype (values (first ports)))
-        ;; The walker narrows a literal seed to the carrier of the first
-        ;; array operand; the checker keeps the literal's own. Until core
-        ;; has one rule, a literal seed of another carrier is not staged.
-        _ (decline! (or (symbol? init) (nil? init)
-                        (= (ir/literal-dtype init) allocated))
-                    :seed-carrier {:seed init :elements allocated})
+        ;; Parameters carry the staged values' carriers, which the rule can
+        ;; make other than the checker's types.
+        slots (get-in program [:region :params])
+        program (checked/adapt-literals
+                 program
+                 {:carriers (zipmap slots (map (comp tags-of :dtype values)
+                                               (concat (when carry [init]) ports scalars)))
+                  :carry (when carry {:slot (first slots) :literal seed})})
+        carried (when carry (carriers ((:tags program) (first slots))))
+        {:keys [region checks lambda result-dtype selected]} (compile-step program (= :scan kind))
+        _ (decline! (or (not carry) (= carried result-dtype)) :carry-carrier
+                    {:carry carried :dtype result-dtype})
         ;; The lazy JIT allocates a map's rows like its first operand
         ;; (core's broadcast, against the declared type). Until it allocates
         ;; by the checked element type, a carrier change is not staged.
         _ (decline! (or (= kind :reduce) (= result-dtype allocated)) :carrier-change
                     {:kind kind :dtype result-dtype :allocated allocated})
+        ;; The walker casts the literals of broadcast and reduce! (not scan).
+        macro (when-not (= kind :scan) allocated)
+        _ (literal-route! route macro program
+                          (when seed {:value seed :carrier (tags-of carried) :elements allocated
+                                      :origin (if (= :const (:op (:init carry))) :source :capture)}))
+        init (if seed (checked/literal-value seed (tags-of carried)) init)
         i (count equations)
         id (symbol (str "e" i))
         row (symbol (str "row" i))
@@ -176,26 +252,32 @@
 
 (defn- append-scalar
   "A call outside the array regions whose operands are rank-zero staged
-  values or real literals: one scalar equation, imported, selected and
+  values or number literals: one scalar equation, imported, selected and
   guarded as a region is. Each staged operand enters the import as a fresh
-  outer binding with the checker's type of the operand expression. A
-  conversion to its own carrier is its operand, with its guard kept."
+  outer binding with the checker's type of the operand expression, and its
+  staged carrier. A conversion to its own carrier is its operand, with its
+  guard kept."
   [state env node]
   (let [operands (mapv (fn [arg]
-                         (if (= :const (:op arg))
-                           {:node arg}
+                         (if (some? (literal env arg))
+                           {:node (if (= :const (:op arg)) arg (:init (:binding (get env (:atom arg)))))}
                            (let [id (expression state env arg)
                                  t (assoc (select-keys arg [expr-type]) :atom (atom nil))]
                              {:id id :node (assoc t :op :local) :binding (assoc t :op :binding)})))
                        (:args node))
         staged (filter :binding operands)
-        {:keys [values equations]} @state
+        {:keys [values equations route]} @state
         _ (decline! (every? #(= [] (:shape (values (:id %)))) staged) :operands)
         outer (into {} (map (juxt (comp :atom :binding) :binding)) staged)
         program (checked/import-open-body [] (assoc node :args (mapv :node operands)) nil outer)
         ids (into {} (map (juxt (comp :atom :binding) :id)) staged)
         args (mapv ids (:captures program))
+        program (checked/adapt-literals
+                 program
+                 {:carriers (zipmap (get-in program [:region :params])
+                                    (map (comp tags-of :dtype values) args))})
         {:keys [region checks lambda result-dtype selected]} (compile-step program false)
+        _ (literal-route! route nil program nil)
         [_ params [_ locals [result]]] lambda
         i (count equations)
         out (symbol (str "val" i))
@@ -209,6 +291,22 @@
                                       (assoc-in [:values out] (tensor result-dtype []))))))
     (or alias out)))
 
+(defn- widen-result
+  "A rank-zero float result declared double: an exact conversion equation,
+  as checked/verify-abi adds a conversion site for a declared result."
+  [state value]
+  (let [{:keys [equations]} @state
+        i (count equations)
+        out (symbol (str "val" i))
+        lambda (list 'lambda '[s0]
+                     (list 'region [(list 'let-value 's1 :double (list 'convert {:from :float :to :double} 's0))]
+                           '[s1]))]
+    (vswap! state (fn [s] (-> s
+                              (update :equations conj (list '= (symbol (str "e" i)) [out]
+                                                            (list 'scalar {:index 'i :extent 1} [value] [] lambda)))
+                              (assoc-in [:values out] (tensor :double [])))))
+    out))
+
 (defn- expression [state env node]
   ;; The checker owns each expansion. Its generated loops are opaque here.
   (if-let [region (tc/array-region node)]
@@ -219,7 +317,10 @@
               (expression state env (:ret node)))
       :let (let [_ (decline! (not (::tc/array-region node)) :region-shape)
                  scope (reduce (fn [scope b]
-                                 (bind scope b (expression state scope (:init b))))
+                                 (let [init (:init b)]
+                                   (bind scope b (if (and (= :const (:op init)) (number? (:val init)))
+                                                   {:literal (:val init)}
+                                                   (expression state scope init)))))
                                env (:bindings node))]
              (expression state scope (:body node)))
       :invoke (append-scalar state env node)
@@ -254,9 +355,18 @@
                                (tensor (carriers tag) [])
                                (tensor (array-carriers tag) [(symbol (str "n" i))])))
                            tags)
+        arrays (set (keep array-carriers tags))
+        route {:dtype (when (::core/typed-source-entry (meta source))
+                        (dtype/infer-dtype-from-tags (:tags owner)))
+               :definition-walk? (boolean (::core/clojure-source-entry (meta source)))
+               :mixed? (< 1 (count arrays))}
         state (volatile! {:same {} :regions [] :equations [] :checks [] :selected []
-                          :values (zipmap inputs ports)})
+                          :values (zipmap inputs ports) :route route})
         result (expression state env body)
+        result (if (and (= (tensor :float []) ((:values @state) result))
+                        (= 'double (:return-tag owner)))
+                 (widen-result state result)
+                 result)
         {:keys [regions equations values checks same selected]} @state
         {:keys [shape dtype]} (values result)
         _ (decline! (and (seq equations) (not (some #{result} inputs))
@@ -291,7 +401,11 @@
   between float and double is `convert`. Returns {:program :guard!
   :regions :selected} (and :region for one), or {:declined reason …} when the
   method is outside the staged fragment. :selected is the checker's
-  method per call site (see `selected`). Call :guard! before using the
+  method per call site (see `selected`). A number literal takes the
+  carrier of the value it meets (`checked/adapt-literals`); where the lazy
+  JIT gives it another carrier, the method declines with :literal-route
+  and the case as data. A float result declared double is widened by a
+  `convert` equation. Call :guard! before using the
   program as a live specialization; bind
   sizes with ir/bind-sizes or ir/infer-sizes. `source` is a deftm Var,
   generic or backing; `:dtype` (:double or :float) selects the overload or

@@ -55,7 +55,8 @@
 (r/deftm widen [x :- Long] :- Double x)
 (r/deftm constant [x :- Double] :- Double 1)
 (r/deftm converted [x :- Double] :- Long x)
-(r/deftm mixed [b :- Boolean x :- Double] :- Double (if b x 4))
+(r/deftm mixed [b :- Boolean x :- Double k :- Long] :- Double (if b x k))
+(r/deftm literal-branch [b :- Boolean x :- Double] :- Double (if b x 4))
 (r/deftm identity-double [x :- Double] :- Double x)
 (r/deftm counted [x :- Long] :- Long
   (loop [i 0 acc x] (if (< i x) (recur (inc i) (n/+ acc x)) acc)))
@@ -105,7 +106,8 @@
 (deftest differential
   (doseq [[v inputs] [[#'constant [[0.0]]]
                       [#'widen [[0] [9007199254740993] [Long/MAX_VALUE]]]
-                      [#'mixed [[true -0.0] [false 1.0]]]
+                      [#'mixed [[true -0.0 4] [false 1.0 4]]]
+                      [#'literal-branch [[true -0.0] [false 1.0]]]
                       [#'overloaded [[-0.0] [-1.0] [Double/NaN]]]
                       [#'rounded [[0.5] [-1.5] [Double/NaN] [Double/POSITIVE_INFINITY]]]
                       [#'magnitude [[Long/MIN_VALUE] [-3] [0]]]
@@ -290,8 +292,12 @@
     (is (= 0 (count (get-in program [:region :body :exit 2 :bindings]))))
     (when jvm
       (with-redefs [raster.types.promote/type-tag (constantly nil)]
-        (is (= 2.0 (jvm true 2.0)))
-        (is (= :stale-conversion (failure #(jvm false 2.0))))))))
+        (is (= 2.0 (jvm true 2.0 4)))
+        (is (= :stale-conversion (failure #(jvm false 2.0 4)))))))
+  ;; A literal return adopts the declared carrier: no conversion site.
+  (doseq [v [#'literal-branch #'constant]
+          :let [{:keys [program]} (plan v)]]
+    (is (empty? (keep :conversion (vals (:sites program)))) (str v))))
 
 (deftest boundaries
   (doseq [v [#'converted]]

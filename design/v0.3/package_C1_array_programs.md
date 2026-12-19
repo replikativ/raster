@@ -528,6 +528,40 @@ interleaved forks, load 2 to 6):
   method (older than all of this); CLAUDE.md's 1.5 ms first-call latency
   is stale, measured about 11 ms.
 
+Literal rule in the checked route (2026-12-19):
+
+- **Done.** `checked/adapt-literals` runs between import and
+  `verify-abi`: a literal element below the carriers, a forward pass,
+  carries decided by their recurrence with bounded re-passes, defaulting
+  parents-first, then re-selection of every site whose operand carriers
+  changed. A `let`-bound constant is re-materialized per use. An
+  out-of-range literal declines `:literal-range`. A literal argument of a
+  generic with no arm for its JVM class is checked against the parameter
+  (`tc_extensions.clj`, `-invoke-special :default`). Staging stages
+  literal seeds and operands at float; a rank-zero float result declared
+  double gets a `convert` equation.
+- **Gate.** Generic and concrete float cases (seed, literal operands,
+  integer literal, `let`-bound literal in a map and a fold, scan,
+  `alpha :- T`), `par/sum` and `par/norm` at float stage and equal the
+  lazy JIT bitwise at lengths 0, 1, 17 and on special values. Every
+  double workload is unchanged. Port gate: compiler 306 tests / 8,159
+  assertions, core 259 / 3,583.
+- **Not met: a literal-seeded fold whose operation has no mixed method.**
+  TypedClojure types a fold carry by its seed, so
+  `(reduce! [m 0.0] [xs] (n/max m xs))` at float fails the checker before
+  the importer runs. `nn/softmax` and `nn/cross-entropy` at float decline
+  `:checker` for this reason. The checker's fold expansion has to type a
+  literal-seeded carry from its recurrence. Next.
+- **Debt: staging models the walker.** `stage/walker-carrier` and
+  `literal-route!` predict the carrier the lazy JIT gives each literal and
+  decline `:literal-route` (cases `:seed`, `:definition-walk`,
+  `:mixed-arrays`, `:operand`) where it differs from the rule. This
+  closes the `mixed-lit` hole. It is removed when the walker follows the
+  rule or is retired; the staged program is the specified one.
+- Not literal problems, still declined: comparisons in a region
+  (`:operation`), a literal-only map body (`:carrier-change`), a decimal
+  literal over an integer array (`:checker`).
+
 ## Not in C1
 
 * The GPU values V5–V9 (D1, D2).

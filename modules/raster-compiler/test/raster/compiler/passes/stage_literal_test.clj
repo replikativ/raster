@@ -1,0 +1,185 @@
+(ns raster.compiler.passes.stage-literal-test
+  "The literal rule on the staged route (C1): a number literal takes the
+  carrier of the value it meets. Staged and compiled methods against the
+  lazy JIT, bit for bit, and the declines where the lazy JIT computes
+  something else than the rule (research: .internal/c1/literal_rule_research.md)."
+  (:require [clojure.test :refer [deftest is]]
+            [raster.core :as r :refer [broadcast reduce! scan]]
+            [raster.numeric :as n]
+            [raster.par :as par]
+            [raster.compiler.ir.ordered :as ir]
+            [raster.compiler.jvm :as jvm]
+            [raster.compiler.passes.loops-test :as lt]
+            [raster.compiler.passes.stage :as s]
+            [raster.compiler.passes.stage-workloads :as w]))
+
+;; Research section A, generic (-g) and concrete float (-f).
+(r/deftm seed-g (All [T] [xs :- (Array T)] :- Double (reduce! [a 0.0] [xs] (n/+ a xs))))
+(r/deftm seed-f [xs :- (Array float)] :- Double (reduce! [a 0.0] [xs] (n/+ a xs)))
+(r/deftm mulc-g (All [T] [xs :- (Array T)] :- (Array T) (broadcast [xs] (n/* 0.1 xs))))
+(r/deftm mulc-f [xs :- (Array float)] :- (Array float) (broadcast [xs] (n/* 0.1 xs)))
+(r/deftm mulc-fold-g (All [T] [xs :- (Array T)] :- Double (reduce! [a 0.0] [xs] (n/+ a (n/* 0.1 xs)))))
+(r/deftm mulc-fold-f [xs :- (Array float)] :- Double (reduce! [a 0.0] [xs] (n/+ a (n/* 0.1 xs))))
+(r/deftm addc-fold-g (All [T] [xs :- (Array T)] :- Double (reduce! [a 0.0] [xs] (n/+ a (n/+ xs 1.0)))))
+(r/deftm addc-fold-f [xs :- (Array float)] :- Double (reduce! [a 0.0] [xs] (n/+ a (n/+ xs 1.0))))
+(r/deftm imul-map-g (All [T] [xs :- (Array T)] :- (Array T) (broadcast [xs] (n/* 2 xs))))
+(r/deftm imul-map-f [xs :- (Array float)] :- (Array float) (broadcast [xs] (n/* 2 xs)))
+(r/deftm let-map-g (All [T] [xs :- (Array T)] :- (Array T) (let [h 0.1] (broadcast [xs] (n/* h xs)))))
+(r/deftm let-fold-g (All [T] [xs :- (Array T)] :- Double (let [z 0.0] (reduce! [a z] [xs] (n/+ a xs)))))
+(r/deftm halved-g (All [T] [xs :- (Array T)] :- T (n/* 0.5 (reduce! [a 0.0] [xs] (n/+ a xs)))))
+(r/deftm scan-g (All [T] [xs :- (Array T)] :- (Array T) (scan [a 0.0] [xs] (n/+ a xs))))
+(r/deftm alpha-t (All [T] [alpha :- T, xs :- (Array T)] :- (Array T) (broadcast [xs] (n/* alpha xs))))
+(r/deftm near-range-g (All [T] [xs :- (Array T)] :- (Array T) (broadcast [xs] (n/* -1.0e38 xs))))
+
+;; Outside the staged fragment for reasons other than literals.
+(r/deftm relu-map-g (All [T] [xs :- (Array T)] :- (Array T) (broadcast [xs] (if (n/> xs 0.0) xs 0.0))))
+(r/deftm const-map-g (All [T] [xs :- (Array T)] :- (Array T) (broadcast [xs] 1.0)))
+;; nn/softmax's max fold: the checker types the carry by its seed (Double),
+;; and max has no [double float] method.
+(r/deftm max-fold-g (All [T] [xs :- (Array T)] :- T (reduce! [m 0.0] [xs] (n/max m xs))))
+
+;; Where the lazy JIT computes something else than the rule.
+(r/deftm let-map-f [xs :- (Array float)] :- (Array float) (let [h 0.1] (broadcast [xs] (n/* h xs))))
+(r/deftm scan-f [xs :- (Array float)] :- (Array float) (scan [a 0.0] [xs] (n/+ a xs)))
+(r/deftm widened-fold [xs :- (Array float)] :- Double (reduce! [a 0.0] [xs] (n/+ a (n/to-double xs))))
+(r/deftm alpha-d-fold [alpha :- Double, xs :- (Array float)] :- Double
+  (reduce! [a 0.0] [xs] (n/+ a (n/* alpha xs))))
+(r/deftm mixed-lit [xs :- (Array float), ys :- (Array double)] :- Double
+  (reduce! [a 0.0] [ys] (n/+ a (n/* 0.1 ys))))
+(r/deftm mixed-let [xs :- (Array float), ys :- (Array double)] :- Double
+  (let [h 0.1] (reduce! [a 0.0] [ys] (n/+ a (n/* h ys)))))
+(r/deftm long-half [xs :- (Array long)] (broadcast [xs] (n/* 0.5 xs)))
+(r/deftm scaled-sum (All [T] [xs :- (Array T)] :- Double
+                      (n/* 0.1 (n/to-double (reduce! [a 0.0] [xs] (n/+ a xs))))))
+(r/deftm overflow-g (All [T] [xs :- (Array T)] :- (Array T) (broadcast [xs] (n/* 1e40 xs))))
+(r/deftm both-carriers [xs :- (Array float), ys :- (Array double)] :- Double
+  (let [h 0.1]
+    (n/+ (n/to-double (reduce! [a 0.0] [xs] (n/+ a (n/* h xs))))
+         (reduce! [b 0.0] [ys] (n/+ b (n/* h ys))))))
+
+(defn- finite [dtype k] (cond->> (w/values k 0) (= :float dtype) (mapv float)))
+(def ^:private specials
+  {:double [##NaN -0.0 0.0 ##Inf ##-Inf 4.9e-324 1e300 -1.7e308 0.37 -2.5 3e38 -1e-310 1.25]
+   :float (mapv unchecked-float [##NaN -0.0 0.0 ##Inf ##-Inf 1.4e-45 3e38 -3.4e38 0.37 -2.5 2e19 -1e-40 1.25])})
+(defn- special [dtype k] (let [pool (specials dtype)] (mapv #(pool (mod (* 5 %) (count pool))) (range k))))
+
+(defn- equals-lazy-jit
+  "Stage and compile v at dtype; on the research inputs (17 values), lengths
+  0 and 1 and the special values, the compiled program returns the lazy
+  JIT's bits."
+  [v dtype & {:keys [scalar]}]
+  (let [{f :fn :keys [program declined] :as compiled} (jvm/compile-staged v :dtype dtype)
+        carrier (or dtype :float)]
+    (is (nil? declined) (str v " " dtype " " (pr-str (dissoc compiled :fn))))
+    (when f
+      (doseq [values [finite special] k [0 1 17]
+              :let [args (cond-> [(values carrier k)] scalar (->> (cons (first (values carrier 3))) vec))
+                    xs (lt/native program args)]]
+        (is (= (lt/bits [(apply v xs)]) (lt/bits [(apply f xs)])) (str v " " dtype " " k " " args))))))
+
+(def ^:private generic
+  [#'seed-g #'mulc-g #'mulc-fold-g #'addc-fold-g #'imul-map-g #'let-map-g #'let-fold-g
+   #'halved-g #'scan-g #'near-range-g])
+
+(deftest literals-take-the-element-carrier
+  ;; Cases 1-4 and 8 of the research, generic at float and concrete float,
+  ;; and alpha :- T.
+  (doseq [v generic] (equals-lazy-jit v :float))
+  (doseq [v [#'seed-f #'mulc-f #'mulc-fold-f #'addc-fold-f #'imul-map-f]] (equals-lazy-jit v nil))
+  (equals-lazy-jit #'alpha-t :float :scalar true)
+  ;; A float program: the fold, its seed and the literal operand are float.
+  (let [{:keys [program]} (s/stage #'mulc-fold-g {:dtype :float})
+        [_ facts [[_ _ _ [_ attrs]]]] program]
+    (is (= [:float] (:dtypes attrs)))
+    (is (instance? Float (first (:identities attrs))))
+    ;; The declared Double result is the one double value.
+    (is (= {:float 2 :double 1} (frequencies (map :dtype (vals (:values facts))))))))
+
+(deftest double-programs-are-unchanged
+  (doseq [v generic] (equals-lazy-jit v :double))
+  (equals-lazy-jit #'alpha-t :double :scalar true))
+
+(deftest par-folds-at-float
+  (doseq [v [#'par/sum #'par/norm]] (equals-lazy-jit v :float)))
+
+(deftest rounded-to-nearest
+  ;; 0.1 at float is d2f(0.1); -1.0e38 is in range; 1e40 is refused.
+  (let [{:keys [program]} (s/stage #'mulc-g {:dtype :float})
+        literals (filter #(instance? Float %) (tree-seq coll? seq (nth program 2)))]
+    (is (= [(Float/floatToRawIntBits (unchecked-float 0.1))] (mapv #(Float/floatToRawIntBits %) literals))))
+  (is (= {:declined :literal-range :literal 1e40 :carrier 'float} (s/stage #'overflow-g {:dtype :float})))
+  (is (nil? (:declined (s/stage #'overflow-g {:dtype :double})))))
+
+(defn- lazy-jit [v & args] (let [y (apply v args)] (if (number? y) y (vec y))))
+(def ^:private xf (mapv float (w/values 17 0)))
+(def ^:private xd (w/values 17 0))
+
+(deftest literal-route-declines
+  ;; (i) A concrete method with only array parameters is walked once, without
+  ;; an element dtype: a literal outside the broadcast body stays double.
+  (is (= (lt/bits [(lazy-jit let-map-f (float-array xf))])
+         (lt/bits [(mapv #(unchecked-float (* 0.1 (double %))) xf)])))
+  (is (not= (lt/bits [(lazy-jit let-map-f (float-array xf))])
+            (lt/bits [(mapv #(unchecked-float (* (float 0.1) %)) xf)])))
+  (is (= {:declined :literal-route :case :definition-walk :literal 0.1 :carrier 'float :walker 'double}
+         (s/stage #'let-map-f)))
+  ;; ... and so does a scan seed, which the typed macros do not cast.
+  (is (= (lt/bits [(mapv unchecked-float (rest (reductions #(+ %1 (double %2)) 0.0 xf)))])
+         (lt/bits [(lazy-jit scan-f (float-array xf))])))
+  (is (not= (lt/bits [(rest (reductions #(unchecked-float (+ %1 %2)) (float 0.0) xf))])
+            (lt/bits [(lazy-jit scan-f (float-array xf))])))
+  (is (= {:declined :literal-route :case :definition-walk :literal 0.0 :carrier 'float :walker 'double}
+         (s/stage #'scan-f)))
+  ;; (ii) A literal seed whose update is wider than the elements: the rule
+  ;; folds in double, the lazy JIT stamps the seed float.
+  (is (not= (reduce #(+ %1 (double %2)) 0.0 xf) (lazy-jit widened-fold (float-array xf))))
+  (is (= {:declined :literal-route :case :seed :literal 0.0 :carrier 'double :walker 'float}
+         (s/stage #'widened-fold)))
+  (is (not= (reduce #(+ %1 (* 0.1 (double %2))) 0.0 xf) (lazy-jit alpha-d-fold 0.1 (float-array xf))))
+  ;; A Double scalar times a float element is a mixed operation, refused
+  ;; before the seed is compared.
+  (is (= {:declined :operation :op 'raster.numeric/* :tags '[double float] :return-tag 'double}
+         (s/stage #'alpha-d-fold)))
+  ;; (iii) Arrays of two carriers: the walker narrows a literal used with the
+  ;; double array to float (method-wide). The rule's fold is in double.
+  (doseq [v [#'mixed-lit #'mixed-let]]
+    (is (= 3.162000073939562 (lazy-jit @v (float-array xf) (double-array xd))) (str v))
+    (is (= {:declined :literal-route :case :mixed-arrays :literal 0.1 :carrier 'double :walker 'float}
+           (s/stage v)) (str v)))
+  (is (= 3.162 (reduce #(+ %1 (* 0.1 %2)) 0.0 xd)))
+  ;; (iv) A decimal literal over an integer array: the walker casts it to
+  ;; long (zeros); the checked route does not reach staging.
+  (is (= [0 0 0] (lazy-jit long-half (long-array [1 2 3]))))
+  (is (= :checker (:declined (s/stage #'long-half))))
+  ;; A decimal literal that meets a double value in a float method: the
+  ;; walker narrows the call argument, the rule keeps it double.
+  (is (= {:declined :literal-route :case :operand :literal 0.1 :carrier 'double :walker 'float}
+         (s/stage #'scaled-sum {:dtype :float})))
+  (is (nil? (:declined (s/stage #'scaled-sum {:dtype :double})))))
+
+(deftest let-bound-literal-adapts-per-use
+  ;; The rule multiplies h by a float element in float and by a double
+  ;; element in double. The walker narrows h method-wide: case (iii).
+  (let [lazy (lazy-jit both-carriers (float-array xf) (double-array xd))
+        rule (+ (double (reduce #(unchecked-float (+ %1 (unchecked-float (* (float 0.1) %2)))) (float 0.0) xf))
+                (reduce #(+ %1 (* 0.1 %2)) 0.0 xd))
+        staged (with-redefs-fn {#'s/literal-route! (fn [& _])}
+                 #(s/stage #'both-carriers))]
+    (is (= {:declined :literal-route :case :mixed-arrays :literal 0.1 :carrier 'double :walker 'float}
+           (s/stage #'both-carriers)))
+    (is (= [rule] (ir/interpret (:program staged) [xf xd])))
+    (is (not= lazy rule))
+    (is (= #{:float :double}
+           (set (keep #(when (and (seq? %) (= 'let-value (first %))) (nth % 2))
+                      (tree-seq coll? seq (nth (:program staged) 2))))))))
+
+(deftest outside-the-fragment-for-other-reasons
+  ;; Comparisons are not admitted as region operations yet.
+  (is (= {:declined :operation :op 'raster.numeric/> :tags '[float float] :return-tag 'boolean}
+         (s/stage #'relu-map-g {:dtype :float})))
+  ;; A literal-only map body meets nothing: double, against float rows.
+  (is (= {:declined :carrier-change :kind :map :dtype :double :allocated :float}
+         (s/stage #'const-map-g {:dtype :float})))
+  ;; The checker types a fold carry by its seed, not by its recurrence.
+  (is (= :checker (:declined (s/stage #'max-fold-g {:dtype :float}))))
+  (is (nil? (:declined (s/stage #'max-fold-g {:dtype :double})))))

@@ -25,8 +25,8 @@
     (reduce! [a 0.0] [xs] (n/+ a xs))))
 (r/deftm mixed [xs :- (Array float)] :- Double
   (reduce! [a 0.0] [xs] (n/+ a (double xs))))
-(r/deftm implicit [xs :- (Array float)] :- Double
-  (reduce! [a 0.0] [xs] (n/+ a xs)))
+(r/deftm implicit [xs :- (Array float) y :- Double] :- Double
+  (reduce! [a y] [xs] (n/+ a xs)))
 (r/deftm from-long [xs :- (Array double)] :- Double
   (n/+ (reduce! [a 0.0] [xs] (n/+ a xs)) (n/to-double 3)))
 (r/deftm host-root [xs :- (Array double)] :- Double
@@ -96,8 +96,9 @@
   (let [{:keys [declined host]} (stage #'mixed)]
     (is (= [:static-signature 'doubleCast ["java.lang.Object"]]
            [declined (:method host) (:operands host)])))
-  ;; An implicit mixed operation selects the [double float] method of +.
-  ;; It is not homogeneous, so it is never silently converted.
+  ;; An implicit mixed operation of a double value selects the [double
+  ;; float] method of +. It is not homogeneous, so it is never silently
+  ;; converted. (A literal seed takes the element carrier instead.)
   (is (= {:declined :operation :op 'raster.numeric/+ :tags '[double float] :return-tag 'double}
          (stage #'implicit)))
   (let [v (r/resolve-deftm-var #'w/chain)
@@ -127,10 +128,12 @@
         backing (stage (r/resolve-deftm-var #'par/axpy {:dtype :double}))]
     (is (= '[n1] (ir/sizes (:program generic))))
     (is (= (:program generic) (:program backing))))
-  ;; At float the bare 0.0 seed is a Double to the checker: sum folds a
-  ;; mixed [double float] `+`, dot-product keeps host arithmetic.
-  (is (= {:declined :operation :op 'raster.numeric/+ :tags '[double float] :return-tag 'double}
-         (stage #'par/sum {:dtype :float})))
+  ;; At float the bare 0.0 seed of sum takes the element carrier: a float
+  ;; fold, as the lazy JIT's. dot-product keeps host arithmetic.
+  (let [{:keys [program guard!]} (stage #'par/sum {:dtype :float})]
+    (guard!)
+    (doseq [k [0 1 17] :let [xs (mapv float (w/values k 0))]]
+      (is (= (bits (jvm #'par/sum [(float-array xs)])) (bits (ir/interpret program [xs]))) (str k))))
   (is (= {:declined :descriptor :op :static-call}
          (select-keys (stage #'par/dot-product {:dtype :float}) [:declined :op]))))
 
@@ -249,11 +252,13 @@
   (is (= {:declined :carrier-change :kind :map :dtype :float :allocated :double} (stage #'narrow))))
 
 (deftest literal-seed-of-another-carrier-declines
-  ;; The checked method folds in double. The lazy JIT does not return that
-  ;; fold (the walker narrows the 0.0 seed to the element carrier).
+  ;; The rule folds in double: the seed takes the carrier of the update. The
+  ;; lazy JIT does not return that fold (the walker narrows the 0.0 seed to
+  ;; the element carrier).
   (let [xs (mapv float (w/values 17 0))]
     (is (not= (reduce #(+ %1 (double %2)) 0.0 xs) (widened-seed (float-array xs)))))
-  (is (= {:declined :seed-carrier :seed 0.0 :elements :float} (stage #'widened-seed))))
+  (is (= {:declined :literal-route :case :seed :literal 0.0 :carrier 'double :walker 'float}
+         (stage #'widened-seed))))
 
 (deftest conversion-admission
   ;; A conversion site is admitted only for the one generic function that

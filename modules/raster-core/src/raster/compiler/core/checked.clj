@@ -69,33 +69,56 @@
                 :static-signature n)
       m)))
 
+(defn- literal-node?
+  "A number constant of the source: a literal without precision of its own."
+  [n]
+  (and (= :const (:op n)) (contains? n :val) (number? (:val n)) (ir/scalar-literal? (:val n))))
+
 (defn import-open-body
   "Import checked lexical binders and a body. Only supplied outer bindings
-  may be captured. Append a parameter at its first lexical use."
+  may be captured. Append a parameter at its first lexical use. Number
+  constants are recorded in :literals, by slot, with their origin: :source,
+  or :capture for a `let`-bound constant of an outer binding. A `let`-bound
+  constant is a literal: each use is a fresh constant slot."
   [params body loop-id outer]
   (let [tags (volatile! [])
         captures (volatile! [])
         slots (volatile! {})
-        sites (volatile! {})]
+        sites (volatile! {})
+        literals (volatile! {})]
     (letfn [(id! [node]
               (let [i (count @tags)]
                 (vswap! tags conj (inf/checked-node-tag node))
                 i))
-            (bind [env b id]
+            (binder! [env b]
               (require! (and (= :binding (:op b)) (instance? clojure.lang.Atom (:atom b))
-                             (not (contains? env (:atom b)))) :binder b)
+                             (not (contains? env (:atom b)))) :binder b))
+            (bind [env b id]
+              (binder! env b)
               (assoc env (:atom b) id))
-            (local [env n]
-              (let [key (:atom n)]
-                (or (get env key) (get @slots key)
-                    (when-let [b (outer key)]
-                      (require! (and (= :binding (:op b)) (identical? key (:atom b))
-                                     (instance? clojure.lang.Atom key)) :binder n)
-                      (let [slot (id! b)]
-                        (vswap! slots assoc key slot)
-                        (vswap! captures conj key)
-                        slot))
-                    (require! false :unbound n))))
+            (constant! [out n origin]
+              (let [v (:val n) id (id! n)]
+                (require! (and (contains? n :val) (ir/scalar-literal? v)) :literal n)
+                (when (number? v) (vswap! literals assoc id origin))
+                (vswap! out conj [id [:const v]])
+                id))
+            (local [env out n]
+              (let [key (:atom n) bound (get env key)]
+                (cond
+                  (map? bound) (constant! out (:literal bound) :source)
+                  bound bound
+                  :else
+                  (or (get @slots key)
+                      (when-let [b (outer key)]
+                        (require! (and (= :binding (:op b)) (identical? key (:atom b))
+                                       (instance? clojure.lang.Atom key)) :binder n)
+                        (if (and (= :let (:local b)) (literal-node? (:init b)))
+                          (constant! out (:init b) :capture)
+                          (let [slot (id! b)]
+                            (vswap! slots assoc key slot)
+                            (vswap! captures conj key)
+                            slot)))
+                      (require! false :unbound n)))))
             (expr [env out n target-id]
               ;; A value has one continuation, shared by all of its exits.
               ;; No recur may cross it, including a zero-argument recur.
@@ -107,14 +130,14 @@
                 (import-node env out n target-id)))
             (import-node [env out n target-id]
               (case (:op n)
-                :local (local env n)
-                :const (let [v (:val n) id (id! n)]
-                         (require! (and (contains? n :val) (ir/scalar-literal? v)) :literal n)
-                         (vswap! out conj [id [:const v]])
-                         id)
+                :local (local env out n)
+                :const (constant! out n :source)
                 :do (do (doseq [s (:statements n)] (expr env out s nil))
                         (expr env out (:ret n) target-id))
-                :let (let [scope (reduce (fn [e b] (bind e b (expr e out (:init b) nil)))
+                :let (let [scope (reduce (fn [e b]
+                                           (if (literal-node? (:init b))
+                                             (do (binder! e b) (assoc e (:atom b) {:literal (:init b)}))
+                                             (bind e b (expr e out (:init b) nil))))
                                          env (:bindings n))]
                        (expr scope out (:body n) target-id))
                 :if [:if (expr env out (:test n) nil)
@@ -154,7 +177,7 @@
             region {:params (into (mapv #(get env (:atom %)) params) (map @slots) @captures)
                     :body result}]
         (require! (= (set (keys @sites)) (ir/validate! region)) :sites body)
-        {:region region :tags @tags :sites @sites :captures @captures}))))
+        {:region region :tags @tags :sites @sites :captures @captures :literals @literals}))))
 
 (defn import-body [params body loop-id]
   (dissoc (import-open-body params body loop-id {}) :captures))
@@ -164,6 +187,251 @@
                  (not (:variadic? ast))) :method ast)
   (let [{:keys [params body loop-id]} (first (:methods ast))]
     (import-body params body loop-id)))
+
+;; Literal adaptation. A number literal has no precision of its own. It
+;; takes the carrier of the value it meets: the other operands of its call,
+;; the other branch of its `if`, the recurrence of the carry it seeds, the
+;; parameter or declared result it is passed to. A literal that meets only
+;; literals stays one; a literal that meets nothing is `double` (decimal) or
+;; `long` (integer). A decimal literal never takes an integer carrier.
+
+(def ^:private rank '{int 1 long 2 float 3 double 4})
+
+(def ^:private class-tags
+  (into {} (keep (fn [t] (when-let [c (types/tag->java-class t)] [c t]))) (keys rank)))
+
+(defn- lit? [k] (map? k))
+
+(defn- default-carrier [k] (if (= :decimal (:lit k)) 'double 'long))
+
+(defn- fit
+  "The carrier a literal of kind k takes when it meets carrier c."
+  [k c]
+  (if (and (= :decimal (:lit k)) (#{'int 'long} c)) 'double c))
+
+(defn- join-carriers
+  "One carrier, or the numeric carrier a set of numeric carriers promotes to."
+  [cs]
+  (let [cs (distinct cs)]
+    (cond (= 1 (count cs)) (first cs)
+          (and (seq cs) (every? rank cs)) (apply max-key rank cs))))
+
+(defn literal-value
+  "The literal v at carrier c, rounded to nearest (`l2f`, `l2d`, `d2f`).
+  A finite literal that becomes infinite, or a nonzero literal that becomes
+  zero, is refused with {:declined :literal-range :literal v :carrier c}."
+  [v c]
+  (let [x (case c
+            double (double v)
+            float (unchecked-float v)
+            long (when (instance? Long v) v)
+            int (when (and (instance? Long v) (<= Integer/MIN_VALUE v Integer/MAX_VALUE)) (int v))
+            nil)
+        d (double v)]
+    (when-not (and (some? x)
+                   (or (not (Double/isFinite d))
+                       (and (Double/isFinite (double x)) (= (zero? d) (zero? (double x))))))
+      (throw (ex-info "Outside checked frontend fragment"
+                      {:declined :literal-range :literal v :carrier c})))
+    x))
+
+(defn- call-return
+  "The declared result of the registered method selected for exactly these
+  argument carriers, or nil."
+  [var args]
+  (when (and (var? var) (every? some? args))
+    (let [sig (binding [*ns* (:ns (meta var))]
+                (inf/registered-call-signature (symbol var) args))]
+      (when (= args (:tags sig)) (:return-tag sig)))))
+
+(defn- parameter-carriers
+  "The literal operands take the parameters they are passed to, when all
+  methods whose other parameters are the operands' carriers agree on them."
+  [var ks]
+  (let [methods (some-> (meta var) ::core/dispatch-table deref (get (count ks)))
+        candidates (distinct
+                    (for [{:keys [tags]} methods
+                          :when (every? true? (map (fn [t k] (if (lit? k)
+                                                               (boolean (and (rank t) (= t (fit k t))))
+                                                               (= t k)))
+                                                   tags ks))]
+                      tags))]
+    (when (= 1 (count candidates)) (vec (first candidates)))))
+
+(defn- operand-carriers
+  "Carriers of a call's operands when some are literals."
+  [var ks]
+  (let [c (join-carriers (filter rank (remove lit? ks)))
+        at (fn [f] (mapv #(if (lit? %) (f %) %) ks))]
+    (or (when c (let [args (at #(fit % c))] (when (call-return var args) args)))
+        (parameter-carriers var ks)
+        (at default-carrier))))
+
+(defn- literal-pass
+  "One forward pass. `fixed` holds the carriers already decided for literal
+  slots and literal-seeded carries. Returns each slot's kind (a carrier, or
+  {:lit :decimal|:integer}), the carriers each literal value meets
+  (:demands), the parts of literal-only calls and joins, and the
+  undecided carries with their recurrences."
+  [{:keys [region tags sites literals]} {:keys [result carry carriers]} fixed]
+  (let [kinds (volatile! {}) demands (volatile! {}) parts (volatile! {})
+        carries (volatile! {})]
+    (letfn [(kind [id] (get @kinds id))
+            (demand! [id c] (when (rank c) (vswap! demands update id (fnil conj #{}) c)))
+            (meet! [id c] (let [k (kind id)] (when (lit? k) (demand! id (fit k c)))))
+            (literal-kind [ids]
+              {:lit (if (some #(= :decimal (:lit (kind %))) ids) :decimal :integer)})
+            (unchanged? [ids] (= (map kind ids) (map tags ids)))
+            (join! [id ids]
+              (let [ks (map kind ids)]
+                (cond
+                  (unchanged? ids) (tags id)
+                  (every? lit? ks) (do (vswap! parts assoc id {:join ids}) (literal-kind ids))
+                  :else (let [c (or (join-carriers (remove lit? ks)) (tags id))]
+                          (doseq [i ids] (meet! i c))
+                          c))))
+            (call! [id site-key args]
+              (let [{:keys [var method]} (sites site-key)
+                    ks (mapv kind args)]
+                (cond
+                  method (do (doseq [[i p] (map vector args (.getParameterTypes ^java.lang.reflect.Method method))]
+                               (when-let [c (class-tags p)] (meet! i c)))
+                             (tags id))
+                  (and (seq ks) (every? lit? ks) (rank (tags id)))
+                  (do (vswap! parts assoc id {:call var :args args})
+                      {:lit (if (#{'float 'double} (tags id)) :decimal :integer)})
+                  (some lit? ks)
+                  (let [cs (operand-carriers var ks)]
+                    (doseq [[i k c] (map vector args ks cs)] (when (lit? k) (demand! i c)))
+                    (or (call-return var cs) (tags id)))
+                  (unchanged? args) (tags id)
+                  :else (or (call-return var ks) (tags id)))))
+            (carry! [s k]
+              (if-let [c (fixed s)]
+                c
+                (do (vswap! carries assoc s {:kind k :recurs []}) k)))
+            (recur! [s i]
+              (if (lit? (kind s))
+                (vswap! carries update-in [s :recurs] conj i)
+                (meet! i (kind s))))
+            (block [{:keys [bindings exit]} ret target]
+              (doseq [[id [op arg ids]] bindings]
+                ;; Compute the kind before recording it: a block records its own.
+                (let [k (case op
+                          :const (if (contains? literals id)
+                                   (or (fixed id) {:lit (if (integer? arg) :integer :decimal)})
+                                   (tags id))
+                          :block (let [out (volatile! [])]
+                                   (block arg out nil)
+                                   (join! id @out))
+                          :call (call! id arg ids))]
+                  (vswap! kinds assoc id k)))
+              (let [[op a yes no] exit]
+                (case op
+                  :return (vswap! ret conj a)
+                  :if (do (block yes ret target) (block no ret target))
+                  :loop (let [[_ slots inits body] exit]
+                          (doseq [[s i] (map vector slots inits)
+                                  :let [k (kind i)]]
+                            (let [k (cond (lit? k) (carry! s k)
+                                          (unchanged? [i]) (tags s)
+                                          :else k)]
+                              (vswap! kinds assoc s k))
+                            (when (fixed s) (meet! i (fixed s))))
+                          (block body ret slots))
+                  :recur (doseq [[s i] (map vector target a)] (recur! s i)))))]
+      (doseq [p (:params region)]
+        (vswap! kinds assoc p (or (get carriers p) (tags p))))
+      (when-let [v (:literal carry)]
+        (let [k (carry! (:slot carry) {:lit (if (integer? v) :integer :decimal)})]
+          (vswap! kinds assoc (:slot carry) k)))
+      (let [ret (volatile! [])]
+        (block (:body region) ret (:params region))
+        (doseq [i @ret]
+          (cond carry (recur! (:slot carry) i)
+                result (meet! i result))))
+      {:kinds @kinds :demands @demands :parts @parts :carries @carries})))
+
+(defn- settle
+  "Decide every remaining literal from the carriers it meets, parents
+  first: a literal-only call is materialized at its consumer's carrier when
+  a method there returns it, a literal join passes the carrier to its
+  branches, and a literal nothing constrains defaults."
+  [{:keys [kinds demands parts]} fixed]
+  (let [demands (volatile! demands) out (volatile! fixed) terms (volatile! #{})]
+    (doseq [id (sort > (keys kinds))
+            :let [k (kinds id)]
+            :when (lit? k)]
+      (let [c (some->> (seq (@demands id)) join-carriers (fit k))
+            pass! (fn [ids cs] (doseq [[i a] (map vector ids cs)]
+                                 (vswap! demands update i (fnil conj #{}) a)))]
+        (if-let [{:keys [call args join]} (parts id)]
+          (do (when call (vswap! terms into args))
+              (when c
+                (if call
+                  (let [cs (mapv #(fit (kinds %) c) args)]
+                    (when (= c (call-return call cs)) (pass! args cs)))
+                  (pass! join (map #(fit (kinds %) c) join)))))
+          (vswap! out assoc id (or c (default-carrier k))))))
+    [@out @terms]))
+
+(defn- map-constants [f {:keys [bindings exit]}]
+  {:bindings (mapv (fn [[id [op arg ids :as rhs]]]
+                     [id (case op
+                           :const [:const (f id arg)]
+                           :block [:block (map-constants f arg)]
+                           rhs)])
+                   bindings)
+   :exit (let [[kind arg a b] exit]
+           (case kind
+             :if [:if arg (map-constants f a) (map-constants f b)]
+             :loop [:loop arg a (map-constants f b)]
+             exit))})
+
+(defn adapt-literals
+  "Give each literal of an imported program its carrier (see above) and
+  re-type the slots that depend on it. A carry seeded by a literal starts as
+  a literal and takes the carrier of its recurrence: one more pass per
+  decided carry. Options: :result, the declared result carrier (the
+  consumer of a returned literal); :carry {:slot :literal}, a parameter
+  that is a fold carry whose recurrence is the region's result, seeded by
+  the number :literal (nil for a value); :carriers {slot carrier}, the
+  actual carriers of parameter slots. Converts the constants and returns
+  the program with :tags and :region updated and :literals as
+  {slot {:value :carrier :origin :term}} (:term when the literal was an
+  operand of a literal-only call)."
+  [{:keys [region tags literals] :as program} opts]
+  (loop [fixed {} passes 0]
+    (require! (<= passes (count tags)) :literal-carry nil)
+    (let [{:keys [kinds demands carries] :as pass} (literal-pass program opts fixed)]
+      (if (seq carries)
+        (let [decided (into {} (keep (fn [[s {:keys [kind recurs]}]]
+                                       (when-let [c (join-carriers
+                                                     (concat (demands s)
+                                                             (filter rank (remove lit? (map kinds recurs)))))]
+                                         [s (fit kind c)])))
+                            carries)]
+          (recur (merge fixed (if (seq decided)
+                                decided
+                                (update-vals carries (comp default-carrier :kind))))
+                 (inc passes)))
+        (let [[fixed terms] (settle pass fixed)
+              {:keys [kinds]} (literal-pass program opts fixed)
+              _ (require! (not-any? lit? (vals kinds)) :literal nil)
+              values (volatile! {})
+              region (update region :body
+                             (partial map-constants
+                                      (fn [id v]
+                                        (if (contains? literals id)
+                                          (do (vswap! values assoc id v)
+                                              (literal-value v (kinds id)))
+                                          v))))]
+          (assoc program :region region
+                 :tags (reduce-kv assoc tags kinds)
+                 :literals (into {} (map (fn [[id v]]
+                                           [id {:value v :carrier (kinds id) :origin (literals id)
+                                                :term (contains? terms id)}]))
+                                 @values)))))))
 
 (defn- conversion-site [from to arg result]
   ;; Admit an exact declared conversion only. In particular, do not
@@ -176,13 +444,16 @@
     {:var #'promote/convert :conversion [from to] :token token
      :arguments [arg] :result result :dispatch-tags (:tags entry)}))
 
-(defn verify-abi [{:keys [tags region sites] :as program} m]
+(defn verify-abi [program m]
   (let [params (::core/deftm-tags m) ret (::core/return-tag m)
+        _ (require! (and (= params (mapv (:tags program) (:params (:region program))))
+                         (<= (count params) 20)
+                         (every? some? (::core/deftm-annotations m))
+                         (every? boundary-classes (conj (vec params) ret))) :signature nil)
+        ;; A returned literal adopts the declared carrier.
+        {:keys [tags region sites] :as program} (adapt-literals program {:result ret})
         carriers (volatile! tags)
         calls (volatile! sites)]
-    (require! (and (= params (mapv tags (:params region))) (<= (count params) 20)
-                   (every? some? (::core/deftm-annotations m))
-                   (every? boundary-classes (conj (vec params) ret))) :signature nil)
     (letfn [(adapt [expected join {:keys [bindings exit] :as block}]
               (doseq [[id [op v]] bindings]
                 (case op

@@ -47,7 +47,8 @@
    :tests [raster.compiler.core.resolved-test raster.compiler.core.resolved-dispatch-test]}
   {:owner :b2/checked-importer
    :sources [raster.compiler.core.checked]
-   :tests [raster.compiler.core.checked-test raster.compiler.core.checked-jvm raster.compiler.core.checked-jvm-test]}]
+   :tests [raster.compiler.core.checked-test raster.compiler.core.checked-jvm raster.compiler.core.checked-jvm-test
+           raster.compiler.core.literal-test]}]
  :pending-splits
  {raster.core "Separate declarations, generated entry points and execution."
   raster.compiler.core.inference "Separate checker evidence, call selection and legacy inference."
@@ -79,7 +80,8 @@
            :tests [raster.compiler.passes.derivative-test]}
           {:owner :c1/stage
            :sources [raster.compiler.passes.stage]
-           :tests [raster.compiler.passes.stage-test raster.compiler.passes.stage-workloads]}
+           :tests [raster.compiler.passes.stage-test raster.compiler.passes.stage-workloads
+                   raster.compiler.passes.stage-literal-test]}
           {:owner :c1/loops
            :sources [raster.compiler.passes.loops]
            :tests [raster.compiler.passes.loops-test raster.compiler.passes.loops-staged-test]}
