@@ -108,7 +108,8 @@ retired from the root tree only when its workload passes on the new path.
 | Family (inherited source) | Returns in |
 | --- | --- |
 | `broadcast`, `reduce!`, `scan`, `gather`, `scatter!` | C1 slices 1–3 |
-| `map-void!` and other writes to caller-owned arrays (`effect-map`) | C1 slice 2 |
+| Whole-array writes to caller-owned arrays (`map-void!` with one result per lane) | C1 slice 2 (destinations) |
+| Masked and indexed writes (`effect-map` with a conflict contract) | D1, with the finite-volume code that uses them |
 | Array regions under host `loop` and `if` (`structured_control_route`) | C1 slice 2 |
 | Map–map, map–reduce, write–read and scan fusion (`typed_soac_fusion`, `write_read_fuse`) | C1 slice 2 |
 | JVM SIMD (`par_simd`, `segop_simd`) | C1 slice 3 |
@@ -416,6 +417,72 @@ Owed from 1.1: comparisons and flag carriers; unary minus; the operation
 table sits in `raster-core` under `backend.intrinsics`, so `ir.scalar-op`
 reads against R2's direction by name (it becomes an op-descriptor facet);
 the experimental C lowering knows only `+` and `*` and declines the rest.
+
+Decided with the user (2026-12-19):
+
+- **Host control goes into the checked route** (the spec's V3): the
+  checker and importer admit `loop` and `if` around array operations, and
+  the loop is data for storage placement and for reverse AD. Staged
+  islands spliced into walker-route code are not built. The ODE and
+  train-step gates wait for the checker coverage this needs.
+- **A destination is spelled as a destination argument of `broadcast`.**
+  This is an addition to the core language.
+- **`effect-map` moves to D1.** Its users are the masked and indexed
+  writes of the finite-volume code. Whole-array writes are covered by
+  destinations.
+- **A literal does not fix the precision of generic code.** The proposal
+  "a literal keeps its JVM type" is rejected: a method written once must
+  stay in `float` when it is compiled for `float`, and a bare `0.0` seed
+  or constant must not widen it to `double`. That was the reason for the
+  bytecode backend in the first place. The rule for literals is therefore
+  the walker's adaptation, written down and implemented by the checker;
+  its exact statement follows the research below.
+- **Still open: `raster.numeric` calls in the lazy JIT.** The cost is
+  inherited, not new: on `main` the typed interface also returns `Object`
+  (`src/raster/core.clj:1015`, "interface contract"), and `raster.par`
+  avoided it by spelling its loops with host arithmetic.
+- **Still open: unequal lengths** at the compiled entry.
+
+Research for the literal rule (Opus, 2026-12-19; probes under
+`.internal/c1/lit_*`, 22 cases at four signatures, compared by raw bits):
+
+- **The walker has four mechanisms and no stated rule.** The typed macros
+  cast every number in a `broadcast` or `reduce!` body to the first
+  array's carrier (`typed_macros.clj:135`, `:177`; not `scan`); a
+  method-wide element dtype narrows `Double` literals in bindings, seeds
+  and call arguments (`walker.clj:796`, `:1099`, `:1422`); a loop slot is
+  widened after the fact (`walker.clj:828`); and a concrete method with
+  only array parameters is walked at definition time without the dtype
+  (`core.clj:243`).
+- **Its consistent results are what the library relies on**: generic
+  code at float computes in float. 210 `(All [T])` methods contain a bare
+  decimal literal; `nn/softmax`, `nn/cross-entropy`, `par/sum`, `norm`
+  and `dot-product` at float equal hand-written float folds bitwise.
+- **Its side effects are bugs**: a decimal literal over an integer array
+  becomes `(long 0.5)`, so the result is zeros; a fold whose update is
+  double but whose seed is stamped float rounds the accumulator to float
+  before every add; a method with a float and a double array narrows
+  literals used only with the double array; a concrete array-only method
+  gives different bits on the lazy route and `compile-aot`; an `if`
+  branch literal makes a scalar method return `Float` or a boxed
+  `Double` by branch; a second `reduce!` accumulator is silently dropped.
+- **A hole in staging**: for `[xs :- (Array float), ys :- (Array double)]`
+  with a literal used on `ys`, `stage` accepts the program and the lazy
+  JIT returns other bits. `:seed-carrier` does not see it.
+- **Proposed rule** (to be confirmed by the user): a number literal has
+  no precision of its own. It takes the carrier of the value it is
+  combined with (the other operands of its operation, the other branch of
+  its `if`, the update of the fold it seeds, the parameter or declared
+  result it is passed to), rounded to nearest. A literal that meets
+  nothing becomes `double` or `long`. A decimal literal never takes an
+  integer carrier. A finite literal that would become infinite, or a
+  nonzero one that would become zero, is refused at compile time.
+- **Result type of a map**: the body's carrier after adaptation; the
+  declared type is checked against it, not converted at the store.
+- **Size**: about 270–350 source lines (a literal element in the
+  importer's carrier lattice with one re-pass for carries, a handler so a
+  literal argument to an `(All [T])` callee unifies, the map allocation)
+  and 150–250 test lines.
 
 ## Not in C1
 
