@@ -1,9 +1,12 @@
 (ns raster.runtime.callsites
   "MutableCallSite registry for invokedynamic dispatch.
 
-  Each .invk call on a deftm -impl var is linked via invokedynamic to a
-  MutableCallSite. The JIT treats the callsite target as a compile-time
-  constant and can inline through it — zero runtime check on the hot path.
+  Compiled typed calls read the root of their global implementation Var
+  through an invokedynamic site whose target is the current root as a
+  constant (`root-bootstrap`). The receiver is still read before the operands
+  and invoked through its interface. The JIT treats the target as a
+  compile-time constant: no volatile root load and no receiver class check
+  remain on the hot path. `bootstrap` links older callers to compute_prim.
 
   On REPL redefinition, registered callsites are invalidated via
   setTarget() + syncAll(), triggering C2 deoptimization and recompilation
@@ -14,11 +17,15 @@
   not a concurrent world-age guarantee.
 
   Start a fresh process after upgrading: the defonce registry's type changed."
-  (:import [java.lang.invoke ConstantCallSite MutableCallSite MethodHandle MethodHandles
+  (:import [java.lang.classfile ClassFile ClassBuilder CodeBuilder]
+           [java.lang.constant ClassDesc ConstantDescs DirectMethodHandleDesc$Kind
+                               MethodHandleDesc MethodTypeDesc]
+           [java.lang.invoke ConstantCallSite MutableCallSite MethodHandle MethodHandles
             MethodHandles$Lookup MethodType]
            [java.lang.ref WeakReference]
            [java.util WeakHashMap]
-           [clojure.lang Var RT]))
+           [java.util.function Consumer]
+           [clojure.lang DynamicClassLoader Var RT]))
 
 ;; Weak keys must not be reachable through their values. In particular, neither
 ;; the Var nor a MethodType (which can retain generated classes) is stored in an
@@ -26,19 +33,22 @@
 ;; Lock order is always Var -> registry. Registry critical sections only prune
 ;; and update references, never build handles, call watches, or publish targets.
 (defonce ^:private registry (WeakHashMap.))
+;; Receiver sites of `root-bootstrap`, keyed and pruned like `registry`. They
+;; share its watch, lock order and invalidation, but relink to a constant root.
+(defonce ^:private root-registry (WeakHashMap.))
 
 (declare invalidate!)
 
 (defn- root-changed! [_key reference _old-root new-root]
   (invalidate! reference new-root))
 
-(defn- register-reference! [^Var impl-var ^MutableCallSite site]
+(defn- register-reference! [^WeakHashMap registry ^Var impl-var ^MutableCallSite site]
   (locking registry
     (.put registry impl-var
           (conj (into [] (filter #(.get ^WeakReference %)) (.get registry impl-var))
                 (WeakReference. site)))))
 
-(defn- live-sites! [^Var impl-var]
+(defn- live-sites! [^WeakHashMap registry ^Var impl-var]
   (locking registry
     (let [[references sites]
           (reduce (fn [[references sites] ^WeakReference reference]
@@ -101,7 +111,7 @@
     ;; Installing the shared watch is outside the registry lock. It retains no
     ;; reference to impl-var beyond Var's own watch table.
     (add-watch impl-var ::root-change root-changed!)
-    (register-reference! impl-var site)
+    (register-reference! registry impl-var site)
     (relink-site! site (.getRawRoot impl-var))
     (MutableCallSite/syncAll (into-array MutableCallSite [site])))
   site)
@@ -140,15 +150,100 @@
           (.dynamicInvoker site)
           (.asType unbox (MethodType/methodType carrier ^Class Object))))))))
 
+(defn- relink-root! [^MutableCallSite site root]
+  ;; Any root, including nil and Var$Unbound, is a valid constant. The caller's
+  ;; checkcast and invocation fail exactly as on a direct getRawRoot read.
+  (.setTarget site (MethodHandles/constant Object root)))
+
 (defn invalidate!
   "Relink every live registered site from the Var's current raw root.
    The notification argument is advisory only: a delayed notification cannot
    reinstall an older root. Failed sites are synchronized and retained so a
-   later valid root can repair them. Core's explicit lazy-JIT invalidation stays."
+   later valid root can repair them. Core's explicit lazy-JIT invalidation stays.
+
+   Runs under the Var monitor, which root mutation also holds while it
+   notifies. Every target is set before the one syncAll; a concurrent caller
+   reads one target and so invokes either the old or the new root."
   [^Var impl-var _new-impl]
   (locking impl-var
-    (let [sites (live-sites! impl-var)
+    (let [sites (live-sites! registry impl-var)
+          roots (live-sites! root-registry impl-var)
           impl (.getRawRoot impl-var)]
       (doseq [site sites] (relink-site! site impl))
-      (when (seq sites)
-        (MutableCallSite/syncAll (into-array MutableCallSite sites))))))
+      (doseq [site roots] (relink-root! site impl))
+      (when (or (seq sites) (seq roots))
+        (MutableCallSite/syncAll (into-array MutableCallSite (concat sites roots)))))))
+
+(def ^:private root-type (MethodType/methodType Object))
+
+(defn root-bootstrap
+  "Bootstrap method for a compiled typed call's receiver read,
+  `invokedynamic \"root\" ()Object`. Links a MutableCallSite whose target is
+  the current raw root of the implementation Var as a constant, under the Var
+  monitor and the shared root watch, so a later root change relinks it.
+
+  The site holds the root, not the Var: the caller's class keeps its current
+  implementation alive, never the Var or another caller. The registry holds
+  the site weakly. The watch stays on the Var after its last site is gone."
+  [^MethodHandles$Lookup _lookup ^String _name ^MethodType type
+   ^String ns-name ^String var-name]
+  (when-not (= root-type type)
+    (throw (ex-info "root callsite requires the type ()Object"
+                    {:reason :root-callsite-type :type (str type)})))
+  (let [impl-var (RT/var ns-name var-name)
+        site (MutableCallSite. root-type)]
+    (locking impl-var
+      (add-watch impl-var ::root-change root-changed!)
+      (register-reference! root-registry impl-var site)
+      (relink-root! site (.getRawRoot impl-var))
+      (MutableCallSite/syncAll (into-array MutableCallSite [site])))
+    site))
+
+;; A static entry for the constant pool. Compiled classes are defined in
+;; DynamicClassLoaders, which find this class through Clojure's shared class
+;; cache. The cache holds classes softly, so the Class is held here.
+(def ^:private root-bootstrap-class-desc (ClassDesc/of "raster.runtime.RootBootstrap"))
+
+(def ^:private bootstrap-method-type
+  (MethodTypeDesc/of ConstantDescs/CD_CallSite
+                     (into-array ClassDesc [ConstantDescs/CD_MethodHandles_Lookup ConstantDescs/CD_String
+                                            ConstantDescs/CD_MethodType ConstantDescs/CD_String
+                                            ConstantDescs/CD_String])))
+
+(defn- emit-root-bsm!
+  "bsm(lookup, name, type, ns, var) = root-bootstrap.invoke(lookup, name, type, ns, var)"
+  [^CodeBuilder code]
+  (let [object ConstantDescs/CD_Object
+        string ConstantDescs/CD_String
+        ifn (ClassDesc/of "clojure.lang.IFn")
+        var (ClassDesc/of "clojure.lang.Var")]
+    (.ldc code "raster.runtime.callsites")
+    (.ldc code "root-bootstrap")
+    (.invokestatic code (ClassDesc/of "clojure.lang.RT") "var"
+                   (MethodTypeDesc/of var (into-array ClassDesc [string string])))
+    (.invokevirtual code var "getRawRoot" (MethodTypeDesc/of object (make-array ClassDesc 0)))
+    (.checkcast code ifn)
+    (dotimes [i 5] (.aload code (int i)))
+    (.invokeinterface code ifn "invoke" (MethodTypeDesc/of object (into-array ClassDesc (repeat 5 object))))
+    (.checkcast code ConstantDescs/CD_CallSite)
+    (.areturn code)))
+
+(defonce ^:private root-bootstrap-class
+  (delay
+    (let [bytes (.build (ClassFile/of) ^ClassDesc root-bootstrap-class-desc
+                        (reify Consumer
+                          (accept [_ cb]
+                            (.withSuperclass ^ClassBuilder cb ConstantDescs/CD_Object)
+                            (.withMethodBody ^ClassBuilder cb "bsm" ^MethodTypeDesc bootstrap-method-type
+                                             (int 0x0009) ; public static
+                                             (reify Consumer
+                                               (accept [_ code] (emit-root-bsm! code)))))))]
+      (.defineClass (DynamicClassLoader. (.getClassLoader Var))
+                    "raster.runtime.RootBootstrap" bytes nil))))
+
+(defn root-bootstrap-handle
+  "The bootstrap method handle for receiver reads, with its class loaded."
+  ^MethodHandleDesc []
+  @root-bootstrap-class
+  (MethodHandleDesc/ofMethod DirectMethodHandleDesc$Kind/STATIC root-bootstrap-class-desc
+                             "bsm" bootstrap-method-type))

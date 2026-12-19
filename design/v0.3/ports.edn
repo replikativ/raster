@@ -30,7 +30,7 @@
    :tests [raster.compiler.core.outline-test raster.compiler.core.resolved-dispatch-test raster.compiler.core.index-test
            raster.compiler.backend.jvm.float-test raster.compiler.backend.jvm.carrier-test
            raster.compiler.backend.jvm.comparison-test raster.compiler.backend.jvm.reference-local-test
-           raster.compiler.backend.jvm.reference-owner-fixture]}
+           raster.compiler.backend.jvm.reference-owner-fixture raster.compiler.backend.jvm.root-callsite-test]}
   {:owner :b1/parallel
    :sources [raster.par raster.par.runtime raster.compiler.ir.par raster.compiler.ir.contract
              raster.compiler.ir.contract-stages raster.compiler.passes.parallel.descriptors

@@ -497,6 +497,18 @@ interleaved forks, load 2 to 6):
   (`types.clj:437`, read at `core.clj:243`); the Clojure compiler
   compiles the body and boxes the accumulator, 24 bytes per element. The
   1.3e attribution to interface calls was wrong.
+- **Done 2026-12-19.** A global typed receiver is read with
+  `invokedynamic "root"` (`raster.runtime.callsites/root-bootstrap`,
+  `bytecode.clj` `emit-root-read!`). Interleaved forks, load 3.3 to 4.9:
+  `dot` in the `raster.numeric` spelling against host arithmetic goes
+  from +7 % to between −2 % and +4 % at 4,096 and from +18 % to equal at
+  10⁶. New `root-callsite-test` (7 tests, 34 assertions): redefinition
+  under C2-compiled callers, one shared watch, weak sites, a concurrent
+  swap. One difference: `unbindRoot` does not notify watches, so a linked
+  site keeps its root until `callsites/invalidate!`. Left on
+  `getRawRoot`: the guarded source-call receiver (`bytecode.clj` near
+  3005). Pinned as a known limitation: a compiled caller does not see a
+  new, more specific method.
 - **Fix for the first, chosen:** the Var root becomes a call-site
   constant (`invokedynamic "root"` with a `MutableCallSite` relinked from
   a root watch); the rest of the v0.3 sequence stays. Prototype: `dot` at

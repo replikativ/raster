@@ -18,13 +18,14 @@
             [raster.compiler.core.macroexpand :as mex]
             [raster.compiler.core.util :as util]
             [raster.compiler.core.dispatch :as dispatch]
-            [raster.compiler.backend.jvm.split :as split])
+            [raster.compiler.backend.jvm.split :as split]
+            [raster.runtime.callsites :as callsites])
   (:import (java.lang.classfile ClassFile ClassFile$ClassHierarchyResolverOption ClassFile$Option)
            (java.lang.classfile.attribute SourceFileAttribute)
            (java.lang.constant ClassDesc MethodTypeDesc
                                DirectMethodHandleDesc$Kind
                                MethodHandleDesc ConstantDesc
-                               DynamicConstantDesc ConstantDescs)))
+                               DynamicConstantDesc DynamicCallSiteDesc ConstantDescs)))
 
 ;; ================================================================
 ;; ClassFile with Clojure-aware class hierarchy resolver
@@ -135,6 +136,15 @@
         (DynamicConstantDesc/ofNamed ConstantDescs/BSM_INVOKE "_"
                                      (ClassDesc/ofDescriptor "Lclojure/lang/Var;")
                                      (into-array ConstantDesc [rt-var-handle ns-name sym-name]))))
+
+(defn- emit-root-read!
+  "Push the current root of the Var `ns-name`/`sym-name`, read through an
+   invokedynamic site whose target is that root as a constant. A root
+   change relinks the site (raster.runtime.callsites/root-bootstrap)."
+  [code ^String ns-name ^String sym-name]
+  (.invokedynamic code (DynamicCallSiteDesc/of (callsites/root-bootstrap-handle) "root"
+                                               (MethodTypeDesc/of obj-cd no-cd)
+                                               (into-array ConstantDesc [ns-name sym-name]))))
 
 (declare infer-arg-stack-type-structural)
 
@@ -3601,8 +3611,7 @@
         (invocation/emit!
          code plan
          #(if global?
-            (do (emit-var-constant! code (namespace obj) (name obj))
-                (.invokevirtual code var-cd "getRawRoot" (MethodTypeDesc/of obj-cd no-cd)))
+            (emit-root-read! code (namespace obj) (name obj))
             (emit-form code obj locals ctx))
          (fn [i ^Class pt]
            (let [t (emit-argument-value code (operands i) pt locals ctx)

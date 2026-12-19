@@ -618,7 +618,15 @@ Number conversion as any other Object producer. Legacy primitive return
 contracts use an unbound interface handle with the JVM return adapter,
 passing the selected receiver explicitly. This retains the distinction
 between JVM unboxing and calling Number.floatValue on an arbitrary Number.
-Previously generated callers can still use the runtime bootstrap.
+
+A global receiver is read by `invokedynamic "root" ()Object`, not by
+`Var.getRawRoot`. Its `MutableCallSite` returns the implementation Var's
+root as a constant and is relinked from the shared root watch with
+`setTarget` and `syncAll`, so C2 drops the volatile load and the receiver
+check while redefinition stays live (`raster.runtime.callsites/root-bootstrap`).
+Unbinding a root does not notify the watch; a site linked earlier keeps its
+root until `callsites/invalidate!`. Previously generated callers can still use
+the compute_prim bootstrap.
 
 The guarded sibling probe now compares the production source call with
 one experimental guarded substitution. Both use production nested dispatch.
