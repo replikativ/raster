@@ -437,7 +437,8 @@ Baseline (G2):
    until [C1a](package_C1a_consolidation.md) passes; literals flow forward
    only; a destination shares storage with no other input. The checker
    relaxation proposed on 2026-12-19 is withdrawn: it rejected
-   `(n/+ 2 3)` at `long`.
+   `(n/+ 2 3)` at `long`. The literal pass is prototyped (C1a step 3) and
+   will be adopted after review.
 8. Open: whether a compiled staged function is a pinned artifact or
    follows redefinition (today it silently keeps old code). C1a decides.
 

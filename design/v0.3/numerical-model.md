@@ -73,13 +73,15 @@ A number literal has no precision of its own. A *literal value* is
 
 * a number literal,
 * a name bound to a literal value, through any number of aliases,
-* a call whose operands are all literal values, when the selected method
-  returns the carrier of its operands,
+* a call whose operands are all literal values, when the generic returns
+  the carrier of its operands at every carrier those values fit,
 * an `if` whose branches are both literal values,
 * a loop or fold carry whose seed and updates are all literal values.
 
-It is computed once, in `double` when any part is decimal and in `long`
-otherwise. Where it meets a typed value it is converted to that carrier,
+It is computed once. A call computes in `double` when one of its operands
+is decimal and in `long` otherwise, and each call decides alone: the
+product in `(n/+ 0.5 (n/* 3 4))` is a `long` product, and overflows like
+one. Where it meets a typed value it is converted to that carrier,
 rounded to nearest. It meets one as an operand beside typed operands, as
 the other branch of an `if`, as the seed or an update of a carry that
 has a typed update, as the argument of a typed parameter, and as a
@@ -105,8 +107,26 @@ with `0.0` in `float`, and no constant widens it.
 * `(n/+ 0.1 0.2)` meeting a `float` is a `double` sum rounded once. The
   inherited walker adds in `float` and can differ in the last bit. This
   is accepted.
-* A conversion is typed: `(n/to-float 0.0)` is a `float`. So is a host
-  call of literals (`(Math/sqrt 2.0)`), at its JVM type.
+* When the update types of a carry differ, a typed update is widened to the
+  carry's carrier. Outside promotion this is the only conversion of a
+  typed value.
+* An array operand counts with its element carrier and an index counts for
+  nothing: `(aset xs i 0.1)` over `float[]` stores a `float`.
+* A typed parameter is typed whether or not the callee is a generic.
+  Record fields and `(Fn ...)` parameters convert a literal argument.
+* A generic without a method for the resulting carriers is refused by
+  name. `(n/sqrt 2)` has no `long` method, and `(reduce! [m 0.0] [xs]
+  (n/max m xs))` over `long[]` has a `double` carry and no `[double long]`
+  method. Write the decimal literal, or the integer seed.
+* A conversion is typed: `(n/to-float 0.0)` is a `float` and
+  `(n/to-double 0.1)` a `double`. So is a host call of literals
+  (`(Math/sqrt 2.0)`), at its JVM type.
+* A literal the pass cannot decide, for instance beside a call without a
+  declared result, is refused by the checked route. It is never guessed.
+* Open: host arithmetic on typed operands. In `(* a b)` over `float`,
+  Clojure and TypedClojure compute in `double`, the inherited JIT in
+  `float`. The checked route declines it until this is decided. It affects
+  `par/dot-product`.
 * A value is not a literal because it is constant. A `Double` Var, a
   `:- Double` parameter and a host value passed into a kernel keep their
   carrier; converting them is explicit (`oftype`, `to-float`).

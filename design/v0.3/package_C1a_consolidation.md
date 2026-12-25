@@ -36,7 +36,7 @@ Not a defect: the tangent of `1e308 / x` overflows in an intermediate at
 | --- | --- | --- |
 | 1 (done) | Every finding above is an executable claim. A generator compares interpreter, unfused and fused execution, with shared arrays and failures | The claims run in the port gate; a fixed one cannot regress |
 | 2 (done) | A destination shares storage with no other input | Finding 1 closed; generator clean |
-| 3 | Prototype: one forward literal pass before type checking, from parameter annotations and the dispatch tables, that writes explicit conversions | TypedClojure checks the result without the invoke override and the fold round trip; `nn/softmax` and `nn/cross-entropy` check at `float`; the walker can consume the same output |
+| 3 (prototype done, review open) | Prototype: one forward literal pass before type checking, from parameter annotations and the dispatch tables, that writes explicit conversions | TypedClojure checks the result without the invoke override and the fold round trip; `nn/softmax` and `nn/cross-entropy` check at `float`; the walker can consume the same output |
 | 4 | Adopt it, or decide between a TypedClojure extension point and a fork | Findings 2, 3 and 9 closed; `stage`'s model of the walker deleted |
 | 5 | Validation before rewriting, reserved names, extent range, structural zeros in JVP, the redefinition contract | Findings 4 to 8 and 10 closed |
 | 6 | One softmax and cross-entropy training step at `float`: gradients and an in-place update through frontend, V2, AD, fusion and storage | Equal to an independent reference within a stated bound; time and bytes per call reported beside 0.2 |
@@ -52,6 +52,46 @@ assertions. It does not yet generate gather, scatter-add, mixed carriers,
 AD or operations that can fail. Port gate: compiler 315 tests / 13,744
 assertions, core 264 / 3,779.
 
+Step 3, 2026-12-25: adopt with changes. The prototype is a pass from
+source to source, in front of the type checker. It is 445 lines, not the
+small pass this page expected: about 110 are the rule, 190 are forms and
+scope, 145 look up facts. It is scratch code and not in the tree.
+
+* 97 methods, 145 method and carrier rows, with every other literal
+  mechanism of the checked route switched off. Of the 134 rows with a
+  value, 111 equal a hand-written reference bit for bit, none differs, and
+  23 decline for reasons that are not literals. Today it is 95 equal,
+  3 wrong and 36 declined. No row that stages today is lost. The table was
+  reproduced independently, and seven further programs agree with it. One
+  of them, a carry of literals only, is a new silent error of today's route.
+* `nn/cross-entropy` checks at `float`. It then declines at its selection,
+  and `nn/softmax` at a seed that is a call. Both belong to C1.
+* Every generic method of `raster.nn` and `raster.par` is covered, and 89 of 92 of
+  `raster.dl.nn`. The other three use `product-reduce!`.
+* The pass takes about 5% of the time type checking takes.
+* Not tested: AD, `compile-aot`, GPU, performance, the root test suites.
+
+Step 4, in this order. Items 5 and 6 are one commit, because the lazy JIT
+and the staged route must not disagree in between.
+
+1. The pass in `raster-core`, with form knowledge from the form classifier
+   and none of its own.
+2. Checked route: run it, refuse what it could not decide, accept typed
+   constants in the importer.
+3. Allocate a map by the carrier of its body in the checker, `stage` and
+   the walker (finding 9, first part).
+4. Delete the literal code of the type-checking extension and the importer.
+5. Run it in the lazy JIT, specialization and `compile-aot`. Delete the
+   casts in the typed macros and the walker's literal loop repair.
+6. Delete `stage`'s model of the walker.
+7. Convert the literals that AD templates insert. Only then delete the
+   walker's method-wide element type, which narrows them today.
+8. The remaining forms: `product-reduce!`, `segmented-fold-map!`,
+   `contract`, `stencil!`, `muladd`.
+
+The rest of finding 9 (dropped accumulator, unequal lengths) is fixed at
+the typed macros in the same step.
+
 Each step is reviewed by the other model family before the next starts.
 
 ## What this narrows against 0.2
@@ -60,3 +100,5 @@ Each step is reviewed by the other model family before the next starts.
 | --- | --- | --- |
 | Destinations are exclusive | `axpy` into `y` called with `x` and `y` the same array | A program with that array as one input |
 | Literals flow forward | `(n/+ 0.1 0.2)` at `float` may differ in the last bit | `(n/+ (n/to-float 0.1) 0.2)` |
+| A map has the carrier of its body | Nine generic methods combine a `float` array with a `Double` scalar and store the `double` result at `float`: `gbm-drift`, `gbm-diffusion`, `em-step`, `scale-clamp-exp`, `ddpm-sample-step`, `predict-x0`, `forward-noise`, `mse-grad`, and `par/scale`, which documents it | Declare the scalar `:- T`, or convert the result in the body with `oftype`. Step 4 edits them and keeps their result types |
+| An undecided literal is refused | A literal beside a `deftm` call without declared result, or beside an element of a vector | Declare the result |
