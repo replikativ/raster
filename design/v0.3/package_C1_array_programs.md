@@ -51,6 +51,9 @@ fixture).
 5. `dot-product` alone is not vectorized by the same route, so the 7×
    depends on which syntactic shape the reduction arrives in.
 
+> Feature work paused 2026-12-25 for [C1a](package_C1a_consolidation.md).
+> Its rules for literals and destinations replace the ones noted below.
+
 ## Decision (proposed)
 
 1. **V2 is the ordered IR. It grows; the inherited dialect is not

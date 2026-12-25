@@ -64,57 +64,60 @@ known differences.
 
 ### Literals
 
-A number literal has no precision of its own. It takes the carrier of the
-value it is combined with: the other operands of its operation, the other
-branch of its `if`, the update of the fold it seeds, the parameter or
-declared result it is passed to. It is rounded to nearest on the way. A
-literal that meets only other literals stays a literal. A literal that
-meets nothing becomes `double` when decimal and `long` when integer. A
-decimal literal never takes an integer carrier.
+Revised 2026-12-25. Precision flows forward: it never depends on how a
+value is used later. Status: decided, not yet implemented. The code at
+`f747da92` infers a literal's carrier from its uses and is replaced by
+[package C1a](package_C1a_consolidation.md).
+
+A number literal has no precision of its own. A *literal value* is
+
+* a number literal,
+* a name bound to a literal value, through any number of aliases,
+* a call whose operands are all literal values, when the selected method
+  returns the carrier of its operands,
+* an `if` whose branches are both literal values,
+* a loop or fold carry whose seed and updates are all literal values.
+
+It is computed once, in `double` when any part is decimal and in `long`
+otherwise. Where it meets a typed value it is converted to that carrier,
+rounded to nearest. It meets one as an operand beside typed operands, as
+the other branch of an `if`, as the seed or an update of a carry that
+has a typed update, as the argument of a typed parameter, and as a
+declared result. The result of a call with a typed operand is typed.
 
 This keeps code written once type-stable at the element precision: a
-generic method compiled at `float` or below computes there, and no
-constant widens it to `double`.
+generic method compiled at `float` computes `0.5 * x` and a fold seeded
+with `0.0` in `float`, and no constant widens it.
 
-* A `let`-bound literal stays a literal. Each use adapts on its own.
-* Between operands of different carriers a literal takes the carrier
-  those operands promote to.
-* A finite literal that would become infinite in its carrier, or a nonzero
-  one that would become zero, is refused at compile time.
-* An integer literal adapts to a floating carrier by the conversion of
-  that pair, rounded to nearest (`16777217` at `float` is `16777216`),
-  as a decimal literal is rounded.
-* Where the operands and the parameter disagree, the operands decide: a
-  literal takes the carrier the other operands promote to when the
-  generic has a method there, and otherwise the parameter type that all
-  matching methods agree on.
-* A call whose operands are all literals is itself a literal term, taken
-  at its consumer's carrier, when for each carrier its literals fit the
-  method there returns that carrier (`(n/neg-inf-val 0.0)`, `(n/sqrt
-  2.0)`). A conversion is never a literal term: `(n/to-float 0.0)` is a
-  `float`. A host call of literals (`(Math/sqrt 2.0)`) is a value of its
-  JVM type.
-* A carry seeded by a literal takes the least carrier that all its
-  updates and uses fit. The result does not depend on the order in which
-  they are read.
+* Aliasing or sharing a literal value changes nothing: `(let [a 0.1 h a]
+  ...)` means the same with `a` and with `h`. Each meeting converts the
+  one value separately.
+* Between typed operands of different carriers a literal value takes the
+  carrier they promote to. When the generic has no method there, it takes
+  the parameter type that all matching methods agree on.
+* A decimal literal value never takes an integer carrier. Beside a `long`
+  both become `double`.
+* A constant that is finite and would become infinite in its carrier, or
+  nonzero and would become zero, is refused at compile time.
+* A carry is typed by the least carrier of its typed updates, found by
+  repeating the forward pass until nothing changes. The order in which
+  carries are listed does not matter.
+* `(n/+ 0.1 0.2)` meeting a `float` is a `double` sum rounded once. The
+  inherited walker adds in `float` and can differ in the last bit. This
+  is accepted.
+* A conversion is typed: `(n/to-float 0.0)` is a `float`. So is a host
+  call of literals (`(Math/sqrt 2.0)`), at its JVM type.
 * A value is not a literal because it is constant. A `Double` Var, a
   `:- Double` parameter and a host value passed into a kernel keep their
-  carrier; converting them is an explicit operation (`oftype`, `to-float`).
-* A map's element type is the carrier of its body after adaptation. A
-  declared result type is checked against it. A store does not convert.
+  carrier; converting them is explicit (`oftype`, `to-float`).
+* A backend without `double` declines a literal value that is not a
+  compile-time constant.
+* A map's element type is the carrier of its body. A declared result type
+  is checked against it. A store does not convert.
 
-One pass decides literals: the importer of the checked route. The
-selection and return checks that follow it are the type check of the
-adapted program. A type checker that runs before it must not reject a
-program because of the JVM class of a number literal, and must not accept
-anything on that ground that the importer does not verify.
-
-The rule is by use, not by method. The inherited walker narrows by method
-and by macro and differs where a literal meets a value that is really
-`double`, in a method over arrays of two carriers, and over integer
-arrays. The checked route declines those programs by name until the
-walker follows the rule or is retired. See the
-[C1 brief](package_C1_array_programs.md) for the probed cases.
+One pass decides literals and writes every conversion into the program.
+What follows it, type checking included, sees typed values only and needs
+no knowledge of literals. No later pass models or repairs this decision.
 
 ### Structured inputs are a useful first boundary
 
@@ -201,9 +204,19 @@ whose previous contents are dead. Explicit mutation must honor aliases.
 An array operation may write its result into an array the caller passed
 in. This is a declared write, named on the operation and listed in its
 effects and in those of the program. It is not reuse. Only the writing
-operation and operations before it may read the previous contents. No
-rewrite moves the write above such a read. The entry checks that no input
-read later, no returned value and no other destination is the same array.
+operation and operations before it may read the previous contents through
+that input. No rewrite moves the write above such a read.
+
+A destination shares no storage with any other array input. The entry
+checks this before any work and refuses the call. The rule names inputs
+only. It does not depend on which operations read them or in what order,
+so no rewrite can change which calls are accepted. A caller that wants
+to read and write one array names it once, as one input. (Decided
+2026-12-25. The earlier rule allowed sharing with an input that was not
+read later, and fusion changed which inputs those were.)
+
+A rewrite preserves failures. A program is validated completely before
+the first rewrite, and an equation is dropped only when it cannot fail.
 
 All array operands of one operation have the same extent. A compiled
 entry checks this before any work and fails with the sizes. It never

@@ -136,29 +136,47 @@
     (is (some #{'w} (nth (first body) 2)))
     (is (= {'e0 {:effects #{'[:write y]} :aliases {}}} (:equations facts)))))
 
-(deftest aliasing
-  ;; x is read only by the writing loop: the same array is allowed.
-  (doseq [dtype [:double :float]
-          :let [p (staged-axpy dtype) f (jvm/compile-program p)]
-          k [0 1 7]
-          :let [[a xs] (lt/arguments p k true) natives (lt/native p [a xs xs])]]
-    (is (identical? (natives 2) (f a (natives 2) (natives 2))))
-    (is (= (lt/bits (ir/interpret p [a xs xs])) (lt/bits [(natives 2)]))))
-  ;; x and y are read before the write only: also allowed.
-  (let [p ((placed :old-contents)) f (jvm/compile-program p)
-        xs [1.0 -0.0 ##NaN] ys (double-array xs)]
-    (is (= (lt/bits (ir/interpret p [xs xs [] 0.0 [0 0 0]]))
-           (lt/bits (f ys ys (double-array 0) 0.0 (long-array 3))))))
-  ;; x is read after the write: the same array throws before any store.
-  (let [p (ir/place (program [['e0 '[w] 'map (over 'n) '[x y] [] '[x y] '[(* x y)]]
-                              ['e1 '[s] 'reduce (fold :left '[a] [0.0]) '[x] [] '[a x] '[(+ a x)]]] '[w s])
-                    'w 'y)
-        f (jvm/compile-program p)
-        ys (double-array [2.0 3.0])
-        z (double-array 0)]
-    (is (= {:reason :alias :destination 'y :input 'x} (refusal #(f ys ys z 0.0 (long-array 2)))))
-    (is (= [2.0 3.0] (vec ys)))
-    (is (= [[4.0 3.0] 3.0] (update (f (double-array [2.0 1.0]) ys z 0.0 (long-array 2)) 0 vec)))))
+;; One rule for every program, fused or not: a destination is no other
+;; input's array. Who reads the other input, and when, does not matter.
+(def ^:private shared
+  {:read-by-the-writer #(staged-axpy :double)
+   :read-by-the-writer-float #(staged-axpy :float)
+   :read-before (placed :old-contents)
+   :read-after #(ir/place (program [['e0 '[w] 'map (over 'n) '[x y] [] '[x y] '[(* x y)]]
+                                    ['e1 '[s] 'reduce (fold :left '[a] [0.0]) '[x] [] '[a x] '[(+ a x)]]] '[w s])
+                          'w 'y)
+   ;; Codex, 2026-12-21: fusion moved the read of y into the writing loop,
+   ;; and the fused program accepted the call.
+   :read-moved-to-the-writer
+   #(ir/place (program [['e0 '[t] 'map (over 'n) '[x] [] '[x] '[(* x x)]]
+                        ['e1 '[w] 'map (over 'n) '[x] [] '[x] '[(+ x x)]]
+                        ['e2 '[u] 'map (over 'n) '[t y] [] '[t y] '[(+ t y)]]] '[w u])
+              'w 'x)
+   ;; The reverse: fusion moved the writer above the read of y, and the
+   ;; fused program refused a call the unfused one accepted.
+   :read-moved-after-the-writer
+   #(ir/place (program [['e0 '[t] 'map (over 'n) '[x] [] '[x] '[(* x x)]]
+                        ['e1 '[s] 'reduce (fold :left '[a] [0.0]) '[y] [] '[a y] '[(+ a y)]]
+                        ['e2 '[w] 'map (over 'n) '[t] [] '[t] '[(+ t t)]]] '[s w])
+              'w 'x)
+   :never-read #(ir/place (program [['e0 '[w] 'map (over 'n) '[x] [] '[x] '[(* x x)]]] '[w]) 'w 'x)})
+
+(deftest a-destination-is-no-other-input
+  (doseq [[label make] shared
+          :let [p (make)
+                [_ {:keys [inputs values destinations]}] p
+                d (first (vals destinations))
+                position (.indexOf ^java.util.List inputs d)]
+          [route f] {:fused (jvm/compile-program p) :unfused (#'jvm/compile-fused p)}
+          [j x] (map-indexed vector inputs)
+          :when (and (not= x d) (= (values x) (values d)))]
+    (let [natives (lt/native p (lt/arguments p 3 false))
+          call (assoc natives j (natives position))
+          before (lt/bits call)]
+      (is (= {:reason :alias :destination d :input x} (refusal #(apply f call))) (pr-str label route x))
+      (is (= before (lt/bits call)) (pr-str label route x "nothing is written"))
+      ;; Equal contents in distinct arrays are accepted.
+      (is (nil? (refusal #(apply f (update call j aclone)))) (pr-str label route x)))))
 
 (deftest placed-axpy-allocates-no-array
   ;; Measured 96 bytes per call at 4,096 doubles: the argument seq, no array.

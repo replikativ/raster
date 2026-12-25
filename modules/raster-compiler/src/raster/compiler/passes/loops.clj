@@ -175,26 +175,23 @@
 
 (defn- alias-guards
   "Before any loop, throw {:reason :alias} when a destination is the same
-  object as another array input of its dtype, unless that input is read
-  by no equation after the writer, is no destination and no output: reads
-  up to and in the writing loop see lane i before its store."
-  [out values destinations body inputs outputs]
-  (let [writer (into {} (for [[j [_ _ results]] (map-indexed vector body)
-                              r results :when (destinations r)]
-                          [(destinations r) j]))
-        later-read? (fn [x j] (some #(some #{x} (ir/operands %)) (subvec body (inc j))))]
-    (doseq [[d j] writer
-            x inputs
-            :when (and (not= x d) (seq (:shape (values x)))
-                       (= (:dtype (values x)) (:dtype (values d)))
-                       (or (writer x) (some #{x} outputs) (later-read? x j)))]
-      (vswap! out conj (gensym "_alias")
-              (list 'if (list 'clojure.core/identical? x d)
-                    (list 'throw
-                          (list 'clojure.core/ex-info "A destination is the same array as another input"
-                                (list 'clojure.core/hash-map :reason :alias
-                                      :destination (list 'quote d) :input (list 'quote x))))
-                    nil)))))
+  object as another array input. The rule names inputs only, never who
+  reads them or when, so a rewrite of the body cannot change which calls
+  are accepted (numerical-model.md, section 3). Arrays of different
+  dtypes are never the same object."
+  [out values destinations inputs]
+  (doseq [d inputs
+          :when (some #{d} (vals destinations))
+          x inputs
+          :when (and (not= x d) (seq (:shape (values x)))
+                     (= (:dtype (values x)) (:dtype (values d))))]
+    (vswap! out conj (gensym "_alias")
+            (list 'if (list 'clojure.core/identical? x d)
+                  (list 'throw
+                        (list 'clojure.core/ex-info "A destination is the same array as another input"
+                              (list 'clojure.core/hash-map :reason :alias
+                                    :destination (list 'quote d) :input (list 'quote x))))
+                  nil))))
 
 (defn lower
   "Lower a valid ordered program to a :sequential form for the JVM route.
@@ -215,7 +212,7 @@
                 {:declined :free-size :sizes (ir/free-sizes program)})
       (let [inputs (mapv #(with-meta % nil) inputs)
             out (volatile! [])
-            _ (alias-guards out values destinations body inputs outputs)
+            _ (alias-guards out values destinations inputs)
             {:keys [sizes]} (bind-sizes out values inputs)
             env (reduce (partial equation {:values values :sizes sizes :destinations destinations} out)
                         (zipmap inputs inputs) body)

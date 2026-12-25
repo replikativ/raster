@@ -299,6 +299,7 @@ adds executable traces and four arithmetic lemmas with explicit assumptions.
 | B | B2 [checked frontend](package_B2_frontend.md) | V1 contracts, coverage and differential CPU experiment | independent review required |
 | B | B3 `raster-sci` | ported on core | Sol / Opus |
 | C | [C1](package_C1_array_programs.md) `raster-compiler` IR + [passes](compiler-passes.md#c1-extraction-and-rewrite-boundaries) | V2–V4 with validators, R2 test | Opus / Sol |
+| C | [C1a Consolidation](package_C1a_consolidation.md) | one literal pass, order-independent aliasing, preserved failures, one train step end to end. C1 slices 3–4, C3 and D wait for it | Opus / Sol |
 | C | C2 JVM/CPU AOT entry | `compile-aot` without gpu on the classpath | Opus / Sol |
 | C | [C3 Reverse AD](package_C3_reverse_ad.md) | ported onto C1; R7 | Opus / Sol |
 | D | D1 `raster-gpu` IR + emit | V5–V8, C-family emitters | Sol / Opus |
@@ -432,6 +433,13 @@ Baseline (G2):
 6. Open from the same work: a compiled caller does not see a new, more
    specific method (§2 of the numerical model requires it); the walker's
    literal handling differs from the rule in the cases the C1 brief lists.
+7. Decided 2026-12-25 after the cross-family review of C1: features pause
+   until [C1a](package_C1a_consolidation.md) passes; literals flow forward
+   only; a destination shares storage with no other input. The checker
+   relaxation proposed on 2026-12-19 is withdrawn: it rejected
+   `(n/+ 2 3)` at `long`.
+8. Open: whether a compiled staged function is a pinned artifact or
+   follows redefinition (today it silently keeps old code). C1a decides.
 
 ## 12. Proposed revision for the CUDA host (2026-12-15)
 
@@ -664,3 +672,27 @@ Consequences:
 * "Loadable alone" is a load-time property, checked by G4: requiring the
   DSL loads no compiler namespace. Whether the pure-JVM layers ship as one
   artifact or several is a packaging decision, deferred.
+
+### North star: what the 0.2 compiler does
+
+The 0.2 compiler is the measure of what 0.3 must reach, in capability and
+in speed. It is not the measure of how. It fuses and vectorizes array
+programs on the JVM, differentiates whole training steps, plans buffers,
+lowers to CUDA, OpenCL and Level Zero, runs resident and paged decoders
+and plans distributed and AMR work. 0.3 keeps that reach on one checked
+program, so that each of these is a pass over the same values.
+
+* **Capability.** Every inherited family has a package in the
+  [C1 roadmap](package_C1_array_programs.md#inherited-functionality). A
+  family leaves the root tree only when its workload passes on the new
+  path.
+* **Speed.** G2 compares with `archive/0.2`. The hardest known row on the
+  JVM is map then reduce at 4,096 doubles: 898 ns with 0.2's SIMD, about
+  3,600 ns fused in 0.3 today. It needs permission to reassociate and
+  returns with C1 slice 3.
+* **Simplifications.** A rule that narrows what 0.2 accepted says so,
+  says what the user writes instead, and is recorded in the package page.
+  It may refuse a program. It may not give another answer silently.
+* **Results.** 0.2 is a reference for results, not the definition. Where
+  it disagrees with the [numerical model](numerical-model.md), the model
+  decides and the difference is listed.
