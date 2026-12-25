@@ -75,7 +75,7 @@ Step 4, in this order. Items 5 and 6 are one commit, because the lazy JIT
 and the staged route must not disagree in between.
 
 1. The pass in `raster-core`, with form knowledge from the form classifier
-   and none of its own.
+   and none of its own. It types host arithmetic on `float` as `float`.
 2. Checked route: run it, refuse what it could not decide, accept typed
    constants in the importer.
 3. Allocate a map by the carrier of its body in the checker, `stage` and

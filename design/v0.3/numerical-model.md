@@ -123,10 +123,10 @@ with `0.0` in `float`, and no constant widens it.
   (`(Math/sqrt 2.0)`), at its JVM type.
 * A literal the pass cannot decide, for instance beside a call without a
   declared result, is refused by the checked route. It is never guessed.
-* Open: host arithmetic on typed operands. In `(* a b)` over `float`,
-  Clojure and TypedClojure compute in `double`, the inherited JIT in
-  `float`. The checked route declines it until this is decided. It affects
-  `par/dot-product`.
+* Host arithmetic inside `deftm` keeps the operand carrier: `(* a b)` over
+  `float` is `float`, as the bytecode compiler already computes it. Decided
+  2026-12-25. The checked route declines it until the literal pass types it
+  this way. See the next section.
 * A value is not a literal because it is constant. A `Double` Var, a
   `:- Double` parameter and a host value passed into a kernel keep their
   carrier; converting them is explicit (`oftype`, `to-float`).
@@ -138,6 +138,34 @@ with `0.0` in `float`, and no constant widens it.
 One pass decides literals and writes every conversion into the program.
 What follows it, type checking included, sees typed values only and needs
 no knowledge of literals. No later pass models or repairs this decision.
+
+### Raster's operators beside Clojure's
+
+Direction decided 2026-12-25, not yet implemented. Numerical code uses the
+operators of `raster.numeric`. A namespace opts in, with `ns-raster` or an
+explicit `:refer`; no other namespace changes. In a namespace that opted
+in, plain Clojure functions keep working, so the operators extend Clojure's:
+
+* Where `clojure.core` returns a value for `Long`, `Double`, `Ratio`,
+  `BigInt` and `BigDecimal` operands, at any arity and passed as a
+  function, the Raster operator returns the same value and type.
+* Where `clojure.core` throws on such operands or on `nil`, it throws.
+* Beyond that it is Raster's own: `Float` and `Integer` stay narrow,
+  arrays, duals and user types have methods.
+* Exception: `/` of two integers is a `Double`. Clojure's result type depends on the values (`Long`
+  or `Ratio`), which a typed kernel cannot have. `quot` is the integer
+  division. Proposed, to be confirmed.
+* An operator means the same in `defn` and in `deftm`, and costs about what
+  Clojure's does on `Long` and `Double` in a plain function.
+
+State on 2026-12-25, both operators over 14 by 14 values: binary `+ - *`
+agree on Clojure's types except beside `nil`. Missing are the forms with no
+argument and, except for `-`, with one; chained comparisons; three-argument
+`min` and `max`; mixed operands of `min max mod rem quot ==`; and `Ratio`,
+`BigInt` and `BigDecimal` for most predicates. One result is silently wrong:
+`(n/< 9007199254740992 9007199254740993N)` is false, because mixed
+comparisons go through `double`. In a plain function an operator costs about
+3 microseconds, against nanoseconds in `clojure.core`.
 
 ### Structured inputs are a useful first boundary
 
