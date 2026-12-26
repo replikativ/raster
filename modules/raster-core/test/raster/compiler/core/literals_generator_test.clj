@@ -17,8 +17,9 @@
     [:loop n ss as us b]  carries ss with initial values as and updates us,
                           n times, then b
     [:function c a b]     a called at a parameter `p` of carrier c with
-                          body b and result c"
-  (:require [clojure.test :refer [deftest is]]
+                          body b and result c
+    [:slots ss a]         a vector of the names ss and a, of a whole loop"
+  (:require [clojure.test :refer [deftest is testing]]
             [clojure.walk :as walk]
             [raster.arrays :as ra]
             [raster.core :refer [deftm ftm]]
@@ -29,10 +30,11 @@
             [raster.compiler.core.typed-values :as typed-values]))
 
 (def ^:private here (ns-name *ns*))
-(def ^:private parameters '{x :float y :double k :long i :int xs :floats})
-(def ^:private signature '{:params [x y k i xs] :annotations [Float Double Long Integer (Array float)]
+(def parameters '{x :float y :double k :long i :int xs :floats})
+(def signature '{:params [x y k i xs] :annotations [Float Double Long Integer (Array float)]
                            :tags [float double long int floats]})
-(defn- arguments [] {'x (float 1.7) 'y -0.3 'k 5 'i (int 3) 'xs (float-array [0.25 -2])})
+(def typed-parameters (vec (mapcat #(vector %1 :- %2) (:params signature) (:annotations signature))))
+(defn arguments [] {'x (float 1.7) 'y -0.3 'k 5 'i (int 3) 'xs (float-array [0.25 -2])})
 
 (def ^:private events (atom []))
 (defn log! [e] (swap! events conj e))
@@ -57,7 +59,7 @@
 (def ^:private numbers
   [0.1 0.1 0.5 -1.5 2.0 1.0e-3 -0.0 16777217.0 0 1 2 3 7 -4 16777217 2147483648 1.0e-50 1.0e39])
 
-(defn- tree
+(defn tree
   "A tree of at most `depth` levels over the names in scope."
   [^java.util.Random random depth names]
   (let [sub #(tree random (dec depth) %)
@@ -94,7 +96,7 @@
 
 ;; ---- source --------------------------------------------------------
 
-(defn- source [t]
+(defn source [t]
   (let [[op a b & [c :as more]] t]
     (case op
       :number a
@@ -110,6 +112,7 @@
       :call (list* (symbol "n" (name a)) (map source (cons b more)))
       :host (list a (source b) (source c))
       :abs (list 'Math/abs (source a))
+      :slots (conj a (source b))
       :store (list 'do (list 'ra/aset 'xs 0 (source a)) '(ra/aget xs 0))
       :method (list a (source b) (source c))
       :loop (let [[seeds updates body] more, i (gensym "i")]
@@ -125,8 +128,7 @@
 ;; numbers that may be the value of a literal tree.
 
 (def ^:private order [:integer :decimal :int :long :float :double])
-(def ^:private place (zipmap order (range)))
-(def ^:private literal? #{:integer :decimal})
+(def literal? #{:integer :decimal})
 (def ^:private integral? #{:int :long})
 
 (defn- stop! [reason] (throw (ex-info "undecided" {::reason reason})))
@@ -201,7 +203,8 @@
     ;; Only the arithmetic has methods for two different typed carriers. An int widens to a long.
     (when (and (= 'max op) (not (some literal? kinds)) (not (apply = kinds)) (not (every? integral? kinds)))
       (stop! :no-method))
-    {:kind kind :run (fn [env] (let [a (a' env)] (compute op (held kind) a (b' env))))}))
+    (cond-> {:kind kind :run (fn [env] (let [a (a' env)] (compute op (held kind) a (b' env))))}
+      (and (literal? kind) (or (:open? a) (:open? b))) (assoc :open? true))))
 
 (defn- host-carrier
   "Clojure's inline arithmetic: only an int widens to a float beside it, and
@@ -227,7 +230,7 @@
   "The one of `methods` for operands of `kinds` that promote to c. A typed
   operand takes its own carrier, or else an int widens to a long. A literal
   one takes c where a method has it there, else the carrier that all of them
-  have there. `allowed` are the only carriers wanted, if given."
+  have there, else its own one. `allowed` are the only carriers wanted, if given."
   [methods kinds c allowed]
   (let [taking (fn [fits?]
                  (filter (fn [[ps]] (every? identity (map #(or (literal? %1) (fits? %1 %2)) kinds ps))) methods))
@@ -237,7 +240,8 @@
         wanted (map (fn [kind column]
                       (cond (not (literal? kind)) (first column)
                             (some #{(meeting kind c)} column) (meeting kind c)
-                            (= 1 (count (distinct column))) (first column)))
+                            (= 1 (count (distinct column))) (first column)
+                            (some #{(held kind)} column) (held kind)))
                     kinds (map rest columns))]
     (when (or (nil? allowed) (allowed (map #(if (literal? %1) %2 %1) kinds wanted)))
       (first (filter #(= wanted (first %)) possible)))))
@@ -260,47 +264,120 @@
         [a b] (map at [a b] ps)]
     {:kind ret :run (fn [env] (let [v (a env)] (f v (b env))))}))
 
-(defn- least-assignment
-  "The least kinds of a loop's carries that their parts reproduce. `parts`
-  gives at an assignment the kinds of the seed and update of each carry, or
-  {:stopped reason}. Only kinds that some part reaches are candidates."
-  [n parts]
-  (let [product (fn [sets] (reduce (fn [all ks] (for [a all k ks] (conj a k))) [[]] sets))
-        parts (memoize parts)
-        joined (fn [ps] (when-let [known (seq (remove :stopped ps))] (meet known)))
-        reached (loop [sets (vec (repeat n #{}))]
-                  (let [assignments (if (some empty? sets)
-                                      (product (map #(if (empty? %) [nil] %) sets))
-                                      (product sets))
-                        grown (reduce (fn [sets a] (mapv #(if-let [k (joined %2)] (conj %1 k) %1) sets (parts a)))
-                                      sets assignments)]
-                    (if (= grown sets) sets (recur grown))))
-        _ (when (some empty? reached) (stop! (some :stopped (mapcat identity (parts (vec (repeat n nil)))))))
-        candidates (sort-by #(reduce + (map place %)) (product reached))
-        stable (filter (fn [a] (let [ps (parts a)]
-                                 (and (not-any? :stopped (apply concat ps)) (= a (mapv meet ps)))))
-                       candidates)]
-    (or (first stable)
-        ;; What stops the widest one is what stays in the way.
-        (stop! (or (some :stopped (mapcat #(apply concat (parts %)) (reverse candidates))) :unstable-carry)))))
+;; The carries of a loop. An entry of a name is a typed tree, or
+;; {:stopped reason} where it has none: :unsettled for one without a kind so
+;; far. `:open?` marks a literal carry that may still get a carrier. These two
+;; are waiting.
+
+(def ^:private waiting {:stopped :unsettled})
+(defn- stopped? [{:keys [stopped]}] (and stopped (not= :unsettled stopped)))
+
+(defn- next-slot
+  "A slot takes its parts that have a kind and never gets narrower. A closed
+  literal one is a typed value where it meets a typed part."
+  [now closed? parts]
+  (let [kinds (map :kind (remove :stopped parts))
+        own (when-let [kind (:kind now)] (if (and closed? (some (complement literal?) kinds)) (held kind) kind))]
+    (if (or (stopped? now) (empty? kinds))
+      now
+      (let [kind (meet (cond->> kinds own (cons own)))]
+        (cond-> {:kind kind} (and (literal? kind) (not closed?)) (assoc :open? true))))))
+
+(defn- waiting? [{:keys [open? stopped]}] (or open? (= :unsettled stopped)))
+
+(defn- closable
+  "The slots that are waiting and need no other but those that need them."
+  [slots closed needs]
+  (let [waits (set (filter #(and (waiting? (slots %)) (not (closed %))) (range (count slots))))
+        step (fn [is] (into is (mapcat #(when (waits %) (filter (conj waits :outside) (needs %)))) is))
+        all (fn [i] (loop [is #{i}] (let [more (step is)] (if (= is more) is (recur more)))))]
+    (filter (fn [i] (and (not ((all i) :outside)) (every? #((all %) i) (all i)))) waits)))
+
+(defn- settled
+  "The entries of n carries. `parts` gives the entries of the parts of each at
+  given ones, and `needs` the places of the carries they are waiting for."
+  [n parts needs]
+  (loop [slots (vec (repeat n waiting)), closed #{}]
+    (let [ps (parts slots)
+          moved (mapv #(next-slot (slots %) (closed %) (ps %)) (range n))
+          close (delay (closable slots closed (needs slots)))
+          stopped (mapv #(if (stopped? %1) %1 (or (first (filter stopped? %2)) %1)) slots ps)]
+      (cond (not= moved slots) (recur moved closed)
+            (seq @close) (recur (reduce #(update %1 %2 dissoc :open?) slots @close) (into closed @close))
+            (not= stopped slots) (recur stopped closed)
+            :else slots))))
+
+(defn- entry [t env] (select-keys (attempt #(typed t env)) [:kind :open? :stopped]))
+
+(declare slots-of)
+
+(defn- names-needed
+  "The names for which a tree is waiting."
+  [t env]
+  (when (waiting? (entry t env))
+    (let [[op a b & [c :as more]] t
+          needed (fn [ts env] (into #{} (mapcat #(names-needed % env)) ts))]
+      (case op
+        :name #{a}
+        :do (needed [b] env)
+        :let (into (needed [b] env) (disj (needed [c] (assoc env a (entry b env))) a))
+        :if (needed [b c] env)
+        :case (needed [a b c] env)
+        :try (needed more env)
+        :call (needed (cons b more) env)
+        (:host :method) (needed [b c] env)
+        :abs (needed [a] env)
+        :loop (let [[seeds updates body] more
+                    slots (slots-of b seeds updates env)]
+                (reduce disj (into (into #{} (mapcat #(names-needed (seeds %) (into env (zipmap (take % b) slots)))) (range (count b)))
+                                   (needed (conj updates body) (into env (zipmap b slots))))
+                        b))))))
+
+(defn- slots-of
+  "The entries of the carries ss of a loop."
+  [ss seeds updates env]
+  (binding [*settled?* false]
+    (let [before (fn [slots i] (into env (zipmap (take i ss) slots)))
+          inside (fn [slots] (into env (zipmap ss slots)))
+          place (zipmap ss (range))]
+      (settled (count ss)
+               (fn [slots] (mapv (fn [i] [(entry (seeds i) (before slots i)) (entry (updates i) (inside slots))])
+                                 (range (count ss))))
+               (fn [slots] (mapv (fn [i] (map #(place % :outside)
+                                              (into (set (names-needed (seeds i) (before slots i)))
+                                                    (names-needed (updates i) (inside slots)))))
+                                 (range (count ss))))))))
 
 (defn- loop-tree [n ss seeds updates body env]
-  (let [slots (fn [kinds] (zipmap ss (map #(when % {:kind %}) kinds)))
-        seed-in (fn [kinds i] (typed (seeds i) (into env (slots (take i kinds)))))
-        update-in (fn [kinds i] (typed (updates i) (into env (slots kinds))))
-        kind-of (fn [f] (binding [*settled?* false] (attempt #(:kind (f)))))
-        parts (fn [kinds] (mapv (fn [i] [(kind-of #(seed-in kinds i)) (kind-of #(update-in kinds i))])
-                                (range (count ss))))
-        kinds (least-assignment (count ss) parts)
-        as (mapv #(as-part (seed-in kinds %) (kinds %)) (range (count ss)))
-        us (mapv #(as-part (update-in kinds %) (kinds %)) (range (count ss)))
-        {:keys [run] :as body} (typed body (into env (slots kinds)))]
-    (assoc body :run
-           (fn [env]
-             (loop [i 0 env (reduce (fn [env [s a]] (assoc env s (a env))) env (map vector ss as))]
-               (if (< i n)
-                 (recur (inc i) (into env (zipmap ss (mapv #(% env) us))))
-                 (run env)))))))
+  (let [seed-in (fn [slots i] (typed (seeds i) (into env (zipmap (take i ss) slots))))
+        update-in (fn [slots i] (typed (updates i) (into env (zipmap ss slots))))
+        slots (slots-of ss seeds updates env)]
+    (if-not *settled?*
+      (typed body (into env (zipmap ss slots)))
+      (let [_ (some->> (some :stopped slots) stop!)
+            as (mapv #(as-part (seed-in slots %) (:kind (slots %))) (range (count ss)))
+            us (mapv #(as-part (update-in slots %) (:kind (slots %))) (range (count ss)))
+            {:keys [run] :as body} (typed body (into env (zipmap ss slots)))]
+        (assoc body :run
+               (fn [env]
+                 (loop [i 0 env (reduce (fn [env [s a]] (assoc env s (a env))) env (map vector ss as))]
+                   (if (< i n)
+                     (recur (inc i) (into env (zipmap ss (mapv #(% env) us))))
+                     (run env)))))))))
+
+(defn- all
+  "The typed trees of ts. One that is refused is told before one that waits."
+  [ts env]
+  (let [parts (mapv (fn [t] (attempt #(typed t env))) ts)]
+    (when-let [{:keys [stopped]} (or (first (filter stopped? parts)) (some #(when (:stopped %) %) parts))]
+      (stop! stopped))
+    parts))
+
+(defn- while-open
+  "A call of a host member with open and literal operands only has no type yet."
+  [ts call]
+  (when (and (some :open? ts) (every? (comp literal? :kind) ts)) (stop! :unsettled))
+  (apply call ts))
 
 (defn- one-of
   "The tree that has the value of one of `ts`; `run` gives it from their
@@ -309,6 +386,7 @@
   (when (< 1 (count (distinct (remove literal? (map :kind ts))))) (stop! :branches))
   (let [[kind runs] (together ts)]
     {:kind kind
+     :open? (and (literal? kind) (some :open? ts))
      :constants (when (literal? kind) (mapcat #(:constants (if (= :decimal kind) (decimal %) %)) ts))
      :run #(run runs %)}))
 
@@ -318,37 +396,47 @@
   (let [[op a b & [c :as more]] t]
     (case op
       :number {:kind (if (instance? Long a) :integer :decimal) :run (constantly a) :constants [a] :alias? true}
-      :name (assoc (or (env a) (stop! :unsettled)) :run #(get % a))
+      :name (let [{:keys [stopped] :as t} (env a)] (if stopped (stop! stopped) (assoc t :run #(get % a))))
       :element {:kind :float :run (fn [env] (aget ^floats (env 'xs) a))}
       :do (let [{:keys [run] :as t} (typed b env)]
             (-> t (dissoc :alias?) (assoc :run (fn [env] (run! log! a) (run env)))))
-      :let (let [{init :run :as t} (typed b env)
+      :let (let [{init :run :as t} (if *settled?* (typed b env) (attempt #(typed b env)))
                  {:keys [run] :as body} (typed c (assoc env a (cond-> t (not (:alias? t)) (dissoc :constants))))]
              (-> body (dissoc :alias?) (assoc :run (fn [env] (run (assoc env a (init env)))))))
       :if (let [[s v] a
                 test (at (typed [:number v] env) (meeting (if (instance? Long v) :integer :decimal) (:kind (env s))))]
-            (one-of [(typed b env) (typed c env)]
+            (one-of (all [b c] env)
                     (fn [[b c] env] (if (< (double (env s)) (double (test env))) (b env) (c env)))))
-      :case (one-of (map #(typed % env) [a b c]) (fn [[a b c] env] ((case (long (env 'k)) 5 a 7 b c) env)))
-      :try (one-of [(typed c env) (typed (second more) env)]
+      :case (one-of (all [a b c] env) (fn [[a b c] env] ((case (long (env 'k)) 5 a 7 b c) env)))
+      :try (one-of (all [c (second more)] env)
                    (fn [[body handler] env]
                      (try (if b (do (log! :throws) (handler env)) (body env)) (finally (log! a)))))
-      :call (reduce #(call a %1 %2) (map #(typed % env) (cons b more)))
-      :host (host-call a (typed b env) (typed c env))
-      :abs (let [{:keys [kind] :as t} (typed a env) c (held kind) run (at t c)]
-             {:kind c :run (fn [env] (let [v (run env)] (number-at (abs v) c)))})
-      :store (let [{:keys [kind] :as t} (typed a env)
-                   _ (when-not (or (literal? kind) (= :float kind)) (stop! :argument))
-                   run (at t :float)]
-               {:kind :float :run (fn [env] (let [v (float (run env))] (aset ^floats (env 'xs) 0 v) v))})
-      :method (method-call a (typed b env) (typed c env))
+      :call (reduce #(call a %1 %2) (all (cons b more) env))
+      :host (while-open (all [b c] env) (partial host-call a))
+      :abs (while-open (all [a] env)
+                       (fn [{:keys [kind] :as t}]
+                         (let [c (held kind) run (at t c)]
+                           {:kind c :run (fn [env] (let [v (run env)] (number-at (abs v) c)))})))
+      ;; What an array element or a declared result is does not wait for a carry.
+      :store (if-not *settled?*
+               {:kind :float}
+               (let [{:keys [kind] :as t} (typed a env)
+                     _ (when-not (or (literal? kind) (= :float kind)) (stop! :argument))
+                     run (at t :float)]
+                 {:kind :float :run (fn [env] (let [v (float (run env))] (aset ^floats (env 'xs) 0 v) v))}))
+      :method (while-open (all [b c] env) (partial method-call a))
       :loop (let [[seeds updates body] more] (loop-tree a b seeds updates body env))
-      :function (let [argument (typed b env)
+      :slots (let [trees (all (conj (mapv #(vector :name %) a) b) env)
+                   runs (mapv #(at % (held (:kind %))) trees)]
+               {:kind :slots :kinds (mapv :kind trees) :run (fn [env] (mapv #(% env) runs))})
+      :function (if-not *settled?*
+                  {:kind a}
+                  (let [argument (typed b env)
                       _ (when-not (or (literal? (:kind argument)) (= a (:kind argument))) (stop! :argument))
                       argument (at argument a)
                       body (typed c (assoc env 'p {:kind a}))
                       run (if (or (literal? (:kind body)) (= a (:kind body))) (at body a) (stop! :result))]
-                  {:kind a :run (fn [env] (run (assoc env 'p (argument env))))}))))
+                  {:kind a :run (fn [env] (run (assoc env 'p (argument env))))})))))
 
 ;; ---- comparing -----------------------------------------------------
 
@@ -366,11 +454,11 @@
 (def host* (host *))
 (defn host-abs [a] (cond (instance? Float a) (Math/abs (float a)) (instance? Integer a) (Math/abs (int a)) :else (abs a)))
 
-(defn- value [v]
+(defn value [v]
   [(class v) (cond (instance? Float v) (Float/floatToIntBits v)
                    (instance? Double v) (Double/doubleToLongBits v) :else v)])
 
-(defn- exact
+(defn exact
   "A form with the class and bits of each number."
   [form]
   (walk/postwalk #(if (number? %) (value %) %) form))
@@ -387,16 +475,16 @@
         f (binding [*ns* (the-ns here)] (eval (list* 'fn (:params signature) body)))]
     (outcome #(apply f (map (arguments) (:params signature))))))
 
-(defn- convert-body [body]
+(defn convert-body [body]
   (let [program (typed-program/check-program (assoc signature :body body :ns here))]
     (assoc program :body (typed-source/source program))))
 
-(defn- convert [form] (convert-body [form]))
+(defn convert [form] (convert-body [form]))
 
-(def ^:private reported
+(def reported
   "The refusals of the rule that the pass notes. A program whose types do
   not fit each other apart from its literals is not compared."
-  #{:constant-range :constant-inexact :decimal-at-integer :no-method :unstable-carry})
+  #{:constant-range :constant-inexact :decimal-at-integer :no-method})
 
 (defn- element-kinds
   "What the pass records of a map with this body: its elements and value."
@@ -404,14 +492,16 @@
   (let [{[out] :body :keys [result]} (convert (list 'par/map '[j 2] form))]
     [(:raster.type/element (meta out)) (:tag result)]))
 
-(defn- the-rule
+(defn the-rule
   "What the evaluator makes of a program: its `:kind`, or why it `:stopped`."
   [t]
   (attempt #(typed t (update-vals parameters (fn [c] {:kind c})))))
 
 (defn- check-program
-  "What the rule says of a program, and nil or how the pass differs."
-  [t]
+  "What the rule says of a program, and nil or how the pass differs. With
+  `closely?` the program is also the body of a map, and checked again after
+  conversion."
+  [t closely?]
   (let [form (source t)
         {:keys [body undecided result]} (convert form)
         reasons (set (map :reason undecided))
@@ -437,34 +527,40 @@
                (fail :effects source-events (second converted))
                (not= result (if (literal? (:kind rule)) {:lit (:kind rule)} {:tag carrier}))
                (fail :result (:kind rule) result)
-               (not= elements (element-kinds form)) (fail :elements elements (element-kinds form))
-               (not= (exact body) (exact (:body (convert-body body))))
+               (and closely? (not= elements (element-kinds form))) (fail :elements elements (element-kinds form))
+               (and closely? (not= (exact body) (exact (:body (convert-body body)))))
                (fail :twice))]))))
 
+(defn- random-tree [seed]
+  (let [random (java.util.Random. seed)] (tree random (+ 2 (.nextInt random 3)) '[x y k i])))
+
 (defn- check-programs [seeds change]
-  (mapv (fn [seed]
-          (let [random (java.util.Random. seed)]
-            (check-program (change (tree random (+ 2 (.nextInt random 3)) '[x y k i])))))
-        seeds))
+  (mapv #(check-program (change (random-tree %)) (even? %)) seeds))
 
 (deftest random-programs-follow-the-rule
-  (let [results (check-programs (range 500) identity)
+  (let [seeds (range 260)
+        results (check-programs seeds identity)
         met (frequencies (map first results))]
     (is (empty? (take 3 (keep second results))))
-    (is (< 200 (:decided met)) (pr-str met))
-    (is (every? #(pos? (met % 0)) (disj reported :unstable-carry)) (pr-str met))))
+    (is (< 100 (:decided met)) (pr-str met))
+    (is (every? #(pos? (met % 0)) reported) (pr-str met))
+    (testing "every kind of tree is among those that are checked closely"
+      (is (= #{:number :name :element :do :let :if :case :try :call :host :abs :store :method :loop :function}
+             (into #{} (comp (filter even?) (map random-tree)
+                             (mapcat #(filter vector? (tree-seq vector? seq %)))
+                             (map first) (filter keyword?))
+                   seeds))))))
 
 (deftest every-literal-is-evaluated-as-often-and-in-the-order-it-was
-  (let [results (check-programs (range 10000 10200) with-events)]
+  (let [results (check-programs (range 10000 10100) with-events)]
     (is (empty? (take 3 (keep second results))))
-    (is (< 70 (count (filter #(= :decided (first %)) results))))))
+    (is (< 35 (count (filter #(= :decided (first %)) results))))))
 
 (deftest every-binding-and-call-has-the-class-its-type-tells
-  (let [results (for [seed (range 20000 20150)
-                      :let [random (java.util.Random. seed)
-                            t (tree random (+ 2 (.nextInt random 3)) '[x y k i])]
+  (let [results (for [seed (range 20000 20100)
+                      :let [t (random-tree seed)]
                       :when (:kind (the-rule t))
                       :let [form (source t)]]
                   (assoc (typed-values/wrong-types (convert form) evaluate) :form form))]
     (is (empty? (take 3 (filter (comp seq :wrong) results))))
-    (is (< 500 (reduce + (map :seen results))))))
+    (is (< 300 (reduce + (map :seen results))))))

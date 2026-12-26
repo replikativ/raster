@@ -92,6 +92,43 @@
     '(. (when a b) (method) c)
     '(. a 1)))
 
+;; ---- every form that stays -----------------------------------------
+
+(def ^:private kept
+  "A form of every kind that stays, with every count of arguments it takes."
+  '[(dotimes [i n] a)
+    (ftm [a :- Double] :- Double a)
+    (broadcast [xs] a) (broadcast [xs] :length n a)
+    (reduce! [a b] [xs] c) (r/scan [a b] [xs] c) (r/stencil! [out] n c) (r/muladd a b)
+    (par/map [i n] a) (par/map [i n] :like xs a)
+    (par/map! out i n nil a) (par/pmap i n nil a) (par/map2! out xs i n nil a b) (par/map-void! i n a)
+    (par/reduce a b i n c) (par/scan out a b i n nil c) (par/scan-exclusive out a b i n nil c)
+    (par/stencil! out [xs] r b nil i n a) (par/butterfly! re im i n wr wi b)
+    (par/scatter! out src index n) (par/scatter! out src index n m) (par/gather out src index n) (par/gather out src index n m)
+    (par/rng-fill! seeds n b) (par/active-ids! ids count n b) (par/collect! count out a) (par/collect! count out a ids b)
+    (par/reduce-by-key out ks vs n +) (par/atomic-add! out i a)
+    (par/product-reduce! [out] [[a b :element]] [[j m]] i n [] [c] [[l r]] [] [l] {})
+    (par/segmented-fold-map! [out] [[j m]] i n [[a b :element m c]] [d])])
+
+(deftest a-form-keeps-all-its-arguments
+  (testing "every macro of an array form that stays is here"
+    (is (= (into #{} (keep (fn [[s v]] (when (:macro (meta v)) s))) (ns-interns 'raster.par))
+           (into '#{contract} (for [[head] kept :when (= "par" (namespace head))] (symbol (name head)))))))
+  (doseq [[head & arguments :as form] kept]
+    (is (= form (expand form)))
+    (doseq [i (range (count arguments))
+            :let [[before [argument & after]] (split-at i arguments)]
+            changed [(list* head (concat before after)) (list* head (concat before [argument argument] after))]]
+      (is (= changed (expand changed))))))
+
+(deftest a-form-its-macro-refuses-is-not-expanded
+  (are [form] (= form (expand form))
+    '(par/collect! count out a (-> b f))
+    '(par/collect! count (-> b f))
+    '(par/collect! count)
+    '(par/map! out i n nil (-> a f) b)
+    '(par/gather out src (-> a f))))
+
 (deftest metadata-stays
   (let [form (with-meta (list 'when 'a (with-meta '(-> b f) {:line 7 :raster.type/tag 'float}))
                {:line 3 :raster.type/element 'double})

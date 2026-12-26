@@ -23,21 +23,31 @@
 ;; A call and its operands
 ;; ================================================================
 
-(defn- kinds-of [args opts] (mapv #(dissoc (kind % opts) :const) args))
+(defn- kinds-of [args opts] (mapv #(dissoc (kind % opts) :const :open) args))
+
+(defn class-named
+  "The class a node names, nil for any other expression."
+  ^Class [{:keys [form env]}]
+  (let [c (if (and (symbol? form) (not (contains? (:locals env) form))) (mex/resolve-head *ns* form) form)]
+    (when (class? c) c)))
+
+(defn- result-type
+  "The type of a call of `args` from t, that of its method or declaration."
+  [{:keys [target]} args t opts]
+  (nodes/call-type t (cond->> args (and target (not (class-named target))) (cons target)) opts))
 
 (defn- unknown-call
   "A call whose value has no type and whose operands stay as they are."
-  [node args reason]
-  (let [refused? (some nodes/refused? args)]
-    (typed (assoc node :args (vec args) ::call {:dynamic (if refused? :refused reason)})
-           (if refused? nodes/refused (nodes/unknown-type reason)))))
+  [node args reason opts]
+  (let [t (result-type node args (nodes/unknown-type reason) opts)]
+    (typed (assoc node :args (vec args) ::call {:dynamic (:unknown (nodes/kind-of t opts))}) t)))
 
 (defn- converted
   "A call with each operand converted to its one of `tags` where that is a
   carrier, and a value of `result`, a kind."
   [node args {:keys [tags definition] result :kind} opts]
-  (let [args (mapv #(if %2 (at %1 %2 opts) %1) args (or tags (repeat nil)))
-        t (nodes/kind-type result opts)]
+  (let [t (result-type node args (nodes/kind-type result opts) opts)
+        args (mapv #(if %2 (at %1 %2 opts) %1) args (or tags (repeat nil)))]
     (assoc (typed (assoc node :args args) (if (some nodes/refused? args) nodes/refused t))
            ::call (if definition
                     {:definition definition :return (or (rule/held-carrier result) (:tag result))
@@ -48,23 +58,31 @@
   "A call left without conversions. Beside a refused operand the refusal is
   the reason, and noted already."
   [{:keys [form] :as node} args reason op opts]
-  (when-not (some nodes/refused? args) (note! opts reason form op (map #(kind % opts) args)))
-  (unknown-call node args reason))
+  (let [{t ::call :as call} (unknown-call node args reason opts)]
+    (when (= reason (:dynamic t)) (note! opts reason form op (map #(kind % opts) args)))
+    call))
 
 (defn- decided
   "The call as `literal-rule` decides it."
   [node args {:keys [reason] result :kind :as decision} op opts]
-  (cond reason (cond-> (undecided node args reason op opts)
-                 (:tag result) (typed (nodes/kind-type result opts)))
+  (cond reason (let [call (undecided node args reason op opts)]
+                 (cond-> call
+                   (:tag result) (typed (result-type node args (nodes/kind-type result opts) opts))))
         ;; Literal operands of a literal call are one literal value each.
         (:lit result) (let [t (nodes/kind-type result opts)]
                         (converted node (mapv #(nodes/as-part % t opts) args) decision opts))
         :else (converted node args decision opts)))
 
 (defn- signature-call
-  "A call with one of `signatures`, those of a host member or a function."
+  "A call with one of `signatures`, those of a host member or a function. A
+  result that they declare whatever the open operands become is known at once."
   [node args signatures op opts]
-  (decided node args (rule/signature-decision signatures (kinds-of args opts)) op opts))
+  (let [call (decided node args (rule/signature-decision signatures (kinds-of args opts)) op opts)]
+    (if (= nodes/unsettled (type-of call))
+      (let [waiting (map #(let [{:keys [open] :as k} (kind % opts)] (if open rule/unsettled (dissoc k :const))) args)
+            {:keys [unknown] :as declared} (:kind (rule/signature-decision signatures waiting))]
+        (cond-> call (and declared (not unknown)) (typed (nodes/kind-type declared opts))))
+      call)))
 
 (defn- function-call
   "A call of `definition`, which declares its `arities`. At another count of
@@ -72,7 +90,7 @@
   [node args arities definition op opts]
   (if-let [signature (rule/arity-signature arities (count args) definition)]
     (signature-call node args [signature] op opts)
-    (unknown-call node args :arity)))
+    (unknown-call node args :arity opts)))
 
 ;; ================================================================
 ;; Generics
@@ -108,7 +126,7 @@
                         (type-of link)))
         bindings (into [] (mapcat rest) named)
         body (reduce branch (reverse links))]
-    (cond (not (every? boolean? links)) (unknown-call node args (if (some nodes/refused? links) :refused :links))
+    (cond (not (every? boolean? links)) (unknown-call node args (or (some #{:refused :unsettled} (map (comp :unknown #(kind % opts)) links)) :links) opts)
           (empty? bindings) (assoc body :form (with-meta (:form body) (meta form)))
           :else (typed {:op :let :form (with-meta (list 'let* (into [] (mapcat (juxt :form (comp :form :init))) bindings) (:form body))
                                          (meta form))
@@ -125,17 +143,30 @@
     (cond (rule/takes-operands? v n) (generic-call node args v opts)
           (= :fold variadic) (assoc (reduce binary args) :form form)
           (= :chain variadic) (chain node args (fn [link pair] (generic-call link pair v opts)) opts)
-          :else (unknown-call node args :arity))))
+          :else (unknown-call node args :arity opts))))
 
 ;; ================================================================
 ;; Inline functions
 ;; ================================================================
 
+(defn- operand-carriers
+  "The carrier of each occurrence of one of `names` in a checked expression,
+  as [name carrier], with nil for one that has none, as a literal value. Any
+  other conversion has the name nil."
+  [{:keys [op form carrier expr] ::nodes/keys [at] :as node} names opts]
+  (cond (contains? names form) [[form (let [{:keys [tag]} (kind node opts)] (when (rule/carrier? tag) tag))]]
+        (= ::nodes/convert op) (if (contains? names (:form expr))
+                                 [[(:form expr) carrier]]
+                                 (cons [nil carrier] (operand-carriers expr names opts)))
+        at [[nil at]]
+        :else (mapcat #(operand-carriers % names opts) (ast/children node))))
+
 (defn- check-inline
   "The decision about a call of v with operands of `kinds`, from the check of
   its inline expansion over names of these kinds, nil where the expander
-  refuses them. The conversions of a name belong to the call only when all its
-  occurrences agree and nothing else in the expansion is converted."
+  refuses them. A conversion belongs to the call only when it is that of an
+  operand and all occurrences of the operand agree. With any other one the
+  call is not known."
   [v kinds {:keys [ns]} opts]
   (let [names (vec (repeatedly (count kinds) gensym))]
     (when-let [[expansion] (try (binding [*unchecked-math* false] [(apply (:inline (meta v)) names)])
@@ -145,31 +176,21 @@
             function (expansion/analyzed (ana/unanalyzed (list 'fn* names expansion)
                                                          {:context :ctx/expr :locals {} :ns ns} opts) opts)
             {:keys [body]} (carries/check-method (first (:methods function)) (mapv #(nodes/kind-type % opts) kinds) opts)
-            tree (tree-seq (comp seq ast/children) ast/children body)
-            operand (fn [{:keys [op form]}] (when (= :local op) ((set names) form)))
-            conversions (filter #(= ::nodes/convert (:op %)) tree)
-            inside (set (map (comp System/identityHashCode :expr) conversions))
-            carriers (concat (map (juxt (comp operand :expr) :carrier) conversions)
-                             (for [n tree :when (and (operand n) (not (inside (System/identityHashCode n))))]
-                               [(operand n) (::nodes/at n)]))
-            carriers-of (fn [name] (distinct (keep #(when (= name (first %)) (or (second %) :none)) carriers)))
-            foreign? (or (some (comp nil? first) carriers)
-                         (some #(and (= :const (:op %)) (::nodes/converted %)) tree))
-            decision (if (or foreign? (some next (map carriers-of names)))
+            carriers (distinct (operand-carriers body (set names) opts))
+            decision (if (or (some (comp nil? first) carriers) (some next (vals (group-by first carriers))))
                        {:kind {:unknown :inline-expansion} :reasons [:inline-expansion]}
                        {:kind (kind body opts) :type (type-of body) :definition v
-                        :tags (mapv #(let [c (first (carriers-of %))] (when-not (= :none c) c)) names)
-                        :reasons (distinct (keep :reason @log))})]
+                        :tags (mapv (into {} carriers) names) :reasons (distinct (keep :reason @log))})]
         (assoc decision :failures (filter :failure @log))))))
 
 (defn- inline-call
   "A call the compiler replaces by the inline expansion of its Var."
   [{:keys [form env] :as node} args v opts]
-  (let [kinds (kinds-of args opts)
+  (let [kinds (mapv #(dissoc (kind % opts) :const) args)
         {:keys [reasons failures] t :type :as decision}
         (cached opts [:inline v kinds (::nodes/settling? opts)] #(check-inline v kinds env opts))]
     (if (nil? decision)
-      (unknown-call node args :arity)
+      (unknown-call node args :arity opts)
       (do (when-not (some nodes/refused? args)
             (doseq [reason reasons] (note! opts reason form (symbol v) kinds)))
           (vswap! (::nodes/log opts) into (map #(assoc % :form form)) failures)
@@ -179,6 +200,13 @@
 ;; ================================================================
 ;; Vars
 ;; ================================================================
+
+(defn- annotated-tags
+  "The tags of the n operands that the annotation of v takes, nil where it has
+  not exactly one arity for them."
+  [v n node opts]
+  (let [{:keys [arities]} (some-> (nodes/var-type v node opts) (nodes/kind-of opts))]
+    (:tags (rule/arity-signature arities n v))))
 
 (defn- annotated-call
   "A call of a Clojure function by its annotation, as the checker types it.
@@ -204,7 +232,7 @@
         out (when (and t tells?)
               (nodes/delegate node (cons [f (typed (expansion/analyzed f opts) t)] (map vector (:args node) operands)) opts))]
     (if (and out (not (nodes/diverges? out)))
-      (assoc (nodes/retyped out (nodes/held (type-of out) opts)) :args args ::call (::call call))
+      (assoc (nodes/retyped out (result-type node args (nodes/held (type-of out) opts) opts)) :args args ::call (::call call))
       call)))
 
 (defn- var-call [node args v opts]
@@ -218,8 +246,14 @@
       (and (arithmetic/chained-comparisons op) (< 1 n)) (chain node args (fn [link pair] (inline-call link pair v opts)) opts)
       value-constructor (signature-call node args (rule/constructor-signatures (:class value-constructor) n) op opts)
       deftm-tags (function-call node args [{:tags deftm-tags :ret return-tag}] v op opts)
-      (seq arglists) (function-call node args (map #(rule/hinted-arity ns % tag) arglists) v op opts)
-      :else (unknown-call node args :undeclared))))
+      (seq arglists)
+      (let [arities (map #(rule/hinted-arity ns % tag) arglists)
+            signature (rule/arity-signature arities n v)
+            domain (when (and signature (some #(:lit (kind % opts)) args)) (annotated-tags v n node opts))]
+        (if signature
+          (signature-call node args [(cond-> signature domain (update :tags (partial mapv #(if (= 'Object %2) %1 %2) domain)))] op opts)
+          (unknown-call node args :arity opts)))
+      :else (unknown-call node args :undeclared opts))))
 
 (defn- tells-more?
   "Whether an annotation may say more of a call than what is known: its type,
@@ -242,24 +276,23 @@
       (keyword? head)
       (let [node (assoc node :fn (check f opts))]
         (if (<= 1 (count args) 2)
-          (converted node @args* {:kind (rule/key-kind (kind (first @args*) opts) head) :definition head} opts)
-          (unknown-call node @args* :arity)))
+          (let [[receiver default] @args*
+                field (rule/key-kind (kind receiver opts) head)
+                result (if default (rule/defaulted-kind field (kind default opts)) field)]
+            (converted node @args* {:kind result :tags (when default [nil (:tag result)]) :definition head} opts))
+          (unknown-call node @args* :arity opts)))
       :else
       (let [f (check f opts)
             node (assoc node :fn f)]
         (if-let [arities (:arities (kind f opts))]
           (function-call node @args* arities (:form f) (if (symbol? head) head 'fn) opts)
-          (unknown-call node @args* (cond (contains? (:locals env) head) :local-call (symbol? head) :unresolved :else :call)))))))
+          (unknown-call node @args* (cond (= nodes/unsettled (type-of f)) :unsettled (contains? (:locals env) head) :local-call
+                                          (symbol? head) :unresolved :else :call)
+                        opts))))))
 
 ;; ================================================================
 ;; Host members
 ;; ================================================================
-
-(defn class-named
-  "The class a node names, nil for any other expression."
-  ^Class [{:keys [form env]}]
-  (let [c (if (and (symbol? form) (not (contains? (:locals env) form))) (mex/resolve-head *ns* form) form)]
-    (when (class? c) c)))
 
 (defn static-field
   "The kind of a static field written as a symbol."
@@ -279,7 +312,7 @@
           (or static? (seq signatures))
           (signature-call node args signatures (if static? (symbol (.getName c) member) (symbol member)) opts)
           (some #(:lit (kind % opts)) args) (undecided node args :beside-unknown (symbol member) opts)
-          :else (unknown-call node args :host-call))))
+          :else (unknown-call node args :host-call opts))))
 
 (defn check-host
   "Field access or a method call on an instance or a class. Without operands
@@ -296,10 +329,9 @@
                     (or (= :host-field op)
                         (not (and host (seq (rule/method-signatures host (munge member) (some? c) 0))))))]
     (cond (and (= "invk" member) arities) (function-call node args arities (:form target) (:form target) opts)
-          field? (typed node (nodes/kind-type (if c
-                                                (or (rule/class-field c member) {:unknown :field})
-                                                (rule/field-kind (kind receiver opts) member))
-                                              opts))
+          field? (typed node (if c
+                               (nodes/kind-type (or (rule/class-field c member) {:unknown :field}) opts)
+                               (nodes/call-type (nodes/kind-type (rule/field-kind (kind receiver opts) member) opts) [receiver] opts)))
           :else (member-call node args host member (some? c) opts))))
 
 (defn check-new [{:keys [args] target :class :as node} opts]
@@ -308,7 +340,7 @@
         node (assoc node :class (typed (expansion/analyzed target opts) (if c (r/-val c) (nodes/unknown-type :symbol))))]
     (cond c (signature-call node args (rule/constructor-signatures c (count args)) (symbol (.getName c)) opts)
           (some #(:lit (kind % opts)) args) (undecided node args :beside-unknown (:form target) opts)
-          :else (unknown-call node args :host-call))))
+          :else (unknown-call node args :host-call opts))))
 
 (defn check-set! [{:keys [target val form] :as node} opts]
   (let [target (check target opts)

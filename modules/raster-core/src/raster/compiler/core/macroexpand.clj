@@ -163,6 +163,19 @@
   (when (symbol? head)
     (try (ns-resolve ns head) (catch Exception _ nil))))
 
+(def ^:private primitive-casts
+  {#'clojure.core/double 'double, #'clojure.core/float 'float, #'clojure.core/long 'long
+   #'clojure.core/int 'int, #'clojure.core/short 'short, #'clojure.core/byte 'byte})
+
+(defn cast-tag
+  "The primitive type that the `cast` written in an array form converts to,
+  `:function` where it is no cast to a number, and nil for no cast. `locals`
+  has the names of the environment as its keys."
+  [cast ns locals]
+  (when (some? cast)
+    (or (when-not (contains? locals cast) (primitive-casts (resolve-head ns cast)))
+        :function)))
+
 (defn- kept-op
   "The canonical name of a macro that stays in the closed core, or nil. The
   walker finds typed macros and `ftm` by their bare name too."
@@ -241,19 +254,28 @@
             rebuild (fn [scopes outer]
                       (let [out (rebuild (mapv #(assoc %1 :binders %2) scopes written) outer)]
                         (with-meta (list* head (rest out)) (meta form))))]
-        (when (and (= form (rebuild scopes outer)) (every? #(every? simple-symbol? %) names))
+        (when (and (= form (rebuild scopes outer)) (every? #(every? simple-symbol? %) names)
+                   ;; Without a body it would get one.
+                   (or (not= 'ftm op) (every? (comp seq :body) scopes)))
           (assoc scope :scopes (mapv #(assoc %1 :binders %2) scopes names) :rebuild rebuild))))
     nil))
 
+(defn- refused?
+  "Whether the macro of an array form, which knows its shape best, refuses it."
+  [op form]
+  (when (= "raster.par" (namespace op))
+    (try (apply @(find-var op) form nil (rest form)) false
+         (catch Exception _ true) (catch AssertionError _ true))))
+
 (defn kept-form
   "Describe a form whose macro stays in the closed core: `:op`, the macro's
-  canonical name, and `:scope`, nil when its shape is not known. Nil for any
-  other form, and where the head is one of `locals`."
+  canonical name, and `:scope`, nil when its shape is not known or its macro
+  refuses it. Nil for any other form, and where the head is one of `locals`."
   [form ns locals]
   (let [head (first form)]
     (when-not (contains? locals head)
       (when-let [op (kept-op ns head)]
-        {:op op :scope (kept-scope op form)}))))
+        {:op op :scope (when-not (refused? op form) (kept-scope op form))}))))
 
 (defn well-formed?
   "Whether a special form has the shape its compiler takes."

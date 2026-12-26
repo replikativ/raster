@@ -2,8 +2,8 @@
   "Raster's array forms, folds and `ftm` in a typed program. They stay, and
   bind names of known types. The carrier of a form's elements is recorded
   under `::element`, nil for one that has none."
-  (:require [typed.cljc.checker.lex-env :as lex]
-            [raster.compiler.core.literal-rule :as rule :refer [carrier? held-carrier element-of]]
+  (:require [raster.compiler.core.literal-rule :as rule :refer [carrier? held-carrier element-of]]
+            [raster.compiler.core.macroexpand :as mex]
             [raster.compiler.core.typed-carries :as carries]
             [raster.compiler.core.typed-expansion :as expansion]
             [raster.compiler.core.typed-nodes :as nodes :refer [check kind kind-type note! refused? type-of typed]]
@@ -23,12 +23,12 @@
 (defn- named-type
   "The type of what a lexical name of the source is bound to."
   [name {:keys [env]} opts]
-  (or (lex/lookup-local (expansion/local name env) opts) (nodes/unknown-type :symbol)))
+  (or (nodes/lookup (expansion/local name env) opts) (nodes/unknown-type :symbol)))
 
-(defn- cast-carrier
-  "The carrier that a `cast` in a form names, nil for no cast."
-  [{:keys [form]}]
-  (some-> form name symbol))
+(defn- cast-tag
+  "What `macroexpand/cast-tag` says of the cast at `node`."
+  [{:keys [form env]}]
+  (mex/cast-tag form *ns* (:locals env)))
 
 (defn- checked-scope
   "The scope i of `node` where its names have `types`. `check-body` checks a
@@ -47,18 +47,19 @@
   computing form reads a narrow element as a `long`."
   [arrays compute? node opts]
   (mapv (fn [s]
-          (let [{:keys [tag] :as k} (nodes/kind-of (named-type s node opts) opts)]
-            (kind-type (rule/tag-kind (or (when (and tag compute?) (types/array-tag->compute-cast tag)) (element-of k)))
-                       opts)))
+          (let [t (named-type s node opts)
+                {:keys [tag] :as k} (nodes/kind-of t opts)
+                element (or (when (and tag compute?) (types/array-tag->compute-cast tag)) (element-of k))]
+            (if (= nodes/unsettled t) t (kind-type (rule/tag-kind element) opts))))
         arrays))
 
-(defn- reading
-  "`node` whose scopes bind names of `arrays`, which are read around it."
-  [{:keys [env] :as node} arrays]
-  (assoc node ::nodes/arrays (mapv #(expansion/local % env) arrays)))
-
-(defn- array-type [c opts]
-  (kind-type (if c {:tag (types/primitive->array-tag c)} {:unknown :map-body}) opts))
+(defn- array-type
+  "The type of the array that is made for elements of kind k."
+  [{:keys [open] :as k} opts]
+  (let [c (held-carrier k)]
+    (cond (or open (= rule/unsettled k)) nodes/unsettled
+          c (kind-type {:tag (types/primitive->array-tag c)} opts)
+          :else (nodes/unknown-type :map-body))))
 
 ;; ================================================================
 ;; Maps
@@ -68,18 +69,19 @@
   "`node`, a map that allocates its result, whose elements have the carrier of
   the body in its one scope."
   [{[{[body] :bodies}] :scopes :as node} opts]
-  (let [c (held-carrier (kind body opts))
-        made (fn [body c opts]
+  (let [k (kind body opts)
+        made (fn [body k opts]
                (assoc (typed (assoc-in node [:scopes 0 :bodies 0] body)
-                             (if (refused? body) nodes/refused (array-type c opts)))
-                      ::element c))]
-    (cond-> (made body c opts)
-      (:lit (kind body opts)) (assoc ::nodes/with-element (fn [c opts] (made (nodes/at body c opts) c opts))))))
+                             (if (refused? body) nodes/refused (array-type k opts)))
+                      ::element (held-carrier k)))]
+    (cond-> (made body k opts)
+      (:lit k) (assoc ::nodes/with-element (fn [c opts] (made (nodes/at body c opts) {:tag c} opts))))))
 
 (defn- stored
   "`node` as the value that `form` writes to elements of an array of kind
   `array`. A store does not convert: a literal value takes the element type
-  and a typed one has to have it. A `cast` in the form is what is stored."
+  and a typed one has to have it. With a `cast` in the form its result is
+  what is stored."
   [form array cast node opts]
   (let [element (element-of array)
         k (kind node opts)
@@ -96,9 +98,7 @@
 (defmethod check-form 'raster.core/broadcast [node opts]
   (let [[arrays] (:binders node)
         types (element-types arrays true node opts)]
-    (allocated (-> (reading (outer node opts) arrays)
-                   (assoc :scopes [(checked-scope node 0 types check-body opts)]))
-               opts)))
+    (allocated (assoc (outer node opts) :scopes [(checked-scope node 0 types check-body opts)]) opts)))
 
 (defmethod check-form 'raster.par/map [{:keys [form] :as node} opts]
   (let [{[_ like] :outer :as node} (outer node opts)
@@ -116,8 +116,8 @@
   [{:keys [kept form] :as node} opts]
   (let [{arrays :outer :as node} (outer node opts)
         cast (case kept
-               raster.par/stencil! (cast-carrier (nth arrays 4))
-               (raster.par/map! raster.par/map2! raster.par/pmap) (cast-carrier (peek arrays))
+               raster.par/stencil! (cast-tag (nth arrays 4))
+               (raster.par/map! raster.par/map2! raster.par/pmap) (cast-tag (peek arrays))
                nil)
         body (fn [i body opts]
                (cond->> (check body opts)
@@ -130,14 +130,15 @@
         written (mapcat :bodies scopes)
         first-array (when (seq arrays) (type-of (first arrays)))
         allocates? (= 'raster.par/pmap kept)
-        c (cond cast cast allocates? 'double first-array (element-of (nodes/kind-of first-array opts)))
-        c (when (carrier? c) c)]
+        c (cond (symbol? cast) cast
+                allocates? 'double
+                first-array (element-of (nodes/kind-of first-array opts)))]
     (cond-> (typed (assoc node :scopes scopes)
                    (cond (some refused? written) nodes/refused
-                         allocates? (array-type c opts)
+                         allocates? (kind-type {:tag (types/array-elem->tag c)} opts)
                          (= 0 (:return-type-arg (form/form-info (cons kept (rest form))))) first-array
                          :else (nodes/unknown-type :array-form)))
-      (= 1 (count written)) (assoc ::element (when-not (= 'raster.par/map-void! kept) c)))))
+      (= 1 (count written)) (assoc ::element (when-not (= 'raster.par/map-void! kept) (held-carrier {:tag c}))))))
 
 (doseq [op '[map! pmap map2! map-void! stencil! butterfly! scatter! gather rng-fill! active-ids! reduce-by-key]]
   (defmethod check-form (symbol "raster.par" (name op)) [node opts] (check-indexed node opts)))
@@ -148,7 +149,7 @@
         array (nodes/kind-of t opts)
         body (fn [_ body opts] (stored form array nil (check body opts) opts))
         scope (checked-scope node 0 [(index opts)] body opts)]
-    (typed (assoc (reading (outer node opts) [output]) :scopes [scope]
+    (typed (assoc (outer node opts) :scopes [scope]
                   ::element (held-carrier {:tag (element-of array)}))
            (if (refused? scope) nodes/refused t))))
 
@@ -157,7 +158,7 @@
         array (kind target opts)]
     ;; The form casts a typed value to the element type itself.
     (typed (cond-> node (:lit (kind value opts)) (assoc-in [:outer 2] (stored form array nil value opts)))
-           (kind-type (rule/tag-kind (element-of array)) opts))))
+           (nodes/call-type (kind-type (rule/tag-kind (element-of array)) opts) [target] opts))))
 
 (defmethod check-form 'raster.par/collect! [{:keys [form] :as node} opts]
   (let [{[counter & pairs] :outer :as node} (outer node opts)
@@ -183,25 +184,24 @@
            (if refused? nodes/refused t))))
 
 (defn- check-array-fold [{[[_ & arrays]] :binders :as node} compute? opts]
-  (reading (check-fold node 0 (element-types arrays compute? node opts) opts) arrays))
+  (check-fold node 0 (element-types arrays compute? node opts) opts))
 
 (defmethod check-form 'raster.core/reduce! [node opts] (check-array-fold node true opts))
 
 (defmethod check-form 'raster.core/scan [node opts]
   (let [node (check-array-fold node false opts)
-        c (held-carrier (kind node opts))]
-    (assoc (cond-> node (not (refused? node)) (typed (array-type c opts))) ::element c)))
+        k (kind node opts)]
+    (assoc (cond-> node (not (refused? node)) (typed (array-type k opts))) ::element (held-carrier k))))
 
 (defmethod check-form 'raster.par/reduce [node opts] (check-fold node 0 [(index opts)] opts))
 
 (defn- check-scan [{:keys [form] :as node} opts]
   (let [{[target :as parts] :outer :as node} (check-fold node 1 [(index opts)] opts)
-        k (kind node opts)
-        held (if (:lit k) {:tag (held-carrier k)} k)
-        cast (cast-carrier (peek parts))
-        c (or cast (held-carrier k))
-        slot (stored form (kind target opts) cast (typed node (kind-type held opts)) opts)]
-    (assoc (typed node (if (refused? slot) nodes/refused (type-of target))) ::element (when (carrier? c) c))))
+        array (kind target opts)
+        cast (cast-tag (peek parts))
+        c (case cast nil (:tag (kind node opts)) :function (element-of array) cast)
+        slot (stored form array cast (typed node (nodes/held (type-of node) opts)) opts)]
+    (assoc (typed node (if (refused? slot) nodes/refused (type-of target))) ::element (held-carrier {:tag c}))))
 
 (doseq [op '[scan scan-exclusive]]
   (defmethod check-form (symbol "raster.par" (name op)) [node opts] (check-scan node opts)))
@@ -210,10 +210,9 @@
   "The type an accumulator's declared `dtype` names. `:element` is that of the
   elements of `output`."
   [dtype output node opts]
-  (let [c (if (= :element dtype)
-            (element-of (nodes/kind-of (named-type output node opts) opts))
-            (symbol (name dtype)))]
-    (kind-type (if (carrier? c) {:tag c} {:unknown :dtype}) opts)))
+  (let [t (when (= :element dtype) (named-type output node opts))
+        c (if t (element-of (nodes/kind-of t opts)) (symbol (name dtype)))]
+    (cond (carrier? c) (kind-type {:tag c} opts) (= nodes/unsettled t) t :else (nodes/unknown-type :dtype))))
 
 (defn- region-body
   "Checks the region of a fold, whose results are the next accumulators of
@@ -283,9 +282,11 @@
                                    (cond-> opts local (nodes/with-names [(:name local)] [(type-of local)])))
         body (nodes/declared body form ret opts)
         k (kind body opts)
-        t (kind-type {:tag (:iface-name (types/ensure-fn-interface! tags))
-                      :arities [{:tags tags :ret (or ret (held-carrier k) (:tag k))}]}
-                     opts)]
+        t (if (and (nil? ret) (or (:open k) (= rule/unsettled k)))
+            nodes/unsettled
+            (kind-type {:tag (:iface-name (types/ensure-fn-interface! tags))
+                        :arities [{:tags tags :ret (or ret (held-carrier k) (:tag k))}]}
+                       opts))]
     (typed (assoc node :scopes [(typed (cond-> (assoc function :methods [(typed (assoc method :body body) (type-of body))])
                                          local (assoc :local local))
                                        t)])

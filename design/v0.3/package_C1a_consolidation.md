@@ -138,6 +138,13 @@ conversions and undecided literals in all of them. Six methods have a
 result type that the pass did not know. No method fails inside the checker.
 Median 4.9 ms per method, 31 s for all.
 
+A review of the loops and calls found eleven defects. The repair keeps the
+result of all 2,483 methods. Its main change is the rule for
+[carries](numerical-model.md#literals): a carry is closed after those it
+waits for, never gets narrower, and an update without a type counts only
+when nothing else moves. An evaluator written apart from the checker gives
+the same carries for 800 random loops, in any order of the carries.
+
 What the switch (4d) has to bring besides the table above:
 
 * The walker reads `letfn*`, which an expanded source contains.
@@ -147,6 +154,10 @@ What the switch (4d) has to bring besides the table above:
   `tc_extensions.clj` have wrong arities, and the ones for Clojure functions
   are lost when they load before the first use of the checker. The copies in
   `typed-annotations` then go.
+* The bytecode compiler returns an `Integer` from a method declared
+  `:- Byte` (claimed in `open_defects_test`) and fails on some `try` forms
+  with "Stack size mismatch". The walker types `case` and host arithmetic
+  anew, so slots are compared with their types without these three so far.
 
 ## Beside the steps: the operators
 

@@ -51,7 +51,8 @@
              raster.compiler.core.typed-calls raster.compiler.core.typed-carries raster.compiler.core.typed-expansion
              raster.compiler.core.typed-forms raster.compiler.core.typed-nodes raster.compiler.core.typed-source]
    :tests [raster.compiler.core.typed-program-test raster.compiler.core.typed-expansion-test raster.compiler.core.typed-values
-           raster.compiler.core.literals-test raster.compiler.core.literals-generator-test]}
+           raster.compiler.core.literals-test raster.compiler.core.literals-generator-test
+           raster.compiler.core.typed-carries-test]}
   {:owner :b2/checked-importer
    :sources [raster.compiler.core.checked]
    :tests [raster.compiler.core.checked-test raster.compiler.core.checked-jvm raster.compiler.core.checked-jvm-test

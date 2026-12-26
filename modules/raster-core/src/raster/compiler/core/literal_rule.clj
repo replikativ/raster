@@ -7,8 +7,10 @@
     {:tag t}                          a value of dispatch tag t
     {:lit :decimal|:integer :const v} a literal value, held as a double or a
                                       long. `:const` only on a number and on
-                                      a name bound to one
-    {:unknown reason}                 a value without a static type
+                                      a name bound to one. `:open true` where
+                                      a carry may still get a type
+    {:unknown reason}                 a value without a static type, for good
+                                      unless the reason is `:unsettled`
     {:none true}                      no value: `recur`, `throw`
 
   A function's kind holds the `:arities` it declares, {:tags :ret}. A
@@ -18,7 +20,8 @@
             [raster.compiler.core.inference :as inf]
             [raster.compiler.core.macroexpand :as mex]
             [raster.compiler.core.source-arithmetic :as arithmetic]
-            [raster.compiler.core.types :as types]))
+            [raster.compiler.core.types :as types])
+  (:import [java.lang.reflect Modifier]))
 
 ;; ================================================================
 ;; Carriers
@@ -64,9 +67,11 @@
           (and (seq tags) (every? carrier? tags)) (apply max-key rank tags))))
 
 (defn joint
-  "The kind of literal values taken together: decimal when one of them is."
+  "The kind of literal values taken together: decimal when one of them is,
+  open when one of them is."
   [kinds]
-  {:lit (if (some #(= :decimal (:lit %)) kinds) :decimal :integer)})
+  (cond-> {:lit (if (some #(= :decimal (:lit %)) kinds) :decimal :integer)}
+    (some :open kinds) (assoc :open true)))
 
 (defn element-of
   "The tag of the elements of an array of this kind."
@@ -95,6 +100,96 @@
           (and (= 1 (count others)) (empty? literals)) (first others)
           (carrier? c) {:tag (fit (joint literals) c)}
           :else {:unknown :parts})))
+
+;; ================================================================
+;; Carries
+;; ================================================================
+;; A carry has the kind of a number, or {:type t} with the checker's type of
+;; any other value. {:unknown :unsettled} is one with nothing known so far.
+
+(def unsettled {:unknown :unsettled})
+
+(defn untyped?
+  "Whether a value has no type for good."
+  [{:keys [unknown]}]
+  (and unknown (not= :unsettled unknown)))
+
+(def ^:private number-kind? (some-fn :lit :tag))
+
+(defn- next-carry
+  "The kind of a carry of kind `now` after a round that has given its parts
+  the kinds `parts`: the same or a wider one. Parts that fit neither say
+  nothing here (`misfit`). Once the carry is `closed?`, a typed part meets it
+  as a value of its default carrier. `union` gives the kind of values of several
+  types."
+  [{:keys [lit tag type] :as now} closed? parts union]
+  (let [numbers (filter number-kind? parts)
+        types (cond->> (keep :type parts) type (cons type))]
+    (cond (untyped? now) now
+          (or lit tag (and (not type) (seq numbers)))
+          (let [typed? (some :tag numbers)
+                own (if (and lit closed? typed?) {:tag (default-carrier now)} now)
+                {:keys [lit] :as joined} (join-kinds (cond->> numbers (number-kind? own) (cons own)))]
+            (cond-> (dissoc joined :open) (and lit (not closed?)) (assoc :open true)))
+          (seq types) (if (apply = types) {:type (first types)} (union types))
+          (and (seq parts) (every? :none parts)) {:none true}
+          :else now)))
+
+(defn- misfit
+  "The kind of a carry of kind `now` that has a part without a type, or parts
+  of which some are numbers and others are not. It has no type then. Else now."
+  [now parts]
+  (cond (untyped? now) now
+        (some untyped? parts) (first (filter untyped? parts))
+        (and (some number-kind? (cons now parts)) (some :type (cons now parts))) {:unknown :parts}
+        :else now))
+
+(defn- closing
+  "The carries to close when nothing moves: the literal and unsettled ones
+  that wait for no other carry but those that wait for them. `waits` has for
+  each the carries it takes something from, and `:outside` where that is a
+  carry of a loop around."
+  [{:keys [carries closed]} waits]
+  (let [open (into #{} (remove closed) (keep-indexed (fn [i k] (when (or (:lit k) (= unsettled k)) i)) carries))
+        next (fn [i] (filter #(or (= :outside %) (open %)) (waits i)))
+        reach (into {} (for [i open]
+                         [i (loop [seen #{}, [j & more] (next i)]
+                              (cond (nil? j) seen
+                                    (or (seen j) (= :outside j)) (recur (conj seen j) more)
+                                    :else (recur (conj seen j) (into more (next j)))))]))]
+    (filter (fn [i] (every? #(and (not= :outside %) (or (= i %) ((reach %) i))) (reach i))) open)))
+
+(defn first-round
+  "n carries of which nothing is known."
+  [n]
+  {:carries (vec (repeat n unsettled)) :closed #{}})
+
+(defn next-round
+  "A round of settling: from the `:carries` that a loop was checked with and
+  the kinds of the parts it then has, those of the next check. `:settled?` says
+  that they are the same.
+
+  Every carry moves at once, and only to a wider kind. When none moves, the
+  literal ones are closed that wait for no other (`closing`), and are values of
+  their own from there. When none is left to close, a part that has no type or
+  does not fit the others counts (`misfit`). So the rounds end. `waits` is a
+  delay."
+  [{:keys [carries closed] :as state} parts waits union]
+  (let [moved (vec (map-indexed (fn [i now] (next-carry now (closed i) (parts i) union)) carries))
+        close (delay (seq (closing state @waits)))
+        misfits (mapv misfit carries parts)]
+    (cond (not= moved carries) (assoc state :carries moved)
+          @close {:closed (into closed @close) :carries (reduce #(update %1 %2 dissoc :open) carries @close)}
+          (not= misfits carries) (assoc state :carries misfits)
+          :else (assoc state :settled? true))))
+
+(defn carry-note
+  "Why a settled carry of this kind is undecided, nil where that is no matter
+  of the literal rule, or noted already."
+  [{:keys [unknown]} parts]
+  (cond (nil? unknown) nil
+        (some #{{:unknown :refused}} parts) nil
+        (and (not= :unsettled unknown) (some :lit parts)) :beside-unknown))
 
 ;; ================================================================
 ;; Kinds of tags, classes, values and hints
@@ -184,6 +279,15 @@
       (field-kind receiver (name k))
       {:unknown :key})))
 
+(defn defaulted-kind
+  "The kind of a field of kind `field` read with a default, as that of an `if`
+  between both: the value of a class that declares the field may be nil."
+  [field default]
+  (cond (:unknown field) field
+        (:lit default) (if (carrier? (:tag field)) {:tag (fit default (:tag field))} {:unknown :branches})
+        (or (:unknown default) (= field default)) (if (:unknown default) default field)
+        :else {:unknown :branches}))
+
 ;; ================================================================
 ;; Signatures
 ;; ================================================================
@@ -216,7 +320,7 @@
   (vec (executable-signatures
         (filter (fn [^java.lang.reflect.Method m]
                   (and (= method (.getName m)) (not (.isBridge m))
-                       (= static? (java.lang.reflect.Modifier/isStatic (.getModifiers m)))))
+                       (= static? (Modifier/isStatic (.getModifiers m)))))
                 (.getMethods c))
         n (fn [^java.lang.reflect.Method m] (class-kind (.getReturnType m))))))
 
@@ -282,8 +386,9 @@
 (defn- choose
   "The carrier of each literal operand (nil for the others) in one of
   `signatures`: its fit at c where a method has it, else the parameter all
-  matching methods agree on. Methods whose parameters are the typed operands'
-  tags hide the others. Beside an unknown operand all methods must agree.
+  matching methods agree on, else its default carrier. Methods whose
+  parameters are the typed operands' tags hide the others. Beside an unknown
+  operand all methods must agree.
   `open` is the carrier for an `Object` parameter: `:meet` or `:hold`."
   [signatures kinds c {:keys [open host]}]
   (let [operands (map :tag kinds)
@@ -300,7 +405,8 @@
         row (when (seq rows)
               (apply mapv (fn [k & column]
                             (cond (some #{(wish k)} column) (wish k)
-                                  (apply = column) (first column)))
+                                  (apply = column) (first column)
+                                  (some #{(default-carrier k)} column) (default-carrier k)))
                      kinds rows))]
     (when (and (some #{row} rows) (or (= 1 (count rows)) (not-any? :unknown kinds)))
       (mapv #(when (carrier? %) %) row))))
@@ -349,12 +455,24 @@
     (boolean (and (seq kinds) (every? :lit kinds) (seq cs)
                   (every? #(= % (return (vec (repeat (count kinds) %)))) cs)))))
 
+(defn- may-take?
+  "Whether a method with parameters of `tags` may take values of `kinds` when
+  the call runs: a value of a class may be one of a class below it."
+  [tags kinds]
+  (let [below? (fn [^Class i ^Class c] (and (.isInterface i) (not (Modifier/isFinal (.getModifiers c)))))]
+    (every? (fn [[p {:keys [tag]}]]
+              (let [a (tag-class p), b (tag-class tag)]
+                (or (nil? a) (nil? b) (accepts? nil p tag) (.isAssignableFrom b a) (below? a b) (below? b a))))
+            (map vector tags kinds))))
+
 (defn generic-decision
   "The decision about a call of the generic in v (`decide`), for which
   `select` answers as `selected-method` does. A call of literal values that is
-  one has a literal `:kind`. One whose operands are all numbers or arrays
-  needs a method at their carriers, or one for numbers in general that
-  declares its result."
+  one has a literal `:kind`. Three outcomes stay apart: a method that
+  declares no result has a `:definition` and no `:kind` that is known, operands
+  of which a method may take the value or not have neither, and operands that
+  no method takes are a `:reason`. All numbers or arrays need a method at their
+  carriers, or one for numbers in general that declares its result."
   [v kinds select]
   (let [number? #(or (carrier? (:tag %)) (element-of %))]
     (if (literal-call? #(:return-tag (select (mapv tag-kind %))) kinds)
@@ -362,10 +480,12 @@
         {:kind k :definition (:definition (select (map (constantly {:tag (default-carrier k)}) kinds)))})
       (decide #(generic-signatures v %1 %2) kinds {:open :meet}
               (fn [kinds]
-                (let [{:keys [tags return-tag definition]} (select kinds)
+                (let [{:keys [tags return-tag definition] :as method} (select kinds)
                       kind (tag-kind return-tag)]
-                  (when-not (and (:unknown kind) (some (comp carrier? :tag) kinds) (every? number? kinds)
-                                 (or (nil? tags) (some #{'Number} tags)))
+                  (when-not (if method
+                              (and (:unknown kind) (some (comp carrier? :tag) kinds) (every? number? kinds) (some #{'Number} tags))
+                              (and (every? :tag kinds)
+                                   (not-any? #(may-take? (:tags %) kinds) (generic-signatures v kinds (operand-carrier kinds)))))
                     {:kind kind :definition definition})))))))
 
 (defn signature-decision

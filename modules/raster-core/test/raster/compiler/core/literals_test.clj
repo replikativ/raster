@@ -1,7 +1,8 @@
 (ns raster.compiler.core.literals-test
   "The literal rule of design/v0.3/numerical-model.md, \"Literals\", in typed
   programs. Converted source is compared as printed, or evaluated by Clojure."
-  (:require [clojure.test :refer [are deftest is testing]]
+  (:require [clojure.core.typed :as t]
+            [clojure.test :refer [are deftest is testing]]
             [clojure.walk :as walk]
             [raster.arrays :as ra]
             [raster.core :as r :refer [broadcast defvalue deftm ftm reduce! scan]]
@@ -518,14 +519,36 @@
 (deftm flip [a :- Float] :- Double (n/to-double a))
 (deftm flip [a :- Double] :- Float (n/to-float a))
 
-(deftest a-carry-without-a-stable-kind-is-undecided
-  (is (= '[[:unstable-carry loop* [:decimal :unknown]]]
-         (reported carried '(loop [a 0.1] (if c (recur (flip a)) a)))))
-  (is (= '{:unknown :unstable-carry} (:result (convert-in carried nil '[(loop [a 0.1] (if c (recur (flip a)) a))]))))
-  (testing "beside one that settles"
-    (is (= [:unstable-carry] (source carried '(loop [a 0.1 b 0.0] (if c (recur (flip a) (n/+ b x)) b)))))
-    (is (= '{:tag float}
-           (:result (convert-in carried nil '[(loop [a 0.1 b 0.0] (if c (recur (flip a) (n/+ b x)) b))]))))))
+(deftest a-carry-is-as-wide-as-its-widest-part
+  (are [form out] (= out (source carried form))
+    '(loop [a 0.1] (if c (recur (flip a)) a))
+    '(loop* [a 0.1] (if c (recur (raster.numeric/to-double (flip a))) a))
+    '(loop [a x] (if c (recur (flip a)) a))
+    '(loop* [a (raster.numeric/to-double x)] (if c (recur (raster.numeric/to-double (flip a))) a))
+    '(loop [a 0.0 e 0.0] (if c (recur (flip e) (n/+ e (Math/abs a))) a))
+    '(loop* [a 0.0 e 0.0] (if c (recur (raster.numeric/to-double (flip e)) (n/+ e (Math/abs a))) a))))
+
+(deftm graded [a :- Float b :- Double] :- Double (n/* (n/to-double a) b))
+(deftm graded [a :- Long b :- Double] :- Double (n/* (n/to-double a) b))
+
+(deftest a-literal-has-its-own-carrier-where-no-other-fits
+  (are [form out] (= out (source '[x :- Float] form))
+    '(graded 1 2) '(graded 1 2.0)
+    '(graded 1 2.0) '(graded 1 2.0)
+    '(graded 1 0.5) '(graded 1 0.5)))
+
+(deftest a-carry-has-its-type-from-those-that-have-one
+  (testing "in any order"
+    (are [form out] (= out (source carried form))
+      '(loop [i 0 s 0.0 e 0.0] (if (< i k) (recur (inc i) (n/+ s (n/* x (inc i))) (n/+ e (Math/abs s))) e))
+      '(loop* [i 0 s f0.0 e f0.0] (if (< i k) (recur (inc i) (n/+ s (n/* x (inc i))) (n/+ e (Math/abs s))) e))
+      '(loop [e 0.0 s 0.0 i 0] (if (< i k) (recur (n/+ e (Math/abs s)) (n/+ s (n/* x (inc i))) (inc i)) e))
+      '(loop* [e f0.0 s f0.0 i 0] (if (< i k) (recur (n/+ e (Math/abs s)) (n/+ s (n/* x (inc i))) (inc i)) e))
+      '(loop [i 0 e 0.0 s 0.0] (if (< i k) (let [j (inc i) h (Math/abs s)] (recur j (n/+ e h) (n/+ s (n/* x j)))) e))
+      '(loop* [i 0 e f0.0 s f0.0] (if (< i k) (let* [j (inc i) h (Math/abs s)] (recur j (n/+ e h) (n/+ s (n/* x j)))) e))))
+  (testing "a call without a method in one round only"
+    (is (= '{:tag double} (:result (convert-in '[x :- Float y :- Double c :- Boolean] nil
+                                               '[(loop [a x b y] (if c (recur b (n/max a b)) a))]))))))
 
 (deftest a-refused-part-leaves-the-loop-without-a-kind
   (are [form] (= [[:constant-range] {:unknown :refused}]
@@ -581,8 +604,97 @@
       (list :other/a pair 2.0) '{:unknown :key}
       (list :c pair 2.0) '{:unknown :key}
       '(:x (java.awt.Point.)) '{:unknown :key}))
+  (testing "with a default as an `if`, since a value of a class may be nil"
+    (let [r '[r :- Pair y :- Double o :- Object]]
+      (are [form out] (= out (:result (convert-in r nil [form])))
+        '(:a r 1.0) '{:tag float}
+        '(:b r y) '{:tag double}
+        '(:a r y) '{:unknown :branches}
+        '(:a r nil) '{:unknown :branches}
+        '(:a r o) '{:unknown :undeclared})
+      (is (= '(n/+ (:a r f1.0) f0.1) (source r '(n/+ (:a r 1.0) 0.1))))
+      (is (= [[Float (float (+ one (float 0.1)))] []] (run '[r :- Pair] '(n/+ (:a r 1.0) 0.1) nil)))
+      (is (= [:constant-range] (source r '(:a r 1e50))))))
   (is (= [:beside-unknown] (source x '(n/+ 1.0 (:other/a (->Pair 0.1 0.2) 16777216.0)))))
   (is (= [[Double 16777217.0] []] (run x '(n/+ 1.0 (:other/a (->Pair 0.1 0.2) 16777216.0)) one))))
+
+;; ---- calls of functions that are no generic ------------------------
+
+(defn narrow [a] a)
+(t/ann ^:no-check narrow [Float :-> Float])
+(defn either [a] a)
+(t/ann ^:no-check either (t/IFn [Float :-> Float] [Double :-> Double]))
+
+(deftest an-annotated-function-takes-its-domain
+  (are [form out] (= out (source x form))
+    '(narrow 0.1) '(narrow f0.1)
+    '(let [g narrow] (g 0.1)) '(let* [g narrow] (g f0.1))
+    '(narrow 16777217) [:constant-inexact]
+    '(let [g narrow] (g 16777217)) [:constant-inexact]
+    '(n/+ (narrow 1) 0.1) '(n/+ (narrow f1.0) f0.1))
+  (is (= [] (:failures (convert-in x nil '[(narrow 0.1)]))))
+  (testing "two arities for one operand decide nothing of it"
+    (is (= '(either 0.1) (source x '(either 0.1))))
+    (is (:unknown (:result (convert-in '[o :- Object] nil '[(either o)]))))))
+
+(deftest functions-of-a-letfn-know-each-other
+  (doseq [functions '[[(f [] (g 9007199254740993)) (g [^double a] a)] [(g [^double a] a) (f [] (g 9007199254740993))]]]
+    (is (= [:constant-inexact] (source x (list 'letfn functions '(f))))))
+  (are [form out] (= out (source x form))
+    '(letfn [(f [] (g 1)) (g [^double a] a)] (f)) '(letfn* [f (fn* f ([] (g 1.0))) g (fn* g ([a] a))] (f))
+    '(letfn [(f [^double a] (if (n/< a 0) (f 1)))] (f 2)) '(letfn* [f (fn* f ([a] (if (n/< a 0.0) (f 1.0))))] (f 2.0))))
+
+(deftm only-floats [a :- (Array float)] :- Float (ra/aget a 0))
+(deftm silent [a :- Float] a)
+(deftm of-text [a :- String k :- Long] :- Float 1.0)
+
+(deftest no-method-is-not-an-undeclared-result
+  (are [params form operands] (= [[:no-method (symbol (str here) (name (first form))) operands]] (reported params form))
+    '[ys :- (Array double)] '(only-floats ys) '[doubles]
+    '[s :- String] '(only-floats s) '[String]
+    '[y :- Double] '(silent y) '[double]
+    '[s :- CharSequence y :- Double] '(of-text s y) '[CharSequence double])
+  (are [params form result] (= [[] result] ((juxt :undecided :result) (convert-in params nil [form])))
+    '[xs :- (Array float)] '(only-floats xs) '{:tag float}
+    '[o :- Object] '(only-floats o) '{:unknown :undeclared}
+    '[s :- CharSequence i :- Integer] '(of-text s i) '{:unknown :undeclared}
+    '[x :- Float] '(silent x) '{:unknown :undeclared}))
+
+;; ---- arrays --------------------------------------------------------
+
+(defn half-float [a] (float (/ a 2)))
+
+(deftest a-cast-is-the-function-it-names
+  (let [typed-and-run (fn [form]
+                        [(:tag (:result (convert-in x nil [form])))
+                         (binding [*ns* (the-ns here)]
+                           (class (eval (list 'let ['x one] (first (:body (convert-in x nil [form])))))))])]
+    (are [form tag array] (= [tag (class array)] (typed-and-run form))
+      '(par/pmap i 1 float 0.1) 'floats (float-array 0)
+      '(par/pmap i 1 clojure.core/float 0.1) 'floats (float-array 0)
+      '(par/pmap i 1 clojure.core/int 1) 'ints (int-array 0)
+      '(par/pmap i 1 short 1) 'shorts (short-array 0)
+      '(par/pmap i 1 byte 1) 'bytes (byte-array 0)
+      '(par/pmap i 1 nil 0.1) 'doubles (double-array 0)
+      '(par/pmap i 1 half-float 0.1) 'doubles (double-array 0)
+      '(let [float (fn [a] (clojure.core/double a))] (par/pmap i 1 float 0.1)) 'doubles (double-array 0)))
+  (testing "what another function returns is not compared with the array"
+    (are [form] (= [] (:undecided (convert-in float-xs nil [form])))
+      '(par/map! xs i 1 half-float 0.1)
+      '(par/map! xs i 1 clojure.core/float 0.1)
+      '(par/scan xs a 0.0 i 1 half-float (n/+ a 0.1)))
+    (is (= [:element-conflict] (source float-xs '(par/map! xs i 1 clojure.core/double 0.1))))))
+
+(deftest an-element-type-that-is-no-carrier-is-refused-as-declared
+  (are [ret form] (= [[:element-type] {:unknown :refused}]
+                     ((juxt (comp (partial mapv :reason) :undecided) :result)
+                      (convert-in '[x :- Float ss :- (Array short)] ret [form])))
+    nil '(par/map [i 1] :like ss 1)
+    nil '(par/map [i 1] :like ss x)
+    'shorts '(par/map [i 1] 1)
+    'bytes '(broadcast [ss] 0.5))
+  (is (= '{:tag shorts} (:result (convert-in '[ss :- (Array short)] nil '[(par/map! ss i 1 short 1)]))))
+  (is (= '(par/map! ss i 1 short 1) (source '[ss :- (Array short)] '(par/map! ss i 1 short 1)))))
 
 (deftest elements-are-of-the-body-the-declaration-or-the-cast
   (let [both #(let [{[form] :body :keys [result undecided]} (convert-in '[x :- Float xs :- (Array float) o :- Object] %1 [%2])]
@@ -657,6 +769,8 @@
 (defn ^{:inline (fn [a] `(raster.numeric/* ~a ~a))} squared [a] a)
 (defn ^{:inline (fn [a b] `(let [c# ~b] (raster.numeric/* ~a c#)))} renamed [a b] a)
 (defn ^{:inline (fn [a b] `(raster.numeric/* ~a ~b))} multiplied [a b] a)
+(definline add-ten [a] `(n/+ ~a 0.1))
+(definline add-ten-narrowed [a] `(n/+ (n/to-float ~a) 0.1))
 
 (deftest the-jvm-tells-the-rest
   (testing "a name without a dash is the method where there is one"
@@ -669,6 +783,11 @@
     (is (= '(at-two-types f0.1 x x) (source x '(at-two-types 0.1 x x))))
     (is (= [:inline-expansion] (source x '(renamed x 0.1))))
     (is (= '(multiplied x f0.1) (source x '(multiplied x 0.1)))))
+  (testing "a constant of the expansion itself that would be converted"
+    (is (= [:inline-expansion] (source x '(add-ten x))))
+    (is (= {:unknown :inline-expansion} (:result (convert-in x nil '[(add-ten x)]))))
+    (is (= [:inline-expansion :beside-unknown] (source x '(n/+ (add-ten-narrowed x) 0.1))))
+    (is (= '{:tag double} (:result (convert-in xy nil '[(add-ten y)])))))
   (is (= '{:tag float} (:result (convert-in x nil '[(squared x)]))))
   (testing "integers stay where a typed one is"
     (is (= '(n/+ i i-1) (source '[i :- Integer] '(n/+ i -1))))

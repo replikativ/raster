@@ -21,6 +21,7 @@
             [raster.numeric :as n]
             [raster.math :as m]
             [raster.compiler.ir.par :as ir.par]
+            [raster.compiler.core.macroexpand :as mex]
             [raster.compiler.core.op-descriptor :as descriptor]
             [raster.compiler.ir.contract :as contract]
             [raster.compiler.ir.contract-stages :as stages]))
@@ -118,17 +119,15 @@
 (defmacro pmap
   "Pure map IR form (compiler internal). Runtime fallback: allocate + fill.
   IR form: (raster.par/pmap idx bound cast body)
+  The array has the element type that `cast` converts to, and is a double[]
+  without a cast or with another function.
   Used by the walker as the pure equivalent of par/map!. The materialize pass
   converts this to alloc + par/map! before backend compilation."
   [idx-sym bound-expr cast-fn body-expr]
   (let [n-sym (gensym "n__")
         out-sym (gensym "out__")
-        alloc-fn (case cast-fn
-                   float  'clojure.core/float-array
-                   double 'clojure.core/double-array
-                   long   'clojure.core/long-array
-                   int    'clojure.core/int-array
-                   'clojure.core/double-array)
+        element (mex/cast-tag cast-fn *ns* &env)
+        alloc-fn (symbol "clojure.core" (str (if (symbol? element) element 'double) "-array"))
         aset-expr (if cast-fn
                     `(~cast-fn ~body-expr)
                     `(double ~body-expr))]

@@ -6,9 +6,9 @@
    body calls clojure.core/aget ^doubles etc., emitting identical
    bytecode (daload, etc.) to hardcoded type hints. Zero overhead.
 
-   Covers double[], long[], int[], float[] primitives plus Object[]
-   fallback. Uncommon types (byte[], short[], char[], boolean[]) go
-   through the Object fallback via runtime dispatch.
+   Covers double[], long[], int[], float[] and byte[] plus a fallback for
+   arrays of objects. short[], char[] and boolean[] have no method: the
+   fallback fails on them with a ClassCastException.
 
    To add support for new array types (e.g. Float16[]):
      (deftm aget [arr :- (Array Float16), i :- Long] :- Float16
@@ -32,7 +32,8 @@
 ;; byte[] — signed element; int8/uint8 callers interpret signedness
 (deftm aget [arr :- (Array byte), i :- Long] :- Byte
   (clojure.core/aget ^bytes arr (int i)))
-;; Object[] fallback (also covers short[], char[], boolean[])
+;; Object[] fallback. Its parameter is Object since a method on (Array Object)
+;; is specialized to the class of the elements, which reads all of them.
 (deftm aget [arr :- Object, i :- Long]
   (clojure.core/aget ^objects arr (int i)))
 

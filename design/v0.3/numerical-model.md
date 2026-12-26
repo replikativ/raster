@@ -96,7 +96,8 @@ with `0.0` in `float`, and no constant widens it.
   one value separately.
 * Between typed operands of different carriers a literal value takes the
   carrier they promote to. When the generic has no method there, it takes
-  the parameter type that all matching methods agree on.
+  the parameter type that all matching methods agree on, and else its own
+  default: `(f 1 2)` with `[Float Double]` and `[Long Double]` is `(f 1 2.0)`.
 * A decimal literal value never takes an integer carrier. Beside a `long`
   both become `double`. This comes before the parameter that all methods
   agree on: with methods only for `[Long Float]` and `[Double Double]`, a
@@ -114,25 +115,30 @@ with `0.0` in `float`, and no constant widens it.
   `(n/+ (do (log!) 0.1) x)` the 0.1 is converted and the call to `log!`
   stays. The checker repairs nothing: a call with a wrong number of arguments
   or a malformed `let` fails as it would without the pass.
-* A carry is typed by its seed and its updates. The program is checked
+* A carry is typed by its seed and its updates. The loop is checked
   repeatedly, and in each round all carries take the type of their parts of
-  the round before.
+  the round before, but never a narrower one: a `double` carry with a `float`
+  update stays `double`, and the update is widened.
   1. A carry whose parts are all literal so far is *open*. An open value is
      no evidence: a call whose operands are open or literal, and which is no
      literal value itself (`(Math/abs a)`), has no type yet. Beside a typed
      operand it is a literal like any other, so `(n/+ a x)` is typed by `x`.
-  2. When nothing changes any more, the carries still open are literal
-     values, and the rounds go on from there.
-  3. A carrier only gets wider. A carry that would have to get narrower,
-     because a generic returns a narrower carrier for a wider operand, is
-     undecided. Write its seed at the carrier that is meant.
+  2. When nothing changes any more, open carries are *closed*, first those
+     that wait for no other one, and those that wait for each other together.
+     A closed carry is a literal value for the code after the loop. In the
+     loop it has its default carrier, so a typed part that comes later meets
+     a `double` or a `long`. The rounds go on from there. So the counter of a
+     loop is closed before the sum that is computed from it.
+  3. When none is left to close, an update without a type leaves its carry
+     without one. An update that had none in an earlier round only does not.
 
-  So the rounds end, the order in which carries are listed does not matter,
-  and checking the converted program again changes nothing. As in Clojure, a
-  later initial value that names an earlier carry reads the converted value
-  in its slot. A carry that is no number has the class its parts share; what
-  one round adds to the structure of a type (a function returning a function
-  returning ...) is dropped.
+  So the rounds end, and the order in which carries are listed does not
+  matter. Checking the converted program again changes nothing, unless a
+  generic returns another carrier than that of its operands and carries wait
+  for each other through it. As in Clojure, a later initial value that names
+  an earlier carry reads the converted value in its slot. A carry that is no
+  number has the class its parts share; what one round adds to the structure
+  of a type (a function returning a function returning ...) is dropped.
 * A literal `if` or carry with a decimal and an integer part is decimal.
   Its integer constant is held as a `double`, exactly or it is refused.
   From there the value is a decimal one, and meeting a `float` rounds it.

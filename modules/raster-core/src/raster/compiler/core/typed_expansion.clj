@@ -37,7 +37,8 @@
 
 (defn- local-tag
   "The tag Clojure's compiler knows a lexical name by, as a symbol: its hint,
-  else that of its value."
+  else that of its value. A form is expanded once, so what this tells is no
+  matter of a later check."
   [name {:keys [locals] :as env} opts]
   (let [hint (:tag (meta (:form (get locals name))))
         k (some-> (lex/lookup-local (local name env) opts) (nodes/kind-of opts))
@@ -180,6 +181,12 @@
            (if (= :unanalyzed (:op node))
              (analyzed node opts)
              (ana/run-pre-passes node opts)))))
+
+(defn parameter-vectors
+  "The parameter vectors of a `fn*` form, one for each arity."
+  [form]
+  (let [[arity :as arities] (remove symbol? (rest form))]
+    (if (vector? arity) [arity] (map first arities))))
 
 (defn scope
   "The scope i of a kept form, with its names and bodies as nodes."

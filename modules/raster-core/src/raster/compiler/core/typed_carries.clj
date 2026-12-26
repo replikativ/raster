@@ -8,9 +8,9 @@
             [typed.cljc.checker.object-rep :as obj]
             [typed.cljc.checker.proposition-rep :as fl]
             [typed.cljc.checker.type-rep :as r]
-            [raster.compiler.core.literal-rule :as rule :refer [carrier?]]
+            [raster.compiler.core.literal-rule :as rule]
             [raster.compiler.core.typed-expansion :as expansion]
-            [raster.compiler.core.typed-nodes :as nodes :refer [check join-types type-of]])
+            [raster.compiler.core.typed-nodes :as nodes :refer [check type-of]])
   (:import [java.util IdentityHashMap]))
 
 ;; ================================================================
@@ -29,7 +29,8 @@
 (defn- known
   "What the checker knows of `names` under `opts`: their types and the
   propositions that speak of them, or of a name one of these speaks of. A
-  constant is told from another by its bits."
+  constant is told from another by its bits, and a check while carries settle
+  from the last one."
   [names opts]
   (let [{:keys [l aliases props]} (lex/lexical-env opts)
         spoken (map (juxt identity names-in) props)
@@ -39,124 +40,113 @@
         reached (loop [names (set names)]
                   (let [more (reach names)] (if (= more names) names (recur more))))
         exact (fn [t] (let [v (when (r/Value? t) (:val t))] (if (double? v) (Double/doubleToRawLongBits v) t)))]
-    [(update-vals (select-keys l reached) exact) (select-keys aliases reached)
+    [(::nodes/settling? opts) (update-vals (select-keys l reached) exact) (select-keys aliases reached)
      (set (keep (fn [[prop in]] (when (some reached in) prop)) spoken))]))
-
-(defn- names-read
-  "The names under `opts` that a checked node reads."
-  [node opts]
-  (let [{:keys [l aliases]} (lex/lexical-env opts)]
-    (into #{} (comp (mapcat #(cons (when (= :local (:op %)) (:name %)) (cons (::nodes/reads %) (::nodes/arrays %))))
-                    (filter #(or (contains? l %) (contains? aliases %))))
-          (tree-seq (comp seq ast/children) ast/children node))))
 
 (defn remembered
   "The node that `check-carries` gives for a loop or fold, made once for what
-  the checker knows of the names in it: every repeated check of a loop around
-  it needs it again."
+  the checker knows of the names it looks up: every repeated check of a loop
+  around it needs it again."
   [expr opts check-carries]
   (let [^IdentityHashMap checked (::remembered opts)
-        {:keys [names nodes]} (.get checked expr)
-        key (fn [names] [(::nodes/settling? opts) (known names opts)])
-        [node log] (or (when names (get nodes (key names)))
-                       (let [log (volatile! [])
-                             node (check-carries (assoc opts ::nodes/log log))
-                             names (or names (names-read node opts))]
-                         (.put checked expr {:names names :nodes (assoc nodes (key names) [node @log])})
-                         [node @log]))]
+        results (.get checked expr)
+        {:keys [node log names]}
+        (or (some (fn [[names by-known]] (get by-known (known names opts))) results)
+            (let [log (volatile! []), looked-up (volatile! #{})
+                  node (check-carries (assoc opts ::nodes/log log ::nodes/looked-up looked-up))
+                  {:keys [l aliases]} (lex/lexical-env opts)
+                  names (into #{} (filter #(or (contains? l %) (contains? aliases %))) @looked-up)
+                  result {:node node :log @log :names names}]
+              (.put checked expr (assoc-in results [names (known names opts)] result))
+              result))]
     (vswap! (::nodes/log opts) into log)
+    (nodes/looked-up! opts names)
     node))
 
 ;; ================================================================
 ;; Settling
 ;; ================================================================
 
-(defn- breadth
-  "The place of a type in the order in which carries take theirs."
-  [t opts]
-  (let [{:keys [lit none tag]} (nodes/kind-of t opts)]
-    (cond (or lit none) 0 (carrier? tag) (inc (rule/rank tag)) tag 5 :else 6)))
+;; A carry waits for another one where a part of it has no type before that
+;; one has, or takes its literal value.
 
-(def ^:private unstable (nodes/unknown-type :unstable-carry))
+(defn- waiting?
+  "Whether a node has its type from a carry that is not typed yet."
+  [node opts]
+  (let [{:keys [open unknown]} (nodes/kind node opts)] (or open (= :unsettled unknown))))
+
+(defn- reads
+  "The names by which a node is waiting."
+  [{::nodes/keys [open] :as node} opts]
+  (cond open (reads open opts)
+        (and (nodes/typed? node) (not (waiting? node opts))) nil
+        (= :local (:op node)) [(:name node)]
+        :else (mapcat #(reads % opts) (ast/children node))))
+
+(defn- waits
+  "For each carry of `names` the places of those that its `values`, the checked
+  seed and updates, wait for, also by way of a `let` around `recur` in the
+  checked `body`. `:outside` stands for a carry of a loop around."
+  [{:keys [names values body]} opts]
+  (let [place (zipmap names (range))
+        init (into {} (comp (filter #(and (= :binding (:op %)) (:init %))) (map (juxt :name :init)))
+                   (tree-seq (comp seq ast/children) ast/children body))
+        around (:l (lex/lexical-env opts))
+        for-name #(cond (place %) (place %) (init %) nil (contains? around %) :outside)]
+    (mapv (fn [nodes]
+            (loop [seen #{}, [name & more] (mapcat #(reads % opts) nodes)]
+              (cond (nil? name) (into #{} (keep for-name) seen)
+                    (or (seen name) (place name)) (recur (conj seen name) more)
+                    :else (recur (conj seen name) (into more (some-> (init name) (reads opts)))))))
+          values)))
 
 (defn- settle
-  "Repeat the check of a loop or fold until its carries reproduce the types it
-  was checked with. `step` checks it with the carries at `:types`, given or
-  those of the seeds, and returns with them the `:parts` of each carry: the
-  types of its seed and updates. Only these parts type a carry.
+  "Repeat the check of a loop or fold with n carries until these have the types
+  of their parts (`rule/next-round`), and return the last check. `step` checks
+  it with carries of given types, and returns with the rest the `:names` of the
+  carries, the `:values` of each, which are its checked seed and updates, and
+  the checked `:body`.
 
-  A check only moves the carries that reach the narrowest type: a wider one
-  may rest on a literal value that is about to get a type, and would then
-  keep itself alive. Parts without a type count only once the others have
-  settled, since they may still get one. A method missing at the settled
-  carriers is what leaves a carry untyped, so it stays noted. Carries that
-  come back to an earlier state without staying there are undecided. Types
-  only widen otherwise, and few are wider than a given one, so no limit of
-  steps is needed."
-  [{:keys [form]} opts step]
-  (loop [given nil, seen [], all? false, lost #{}]
+  Only the notes of the last check count. But a carry that loses its type
+  for want of a method leaves later checks with other operands for the call,
+  so that note stays."
+  [{:keys [form]} n opts step]
+  (loop [{:keys [carries] :as state} (rule/first-round n), kept []]
     (let [log (volatile! [])
-          untyped? #(:unknown (nodes/kind-of % opts))
-          {:keys [types parts] :as run} (step (assoc opts ::nodes/log log ::nodes/settling? true) given)
-          joined (fn [all?]
-                   (map (fn [i t ps]
-                          (let [typed (remove untyped? ps)]
-                            (cond (lost i) unstable
-                                  (or all? (= (count ps) (count typed))) (join-types ps opts)
-                                  (untyped? t) (if (seq typed) (join-types typed opts) t)
-                                  :else (join-types (cons t typed) opts))))
-                        (range) types parts))
-          moved (fn [all?]
-                  (let [reached (joined all?)
-                        width #(breadth % opts)
-                        narrowest (reduce min 6 (map width (mapcat #(when (not= %1 %2) [%2]) types reached)))]
-                    (mapv #(if (= narrowest (width %2)) %2 %1) types reached)))
-          grown (moved all?)
-          settled? (= types grown)
-          earlier (.indexOf ^java.util.List seen grown)]
-      (cond
-        (and settled? (nil? given) (some untyped? types)) (recur types seen all? lost)
-        (and settled? (= types (moved true)))
-        (do (vswap! (::nodes/log opts) into @log)
-            (doseq [[i t ps] (map vector (range) types parts)
-                    :let [kinds (map #(nodes/kind-of % opts) ps)]
-                    :when (and (untyped? t) (not-any? #{nodes/refused} ps) (or (lost i) (some :lit kinds)))]
-              (nodes/note! opts (if (lost i) :unstable-carry :beside-unknown) form (first form) kinds))
-            (if (or (::nodes/settling? opts) (not-any? (comp #{:constant-range :constant-inexact} :reason) @log))
-              run
-              (step opts types)))
-        settled? (do (vswap! (::nodes/log opts) into (filter #(= :no-method (:reason %))) @log)
-                     (recur (moved true) [types] true lost))
-        (neg? earlier) (recur grown (conj seen types) all? lost)
-        :else
-        (let [cycle (conj (subvec seen earlier) types)
-              moving (filter (fn [i] (apply not= (map #(nth % i) cycle))) (range (count types)))]
-          (recur (reduce #(assoc %1 %2 unstable) grown moving) [] all? (into lost moving)))))))
-
-(defn- seed-type
-  "The type of a carry that only its seed has typed."
-  [seed opts]
-  (nodes/computed (type-of seed) opts))
+          types (mapv #(nodes/carry-type % opts) carries)
+          run (step (assoc opts ::nodes/log log ::nodes/settling? true) types)
+          part #(nodes/carry-kind (nodes/computed (type-of %) opts) opts)
+          parts (mapv #(mapv part %) (:values run))
+          {:keys [settled?] :as after} (rule/next-round state parts (delay (waits run opts)) #(nodes/class-union % opts))
+          untyped #(count (filter rule/untyped? %))]
+      (if-not settled?
+        (recur after (cond->> kept
+                       (< (untyped carries) (untyped (:carries after)))
+                       (into (filterv (comp #{:no-method :decimal-at-integer} :reason) @log))))
+        (let [refused? (some (comp #{:constant-range :constant-inexact} :reason) @log)
+              again? (and refused? (not (::nodes/settling? opts)))
+              _ (vreset! log (if again? [] @log))
+              run (if again? (step (assoc opts ::nodes/log log) types) run)
+              noted (set (map (juxt :reason :form) @log))]
+          (vswap! (::nodes/log opts) into (concat (remove (comp noted (juxt :reason :form)) kept) @log))
+          (doseq [[carry ps] (map vector carries parts) :let [reason (rule/carry-note carry ps)] :when reason]
+            (nodes/note! opts reason form (first form) ps))
+          run)))))
 
 (defn check-loop [{:keys [bindings body loop-id] :as node} opts]
   (let [bindings (mapv #(expansion/analyzed % opts) bindings)
         names (mapv :name bindings)
-        seed-in (fn [opts given]
-                  ;; A later initial value reads the slot of an earlier carry.
-                  (first (reduce (fn [[seeds opts] [{:keys [name init]} i]]
-                                   [(conj seeds (check init opts))
-                                    (nodes/with-names opts [name] [(get given i (nodes/unknown-type :unsettled))])])
-                                 [[] opts] (map vector bindings (range)))))
         {:keys [seeds types body updates]}
-        (settle node opts
-                (fn [opts given]
-                  (let [seeds (seed-in opts given)
-                        types (or given (mapv #(seed-type % opts) seeds))
+        (settle node (count bindings) opts
+                (fn [opts types]
+                  (let [;; A later initial value reads the slot of an earlier carry.
+                        seeds (mapv (fn [i {:keys [init]}] (check init (nodes/with-names opts (take i names) (take i types))))
+                                    (range) bindings)
                         updates (volatile! [])
                         body (check body (assoc (nodes/with-names opts names types)
                                                 ::target {:loop-id loop-id :types types :updates updates}))]
-                    {:types types :body body :updates @updates
-                     :parts (apply mapv vector (map #(seed-type % opts) seeds) (map :parts @updates))
+                    {:types types :body body :updates @updates :names names
+                     :values (apply mapv vector seeds (map :values @updates))
                      :seeds (mapv #(nodes/as-part %1 %2 opts) seeds types)})))
         refused? (or (some nodes/refused? seeds) (some :refused? updates))]
     (nodes/typed (assoc node :body body
@@ -168,7 +158,7 @@
         args (mapv #(check % opts) exprs)
         parts (if (= loop-id (:loop-id target)) (mapv #(nodes/as-part %1 %2 opts) args types) args)]
     (when updates
-      (vswap! updates conj {:parts (mapv #(seed-type % opts) args) :refused? (some nodes/refused? parts)}))
+      (vswap! updates conj {:values args :refused? (some nodes/refused? parts)}))
     (nodes/typed (assoc node :exprs parts) r/-nothing)))
 
 (defn settle-fold
@@ -176,12 +166,11 @@
   is checked; `names`, the carry first and then names of `types`, are those of
   `body`."
   [node seed names types body opts]
-  (let [{[t] :types [seed body] :nodes}
-        (settle node opts
-                (fn [opts given]
-                  (let [[t :as carry] (or given [(seed-type seed opts)])
-                        update (check body (nodes/with-names opts names (cons t types)))]
-                    {:types carry :parts [[(seed-type seed opts) (seed-type update opts)]]
+  (let [{t :type [seed body] :nodes}
+        (settle node 1 opts
+                (fn [opts [t]]
+                  (let [update (check body (nodes/with-names opts names (cons t types)))]
+                    {:type t :names (take 1 names) :values [[seed update]] :body update
                      :nodes [(nodes/as-part seed t opts) (nodes/as-part update t opts)]})))]
     {:seed seed :body body :type t :refused? (or (nodes/refused? seed) (nodes/refused? body))}))
 

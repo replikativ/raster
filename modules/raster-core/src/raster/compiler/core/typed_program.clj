@@ -89,20 +89,23 @@
   [{:keys [form init] :as node} opts]
   (let [init (check init opts)
         node (assoc node :init init u/expr-type (u/expr-type init))]
-    (if (and (:tag (meta form)) (nodes/unknown? (type-of init)) (not (nodes/refused? init)))
+    (if (and (:tag (meta form)) (nodes/unknown? (type-of init)) (not (#{nodes/refused nodes/unsettled} (type-of init))))
       (typed node (carries/hint-type node opts))
       node)))
 
 (defn- check-local [{:keys [name] :as node} opts]
-  (if (lex/lookup-local name opts) (delegate node opts) (typed node (unknown-type :symbol))))
+  (if (nodes/lookup name opts) (delegate node opts) (typed node (unknown-type :symbol))))
+
+(defn- function-type
+  "The type of a `fn*` as its parameter vectors declare it."
+  [{:keys [form]} opts]
+  (nodes/kind-type {:unknown :function :arities (mapv #(rule/hinted-arity *ns* % nil) (expansion/parameter-vectors form))} opts))
 
 (defn- check-function
   "A `fn*`. A parameter has the type of its hint, and a primitive hint on the
   parameters declares the result."
   [{:keys [form methods local] :as node} opts]
-  (let [[first-arity :as arities] (remove symbol? (rest form))
-        parameters (if (vector? first-arity) [first-arity] (map first arities))
-        t (nodes/kind-type {:unknown :function :arities (mapv #(rule/hinted-arity *ns* % nil) parameters)} opts)
+  (let [t (function-type node opts)
         local (some-> local (expansion/analyzed opts) (typed t))
         opts (cond-> opts local (nodes/with-names [(:name local)] [t]))
         check-method (fn [method parameters]
@@ -111,7 +114,7 @@
                              {:keys [body] :as method} (carries/check-method method types opts)
                              body (nodes/declared body form ('#{double long} (:tag (meta parameters))) opts)]
                          (typed (assoc method :body body) (type-of body))))]
-    (typed (cond-> (assoc node :methods (mapv check-method methods parameters)) local (assoc :local local)) t)))
+    (typed (cond-> (assoc node :methods (mapv check-method methods (expansion/parameter-vectors form))) local (assoc :local local)) t)))
 
 (defn- check-reify [{:keys [methods] :as node} opts]
   (let [check-method (fn [method]
@@ -123,13 +126,19 @@
                                 :this this)))]
     (typed (assoc node :methods (mapv check-method methods)) (unknown-type :function))))
 
-(defn- check-letfn [{:keys [bindings body] :as node} opts]
+(defn- check-letfn
+  "A `letfn*`. Every function may call every other one, so what they declare is
+  known before one of them is checked."
+  [{:keys [bindings body] :as node} opts]
   (let [bindings (mapv #(expansion/analyzed % opts) bindings)
-        names (map :name bindings)
-        bindings (let [opts (nodes/with-names opts names (repeat (unknown-type :function)))]
-                   (mapv #(let [init (check (:init %) opts)] (typed (assoc % :init init) (type-of init))) bindings))
-        body (check body (nodes/with-names opts names (map type-of bindings)))]
-    (typed (assoc node :bindings bindings :body body) (type-of body))))
+        types (mapv (fn [{:keys [init]}]
+                      (let [{:keys [op] :as function} (expansion/analyzed init opts)]
+                        (if (= :fn op) (function-type function opts) (unknown-type :function))))
+                    bindings)
+        opts (nodes/with-names opts (map :name bindings) types)
+        body (check body opts)]
+    (typed (assoc node :bindings (mapv #(typed (assoc %1 :init (check (:init %1) opts)) %2) bindings types) :body body)
+           (type-of body))))
 
 (defn- check-var
   "A Var as a value. A number in it is a value of its class, not a literal."
@@ -153,8 +162,10 @@
   [node opts]
   (let [checked (ast/update-children node #(check % opts))
         open #(cond-> % (nodes/unknown? (type-of %)) (typed r/-any))
-        whole (delegate node (map vector (ast/children node) (map open (ast/children checked))) opts)]
-    (typed checked (type-of whole))))
+        waits? (some #(= nodes/unsettled (type-of %)) (ast/children checked))]
+    (typed checked (if waits?
+                     nodes/unsettled
+                     (type-of (delegate node (map vector (ast/children node) (map open (ast/children checked))) opts))))))
 
 (defn- check-as-written
   [{:keys [form] ::expansion/keys [unknown refused] :as node} opts]

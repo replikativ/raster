@@ -2,6 +2,7 @@
   "The contract of design/v0.3/typed-program.md, point by point."
   (:require [clojure.core.typed :as t]
             [clojure.test :refer [are deftest is testing]]
+            [clojure.walk :as walk]
             [typed.cljc.analyzer.ast :as ast]
             [typed.cljc.checker.type-rep :as r]
             [typed.cljc.checker.utils :as u]
@@ -146,6 +147,45 @@
       (is (empty? wrong) (pr-str form))
       (is (pos? seen) (pr-str form))
       (is (= (class value) (types/primitive-info (or (rule/held-carrier (:result program)) 'void))) (pr-str form)))))
+
+(deftest slots-are-of-their-types
+  (are [form out] (= out (let [params '[x :- Float y :- Double k :- Long c :- Boolean]
+                               {:keys [undecided] :as program} (check params form)]
+                           (is (empty? undecided))
+                           (typed-values/compiled program here params [(float 2) 1e9 3 false])))
+    '(loop [a 16777216.0 b (Math/abs a)] (if c (recur x b) [a b (n/- (n/+ b 1.0) b)]))
+    [(float 16777216) (float 16777216) (float 0)]
+    '(loop [a 0.1 b a i 0] (if (< i 2) (recur (n/* x b) b (inc i)) [a b i])) [(float (* 2 (float 0.1))) (float 0.1) 2]
+    '(loop [a 0.1 i 0] (if (< i k) (recur (n/+ a 0.1) (inc i)) [a (n/* a x)]))
+    [(+ 0.1 0.1 0.1 0.1) (* (float 2) (float (+ 0.1 0.1 0.1 0.1)))]
+    '(loop [a 0 b x] (if c (recur y (n/to-float a)) [a b])) [0.0 (float 2)]))
+
+(deftest narrow-integers-are-of-their-class
+  (are [form tag value] (= [{:tag tag} value (class value)]
+                           (let [params '[bs :- (Array byte) k :- Long]
+                                 program (check params form)
+                                 out (run-with `fn params (typed-source/source program) [(byte-array [-3]) 7])]
+                             [(:result program) out (class out)]))
+    '(clojure.core/aget bs 0) 'byte (byte -3)
+    '(byte k) 'byte (byte 7)
+    '(Byte/parseByte "9") 'byte (byte 9)
+    '(short k) 'short (short 7)
+    '(let [b (byte k)] b) 'byte (byte 7))
+  (testing "of a declared class"
+    (let [program (check '[b :- Byte] '(let [a b] a))]
+      (is (= '{:tag byte} (:result program)))
+      (is (instance? Byte (run-with `fn '[b :- Byte] (typed-source/source program) [(byte 3)]))))))
+
+(deftest parts-stay-where-they-were
+  (is (= ["one" 2 "one"]
+         (run-with `fn '[x :- Float]
+                   (typed-source/source (check '[x :- Float] '(let [r (reify Object (toString [_] "one") (hashCode [_] 2))]
+                                                                [(.toString r) (.hashCode r) (str r)])))
+                   [(float 1)])))
+  (is (= '(par/collect! n xs f0.5 is i)
+         (walk/postwalk #(if (instance? Float %) (symbol (str "f" %)) %)
+                        (source (check '[n :- (Array int) xs :- (Array float) is :- (Array int) i :- Integer]
+                                       '(par/collect! n xs 0.5 is i)))))))
 
 ;; ---- 3. calls ------------------------------------------------------
 
