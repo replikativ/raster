@@ -51,7 +51,6 @@
             [raster.compiler.core.inference :as inf]
             [raster.compiler.core.dtype :as dtype]
             [raster.compiler.core.util :as util]
-            [raster.compiler.core.walker :as walker]
             [raster.compiler.core.specialize :as specialize]
             [raster.compiler.backend.jvm.valhalla :as valhalla]
             [raster.compiler.core.method-entry :as me]
@@ -184,8 +183,6 @@
             name)
        ~@all-refs)))
 
-;; walk-body is no longer re-exported from core. Use walker/walk-body directly.
-
 (defn- build-walker-type-env
   "Build a unified type-env from deftm/ftm parameter annotations.
   Delegates to inference/build-param-type-env — single source of truth
@@ -223,12 +220,11 @@
    opts:
      :validate?     — warn on unresolvable annotations (default true)
      :fn-label      — label for validation warnings (e.g. \"deftm foo\")
-     :tc-eager?     — run TC before walking (ftm=true, deftm=false)
      :defer-walk?   — skip walking for typed functions (Julia model)
      :simplify?     — apply simplifier to walked body"
   [param-vec ret-args opts]
-  (let [{:keys [validate? fn-label tc-eager? defer-walk? simplify?]
-         :or {validate? true tc-eager? false defer-walk? false simplify? *simplify?*}} opts
+  (let [{:keys [validate? fn-label defer-walk? simplify?]
+         :or {validate? true defer-walk? false simplify? *simplify?*}} opts
         ;; Parse return type and body from ret-args
         ;; Return type: inline `:- Ret` after the arg vector, else metadata
         ;; `^{:- Ret}` on the arg vector itself (mirrors Clojure's ^long [x]).
@@ -238,20 +234,15 @@
         ;; Parse typed params
         {:keys [params annotations]} (types/parse-typed-params param-vec)
         tags (types/extract-tags params annotations)
-        explicit-ret-tag (when ret-type (types/annotation->tag ret-type nil))
+        ret-tag (when ret-type (types/annotation->tag ret-type nil))
         ;; Determine generate-typed? early (needed for defer-walk? decision)
         generate-typed? (types/has-primitive-annotations? annotations ret-type)
         ;; Julia model: skip walking for typed deftm — walk happens at JIT time
         skip-walk? (and defer-walk? generate-typed?)
-        ;; Infer return type via TC when no explicit annotation and TC is eager.
-        ;; When tc-eager? is false (default), the walker uses structural inference
-        ;; and TC runs later at compile-aot/specialize time.
-        tc-ret-tag (when (and tc-eager? (not explicit-ret-tag) (seq annotations))
-                     (try
-                       (:ret-tag (inf/tc-analyze-deftm-body
-                                  (or fn-label '<infer>) params annotations body *ns*))
-                       (catch Throwable _ nil)))
-        ret-tag (or explicit-ret-tag tc-ret-tag)
+        ;; The walker infers from the structure here. Compilation asks Typed
+        ;; Clojure later.
+        analyzed (when-not skip-walk?
+                   (frontend/analyze-source body params annotations {:check? false}))
         ;; Validate
         _ (when validate?
             (validate-annotations! (or fn-label "deftm") params tags))
@@ -265,22 +256,14 @@
         ;; Build type-env
         full-type-env (build-walker-type-env params annotations)
         plain-type-env (reduce-kv (fn [m s rec] (assoc m s (dissoc rec :fn-info))) {} full-type-env)
-        ;; TC binding tags (eager for ftm, deferred for deftm)
-        tc-binding-tags (when tc-eager?
-                          (inf/safe-tc-binding-tags
-                           (or fn-label '<ftm>) params annotations body *ns*))
-        ;; Walk body with plain type-env (IFn path) — skipped for Julia-model deftm
-        walk-opts (cond-> {:type-env plain-type-env :source-ns *ns*}
-                    (seq tc-binding-tags) (assoc :tc-binding-tags tc-binding-tags))
-        walked-body (when-not skip-walk?
-                      (let [wb (map #(walker/walk-body % walk-opts) body)]
-                        (if simplify? (map simplify-form wb) wb)))
-        ;; Conditional second walk with fn-info (typed .invk path)
+        walk (fn [type-env]
+               (cond->> (frontend/walk-analyzed analyzed type-env)
+                 simplify? (mapv simplify-form)))
+        ;; The IFn path
+        walked-body (when analyzed (walk plain-type-env))
+        ;; The typed .invk path, with the signatures of function parameters
         has-fn-params? (some :fn-info (vals full-type-env))
-        walked-body-typed (when (and (not skip-walk?) has-fn-params?)
-                            (let [full-walk-opts (assoc walk-opts :type-env full-type-env)
-                                  wb (map #(walker/walk-body % full-walk-opts) body)]
-                              (if simplify? (map simplify-form wb) wb)))
+        walked-body-typed (when (and analyzed has-fn-params?) (walk full-type-env))
         ;; Typed interface info
         typed-iface-info (when generate-typed?
                            (let [prim-tags (mapv #(types/annotation->tag %1 %2) annotations params)]
@@ -718,12 +701,9 @@
                 clean-params (mapv #(if (symbol? %) (with-meta % nil) %) params)
                 flat-env (into {} (map (fn [p t] [(with-meta p nil) t]) params tags))
                 type-env (reduce-kv (fn [m s t] (assoc m s {:tag t})) {} flat-env)
-                ;; Walk through walk-body (not raw walk-forms) so each body form is
-                ;; closed to the core (let*/loop*/case*...) like every other walked
-                ;; body — keeps ::deftm-walked-body consumers (inline/op_descriptor/
-                ;; bytecode/GPU) on the same closed-core invariant.
-                walked (try (mapv #(walker/walk-body % {:type-env type-env :source-ns *ns*})
-                                  (vec body))
+                ;; The body is closed to the core (let*/loop*/case*...) like every
+                ;; other walked body, as the readers of ::deftm-walked-body expect.
+                walked (try (frontend/walk-source (vec body) clean-params nil {:type-env type-env})
                             (catch Exception _e nil))]
             [params body tags clean-params walked]))]
     ;; Build the defn form + metadata attachment
@@ -1105,7 +1085,7 @@
                (list* :- (second body-args) (nnext rest-args))
                (nnext rest-args))]
             [nil body-args]))
-        ;; Shared preparation: parse, validate, walk (TC eager for ftm)
+        ;; Shared preparation: parse, validate, walk
         prep (prepare-typed-body param-vec body-args
                                  {:fn-label "ftm"})
         {:keys [params annotations tags ret-type ret-tag body
@@ -1773,7 +1753,7 @@
                       #(if (symbol? %) (subst %) %)
                       (dispatch/substitute-type-var ret-annotation bindings))
         ;; Element dtype this body is monomorphized to (from the T binding).
-        ;; Threaded to the walker as :element-dtype (see walk-opts below) so
+        ;; Given to the walker as :element-dtype so
         ;; CONTEXTUAL literal typing narrows untyped floating literals by their
         ;; use-site — binding-init → element dtype, call-arg → resolved param
         ;; dtype — instead of a blind pre-pass that narrowed EVERY double literal
@@ -1796,20 +1776,13 @@
         ;; Typed interface for zero-boxing invocation
         iface-info (types/ensure-fn-interface! tags)
         typed-iface-name (symbol (.getName ^Class (:iface-class iface-info)))
-        ;; Run TC on the specialized body for binding type inference —
-        ;; same as prepare-typed-body does for normal deftm
-        tc-analysis (inf/tc-analyze-deftm-body fn-name params concrete-anns body-forms source-ns)
-        tc-binding-tags (:binding-tags tc-analysis)
-        ;; Walk the body — same as deftm macro does
         type-env (build-walker-type-env params concrete-anns)
         plain-type-env (reduce-kv (fn [m s rec] (assoc m s (dissoc rec :fn-info))) {} type-env)
-        walk-opts (cond-> {:type-env plain-type-env :source-ns source-ns}
-                    (seq tc-binding-tags) (assoc :tc-binding-tags tc-binding-tags)
-                    ;; This body is monomorphized to T := elem-prim. Thread the FP
-                    ;; element dtype so contextual literal typing (B) can narrow an
-                    ;; untyped floating literal to it. Only float/double matter.
-                    (#{'float 'double} elem-prim) (assoc :element-dtype (keyword (str elem-prim))))
-        walked-body (mapv #(walker/walk-body % walk-opts) body-forms)
+        analyzed (frontend/analyze-source
+                  body-forms params concrete-anns
+                  {:label fn-name :source-ns source-ns
+                   :element-dtype (when elem-prim (keyword (str elem-prim)))})
+        walked-body (frontend/walk-analyzed analyzed plain-type-env)
         ;; Declaration substitution does not prove that the concrete body returns
         ;; the substituted carrier. Reject established boxing incompatibilities
         ;; before creating placeholder Vars or emitting/verifying bytecode. Keep
@@ -1823,7 +1796,7 @@
                             {:reason :specialization-return-incompatible
                              :operation fn-name :argument-tags tags
                              :declared-return ret-tag :actual-return actual
-                             :result-tags result-tags :tc-return (:ret-tag tc-analysis)})))
+                             :result-tags result-tags :tc-return (:ret-tag analyzed)})))
         ;; Collect defvalue forms for parametric value types
         body-str (str body)
         ann-str (str annotations)

@@ -375,14 +375,14 @@
                         "structural inference: " (.getMessage e)))))
       nil)))
 
-(defn safe-tc-binding-tags
-  "Run TC binding-type analysis, returning {sym → tag} or nil on failure. TC
+(defn safe-tc-analysis
+  "`tc-analyze-deftm-body`, or nil on failure. TC
   failure is non-fatal (callers fall back to structural inference); set
   *tc-warn-on-error?* to surface the cause. Single entry point so every call
   site shares the same fallback + diagnostics policy."
   [fn-name params annotations body source-ns]
   (try
-    (:binding-tags (tc-analyze-deftm-body fn-name params annotations body source-ns))
+    (tc-analyze-deftm-body fn-name params annotations body source-ns)
     (catch Exception e
       (util/rethrow-compiler-invariant! e)
       (when *tc-warn-on-error?*

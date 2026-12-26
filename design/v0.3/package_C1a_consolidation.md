@@ -111,7 +111,7 @@ type checking and walking.
 | Slice | Content | Done when |
 | --- | --- | --- |
 | 4a | The pass with its tests, called by nothing | The reviewed cases, the 97 methods of the prototype table and a generator of small programs: with every literal replaced by an effect that logs and returns it, source and converted source log the same |
-| 4b | One entry from source to walked code: the lazy JIT, `ftm`, `defn*`, both specializers and `compile-aot` all go through `frontend/walk-source` | No other caller of `walk-body` has unwalked source; no result changes |
+| 4b | One entry from source to walked code: the lazy JIT, `ftm`, `defn*`, both specializers and `compile-aot` all go through `frontend` | Done. `walk-body` has one other caller, which walks code again after AD. No result changed. A `float` method without a declared result computes in `double` on the JVM, as does its element specialization. 4c changes both together |
 | 4c | The switch, one commit: all routes read the converted source | Findings 2, 3 and 9 closed. Deleted: the literal code of the type-checking extension and the importer, `stage`'s model of the walker, the casts in the typed macros, the loop repair and the method-wide element type of the walker. AD templates convert the literals they insert with the same pass. A map is allocated by the carrier of its body on every route. Root suites and the GPU suites pass |
 | 4d | The remaining forms: `product-reduce!`, `segmented-fold-map!`, `contract`, `stencil!`, `muladd` | None is reported as unknown |
 

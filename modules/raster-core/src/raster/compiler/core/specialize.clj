@@ -5,9 +5,7 @@
   bytecode-compiled version specialized for a specific element type."
   (:require [clojure.string :as str]
             [raster.compiler.core.types :as types]
-            [raster.compiler.core.inference :as inf]
-            [raster.compiler.core.dtype :as dtype]
-            [raster.compiler.core.walker :as walker]))
+            [raster.compiler.core.frontend :as frontend]))
 
 (defonce ^:private definitions
   ;; Counts the changes of any definition.
@@ -82,8 +80,7 @@
   "Compile one method for one element type. Returns the function and the
   metadata of its Var."
   [deftm-source specialized-sym element-type element-class target-ns fn-bindings param-hints]
-  (let [walk-body walker/walk-body
-        source-ns (:ns (meta (:mangled-var deftm-source)))
+  (let [source-ns (:ns (meta (:mangled-var deftm-source)))
         source-params (:source-params deftm-source)
         ;; Apply bytecode-only param hints (e.g. {t double, dt double})
         source-params (if param-hints
@@ -122,60 +119,14 @@
                                (update te param-sym (fnil assoc {}) :fn-info {:ret-tag ret})
                                te)))
                          type-env fn-bindings)
-        ;; TC binding tags for the specialized body (concrete types now known)
-        tc-binding-tags
-        (let [params (mapv #(with-meta % nil) (remove #{'&} source-params))
-              tags (mapv #(or (:tag (meta %)) 'Object) (remove #{'&} source-params))
-              annotations (mapv (fn [t] (if (= t 'Object) nil t)) tags)]
-          (inf/safe-tc-binding-tags '<specialize> params annotations source-body source-ns))
-        ;; Walk the body with unified type-env + TC binding tags.
-        ;; element-dtype: the concrete specialization tags are known here —
-        ;; same effective-dtype rule as all other monomorphized walk seams,
-        ;; so bare 0.0 accumulator inits narrow to the element dtype.
-        element-dtype (dtype/infer-dtype-from-tags
-                       (mapv #(or (:tag (meta %)) 'Object)
-                             (remove #{'&} source-params)))
-        walked-body (binding [*ns* source-ns]
-                      (mapv #(walk-body % (cond-> {:type-env type-env :source-ns source-ns}
-                                            (seq tc-binding-tags)
-                                            (assoc :tc-binding-tags tc-binding-tags)
-                                            (#{:float :double} element-dtype)
-                                            (assoc :element-dtype element-dtype)))
-                            source-body))
-        ;; Apply fn-bindings: replace calls to bound params with specialized targets
-        walked-body (if (seq fn-bindings)
-                      (let [replace-fn-calls
-                            (fn replace-fn-calls [form]
-                              (cond
-                            ;; fn-bound symbol as call head → specialize & replace
-                                (and (seq? form) (symbol? (first form))
-                                     (get fn-bindings (first form)))
-                                (let [target-sym (get fn-bindings (first form))
-                                      target-var (resolve target-sym)
-                                      target-spec (when (and target-var
-                                                             (specializable-var? target-var))
-                                                    (specialize-fn! target-var
-                                                                    {:element-type element-type
-                                                                     :element-class element-class
-                                                                     :ns-obj target-ns}))]
-                                  (cons (or target-spec target-sym)
-                                        (map replace-fn-calls (rest form))))
-                            ;; fn-bound symbol in non-head position
-                                (and (symbol? form) (get fn-bindings form))
-                                (let [target-sym (get fn-bindings form)
-                                      target-var (resolve target-sym)]
-                                  (if target-var
-                                    (symbol (str (.name (.ns ^clojure.lang.Var target-var)))
-                                            (str (.sym ^clojure.lang.Var target-var)))
-                                    target-sym))
-                                (seq? form)
-                                (apply list (map replace-fn-calls form))
-                                (vector? form)
-                                (mapv replace-fn-calls form)
-                                :else form))]
-                        (mapv replace-fn-calls walked-body))
-                      walked-body)]
-;; Recursively specialize any deftm calls found in the walked body
+        method-params (vec (remove #{'&} source-params))
+        method-tags (mapv #(or (:tag (meta %)) 'Object) method-params)
+        analyzed (frontend/analyze-source
+                  source-body
+                  (mapv #(with-meta % nil) method-params)
+                  (mapv #(when-not (= % 'Object) %) method-tags)
+                  {:label '<specialize> :source-ns source-ns})]
+;; Recursively specialize any deftm calls found in the source
     (let [dependency-calls (atom #{})
           _ (binding [*ns* source-ns]
               (letfn [(find-dependency-calls [form]
@@ -217,12 +168,8 @@
                                                                   (str spec-sym))]
                                        [mangled-sym qualified-spec]))))))
                            @dependency-calls)))
-      ;; Re-walk with all dependencies now specialized (TC tags available)
-          walked-body (binding [*ns* source-ns]
-                        (mapv #(walk-body % (cond-> {:type-env type-env :source-ns source-ns}
-                                              (seq tc-binding-tags)
-                                              (assoc :tc-binding-tags tc-binding-tags)))
-                              source-body))
+      ;; Walk with all dependencies specialized
+          walked-body (binding [*ns* source-ns] (frontend/walk-analyzed analyzed type-env))
       ;; Replace deftm mangled names with specialized names
           walked-body (if (seq deftm-to-specialized)
                         (let [replace-deftm
@@ -239,7 +186,7 @@
                                   :else form))]
                           (mapv replace-deftm walked-body))
                         walked-body)
-      ;; Re-apply fn-bindings after re-walk
+      ;; Replace calls to bound params with specialized targets
           walked-body (if (seq fn-bindings)
                         (binding [*ns* source-ns]
                           (let [replace-fn-calls

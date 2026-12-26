@@ -46,7 +46,7 @@
 (deftest scalar-source-uses-the-same-checker-as-bindings
   (let [calls (atom [])
         forms '[(n/* x x) (let [y x] y) (if (< x x) x (n/+ x 1.25))]]
-    (with-redefs [inf/safe-tc-binding-tags
+    (with-redefs [inf/safe-tc-analysis
                   (fn [_ params anns body scope]
                     (swap! calls conj [params anns body scope]) nil)]
       (doseq [form forms]

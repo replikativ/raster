@@ -21,7 +21,7 @@
                   (ex-info "missing type" {:reason :missing-type})
                   (AssertionError. "walker invariant")]]
     (with-redefs [spec/resolve-deftm-var (fn [f & _] f)
-                  inference/safe-tc-binding-tags (constantly nil)
+                  inference/safe-tc-analysis (constantly nil)
                   walker/walk-body (fn [& _] (throw marker))]
       (is (identical? marker (caught #(spec/get-walked-body (source true))))))))
 
@@ -32,8 +32,8 @@
 
 (deftest compilation-uses-the-shared-optional-binding-tag-boundary
   (let [calls (atom [])]
-    (with-redefs [inference/safe-tc-binding-tags
-                  (fn [& args] (swap! calls conj args) {'y 'double})
+    (with-redefs [inference/safe-tc-analysis
+                  (fn [& args] (swap! calls conj args) {:binding-tags {'y 'double}})
                   walker/walk-body (fn [form opts]
                                      (is (= {'y 'double} (:tc-binding-tags opts)))
                                      (is (= :float (:element-dtype opts)))
@@ -45,7 +45,7 @@
 (defn- analysis [entry]
   (case entry
     :analyze (inference/tc-analyze-deftm-body 'probe '[x] '[Double] '[x] *ns*)
-    :safe (inference/safe-tc-binding-tags 'probe '[x] '[Double] '[x] *ns*)
+    :safe (:binding-tags (inference/safe-tc-analysis 'probe '[x] '[Double] '[x] *ns*))
     :infer (inference/tc-infer-binding-tags {'x 'double} 'x)))
 
 (deftest compiler-invariants-escape-every-optional-tc-attempt

@@ -1,14 +1,16 @@
 (ns raster.compiler.core.open-defects-test
-  "Known defects of the checked frontend as executable claims
+  "Known defects of literal typing as executable claims
   (design/v0.3/package_C1a_consolidation.md, findings 2 and 3). A claim is
   data: what is computed, today's outcome and the required one. It passes
   while its defect is as described. When the required outcome appears it
   fails and says so: move it into literal-test as a plain test and delete
   it here."
   (:require [clojure.test :as t :refer [deftest is]]
+            [raster.arrays :as arrays]
             [raster.core :as r]
             [raster.numeric :as n]
-            [raster.compiler.core.checked-jvm :as checked-jvm]))
+            [raster.compiler.core.checked-jvm :as checked-jvm]
+            [raster.compiler.core.specialize :as specialize]))
 
 (defn- observe
   "The outcome of the checked method of `v`: {:value v}, {:refused reason}
@@ -24,8 +26,8 @@
 (defn- verdict [{:keys [today required]} outcome]
   (condp = outcome required :fixed today :open :changed))
 
-(defn- check! [{:keys [finding claim method args today] :as c}]
-  (let [outcome (observe method args)
+(defn- check! [{:keys [finding claim method args call today] :as c}]
+  (let [outcome (if call {:value (call)} (observe method args))
         verdict (verdict c outcome)]
     (t/do-report
      {:type (if (= :open verdict) :pass :fail)
@@ -50,6 +52,16 @@
 (r/deftm through-a-term [x :- Float k :- Long] :- Double
   (loop [i 0 a 0.0] (if (< i k) (recur (inc i) (n/+ a 0.1)) (n/to-double (n/* (n/+ a 0.1) x)))))
 
+(r/deftm weigh [xs :- (Array Object) w :- (Array float)]
+  (loop [i 0 acc 0.0]
+    (if (n/< i (arrays/alength w)) (recur (inc i) (n/+ acc (n/* 0.1 (arrays/aget w i)))) acc)))
+
+(def ^:private weights [(object-array ["a"]) (float-array [1 2 3])])
+
+(defn- weigh-specialized []
+  (let [name (specialize/specialize-fn! #'weigh {:element-type 'String :element-class String})]
+    (apply (ns-resolve 'raster.compiler.core.open-defects-test name) weights)))
+
 (defn- tenths
   "0.1 added `k` times to 0.0, each sum passed through `cast`."
   [cast k]
@@ -65,6 +77,12 @@
     {:finding 2 :claim "a shared term of literals meets a float"
      :method #'shared-term :args [(float 1) 0.0]
      :today {:value 0.30000000000000004} :required {:value 0.30000001192092896}}]
+   ;; Without a declared result the JVM routes compute these at double. An
+   ;; ordinary call and an element specialization must change together.
+   (for [[route call] {"an ordinary call" #(apply weigh weights)
+                       "an element specialization" weigh-specialized}]
+     {:finding 2 :claim (str "literals meet a float array in " route)
+      :call call :today {:value 0.6000000000000001} :required {:value (float 0.6)}})
    ;; The carry of literals stays double. The product is at float.
    (for [k [1 1000]]
      {:finding 3 :claim (str "a carry of literals meets a float after " k " steps")
