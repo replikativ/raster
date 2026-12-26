@@ -13,6 +13,8 @@
     [:call op a b ...]    a generic          [:host op a b] host arithmetic
     [:abs a]              a host method      [:element i]   of the array xs
     [:store a]            a stored in xs, then read
+    [:drop a b]           b after a, whose value is not used
+    [:first a]            a read from a vector
     [:method m a b]       a generic of `method-tables`
     [:loop n ss as us b]  carries ss with initial values as and updates us,
                           n times, then b
@@ -70,7 +72,7 @@
         (0 1 2 3) [:number (pick random numbers)]
         4 [:element (.nextInt random 2)]
         [:name (pick random names)])
-      (case (.nextInt random 17)
+      (case (.nextInt random 18)
         (0 1) [:call (pick random '[+ - * + * max]) (sub names) (sub names)]
         2 [:call (pick random '[+ *]) (sub names) (sub names) (sub names)]
         3 [:host (pick random '[+ - *]) (sub names) (sub names)]
@@ -86,7 +88,8 @@
         13 [:case (sub names) (sub names) (sub names)]
         14 [:try (id) (zero? (.nextInt random 2)) (sub names) (sub names)]
         15 (pick random [[:abs (sub names)] [:store (sub names)]])
-        16 [:method (pick random (keys method-tables)) (sub names) (sub names)]))))
+        16 [:method (pick random (keys method-tables)) (sub names) (sub names)]
+        17 (pick random [[:drop (sub names) (sub names)] [:first (sub names)]])))))
 
 (defn- with-events
   "The tree with an event of its own before each number."
@@ -114,6 +117,8 @@
       :abs (list 'Math/abs (source a))
       :slots (conj a (source b))
       :store (list 'do (list 'ra/aset 'xs 0 (source a)) '(ra/aget xs 0))
+      :drop (list 'do (source a) (source b))
+      :first (list 'first [(source a)])
       :method (list a (source b) (source c))
       :loop (let [[seeds updates body] more, i (gensym "i")]
               (list 'loop (into [i 0] (interleave b (map source seeds)))
@@ -125,17 +130,23 @@
 ;; ---- the rule ------------------------------------------------------
 ;; A typed tree is {:kind :run :constants}. The kind is a carrier, :integer
 ;; or :decimal; `run` gives the value in an environment; `constants` are the
-;; numbers that may be the value of a literal tree.
+;; numbers that may be the value of a literal tree. `:open` are the names of
+;; the carries it waits for: it is literal so far, or it has no kind yet and
+;; stops with the reason :unsettled.
 
 (def ^:private order [:integer :decimal :int :long :float :double])
 (def literal? #{:integer :decimal})
 (def ^:private integral? #{:int :long})
 
-(defn- stop! [reason] (throw (ex-info "undecided" {::reason reason})))
+(defn- stop!
+  ([reason] (stop! reason nil))
+  ([reason open] (throw (ex-info "undecided" {::reason reason :open open}))))
 (defn- attempt
-  "The value of f, or {:stopped reason}."
+  "The value of f, or {:stopped reason}, with the names it waits for."
   [f]
-  (try (f) (catch clojure.lang.ExceptionInfo e (if-let [r (::reason (ex-data e))] {:stopped r} (throw e)))))
+  (try (f) (catch clojure.lang.ExceptionInfo e
+             (let [{:keys [open] ::keys [reason]} (ex-data e)]
+               (cond open {:stopped reason :open open} reason {:stopped reason} :else (throw e))))))
 
 (defn- number-at [v carrier]
   (case carrier :int (int v) :long (long v) :double (double v)
@@ -195,16 +206,27 @@
 
 (defn- held [kind] (get {:integer :long :decimal :double} kind kind))
 
+(defn- names-of [ts] (not-empty (into #{} (mapcat :open) ts)))
+
+(defn- decided!
+  "Stops where a decimal meets nothing but integers and one of ts is open: it
+  is not known yet whether they are double, or float with the open one."
+  [ts]
+  (let [kinds (map :kind ts), carriers (remove literal? kinds)]
+    (when (and (names-of ts) (seq carriers) (every? integral? carriers) (some #{:decimal} kinds))
+      (stop! :unsettled (names-of ts)))))
+
 (declare typed)
 
 (defn- call [op a b]
+  (decided! [a b])
   (let [kinds (map :kind [a b])
         [kind [a' b']] (together [a b])]
     ;; Only the arithmetic has methods for two different typed carriers. An int widens to a long.
     (when (and (= 'max op) (not (some literal? kinds)) (not (apply = kinds)) (not (every? integral? kinds)))
       (stop! :no-method))
     (cond-> {:kind kind :run (fn [env] (let [a (a' env)] (compute op (held kind) a (b' env))))}
-      (and (literal? kind) (or (:open? a) (:open? b))) (assoc :open? true))))
+      (literal? kind) (assoc :open (names-of [a b])))))
 
 (defn- host-carrier
   "Clojure's inline arithmetic: only an int widens to a float beside it, and
@@ -264,89 +286,55 @@
         [a b] (map at [a b] ps)]
     {:kind ret :run (fn [env] (let [v (a env)] (f v (b env))))}))
 
-;; The carries of a loop. An entry of a name is a typed tree, or
-;; {:stopped reason} where it has none: :unsettled for one without a kind so
-;; far. `:open?` marks a literal carry that may still get a carrier. These two
-;; are waiting.
+;; The carries of a loop. A slot is {:kinds :closed? :stopped}, the kinds its
+;; parts have had so far. The entry of a name is a typed tree without a run.
 
-(def ^:private waiting {:stopped :unsettled})
-(defn- stopped? [{:keys [stopped]}] (and stopped (not= :unsettled stopped)))
+(defn- entry [t env] (select-keys (attempt #(typed t env)) [:kind :open :stopped]))
+(defn- stopped? [{:keys [stopped open]}] (and stopped (not open)))
 
-(defn- next-slot
-  "A slot takes its parts that have a kind and never gets narrower. A closed
-  literal one is a typed value where it meets a typed part."
-  [now closed? parts]
-  (let [kinds (map :kind (remove :stopped parts))
-        own (when-let [kind (:kind now)] (if (and closed? (some (complement literal?) kinds)) (held kind) kind))]
-    (if (or (stopped? now) (empty? kinds))
-      now
-      (let [kind (meet (cond->> kinds own (cons own)))]
-        (cond-> {:kind kind} (and (literal? kind) (not closed?)) (assoc :open? true))))))
-
-(defn- waiting? [{:keys [open? stopped]}] (or open? (= :unsettled stopped)))
-
-(defn- closable
-  "The slots that are waiting and need no other but those that need them."
-  [slots closed needs]
-  (let [waits (set (filter #(and (waiting? (slots %)) (not (closed %))) (range (count slots))))
-        step (fn [is] (into is (mapcat #(when (waits %) (filter (conj waits :outside) (needs %)))) is))
-        all (fn [i] (loop [is #{i}] (let [more (step is)] (if (= is more) is (recur more)))))]
-    (filter (fn [i] (and (not ((all i) :outside)) (every? #((all %) i) (all i)))) waits)))
+(defn- slot-entry
+  "What a slot is in the next round. While it is not closed, a literal one is
+  open, and a decimal beside integers only is still literal. A closed literal
+  one meets typed parts as the double or long that it is."
+  [name {:keys [kinds closed? stopped]}]
+  (let [literals (filter literal? kinds)
+        carriers (remove literal? kinds)
+        literal (join literals)]
+    (cond stopped {:stopped stopped}
+          (and closed? (empty? kinds)) {:stopped :unsettled}
+          (empty? kinds) {:stopped :unsettled :open #{name}}
+          (empty? literals) {:kind (join carriers)}
+          closed? {:kind (if (seq carriers) (join (cons (held literal) carriers)) literal)}
+          (or (empty? carriers) (and (= :decimal literal) (every? integral? carriers))) {:kind literal :open #{name}}
+          :else {:kind (join carriers)})))
 
 (defn- settled
-  "The entries of n carries. `parts` gives the entries of the parts of each at
-  given ones, and `needs` the places of the carries they are waiting for."
-  [n parts needs]
-  (loop [slots (vec (repeat n waiting)), closed #{}]
-    (let [ps (parts slots)
-          moved (mapv #(next-slot (slots %) (closed %) (ps %)) (range n))
-          close (delay (closable slots closed (needs slots)))
-          stopped (mapv #(if (stopped? %1) %1 (or (first (filter stopped? %2)) %1)) slots ps)]
-      (cond (not= moved slots) (recur moved closed)
-            (seq @close) (recur (reduce #(update %1 %2 dissoc :open?) slots @close) (into closed @close))
-            (not= stopped slots) (recur stopped closed)
-            :else slots))))
-
-(defn- entry [t env] (select-keys (attempt #(typed t env)) [:kind :open? :stopped]))
-
-(declare slots-of)
-
-(defn- names-needed
-  "The names for which a tree is waiting."
-  [t env]
-  (when (waiting? (entry t env))
-    (let [[op a b & [c :as more]] t
-          needed (fn [ts env] (into #{} (mapcat #(names-needed % env)) ts))]
-      (case op
-        :name #{a}
-        :do (needed [b] env)
-        :let (into (needed [b] env) (disj (needed [c] (assoc env a (entry b env))) a))
-        :if (needed [b c] env)
-        :case (needed [a b c] env)
-        :try (needed more env)
-        :call (needed (cons b more) env)
-        (:host :method) (needed [b c] env)
-        :abs (needed [a] env)
-        :loop (let [[seeds updates body] more
-                    slots (slots-of b seeds updates env)]
-                (reduce disj (into (into #{} (mapcat #(names-needed (seeds %) (into env (zipmap (take % b) slots)))) (range (count b)))
-                                   (needed (conj updates body) (into env (zipmap b slots))))
-                        b))))))
+  "The entries of the carries `names`. `parts` gives the entries of the parts
+  of each at given ones."
+  [names parts]
+  (loop [slots (mapv (constantly {:kinds #{}}) names)]
+    (let [entries (mapv slot-entry names slots)
+          ps (parts entries)
+          moved (mapv #(update %1 :kinds into (keep :kind %2)) slots ps)
+          needs (into {} (keep (fn [[name e p]] (when (:open e) [name (names-of p)]))) (map vector names entries ps))
+          all (fn [name] (loop [found #{name}]
+                           (let [more (into found (mapcat needs) found)] (if (= more found) found (recur more)))))
+          close (set (filter (fn [name] (every? #(and (contains? needs %) (contains? (all %) name)) (all name))) (keys needs)))
+          stopped (mapv #(if (:stopped %1) %1 (merge %1 (select-keys (first (filter stopped? %2)) [:stopped]))) moved ps)]
+      (cond (not= entries (mapv slot-entry names moved)) (recur moved)
+            (seq close) (recur (mapv #(cond-> %2 (close %1) (assoc :closed? true)) names moved))
+            (not= stopped moved) (recur stopped)
+            ;; What is left waits for the loops around.
+            :else (mapv #(cond-> %2 (:open %2) (assoc :open (set (remove (set names) (all %1))))) names entries)))))
 
 (defn- slots-of
   "The entries of the carries ss of a loop."
   [ss seeds updates env]
   (binding [*settled?* false]
-    (let [before (fn [slots i] (into env (zipmap (take i ss) slots)))
-          inside (fn [slots] (into env (zipmap ss slots)))
-          place (zipmap ss (range))]
-      (settled (count ss)
-               (fn [slots] (mapv (fn [i] [(entry (seeds i) (before slots i)) (entry (updates i) (inside slots))])
-                                 (range (count ss))))
-               (fn [slots] (mapv (fn [i] (map #(place % :outside)
-                                              (into (set (names-needed (seeds i) (before slots i)))
-                                                    (names-needed (updates i) (inside slots)))))
-                                 (range (count ss))))))))
+    (settled ss (fn [entries]
+                  (mapv (fn [i] [(entry (seeds i) (into env (zipmap (take i ss) entries)))
+                                 (entry (updates i) (into env (zipmap ss entries)))])
+                        (range (count ss)))))))
 
 (defn- loop-tree [n ss seeds updates body env]
   (let [seed-in (fn [slots i] (typed (seeds i) (into env (zipmap (take i ss) slots))))
@@ -369,14 +357,15 @@
   "The typed trees of ts. One that is refused is told before one that waits."
   [ts env]
   (let [parts (mapv (fn [t] (attempt #(typed t env))) ts)]
-    (when-let [{:keys [stopped]} (or (first (filter stopped? parts)) (some #(when (:stopped %) %) parts))]
-      (stop! stopped))
+    (some->> (first (filter stopped? parts)) :stopped stop!)
+    (when (some :stopped parts) (stop! :unsettled (names-of parts)))
     parts))
 
 (defn- while-open
   "A call of a host member with open and literal operands only has no type yet."
   [ts call]
-  (when (and (some :open? ts) (every? (comp literal? :kind) ts)) (stop! :unsettled))
+  (when (and (names-of ts) (every? (comp literal? :kind) ts)) (stop! :unsettled (names-of ts)))
+  (decided! ts)
   (apply call ts))
 
 (defn- one-of
@@ -386,7 +375,7 @@
   (when (< 1 (count (distinct (remove literal? (map :kind ts))))) (stop! :branches))
   (let [[kind runs] (together ts)]
     {:kind kind
-     :open? (and (literal? kind) (some :open? ts))
+     :open (when (literal? kind) (names-of ts))
      :constants (when (literal? kind) (mapcat #(:constants (if (= :decimal kind) (decimal %) %)) ts))
      :run #(run runs %)}))
 
@@ -396,13 +385,19 @@
   (let [[op a b & [c :as more]] t]
     (case op
       :number {:kind (if (instance? Long a) :integer :decimal) :run (constantly a) :constants [a] :alias? true}
-      :name (let [{:keys [stopped] :as t} (env a)] (if stopped (stop! stopped) (assoc t :run #(get % a))))
+      :name (let [{:keys [stopped open] :as t} (env a)] (if stopped (stop! stopped open) (assoc t :run #(get % a))))
       :element {:kind :float :run (fn [env] (aget ^floats (env 'xs) a))}
       :do (let [{:keys [run] :as t} (typed b env)]
             (-> t (dissoc :alias?) (assoc :run (fn [env] (run! log! a) (run env)))))
       :let (let [{init :run :as t} (if *settled?* (typed b env) (attempt #(typed b env)))
                  {:keys [run] :as body} (typed c (assoc env a (cond-> t (not (:alias? t)) (dissoc :constants))))]
              (-> body (dissoc :alias?) (assoc :run (fn [env] (run (assoc env a (init env)))))))
+      :drop (let [{first-run :run} (if *settled?* (typed a env) nil), {:keys [run] :as t} (typed b env)]
+              (-> t (dissoc :alias?) (assoc :run (fn [env] (first-run env) (run env)))))
+      ;; What a collection holds is boxed, so it is no literal value.
+      :first (let [{:keys [kind] :as t} (typed a env)]
+               (some->> (names-of [t]) (stop! :unsettled))
+               {:kind (held kind) :run (at t (held kind))})
       :if (let [[s v] a
                 test (at (typed [:number v] env) (meeting (if (instance? Long v) :integer :decimal) (:kind (env s))))]
             (one-of (all [b c] env)
@@ -545,7 +540,7 @@
     (is (< 100 (:decided met)) (pr-str met))
     (is (every? #(pos? (met % 0)) reported) (pr-str met))
     (testing "every kind of tree is among those that are checked closely"
-      (is (= #{:number :name :element :do :let :if :case :try :call :host :abs :store :method :loop :function}
+      (is (= #{:number :name :element :do :let :if :case :try :call :host :abs :store :method :loop :function :drop :first}
              (into #{} (comp (filter even?) (map random-tree)
                              (mapcat #(filter vector? (tree-seq vector? seq %)))
                              (map first) (filter keyword?))

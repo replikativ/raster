@@ -78,8 +78,8 @@
   result that they declare whatever the open operands become is known at once."
   [node args signatures op opts]
   (let [call (decided node args (rule/signature-decision signatures (kinds-of args opts)) op opts)]
-    (if (= nodes/unsettled (type-of call))
-      (let [waiting (map #(let [{:keys [open] :as k} (kind % opts)] (if open rule/unsettled (dissoc k :const))) args)
+    (if (:open (kind call opts))
+      (let [waiting (map #(let [{:keys [open] :as k} (kind % opts)] (if open (rule/unsettled nil) (dissoc k :const))) args)
             {:keys [unknown] :as declared} (:kind (rule/signature-decision signatures waiting))]
         (cond-> call (and declared (not unknown)) (typed (nodes/kind-type declared opts))))
       call)))
@@ -118,6 +118,7 @@
         link (fn [pair names]
                (call {:op :invoke :form (list* (first form) (map :form pair)) :env env :fn f :children [:fn :args]} names))
         links (mapv link (partition 2 1 args) (partition 2 1 (map first named)))
+        names (rule/open-names (map #(kind % opts) links))
         boolean? #(= {:tag 'boolean} (kind % opts))
         constant (fn [v] (typed {:op :const :val v :form v :env env :children []} (r/-val v)))
         branch (fn [later {:keys [form] :as link}]
@@ -126,7 +127,9 @@
                         (type-of link)))
         bindings (into [] (mapcat rest) named)
         body (reduce branch (reverse links))]
-    (cond (not (every? boolean? links)) (unknown-call node args (or (some #{:refused :unsettled} (map (comp :unknown #(kind % opts)) links)) :links) opts)
+    (cond (some nodes/refused? links) (unknown-call node args :refused opts)
+          (seq names) (typed (unknown-call node args :links opts) (nodes/waiting names))
+          (not (every? boolean? links)) (unknown-call node args :links opts)
           (empty? bindings) (assoc body :form (with-meta (:form body) (meta form)))
           :else (typed {:op :let :form (with-meta (list 'let* (into [] (mapcat (juxt :form (comp :form :init))) bindings) (:form body))
                                          (meta form))
@@ -278,17 +281,22 @@
         (if (<= 1 (count args) 2)
           (let [[receiver default] @args*
                 field (rule/key-kind (kind receiver opts) head)
-                result (if default (rule/defaulted-kind field (kind default opts)) field)]
-            (converted node @args* {:kind result :tags (when default [nil (:tag result)]) :definition head} opts))
+                {:keys [tag unknown] :as result} (if default (rule/defaulted-kind field (dissoc (kind default opts) :const)) field)]
+            (if (= :decimal-at-integer unknown)
+              (undecided node @args* unknown head opts)
+              (let [call (converted node @args* {:kind result :tags (when default [nil tag]) :definition head} opts)]
+                ;; The field tells the type, whatever the default becomes.
+                (cond-> call (and tag (:open (kind call opts))) (typed (nodes/kind-type result opts))))))
           (unknown-call node @args* :arity opts)))
       :else
       (let [f (check f opts)
             node (assoc node :fn f)]
         (if-let [arities (:arities (kind f opts))]
           (function-call node @args* arities (:form f) (if (symbol? head) head 'fn) opts)
-          (unknown-call node @args* (cond (= nodes/unsettled (type-of f)) :unsettled (contains? (:locals env) head) :local-call
-                                          (symbol? head) :unresolved :else :call)
-                        opts))))))
+          (let [reason (cond (contains? (:locals env) head) :local-call (symbol? head) :unresolved :else :call)
+                names (rule/open-names (map #(kind % opts) (cons f @args*)))]
+            (cond-> (unknown-call node @args* reason opts)
+              (:open (kind f opts)) (typed (nodes/waiting names)))))))))
 
 ;; ================================================================
 ;; Host members

@@ -7,11 +7,13 @@
     {:tag t}                          a value of dispatch tag t
     {:lit :decimal|:integer :const v} a literal value, held as a double or a
                                       long. `:const` only on a number and on
-                                      a name bound to one. `:open true` where
-                                      a carry may still get a type
-    {:unknown reason}                 a value without a static type, for good
-                                      unless the reason is `:unsettled`
+                                      a name bound to one
+    {:unknown reason}                 a value without a static type
     {:none true}                      no value: `recur`, `throw`
+
+  A value whose kind depends on carries that may still get another one has
+  their names under `:open`, a set. It is a literal value so far, or
+  `:unsettled`.
 
   A function's kind holds the `:arities` it declares, {:tags :ret}. A
   signature is {:tags :ret :definition}: the tags of its parameters, the kind
@@ -66,12 +68,23 @@
     (cond (= 1 (count tags)) (first tags)
           (and (seq tags) (every? carrier? tags)) (apply max-key rank tags))))
 
+(defn- with-names [kind names] (cond-> kind (seq names) (assoc :open names)))
+
+(defn open-names
+  "The names of the carries that values of `kinds` wait for."
+  [kinds]
+  (into #{} (mapcat :open) kinds))
+
+(defn unsettled
+  "The kind of a value that has none before the carries `names` have."
+  [names]
+  (with-names {:unknown :unsettled} names))
+
 (defn joint
   "The kind of literal values taken together: decimal when one of them is,
   open when one of them is."
   [kinds]
-  (cond-> {:lit (if (some #(= :decimal (:lit %)) kinds) :decimal :integer)}
-    (some :open kinds) (assoc :open true)))
+  (with-names {:lit (if (some #(= :decimal (:lit %)) kinds) :decimal :integer)} (open-names kinds)))
 
 (defn element-of
   "The tag of the elements of an array of this kind."
@@ -86,9 +99,17 @@
         elements (filter carrier? (keep element-of kinds))]
     (join-carriers (if (seq elements) (concat elements (filter floating? scalars)) scalars))))
 
+(defn waits?
+  "Whether the carrier at which literal values of `kinds` meet typed ones of
+  carrier c, nil for none, depends on open ones. An open decimal and an
+  integer meet at `double` when it stays literal, at `float` when it becomes
+  one."
+  [kinds c]
+  (let [{:keys [lit open]} (joint kinds)] (and open (or (nil? c) (and (= :decimal lit) (integral? c))))))
+
 (defn join-kinds
-  "The kind of the parts of a carry or `if`: literal while all of them are,
-  else the carrier the typed ones promote to."
+  "The kind of the parts of an `if`: literal while all of them are, else the
+  carrier the typed ones promote to."
   [kinds]
   (let [parts (map #(dissoc % :const) (remove :none kinds))
         literals (filter :lit parts)
@@ -104,83 +125,102 @@
 ;; ================================================================
 ;; Carries
 ;; ================================================================
-;; A carry has the kind of a number, or {:type t} with the checker's type of
-;; any other value. {:unknown :unsettled} is one with nothing known so far.
-
-(def unsettled {:unknown :unsettled})
-
-(defn untyped?
-  "Whether a value has no type for good."
-  [{:keys [unknown]}]
-  (and unknown (not= :unsettled unknown)))
+;; A carry is {:name :seen}, where `:seen` are the kinds of number its parts
+;; have had. One that is no number has the checker's type of its values under
+;; `:type`, or `:none` or the reason under `:unknown`. `:closed` and `:outside`
+;; end its waiting, see `next-round`.
 
 (def ^:private number-kind? (some-fn :lit :tag))
+(defn- untyped? [{:keys [unknown open]}] (and unknown (not open)))
 
-(defn- next-carry
-  "The kind of a carry of kind `now` after a round that has given its parts
-  the kinds `parts`: the same or a wider one. Parts that fit neither say
-  nothing here (`misfit`). Once the carry is `closed?`, a typed part meets it
-  as a value of its default carrier. `union` gives the kind of values of several
-  types."
-  [{:keys [lit tag type] :as now} closed? parts union]
-  (let [numbers (filter number-kind? parts)
+(defn- seen-kind
+  "The kind of a number with parts of the kinds `seen`. While the carry is not
+  `closed`, a decimal beside integers only is one that may still become a
+  `float`. A closed literal one meets typed parts at its default carrier."
+  [seen closed]
+  (let [literals (filter :lit seen)
+        k (when (seq literals) (joint literals))
+        c (join-carriers (keep :tag seen))]
+    (cond (nil? c) k
+          (nil? k) {:tag c}
+          closed {:tag (join-carriers [c (default-carrier k)])}
+          (= c (fit k c)) {:tag c}
+          :else k)))
+
+(defn carry-kind
+  "The kind of a carry, or {:type t} where it is no number. One that may still
+  change is open by its own name, and at the end by those of the loops around
+  that it waits for."
+  [{:keys [name seen type none unknown closed outside]}]
+  (let [kind (cond unknown {:unknown unknown}
+                   (seq seen) (seen-kind seen closed)
+                   type {:type type}
+                   none {:none true}
+                   :else (unsettled nil))]
+    (cond-> kind (and (not closed) (not type) (or (:lit kind) (= (unsettled nil) kind))) (with-names (or outside #{name})))))
+
+(defn- widened
+  "A carry after a round that has given its parts the kinds `parts`. Parts that
+  do not fit each other say nothing here (`misfit`). `union` gives the kind of
+  values of several types."
+  [{:keys [seen type unknown] :as carry} parts union]
+  (let [numbers (map #(select-keys % [:lit :tag]) (filter number-kind? parts))
         types (cond->> (keep :type parts) type (cons type))]
-    (cond (untyped? now) now
-          (or lit tag (and (not type) (seq numbers)))
-          (let [typed? (some :tag numbers)
-                own (if (and lit closed? typed?) {:tag (default-carrier now)} now)
-                {:keys [lit] :as joined} (join-kinds (cond->> numbers (number-kind? own) (cons own)))]
-            (cond-> (dissoc joined :open) (and lit (not closed?)) (assoc :open true)))
-          (seq types) (if (apply = types) {:type (first types)} (union types))
-          (and (seq parts) (every? :none parts)) {:none true}
-          :else now)))
+    (cond unknown carry
+          (and (not type) (or (seq seen) (seq numbers))) (update carry :seen into numbers)
+          (seq types) (merge carry (if (apply = types) {:type (first types)} (union types)))
+          (and (seq parts) (every? :none parts)) (assoc carry :none true)
+          :else carry)))
 
 (defn- misfit
-  "The kind of a carry of kind `now` that has a part without a type, or parts
-  of which some are numbers and others are not. It has no type then. Else now."
-  [now parts]
-  (cond (untyped? now) now
-        (some untyped? parts) (first (filter untyped? parts))
-        (and (some number-kind? (cons now parts)) (some :type (cons now parts))) {:unknown :parts}
-        :else now))
+  "A carry that has a part without a type, or parts of which some are numbers
+  and others are not. It has no type then."
+  [{:keys [unknown] :as carry} parts]
+  (let [all (cons (carry-kind carry) parts)]
+    (cond unknown carry
+          (some untyped? parts) (assoc carry :unknown (:unknown (first (filter untyped? parts))))
+          (and (some number-kind? all) (some :type all)) (assoc carry :unknown :parts)
+          :else carry)))
 
-(defn- closing
-  "The carries to close when nothing moves: the literal and unsettled ones
-  that wait for no other carry but those that wait for them. `waits` has for
-  each the carries it takes something from, and `:outside` where that is a
-  carry of a loop around."
-  [{:keys [carries closed]} waits]
-  (let [open (into #{} (remove closed) (keep-indexed (fn [i k] (when (or (:lit k) (= unsettled k)) i)) carries))
-        next (fn [i] (filter #(or (= :outside %) (open %)) (waits i)))
-        reach (into {} (for [i open]
-                         [i (loop [seen #{}, [j & more] (next i)]
-                              (cond (nil? j) seen
-                                    (or (seen j) (= :outside j)) (recur (conj seen j) more)
-                                    :else (recur (conj seen j) (into more (next j)))))]))]
-    (filter (fn [i] (every? #(and (not= :outside %) (or (= i %) ((reach %) i))) (reach i))) open)))
+(defn- reached
+  "The names each open carry waits for, also by way of others, itself included."
+  [carries parts]
+  (let [next (into {} (keep (fn [[{:keys [name] :as carry} ps]] (when (:open (carry-kind carry)) [name (open-names ps)])))
+                   (map vector carries parts))]
+    (into {} (for [name (keys next)]
+               [name (loop [seen #{}, [n & more] [name]]
+                       (cond (nil? n) seen
+                             (seen n) (recur seen more)
+                             :else (recur (conj seen n) (into more (next n)))))]))))
 
 (defn first-round
-  "n carries of which nothing is known."
-  [n]
-  {:carries (vec (repeat n unsettled)) :closed #{}})
+  "The carries with these names, of which nothing is known."
+  [names]
+  {:carries (mapv #(hash-map :name % :seen #{}) names)})
 
 (defn next-round
   "A round of settling: from the `:carries` that a loop was checked with and
   the kinds of the parts it then has, those of the next check. `:settled?` says
   that they are the same.
 
-  Every carry moves at once, and only to a wider kind. When none moves, the
-  literal ones are closed that wait for no other (`closing`), and are values of
-  their own from there. When none is left to close, a part that has no type or
-  does not fit the others counts (`misfit`). So the rounds end. `waits` is a
-  delay."
-  [{:keys [carries closed] :as state} parts waits union]
-  (let [moved (vec (map-indexed (fn [i now] (next-carry now (closed i) (parts i) union)) carries))
-        close (delay (seq (closing state @waits)))
-        misfits (mapv misfit carries parts)]
-    (cond (not= moved carries) (assoc state :carries moved)
-          @close {:closed (into closed @close) :carries (reduce #(update %1 %2 dissoc :open) carries @close)}
-          (not= misfits carries) (assoc state :carries misfits)
+  Every carry moves at once, and only to a wider kind. When none moves, those
+  open ones are closed that wait for no other but those that wait for them.
+  When none is left to close, a part that has no type or does not fit the
+  others counts (`misfit`). What is open then waits for carries of loops
+  around, and has their names in the last check. So the rounds end."
+  [{:keys [carries last?] :as state} parts union]
+  (let [kinds #(mapv carry-kind %)
+        moved (mapv #(widened %1 %2 union) carries parts)
+        reached (reached moved parts)
+        final? (fn [name] (every? #(contains? (reached %) name) (reached name)))
+        close (into #{} (filter final?) (keys reached))
+        misfits (mapv misfit moved parts)]
+    (cond last? (assoc state :settled? true)
+          (not= (kinds moved) (kinds carries)) {:carries moved}
+          (seq close) {:carries (mapv #(cond-> % (close (:name %)) (assoc :closed true)) moved)}
+          (not= misfits moved) {:carries misfits}
+          (seq reached) {:last? true
+                         :carries (mapv #(cond-> % (reached (:name %)) (assoc :outside (into #{} (remove reached) (reached (:name %))))) moved)}
           :else (assoc state :settled? true))))
 
 (defn carry-note
@@ -281,10 +321,13 @@
 
 (defn defaulted-kind
   "The kind of a field of kind `field` read with a default, as that of an `if`
-  between both: the value of a class that declares the field may be nil."
-  [field default]
+  between both: the value of a class that declares the field may be nil. The
+  field itself stays as it is, so a decimal does not fit one of integers."
+  [{:keys [tag] :as field} default]
   (cond (:unknown field) field
-        (:lit default) (if (carrier? (:tag field)) {:tag (fit default (:tag field))} {:unknown :branches})
+        (:lit default) (cond (not (carrier? tag)) {:unknown :branches}
+                             (= tag (fit default tag)) field
+                             :else {:unknown :decimal-at-integer})
         (or (:unknown default) (= field default)) (if (:unknown default) default field)
         :else {:unknown :branches}))
 

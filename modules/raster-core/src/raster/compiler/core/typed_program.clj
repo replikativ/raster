@@ -89,7 +89,7 @@
   [{:keys [form init] :as node} opts]
   (let [init (check init opts)
         node (assoc node :init init u/expr-type (u/expr-type init))]
-    (if (and (:tag (meta form)) (nodes/unknown? (type-of init)) (not (#{nodes/refused nodes/unsettled} (type-of init))))
+    (if (and (:tag (meta form)) (nodes/unknown? (type-of init)) (not (nodes/refused? init)) (not (:open (kind init opts))))
       (typed node (carries/hint-type node opts))
       node)))
 
@@ -157,15 +157,18 @@
   (typed (ast/update-children node #(check % opts)) t))
 
 (defn- check-collection
-  "A collection literal. TypedClojure drops an unknown part of a union, so an
-  unknown element counts as anything in the type of the collection."
+  "A collection literal. It holds its elements boxed, a literal value as one of
+  its class. TypedClojure drops an unknown part of a union, so an unknown
+  element counts as anything in the type of the collection. The collection has
+  no type while an element waits."
   [node opts]
   (let [checked (ast/update-children node #(check % opts))
-        open #(cond-> % (nodes/unknown? (type-of %)) (typed r/-any))
-        waits? (some #(= nodes/unsettled (type-of %)) (ast/children checked))]
-    (typed checked (if waits?
-                     nodes/unsettled
-                     (type-of (delegate node (map vector (ast/children node) (map open (ast/children checked))) opts))))))
+        element #(let [t (type-of %)]
+                   (cond (nodes/unknown? t) (typed % r/-any) (:lit (kind % opts)) (typed % (nodes/held t opts)) :else %))
+        names (rule/open-names (map #(kind % opts) (ast/children checked)))]
+    (typed checked (if (seq names)
+                     (nodes/waiting names)
+                     (type-of (delegate node (map vector (ast/children node) (map element (ast/children checked))) opts))))))
 
 (defn- check-as-written
   [{:keys [form] ::expansion/keys [unknown refused] :as node} opts]

@@ -145,6 +145,15 @@ waits for, never gets narrower, and an update without a type counts only
 when nothing else moves. An evaluator written apart from the checker gives
 the same carries for 800 random loops, in any order of the carries.
 
+A second review found that the checker worked out from the syntax tree which
+carry waits for which, and so missed some dependencies (an inner `recur`, a
+value read from a vector, the elements of `reduce!`) and invented others (a
+statement, `finally`). Now the type of a waiting value holds the names of the
+carries it waits for, and the walk over the tree is deleted. A decimal beside
+an integer is no longer taken for a `double` while it may still become a
+`float`, and a decimal default is refused for a field of integers. No library
+method changed.
+
 What the switch (4d) has to bring besides the table above:
 
 * The walker reads `letfn*`, which an expanded source contains.

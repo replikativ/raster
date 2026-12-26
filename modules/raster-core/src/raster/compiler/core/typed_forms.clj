@@ -48,16 +48,16 @@
   [arrays compute? node opts]
   (mapv (fn [s]
           (let [t (named-type s node opts)
-                {:keys [tag] :as k} (nodes/kind-of t opts)
+                {:keys [tag open] :as k} (nodes/kind-of t opts)
                 element (or (when (and tag compute?) (types/array-tag->compute-cast tag)) (element-of k))]
-            (if (= nodes/unsettled t) t (kind-type (rule/tag-kind element) opts))))
+            (if open t (kind-type (rule/tag-kind element) opts))))
         arrays))
 
 (defn- array-type
   "The type of the array that is made for elements of kind k."
   [{:keys [open] :as k} opts]
   (let [c (held-carrier k)]
-    (cond (or open (= rule/unsettled k)) nodes/unsettled
+    (cond open (nodes/waiting open)
           c (kind-type {:tag (types/primitive->array-tag c)} opts)
           :else (nodes/unknown-type :map-body))))
 
@@ -211,8 +211,9 @@
   elements of `output`."
   [dtype output node opts]
   (let [t (when (= :element dtype) (named-type output node opts))
-        c (if t (element-of (nodes/kind-of t opts)) (symbol (name dtype)))]
-    (cond (carrier? c) (kind-type {:tag c} opts) (= nodes/unsettled t) t :else (nodes/unknown-type :dtype))))
+        {:keys [open] :as k} (when t (nodes/kind-of t opts))
+        c (if t (element-of k) (symbol (name dtype)))]
+    (cond (carrier? c) (kind-type {:tag c} opts) open t :else (nodes/unknown-type :dtype))))
 
 (defn- region-body
   "Checks the region of a fold, whose results are the next accumulators of
@@ -282,8 +283,8 @@
                                    (cond-> opts local (nodes/with-names [(:name local)] [(type-of local)])))
         body (nodes/declared body form ret opts)
         k (kind body opts)
-        t (if (and (nil? ret) (or (:open k) (= rule/unsettled k)))
-            nodes/unsettled
+        t (if (and (nil? ret) (:open k))
+            (nodes/waiting (:open k))
             (kind-type {:tag (:iface-name (types/ensure-fn-interface! tags))
                         :arities [{:tags tags :ret (or ret (held-carrier k) (:tag k))}]}
                        opts))]

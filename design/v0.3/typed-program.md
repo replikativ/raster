@@ -122,6 +122,7 @@ every annotated method, so the checker is no new cost there.
   keeps a `float` loop local as a `double`, so typed code never goes through
   it once a route reads the tree.
 * Checking the emitted source again gives the same types and no further
-  conversion.
+  conversion, except beside a generic that returns a narrower carrier than
+  that of its operands ([Literals](numerical-model.md#literals)).
 * The check of a loop with remembered parts equals the check without.
 * No use of the checker outside `typed-program` and the import of its tree.

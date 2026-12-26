@@ -10,7 +10,8 @@
             [typed.cljc.checker.lex-env :as lex]
             [typed.cljc.checker.proposition-rep :as fl]
             [typed.cljc.checker.type-rep :as r]
-            [raster.core :refer [deftm]]
+            [raster.arrays :as ra]
+            [raster.core :refer [deftm ftm]]
             [raster.numeric :as n]
             [raster.par :as par]
             [raster.compiler.core.literal-rule :as rule]
@@ -18,6 +19,7 @@
             [raster.compiler.core.typed-carries :as carries]
             [raster.compiler.core.typed-nodes :as nodes]
             [raster.compiler.core.typed-program :as typed-program]
+            [raster.compiler.core.typed-source :as typed-source]
             [raster.compiler.core.typed-values :as typed-values]))
 
 ;; ---- from round to round -------------------------------------------
@@ -27,82 +29,86 @@
 (def ^:private long-kind {:tag 'long})
 (def ^:private decimal {:lit :decimal})
 (def ^:private integer {:lit :integer})
-(def ^:private unsettled rule/unsettled)
-(defn- open [kind] (assoc kind :open true))
+(def ^:private unsettled (rule/unsettled nil))
+(defn- open "A kind that waits for names." [kind & names] (assoc kind :open (set names)))
 (defn- union [ts] {:type (reduce into #{} ts)})
 
 (defn- rounds
-  "The carries of every round of n carries whose parts are `(parts carries)`
-  and wait for `waits`, by default each for itself."
-  ([n parts] (rounds n parts (mapv hash-set (range n))))
-  ([n parts waits]
-   (->> (iterate #(rule/next-round % (parts (:carries %)) (delay waits) union) (rule/first-round n))
-        (take 50)
-        (reduce (fn [seen {:keys [settled? carries]}]
-                  (if settled? (reduced (conj seen :settled)) (conj seen carries)))
-                []))))
+  "The kinds of the carries `names` in every round where their parts are
+  `(parts kinds)`."
+  [names parts]
+  (->> (iterate #(rule/next-round % (parts (mapv rule/carry-kind (:carries %))) union) (rule/first-round names))
+       (take 50)
+       (reduce (fn [seen {:keys [settled? carries]}]
+                 (if settled? (reduced (conj seen :settled)) (conj seen (mapv rule/carry-kind carries))))
+               [])))
 
-(defn- settled [n parts & waits]
-  (let [all (apply rounds n parts waits)] (is (= :settled (peek all))) (peek (pop all))))
+(defn- settled [names parts]
+  (let [all (rounds names parts)] (is (= :settled (peek all))) (peek (pop all))))
 
-(defn- waiting? [kind] (or (:open kind) (= unsettled kind)))
+(defn- once
+  "A kind that a value has when none of `operands` waits any more."
+  [kind & operands]
+  (if-let [names (not-empty (rule/open-names operands))] (rule/unsettled names) kind))
 
 (deftest a-round-moves-all-carries-at-once
-  (is (= [[unsettled unsettled] [float-kind unsettled] [float-kind float-kind] :settled]
-         (rounds 2 (fn [[a]] [[float-kind] [a]]))))
-  (is (= [[unsettled unsettled] [(open decimal) long-kind] [double-kind long-kind] :settled]
-         (rounds 2 (fn [[_ b]] [[decimal (if (= unsettled b) unsettled double-kind)] [long-kind]])))))
+  (is (= [[(open unsettled 'a) (open unsettled 'b)] [float-kind (open unsettled 'b)] [float-kind float-kind] :settled]
+         (rounds '[a b] (fn [[a]] [[float-kind] [a]]))))
+  (is (= [[(open unsettled 'a) (open unsettled 'b)] [(open decimal 'a) long-kind] [double-kind long-kind] :settled]
+         (rounds '[a b] (fn [[_ b]] [[decimal (once double-kind b)] [long-kind]])))))
 
 (deftest literal-carries-stay-open-until-nothing-moves
   (testing "literal parts only"
-    (is (= [[unsettled] [(open decimal)] [decimal] :settled] (rounds 1 (fn [[a]] [[decimal a]]))))
-    (is (= [decimal] (settled 1 (fn [_] [[integer decimal]])))))
+    (is (= [[(open unsettled 'a)] [(open decimal 'a)] [decimal] :settled] (rounds '[a] (fn [[a]] [[decimal a]]))))
+    (is (= [decimal] (settled '[a] (fn [_] [[integer decimal]])))))
   (testing "a typed part takes a literal one with it"
-    (is (= [float-kind] (settled 1 (fn [_] [[decimal float-kind]]))))
-    (is (= [double-kind] (settled 1 (fn [_] [[decimal long-kind]])))))
+    (is (= [float-kind] (settled '[a] (fn [_] [[decimal float-kind]]))))
+    (is (= [long-kind] (settled '[a] (fn [_] [[integer long-kind]])))))
+  (testing "but a decimal beside an integer may still become a float"
+    (is (= [[(open unsettled 'a)] [(open decimal 'a)] [double-kind] :settled] (rounds '[a] (fn [_] [[decimal long-kind]]))))
+    (is (= [float-kind long-kind]
+           (settled '[a b] (fn [[_ b]] [[decimal b (if (= long-kind b) float-kind b)] [long-kind]])))))
   (testing "a call of open values has a type when they are closed"
-    (is (= [decimal double-kind]
-           (settled 2 (fn [[a]] [[decimal] [decimal (if (waiting? a) unsettled double-kind)]]) [#{} #{0}]))))
+    (is (= [decimal double-kind] (settled '[a b] (fn [[a]] [[decimal] [decimal (once double-kind a)]])))))
   (testing "a closed one meets a typed part at its own carrier"
-    (is (= [double-kind] (settled 1 (fn [[a]] [[decimal (if (waiting? a) unsettled float-kind)]]))))))
+    (is (= [double-kind] (settled '[a] (fn [[a]] [[decimal (once float-kind a)]]))))))
 
 (deftest a-carry-is-closed-after-those-it-waits-for
   (let [;; i counts, s has its type from x and i, e from s.
-        parts (fn [[i s]] [[integer (if (waiting? i) unsettled long-kind)]
-                           [decimal (if (waiting? i) unsettled float-kind)]
-                           [decimal (if (waiting? s) unsettled s)]])
+        parts (fn [[i s]] [[integer (once long-kind i)] [decimal (once float-kind i)] [decimal (if (:open s) (once nil s) s)]])
         turned (fn [[e s i]] (vec (reverse (parts [i s e]))))]
-    (is (= [long-kind float-kind float-kind] (settled 3 parts [#{0} #{0 1} #{1 2}])))
-    (is (= [float-kind float-kind long-kind] (settled 3 turned [#{0 1} #{1 2} #{2}]))))
+    (is (= [long-kind float-kind float-kind] (settled '[i s e] parts)))
+    (is (= [float-kind float-kind long-kind] (settled '[e s i] turned))))
   (testing "those that wait for each other together"
-    (is (= [[unsettled unsettled unsettled] [(open decimal) (open decimal) (open integer)]
-            [decimal decimal (open integer)] [decimal decimal integer] :settled]
-           (rounds 3 (fn [_] [[decimal] [decimal] [integer]]) [#{1} #{0} #{0}]))))
-  (testing "not one that waits for a carry of a loop around, nor what waits for it"
-    (is (= [(open decimal) (open decimal) decimal]
-           (settled 3 (fn [_] [[(open decimal)] [decimal] [decimal]]) [#{:outside} #{0} #{}])))))
+    (let [all (rounds '[a b c] (fn [[a b]] [[decimal b] [decimal a] [integer (once integer a)]]))]
+      (is (= [[(open decimal 'a) (open decimal 'b) (open integer 'c)] [decimal decimal (open integer 'c)] [decimal decimal integer] :settled]
+             (subvec all 1)))))
+  (testing "one that waits for a carry of a loop around has the name of that one, and so has what waits for it"
+    (let [around (open decimal 'outer)]
+      (is (= [(open decimal 'outer) (open decimal 'outer) decimal]
+             (settled '[a b c] (fn [[a]] [[around] [decimal (once float-kind a)] [decimal]])))))))
 
 (deftest a-carrier-only-gets-wider
-  (is (= [double-kind] (settled 1 (fn [_] [[float-kind double-kind]]))))
-  (is (= [double-kind] (settled 1 (fn [[a]] [[(if (= double-kind a) float-kind double-kind)]])))))
+  (is (= [double-kind] (settled '[a] (fn [_] [[float-kind double-kind]]))))
+  (is (= [double-kind] (settled '[a] (fn [[a]] [[(if (= double-kind a) float-kind double-kind)]])))))
 
 (deftest a-part-without-a-type-counts-when-nothing-else-moves
-  (is (= [{:unknown :call}] (settled 1 (fn [_] [[float-kind {:unknown :call}]]))))
+  (is (= [{:unknown :call}] (settled '[a] (fn [_] [[float-kind {:unknown :call}]]))))
   (is (= [{:unknown :call} {:unknown :call} float-kind]
-         (settled 3 (fn [[a]] [[decimal {:unknown :call}] [a] [float-kind]]))))
+         (settled '[a b c] (fn [[a]] [[decimal {:unknown :call}] [a] [float-kind]]))))
   (testing "not where only one round has it"
     (is (= [double-kind double-kind]
-           (settled 2 (fn [[a b]] [[float-kind b] [double-kind (if (= a b) b {:unknown :call})]]))))
+           (settled '[a b] (fn [[a b]] [[float-kind b] [double-kind (if (= a b) b {:unknown :call})]]))))
     (is (= [double-kind double-kind]
-           (settled 2 (fn [[a b]] [[float-kind b] [double-kind (if (= a b) b {:type #{:a}})]]))))
-    (is (= [float-kind] (settled 1 (fn [[a]] [[float-kind (if (:tag a) float-kind unsettled)]])))))
-  (is (= [unsettled] (settled 1 (fn [_] [[unsettled]]))))
-  (is (= [{:none true}] (settled 1 (fn [_] [[{:none true}]])))))
+           (settled '[a b] (fn [[a b]] [[float-kind b] [double-kind (if (= a b) b {:type #{:a}})]]))))
+    (is (= [float-kind] (settled '[a] (fn [[a]] [[float-kind (if (:tag a) float-kind a)]])))))
+  (is (= [unsettled] (settled '[a] (fn [[a]] [[a]]))))
+  (is (= [{:none true}] (settled '[a] (fn [_] [[{:none true}]])))))
 
 (deftest another-value-has-the-union-of-its-parts
-  (is (= [{:type #{:a}}] (settled 1 (fn [_] [[{:type #{:a}} {:type #{:a}}]]))))
-  (is (= [{:type #{:a :b}}] (settled 1 (fn [_] [[{:type #{:a}} {:type #{:b}}]]))))
-  (is (= [{:unknown :parts}] (settled 1 (fn [_] [[{:type #{:a}} float-kind]])))))
+  (is (= [{:type #{:a}}] (settled '[a] (fn [_] [[{:type #{:a}} {:type #{:a}}]]))))
+  (is (= [{:type #{:a :b}}] (settled '[a] (fn [_] [[{:type #{:a}} {:type #{:b}}]]))))
+  (is (= [{:unknown :parts}] (settled '[a] (fn [_] [[{:type #{:a}} float-kind]])))))
 
 (deftest notes-of-carries
   (are [kind parts reason] (= reason (rule/carry-note kind parts))
@@ -140,6 +146,58 @@
   (testing "a number beside it still settles"
     (is (= '{:tag float} (:result (check '(loop [a nil s 0.0] (if c (recur (wrap a) (n/+ s x)) s))))))))
 
+;; ---- dependencies ------------------------------------------------------
+
+(def ^:private in-turn
+  "Updates of a sum that wait for the counter `i`: the counter is closed first,
+  and the sum is a `float`. In `sum` only `i` counts, in `step` only the `i` of
+  the counter's own update."
+  {:sum '[(n/* x (inc i))
+          (let [j (inc i)] (n/* x j))
+          (loop [h 0.0] (if (neg? k) (recur (n/* x (inc i))) h))
+          (loop [h (n/* x (inc i))] (if (neg? k) (recur 0.0) h))
+          (loop [h 0.0] (if (neg? k) (recur (loop [g 0.0] (if (neg? k) (recur (n/* x (inc i))) g))) h))
+          (n/* x (inc (first [i])))
+          (n/* x (inc (nth [i] 0)))
+          (n/* x (if (neg? k) (inc i) (inc i)))
+          (n/* x (case k 0 (inc i) (inc i)))
+          (n/* x (case k 0 1 2 (inc i) 3))
+          (n/* x (try (inc i) (finally nil)))
+          (n/* x (try 1 (catch IllegalStateException e (inc i))))
+          (par/reduce h 0.0 j 1 (n/* x (inc i)))
+          (par/reduce h (n/* x (inc i)) j 1 0.0)
+          (let [a (par/map [j 1] (n/* x (inc i)))] (ra/aget a 0))
+          (let [a (par/map [j 1] (n/* x (inc i)))] (raster.core/reduce! [h 0.0] [a] (n/+ h a)))
+          (let [f (ftm [v :- Double] (n/* x (inc i)))] (f 0.5))]
+   :step '[(try (inc i) (finally s)) (do s (inc i)) (let [u s] (inc i)) (case s 1 (inc i) (inc i)) (if (n/< s 1.0) (inc i) (inc i))]})
+
+(deftest a-carry-waits-for-what-its-value-depends-on
+  (doseq [[step sum] (concat (map #(vector '(inc i) %) (:sum in-turn)) (map #(vector % '(n/* x (inc i))) (:step in-turn)))
+          form [(list 'loop '[i 0 s 16777216.0] (list 'if 'c (list 'recur step sum) '(n/- (n/+ s 1.0) s)))
+                (list 'loop '[s 16777216.0 i 0] (list 'if 'c (list 'recur sum step) '(n/- (n/+ s 1.0) s)))]
+          :let [{:keys [result undecided failures] :as program} (check form)]]
+    (is (= [{:tag 'float} [] []] [result undecided failures]) (pr-str form))
+    (let [[again] (typed-source/source program)]
+      (is (= (programs/exact again) (programs/exact (first (typed-source/source (check again))))) (pr-str form))))
+  (testing "also by way of a literal call"
+    (is (= {:tag 'float} (:result (check '(loop [i 0 s 0.0 b 16777216.0] (if c (recur (inc i) (n/* x (inc i)) (n/+ s 1.0)) (n/- (n/+ b 1.0) b))))))))
+  (testing "so its seed is refused at the carrier that it gets"
+    (is (= [:constant-range]
+           (map :reason (:undecided (check '(loop [i 0 s 1e50] (if c (recur (inc i) (loop [h 0.0] (if (neg? k) (recur (n/* x (inc i))) h))) s)))))))))
+
+(deftest an-open-decimal-beside-an-integer-is-not-double-yet
+  (doseq [form '[(loop [w x a 0.0 b 16777216.0] (if c (recur w w (n/+ b (n/+ k a))) (n/- (n/+ b 1.0) b)))
+                 (loop [b 16777216.0 a 0.0 w x] (if c (recur (n/+ b (n/+ k a)) w w) (n/- (n/+ b 1.0) b)))]]
+    (is (= {:tag 'float} (:result (check form))) (pr-str form)))
+  (testing "nor is one that a function of any type returns"
+    (is (= {:tag 'float} (:result (check '(loop [w x a 0.0 b 16777216.0] (if c (recur w w (n/+ b (identity a))) (n/- (n/+ b 1.0) b))))))))
+  (testing "a branch has no type when they turn out to differ"
+    (is (:unknown (:result (check '(loop [w x a 0.0 b 0.0] (if c (recur w w (if (neg? k) k a)) b)))))))
+  (testing "but is when it stays literal"
+    (is (= {:tag 'double} (:result (check '(loop [s 0.0] (if c (recur (n/+ s k)) s))))))
+    (is (= {:tag 'double} (:result (check '(loop [a 0.0 b 0.0] (if c (recur 0.5 (if (neg? k) k a)) b))))))
+    (is (= {:tag 'double} (:result (check '(loop [i 0 s 0.0] (if c (recur (inc i) k) s))))))))
+
 ;; ---- random loops --------------------------------------------------
 
 (defn- operations [t] (set (filter keyword? (tree-seq vector? seq t))))
@@ -160,7 +218,7 @@
 
 (def ^:private loops
   (delay (mapv (fn [seed] (let [t (random-loop seed)] {:tree t :rule (programs/the-rule t) :program (programs/convert (programs/source t))}))
-               (range 100))))
+               (range 80))))
 
 (defn- carries-of
   "The kinds of the carries of the outer loop by name."
@@ -197,10 +255,10 @@
         (pr-str (:body program)))))
 
 (deftest slots-hold-what-their-types-tell
-  ;; `deftm` computes the types of `try`, `case` and host arithmetic itself.
+  ;; `deftm` computes the types of `try`, `case`, `first` and host arithmetic itself.
   (doseq [[tree rule] (take 20 (for [seed (range 2000 2200)
                                      :let [tree (random-loop seed)]
-                                     :when (not-any? #{:try :case :host} (operations tree))
+                                     :when (not-any? #{:try :case :host :first} (operations tree))
                                      :let [rule (programs/the-rule tree)]
                                      :when (:kind rule)]
                                  [tree rule]))

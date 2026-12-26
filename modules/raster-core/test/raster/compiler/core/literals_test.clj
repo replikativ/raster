@@ -214,6 +214,7 @@
     float-xs '(n/* 0.1 (shifted xs 0 1)) '(n/* f0.1 (shifted xs 0 f1.0))))
 
 (defvalue Pair [a :- Float b :- Double])
+(defvalue Counted [n :- Long])
 
 (deftest typed-parameters-of-other-callees
   (are [form out] (= out (source x form))
@@ -614,7 +615,11 @@
         '(:a r o) '{:unknown :undeclared})
       (is (= '(n/+ (:a r f1.0) f0.1) (source r '(n/+ (:a r 1.0) 0.1))))
       (is (= [[Float (float (+ one (float 0.1)))] []] (run '[r :- Pair] '(n/+ (:a r 1.0) 0.1) nil)))
-      (is (= [:constant-range] (source r '(:a r 1e50))))))
+      (is (= [:constant-range] (source r '(:a r 1e50)))))
+    (testing "and a decimal one does not fit a field of integers, which stays as it is"
+      (let [counted '[o :- Counted]]
+        (is (= [:decimal-at-integer] (source counted '(:n o 0.5))))
+        (is (= {:tag 'long} (:result (convert-in counted nil ['(:n o 1)])))))))
   (is (= [:beside-unknown] (source x '(n/+ 1.0 (:other/a (->Pair 0.1 0.2) 16777216.0)))))
   (is (= [[Double 16777217.0] []] (run x '(n/+ 1.0 (:other/a (->Pair 0.1 0.2) 16777216.0)) one))))
 

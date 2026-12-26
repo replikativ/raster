@@ -5,9 +5,11 @@
   A node is one of TypedClojure's analyzer with its type under `u/expr-type`.
   A number constant has the checker's singleton type, and so has a name bound
   to one. Any other literal value has the type `(I Double DecimalLiteral)` or
-  `(I Long IntegerLiteral)`, with `Open` while it is an open one. A value
-  without a static type has the type Unchecked, whose symbol is the reason. A
-  conversion is a node of its own:
+  `(I Long IntegerLiteral)`. A value without a static type has the type
+  Unchecked, whose symbol is the reason. The type of an open value holds the
+  names of the carries it waits for: `(Open names)` is a part of a literal
+  one, and an unsettled one has them in its symbol. So whatever the checker
+  makes of a value knows them too. A conversion is a node of its own:
 
     ::convert            the value of `:expr` at carrier `:carrier`
     :const with `::at`   a constant converted to the carrier `::at`
@@ -19,6 +21,7 @@
     ::looked-up  the lexical names that a loop around has looked up
     ::settling?  whether the carries of a loop around are still looked for"
   (:require [clojure.core.typed.util-vars :as vs]
+            [clojure.edn :as edn]
             [typed.clj.checker.parse-unparse :as prs]
             [typed.cljc.runtime.env :as env]
             [typed.cljc.analyzer.ast :as ast]
@@ -44,8 +47,7 @@
 
 (def ^:private markers
   "The classes that the type of a literal value names, by its kind."
-  {{:lit :decimal} [Double DecimalLiteral] {:lit :decimal :open true} [Double DecimalLiteral Open]
-   {:lit :integer} [Long IntegerLiteral] {:lit :integer :open true} [Long IntegerLiteral Open]})
+  {:decimal [Double DecimalLiteral] :integer [Long IntegerLiteral]})
 
 (defn cached
   "A fact looked up once per check."
@@ -65,9 +67,10 @@
   "The type of a value that holds a refused conversion."
   (unknown-type :refused))
 
-(def unsettled
-  "The type of a value that waits for a carry of a loop around."
-  (unknown-type :unsettled))
+(defn waiting
+  "The type of a value that has none before the carries `names` have."
+  [names]
+  (r/-unchecked (symbol "unsettled" (pr-str (sort names)))))
 
 (defn- class-type [^Class c opts]
   (let [sym (symbol (.getName c))]
@@ -77,10 +80,13 @@
       (swap! (::c/RClass-of-cache opts) update sym #(or % (r/DataType-maker sym nil nil (array-map) (c/isa-Record? c)))))
     (c/RClass-of-with-unknown-params sym opts)))
 
-(defn- literal-type [kind opts]
-  (let [kind (select-keys kind [:lit :open])]
-    (cached opts [:literal kind]
-            #(r/Intersection-maker (into (r/sorted-type-set []) (map (fn [c] (class-type c opts))) (markers kind))))))
+(defn- literal-type [{:keys [lit open]} opts]
+  (cached opts [:literal lit open]
+          (fn []
+            (let [holder (fn [c] (r/RClass-maker (:the-class c) [(r/-val (vec (sort open)))] [:invariant] (:replacements c) (:unchecked-ancestors c)))]
+              (r/Intersection-maker (into (r/sorted-type-set (when open [(holder (class-type Open opts))]))
+                                          (map #(class-type % opts))
+                                          (markers lit)))))))
 
 (defn- class-named
   "The class an RClass, DataType or Instance type names, nil for none. A type
@@ -90,6 +96,17 @@
       (try (clojure.lang.RT/classForNameNonLoading (name the-class)) (catch ClassNotFoundException _ nil))))
 
 (declare kind-of)
+
+(defn- intersection-kind
+  "The kind of the intersection of `types`: a literal one by its marker."
+  [types opts]
+  (let [part (fn [^Class c] (first (filter #(and (r/RClass? %) (= (symbol (.getName c)) (:the-class %))) types)))
+        lit (cond (part DecimalLiteral) :decimal (part IntegerLiteral) :integer)
+        [names] (some-> (part Open) :poly?)]
+    (if lit
+      (cond-> {:lit lit} names (assoc :open (set (:val names))))
+      (let [kinds (map #(kind-of % opts) types)]
+        (if (some :arities kinds) (dissoc (apply merge kinds) :unknown) {:unknown :type})))))
 
 (defn- function-arity
   "The arity of `literal-rule` that a function type declares."
@@ -120,16 +137,16 @@
   (let [t (c/fully-resolve-type t opts)]
     (cond
       (r/Unchecked? t) (let [reason (:vsym t)]
-                         {:unknown (if (simple-symbol? reason) (keyword reason) :undeclared)})
+                         (cond (simple-symbol? reason) {:unknown (keyword reason)}
+                               (some-> reason namespace (= "unsettled")) (rule/unsettled (set (edn/read-string (name reason))))
+                               :else {:unknown :undeclared}))
       (r/Value? t) (let [v (:val t)]
                      (cond (instance? Double v) {:lit :decimal :const v}
                            (instance? Long v) {:lit :integer :const v}
                            :else (rule/value-kind v)))
       (r/Bottom? t) {:none true}
       (r/Union? t) (union-kind (map #(kind-of % opts) (:types t)))
-      (r/Intersection? t) (or (some #(when (= t (literal-type % opts)) %) (keys markers))
-                              (let [kinds (map #(kind-of % opts) (:types t))]
-                                (if (some :arities kinds) (dissoc (apply merge kinds) :unknown) {:unknown :type})))
+      (r/Intersection? t) (intersection-kind (:types t) opts)
       (r/FnIntersection? t) (function-kind t opts)
       (or (r/RClass? t) (r/DataType? t) (r/Instance? t))
       (cached opts [:kind (:the-class t)]
@@ -177,12 +194,13 @@
 
 (defn kind-type
   "The type of a value of a kind."
-  [{:keys [tag arities lit none unknown] :as kind} opts]
+  [{:keys [tag arities lit none unknown open] :as kind} opts]
   (cond arities (let [function (apply r/make-FnIntersection (map #(arity-type % opts) arities))]
                   (if tag (r/Intersection-maker (r/sorted-type-set [function (tag-type tag opts)])) function))
         lit (literal-type kind opts)
         tag (tag-type tag opts)
         none r/-nothing
+        open (waiting open)
         :else (unknown-type unknown)))
 
 (defn type-of [node] (r/ret-t (u/expr-type node)))
@@ -204,13 +222,17 @@
   "The type of a value that is passed on boxed. A literal value is then one of
   the class it is computed at, once it is not open any more."
   [t opts]
-  (let [k (kind-of t opts)]
-    (cond (:open k) unsettled (:lit k) (carrier-type (default-carrier k) opts) :else t)))
+  (let [{:keys [open lit] :as k} (kind-of t opts)]
+    (cond open (waiting open) lit (carrier-type (default-carrier k) opts) :else t)))
 
-(defn- one-unknown
-  "One of the unknown types in ts, nil for none. One that stays so comes first."
-  [ts]
-  (let [ts (filter unknown? ts)] (or (first (remove #{unsettled} ts)) (first ts))))
+(defn one-unknown
+  "The type of a value made of values of the types ts where one of these is
+  unknown, else nil. One that stays so comes first."
+  [ts opts]
+  (when (some unknown? ts)
+    (let [kinds (map #(kind-of % opts) ts)]
+      (or (some (fn [[t k]] (when (and (unknown? t) (not (:open k))) t)) (map vector ts kinds))
+          (waiting (rule/open-names kinds))))))
 
 (defn- without-parts
   "The types that t is a union of, without what they say of the parts of a
@@ -229,7 +251,7 @@
   "The union of the classes of types. They are few, so a type that grows from
   round to round ends here."
   [ts opts]
-  (let [ts (mapcat #(without-parts % opts) ts)] (or (one-unknown ts) (c/Un ts opts))))
+  (let [ts (mapcat #(without-parts % opts) ts)] (or (one-unknown ts opts) (c/Un ts opts))))
 
 (defn join-types
   "The type of the parts of a branch, by `rule/join-kinds` where one of them is
@@ -238,7 +260,7 @@
   (let [ts (remove r/Bottom? ts)
         kinds (map #(kind-of % opts) ts)]
     (cond (empty? ts) r/-nothing
-          (one-unknown ts) (one-unknown ts)
+          (one-unknown ts opts) (one-unknown ts opts)
           (some rule/held-carrier kinds) (kind-type (rule/join-kinds kinds) opts)
           (apply = ts) (first ts)
           :else (class-type-of ts opts))))
@@ -361,12 +383,11 @@
 
 (defn at
   "The node where a value of carrier c is wanted. A literal value is
-  converted and a narrower typed one widened. The `::open` node of an open one
-  still tells what it waits for."
+  converted and a narrower typed one widened."
   [node c opts]
   (let [k (kind node opts)
         t (carrier-type c opts)]
-    (cond (:lit k) (cond-> (at-tails node t #(number-at % c t opts)) (:open k) (assoc ::open node))
+    (cond (:lit k) (at-tails node t #(number-at % c t opts))
           (and (carrier? (:tag k)) (carrier? c) (< (rule/rank (:tag k)) (rule/rank c)))
           (at-tails node t #(convert % c t))
           :else node)))
@@ -389,17 +410,20 @@
           :else node)))
 
 (defn call-type
-  "The type of a call whose method or declaration gives it the type t. One
-  that nothing but open and literal operands type has none yet, unless it is
-  a literal value itself, and neither has one that waits for an operand."
+  "The type of a call whose method or declaration gives it the type t. One of
+  a literal call is open with an operand. Any other call has no type yet
+  where the carrier of its literal operands waits, or where it has none
+  beside an operand without one."
   [t operands opts]
   (let [kinds (map #(kind % opts) operands)
+        names (rule/open-names kinds)
         {:keys [lit]} (kind-of t opts)
-        open? (some :open kinds)]
+        waits? (or (rule/waits? (filter :lit kinds) (rule/operand-carrier kinds))
+                   (and (unknown? t) (not= refused t) (some (every-pred :unknown :open) kinds)))]
     (cond (some refused? operands) refused
-          lit (if open? (literal-type {:lit lit :open true} opts) t)
-          (or (and open? (every? :lit kinds))
-              (and (unknown? t) (not= refused t) (some #{rule/unsettled} kinds))) unsettled
+          (empty? names) t
+          lit (literal-type {:lit lit :open names} opts)
+          waits? (waiting names)
           :else t)))
 
 (defn conflict
@@ -419,7 +443,7 @@
         element (types/primitive-array-element-types tag)]
     (cond (and (:lit k) (carrier? tag)) (at node tag opts)
           (and element (not= tag (:tag k))
-               (or (rule/element-of k) (and (::with-element node) (= rule/unsettled k))))
+               (or (rule/element-of k) (and (::with-element node) (= :unsettled (:unknown k)))))
           (at-tails node (tag-type tag opts)
                     (fn [{::keys [with-element] :as leaf}]
                       (if (and with-element (carrier? element))
@@ -438,7 +462,7 @@
         others (distinct (remove (some-fn :lit :none) kinds))
         literal? (some :lit kinds)
         statement? (= :ctx/statement (:context (:env node)))
-        t (cond (one-unknown types) (one-unknown types)
+        t (cond (one-unknown types opts) (one-unknown types opts)
                 (and literal? (or (next others) (and statement? (seq others)))) (unknown-type :branches)
                 (next others) (c/Un types opts)
                 :else (join-types types opts))]

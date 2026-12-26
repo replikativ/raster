@@ -120,28 +120,39 @@ with `0.0` in `float`, and no constant widens it.
   the round before, but never a narrower one: a `double` carry with a `float`
   update stays `double`, and the update is widened.
   1. A carry whose parts are all literal so far is *open*. An open value is
-     no evidence: a call whose operands are open or literal, and which is no
+     no evidence: a call whose numbers are open or literal, and which is no
      literal value itself (`(Math/abs a)`), has no type yet. Beside a typed
      operand it is a literal like any other, so `(n/+ a x)` is typed by `x`.
-  2. When nothing changes any more, open carries are *closed*, first those
-     that wait for no other one, and those that wait for each other together.
-     A closed carry is a literal value for the code after the loop. In the
-     loop it has its default carrier, so a typed part that comes later meets
-     a `double` or a `long`. The rounds go on from there. So the counter of a
-     loop is closed before the sum that is computed from it.
+     The exception is a decimal beside integers only, in a call or among the
+     parts of a carry. It makes both `double` if everything open in it
+     stays literal, but `(n/+ k a)` is a `float` once `a` is one. So it has no
+     type yet either, and such a carry is still open.
+  2. A value *waits* for the open carries its own value is computed from. The
+     value of a statement, of `finally`, of a test or of a name that is not
+     used counts for nothing. When nothing changes any more, open carries are
+     *closed*, first those that wait for no other one, and those that wait
+     for each other together. One that waits for a carry of a loop around is
+     left open, and its value waits for that carry in turn. A closed carry is
+     a literal value for the code after the loop. In the loop it has its
+     default carrier, so a typed part that comes later meets a `double` or a
+     `long`. The rounds go on from there. So the counter of a loop is closed
+     before the sum that is computed from it.
   3. When none is left to close, an update without a type leaves its carry
      without one. An update that had none in an earlier round only does not.
 
   So the rounds end, and the order in which carries are listed does not
-  matter. Checking the converted program again changes nothing, unless a
-  generic returns another carrier than that of its operands and carries wait
-  for each other through it. As in Clojure, a later initial value that names
-  an earlier carry reads the converted value in its slot. A carry that is no
+  matter. Checking the converted program again changes nothing where every
+  generic returns the carrier of its operands or a wider one. Beside one that
+  returns a narrower one it may: a converted carry is evidence from the first
+  round on, and can select another method. As in Clojure, a later initial
+  value that names an earlier carry reads the converted value in its slot. A carry that is no
   number has the class its parts share; what one round adds to the structure
   of a type (a function returning a function returning ...) is dropped.
 * A literal `if` or carry with a decimal and an integer part is decimal.
   Its integer constant is held as a `double`, exactly or it is refused.
   From there the value is a decimal one, and meeting a `float` rounds it.
+* A collection holds its elements boxed, a literal value at its default
+  carrier. What is read from it is a typed value: `(first [1])` is a `long`.
 * More than two operands are nested binary calls, folded from the left or
   chained, and each binary call decides alone.
 * `(n/+ 0.1 0.2)` meeting a `float` is a `double` sum rounded once. The
@@ -186,7 +197,8 @@ with `0.0` in `float`, and no constant widens it.
   read is known only for a field the type declares under exactly that key.
   With a default it is typed like an `if` between the field and the default,
   since a value of a class may be `nil`: a literal default takes the carrier
-  of the field.
+  of the field. The field itself is not converted, so a decimal default is
+  refused for a field of integers.
   Anything else is unknown, and a refused constant leaves an unknown value.
 * A macro is expanded once. It sees the lexical names and their hints in
   `&env`. What else a macro reads there is not specified.
