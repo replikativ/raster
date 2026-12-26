@@ -54,7 +54,7 @@
   (with-definition
     (fn [{:keys [generic query]}]
       (let [original @generic]
-        (dispatch/set-reducible! generic)
+        (dispatch/set-variadic! generic :fold)
         (is (not (identical? original @generic)))
         (is (map? (query))))
       (core/prefer-method! generic '[floats] '[Object])

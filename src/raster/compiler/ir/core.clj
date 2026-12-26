@@ -119,7 +119,7 @@
         (= head 'if)
         (let [[_ test then else] form]
           (->TIf (next-id) (sexp->ir test) (sexp->ir then)
-                 (when else (sexp->ir else))))
+                 (when (some? else) (sexp->ir else))))
 
         ;; do
         (= head 'do)

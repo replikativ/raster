@@ -81,10 +81,10 @@
     (fn [scope]
       (eval '(raster.core/deftm model [x :- Long y :- Long] :- Long x))
       (let [v (ns-resolve scope 'model)]
-        (dispatch/set-reducible! v)
+        (dispatch/set-variadic! v :fold)
         (is (= 1 (v 1 2 3)))
         (core/unregister! v)
-        (is (nil? (:raster.core/reducible (meta v))))
+        (is (nil? (:raster.core/variadic (meta v))))
         (eval '(raster.core/deftm model [x :- Long y :- Long] :- Long y))
         (is (= 2 (v 1 2)))
         (is (thrown? clojure.lang.ExceptionInfo (v 1 2 3)))))))

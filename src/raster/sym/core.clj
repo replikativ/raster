@@ -350,13 +350,13 @@
         ;; Symbolic test: explore both branches
         (sym? test-val)
         (let [then-val (sym-interpret then env)
-              else-val (when else (sym-interpret else env))]
+              else-val (when (some? else) (sym-interpret else env))]
           (->Sym (list 'if (unwrap test-val)
                        (unwrap then-val)
-                       (if else-val (unwrap else-val) nil))))
+                       (when (some? else-val) (unwrap else-val)))))
         ;; Concrete test
         test-val (sym-interpret then env)
-        :else    (when else (sym-interpret else env))))
+        :else    (when (some? else) (sym-interpret else env))))
 
     ;; loop/recur — preserve symbolically
     (and (seq? form) (= 'loop (first form)))

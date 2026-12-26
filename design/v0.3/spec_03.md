@@ -441,11 +441,10 @@ Baseline (G2):
    will be adopted after review.
 8. Open: whether a compiled staged function is a pinned artifact or
    follows redefinition (today it silently keeps old code). C1a decides.
-9. `raster.numeric` as a safe replacement for Clojure's operators in a
-   namespace that opts in. The contract and today's gaps are in the
-   [numerical model](numerical-model.md#rasters-operators-beside-clojures).
-   `raster-core` work, after C1a step 4, gated by a differential test
-   against `clojure.core`. Confirm first: `/` of two integers.
+9. Closed 2026-12-25: `raster.numeric` replaces Clojure's operators in a
+   namespace that opts in. The [numerical model](numerical-model.md#rasters-operators-beside-clojures)
+   states the contract and the two results that differ. Left open: exact
+   ratios, and inlined primitive arithmetic in a plain function.
 
 ## 12. Proposed revision for the CUDA host (2026-12-15)
 

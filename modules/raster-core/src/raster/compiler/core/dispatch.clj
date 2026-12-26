@@ -72,12 +72,16 @@
   "JVM numeric widening conversions. Canonical copy in types.clj."
   types/numeric-widening)
 
+(def ^:private primitive-carried
+  "Classes of parameters the JVM passes as primitives."
+  (set (vals types/primitive-info)))
+
 (defn check-type
   "Check if arg matches expected-cls, considering instanceof, widening,
-  and subtype registry."
+  and subtype registry. nil is no value of a primitive carrier."
   [^Class expected-cls arg]
   (cond
-    (nil? arg) (not (.isPrimitive expected-cls))
+    (nil? arg) (not (or (.isPrimitive expected-cls) (contains? primitive-carried expected-cls)))
     (instance? expected-cls arg) true
     :else
     (or (when-let [wider (get numeric-widening (class arg))]
@@ -469,83 +473,115 @@
                 (check-ambiguities! fn-name without entry)
                 (app/index-methods updated)))))))
 
+(deftype ^:private Selection [methods subtypes c0 c1 c2 target])
+
+(defn- selected-target
+  "The target every call with these argument classes reaches, or nil when the
+  selection needs more than classes: shapes, element types, templates, nil
+  or a function used as a typed function."
+  [methods values]
+  (when-not (or (some nil? values)
+                (some #(instance? clojure.lang.IFn %) values)
+                (some :has-compound-tags methods))
+    (when-let [m (matching-entry methods values)]
+      (when-not (or (parametric-priority? m) (has-objects-tag? m))
+        ;; A compiled implementation is itself callable. Installing it makes a
+        ;; new methods snapshot, so an earlier selection is not kept.
+        (let [{:keys [typed-impl typed-target-fn target-fn]} m]
+          (or (when (instance? clojure.lang.IFn typed-impl) typed-impl)
+              typed-target-fn target-fn))))))
+
+(def ^:private selection-slots 16)
+
+(defn- selection
+  "The remembered selection for one arity snapshot and argument classes. It
+  is replaced when the methods, the subtype registry or the classes differ."
+  [^objects slots methods a0 a1 a2 n]
+  (let [c0 (class a0) c1 (class a1) c2 (class a2)
+        subtypes @subtype-registry
+        slot (bit-and (unchecked-add-int (unchecked-multiply-int 31 (System/identityHashCode c0))
+                                         (unchecked-add-int (unchecked-multiply-int 7 (System/identityHashCode c1))
+                                                            (System/identityHashCode c2)))
+                      (dec (long selection-slots)))
+        ^Selection found (aget slots slot)]
+    (if (and found
+             (identical? methods (.-methods found)) (identical? subtypes (.-subtypes found))
+             (identical? c0 (.-c0 found)) (identical? c1 (.-c1 found)) (identical? c2 (.-c2 found)))
+      found
+      (let [values (case (int n) 1 [a0] 2 [a0 a1] 3 [a0 a1 a2])
+            made (Selection. methods subtypes c0 c1 c2 (selected-target methods values))]
+        (aset slots slot made)
+        made))))
+
+(defn- chain
+  "Whether f holds for each neighbouring pair, as clojure.core/< does."
+  [f args]
+  (loop [[a & [b :as more]] args]
+    (cond (nil? (next more)) (f a b)
+          (f a b) (recur more)
+          :else false)))
+
 (defn make-dispatch-fn
-  "Create a dispatch function that reads from the dispatch table atom."
-  ([fn-name table-atom reducible?]
-   (make-dispatch-fn fn-name table-atom reducible? nil))
-  ([fn-name table-atom reducible? target-ns]
+  "Create a dispatch function that reads from the dispatch table atom.
+  `variadic` says what a call with more arguments than any method means:
+  :fold applies the binary methods from the left, :chain requires them of
+  each neighbouring pair, nil refuses it."
+  ([fn-name table-atom variadic]
+   (make-dispatch-fn fn-name table-atom variadic nil))
+  ([fn-name table-atom variadic target-ns]
    (let [dispatch-var-ref (delay (when target-ns (ns-resolve target-ns fn-name)))
-         dispatch
-         (fn raster-dispatch
-           ([]
-            (let [t @table-atom]
-              (if-let [ms (get t 0)]
-                (invoke-entry (first ms) nil nil nil nil nil 0)
-                (throw-no-method fn-name [] table-atom))))
-           ([a0]
-            (let [ms (get @table-atom 1)]
-              (if ms
-                (dispatch-arity fn-name ms a0 nil nil nil nil 1 table-atom @dispatch-var-ref)
-                (if-let [boxed (when @dispatch-var-ref
-                                 (try-parametric-dispatch
-                                  (let [m (meta @dispatch-var-ref)]
-                                    (symbol (str (ns-name (:ns m))) (str (:name m))))
-                                  [a0]))]
-                  (::result boxed)
-                  (throw-no-method fn-name [a0] table-atom)))))
-           ([a0 a1]
-            (let [ms (get @table-atom 2)]
-              (if ms
-                (dispatch-arity fn-name ms a0 a1 nil nil nil 2 table-atom @dispatch-var-ref)
-                (if-let [boxed (when @dispatch-var-ref
-                                 (try-parametric-dispatch
-                                  (let [m (meta @dispatch-var-ref)]
-                                    (symbol (str (ns-name (:ns m))) (str (:name m))))
-                                  [a0 a1]))]
-                  (::result boxed)
-                  (throw-no-method fn-name [a0 a1] table-atom)))))
-           ([a0 a1 a2]
-            (let [t @table-atom]
-              (if-let [ms (get t 3)]
-                (dispatch-arity fn-name ms a0 a1 a2 nil nil 3 table-atom @dispatch-var-ref)
-                (if (and reducible? (get t 2))
-                  (raster-dispatch (raster-dispatch a0 a1) a2)
-                  (if-let [boxed (when @dispatch-var-ref
-                                   (try-parametric-dispatch
-                                    (let [m (meta @dispatch-var-ref)]
-                                      (symbol (str (ns-name (:ns m))) (str (:name m))))
-                                    [a0 a1 a2]))]
-                    (::result boxed)
-                    (throw-no-method fn-name [a0 a1 a2] table-atom))))))
-           ([a0 a1 a2 a3]
-            (let [t @table-atom]
-              (if-let [ms (get t 4)]
-                (dispatch-arity fn-name ms a0 a1 a2 a3 [a0 a1 a2 a3] 4 table-atom @dispatch-var-ref)
-                (if (and reducible? (get t 2))
-                  (raster-dispatch (raster-dispatch (raster-dispatch a0 a1) a2) a3)
-                  (if-let [boxed (when @dispatch-var-ref
-                                   (try-parametric-dispatch
-                                    (let [m (meta @dispatch-var-ref)]
-                                      (symbol (str (ns-name (:ns m))) (str (:name m))))
-                                    [a0 a1 a2 a3]))]
-                    (::result boxed)
-                    (throw-no-method fn-name [a0 a1 a2 a3] table-atom))))))
-           ([a0 a1 a2 a3 & more]
-            (let [args (into [a0 a1 a2 a3] more)
-                  n (count args)
-                  t @table-atom]
-              (if-let [ms (get t n)]
-                (dispatch-arity fn-name ms a0 a1 a2 a3 args n table-atom @dispatch-var-ref)
-                (if (and reducible? (get t 2))
-                  (reduce raster-dispatch args)
-                  (if-let [boxed (when @dispatch-var-ref
-                                   (try-parametric-dispatch
-                                    (let [m (meta @dispatch-var-ref)]
-                                      (symbol (str (ns-name (:ns m))) (str (:name m))))
-                                    args))]
-                    (::result boxed)
-                    (throw-no-method fn-name args table-atom)))))))]
-     dispatch)))
+         slots1 (object-array selection-slots)
+         slots2 (object-array selection-slots)
+         slots3 (object-array selection-slots)
+         target (fn [slots methods a0 a1 a2 n]
+                  (when-not *trace-dispatch*
+                    (.-target ^Selection (selection slots methods a0 a1 a2 n))))
+         template (fn [args]
+                    (if-let [boxed (when-let [v @dispatch-var-ref]
+                                     (let [m (meta v)]
+                                       (try-parametric-dispatch
+                                        (symbol (str (ns-name (:ns m))) (str (:name m))) args)))]
+                      (::result boxed)
+                      (throw-no-method fn-name args table-atom)))
+         more-args (fn [dispatch table args]
+                     (case (when (get table 2) variadic)
+                       :fold (reduce dispatch args)
+                       :chain (chain dispatch args)
+                       (template args)))]
+     (fn raster-dispatch
+       ([]
+        (if-let [ms (get @table-atom 0)]
+          (invoke-entry (first ms) nil nil nil nil nil 0)
+          (throw-no-method fn-name [] table-atom)))
+       ([a0]
+        (if-let [ms (get @table-atom 1)]
+          (if-let [f (target slots1 ms a0 nil nil 1)]
+            (f a0)
+            (dispatch-arity fn-name ms a0 nil nil nil nil 1 table-atom @dispatch-var-ref))
+          (template [a0])))
+       ([a0 a1]
+        (if-let [ms (get @table-atom 2)]
+          (if-let [f (target slots2 ms a0 a1 nil 2)]
+            (f a0 a1)
+            (dispatch-arity fn-name ms a0 a1 nil nil nil 2 table-atom @dispatch-var-ref))
+          (template [a0 a1])))
+       ([a0 a1 a2]
+        (let [t @table-atom]
+          (if-let [ms (get t 3)]
+            (if-let [f (target slots3 ms a0 a1 a2 3)]
+              (f a0 a1 a2)
+              (dispatch-arity fn-name ms a0 a1 a2 nil nil 3 table-atom @dispatch-var-ref))
+            (more-args raster-dispatch t [a0 a1 a2]))))
+       ([a0 a1 a2 a3]
+        (let [t @table-atom args [a0 a1 a2 a3]]
+          (if-let [ms (get t 4)]
+            (dispatch-arity fn-name ms a0 a1 a2 a3 args 4 table-atom @dispatch-var-ref)
+            (more-args raster-dispatch t args))))
+       ([a0 a1 a2 a3 & more]
+        (let [t @table-atom args (into [a0 a1 a2 a3] more) n (count args)]
+          (if-let [ms (get t n)]
+            (dispatch-arity fn-name ms a0 a1 a2 a3 args n table-atom @dispatch-var-ref)
+            (more-args raster-dispatch t args))))))))
 
 ;; ================================================================
 ;; TC annotation helpers
@@ -629,18 +665,21 @@
                          [:-> (or (tag->tc-ann ret-tag) 'clojure.core.typed/Any)]))})))
 
 (defn- fold-signatures
-  "A binary A,B -> R can consume more Bs if R,B -> R. Only claim
-  signatures for concrete scalar methods. An explicit higher arity
-  bypasses the runtime fold, even when that arity has no matching entry."
+  "A binary A,B -> R can consume more Bs if R,B -> R. A chain of A,A -> R
+  takes more As. Only claim signatures for concrete scalar methods. An
+  explicit higher arity bypasses both, even when that arity has no matching
+  entry."
   [table ret-tags qsym]
-  (when (and (:raster.core/reducible (meta (find-var qsym)))
-             (not-any? #(> % 2) (keys table)))
+  (when-let [variadic (when (not-any? #(> % 2) (keys table))
+                        (:raster.core/variadic (meta (find-var qsym))))]
     (let [scalars (set (map primitive-tc-ann (keys types/primitive-info)))
           results (into {} (for [{:keys [tags]} (get table 2)
                                  :when (every? types/primitive-info tags)]
                              [(mapv primitive-tc-ann tags) (get ret-tags tags)]))]
       (for [[[a b] r] results
-            :when (and (scalars r) (= r (get results [r b])))]
+            :when (case variadic
+                    :fold (and (scalars r) (= r (get results [r b])))
+                    :chain (= a b))]
         [a b b b :* :-> r]))))
 
 (defn- build-tc-ann [table-atom ret-tags qsym]
@@ -803,8 +842,8 @@
          (when (and (symbol? tag) (not= cls Object))
            (swap! types/tag-class-registry assoc tag cls))))
      (let [existing-var (ns-resolve target-ns-obj simple-name)
-           reducible? (when existing-var (:raster.core/reducible (meta existing-var)))
-           dfn (make-dispatch-fn simple-name table-atom reducible? target-ns-obj)
+           variadic (when existing-var (:raster.core/variadic (meta existing-var)))
+           dfn (make-dispatch-fn simple-name table-atom variadic target-ns-obj)
            ;; Wrap in typed dispatch class (IFn + all IFn__ interfaces)
            dispatch-obj (try
                           (require 'raster.compiler.core.typed-dispatch)
@@ -831,7 +870,7 @@
        (alter-meta! v assoc
                     :raster.core/generic-function true
                     :raster.core/dispatch-table table-atom
-                    :raster.core/reducible reducible?
+                    :raster.core/variadic variadic
                     ;; Propagate ^:no-inline explicitly. For unqualified names `intern`
                     ;; copies it off `simple-name`'s meta, but for QUALIFIED/extension
                     ;; names simple-name = (symbol (name fn-name)) strips the meta — so
@@ -853,14 +892,16 @@
                (emit-tc-ann! target-ns-obj simple-name table-atom))))
        v))))
 
-(defn set-reducible!
-  "Enable a left fold when no explicit higher arity exists."
-  [fn-var]
-  (alter-meta! fn-var assoc :raster.core/reducible true)
+(defn set-variadic!
+  "Say what a call with more than two arguments means when no method has
+  that arity: :fold applies the binary methods from the left, :chain
+  requires them of each neighbouring pair."
+  [fn-var variadic]
+  (alter-meta! fn-var assoc :raster.core/variadic variadic)
   (let [table-atom (:raster.core/dispatch-table (meta fn-var))
         fn-name (symbol (name (:name (meta fn-var))))
         target-ns (the-ns (:ns (meta fn-var)))
-        dfn (make-dispatch-fn fn-name table-atom true target-ns)
+        dfn (make-dispatch-fn fn-name table-atom variadic target-ns)
         dispatch-obj (try
                        (let [make-td (resolve 'raster.compiler.core.typed-dispatch/make-typed-dispatch)]
                          (if make-td (make-td fn-name table-atom dfn) dfn))
@@ -1384,7 +1425,7 @@
     ;; A replacement generic must not inherit the old associative folding law.
     ;; register-method! intentionally inherits this flag during ordinary extension.
     (alter-meta! fn-var #(-> %
-                            (dissoc :raster.core/reducible :no-inline)
+                            (dissoc :raster.core/variadic :no-inline)
                             (assoc :arglists nil :raster.compiler/host-only false)))
     (bump-compiler-definition-revision!)
     ;; Retain the empty table for future checker initialization, and replace

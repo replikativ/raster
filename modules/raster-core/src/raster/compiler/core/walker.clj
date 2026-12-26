@@ -1465,20 +1465,24 @@
                          (mapv #(narrow-fp-literal-form % elem-dt) rewritten-args0)
                          rewritten-args0)
         original-args (if use-narrowed? narrowed-orig original-args0)]
-    ;; Reducible desugaring: when a reducible deftm (like +, *) is called
-    ;; with >2 args and no exact-arity overload exists, desugar to nested
-    ;; binary calls: (+ a b c) → (+ (+ a b) c). This matches the dispatch
-    ;; function's runtime behavior and enables per-pair devirtualization.
-    (if (and (> (count original-args) 2)
-             (when-let [v (ns-resolve source-ns fn-sym)]
-               (let [m (meta v)
-                     table (some-> (:raster.core/dispatch-table m) deref)]
-                 (and (:raster.core/reducible m) (get table 2)
-                      (not (get table (count original-args)))))))
-      ;; Desugar and re-walk the reduced form
-      (let [reduced-form (reduce (fn [acc arg] (list fn-sym acc arg))
-                                 (first original-args) (rest original-args))]
-        (walk reduced-form ctx))
+    ;; A variadic deftm called with more than two arguments and no method of
+    ;; that arity becomes nested binary calls, as in the dispatch function:
+    ;; a fold (+ a b c) -> (+ (+ a b) c), a chain (< a b c) -> (< a b) and
+    ;; (< b c). Each pair then devirtualizes on its own.
+    (if-let [variadic (when (> (count original-args) 2)
+                        (when-let [v (ns-resolve source-ns fn-sym)]
+                          (let [m (meta v)
+                                table (some-> (:raster.core/dispatch-table m) deref)]
+                            (when (and (get table 2) (not (get table (count original-args))))
+                              (:raster.core/variadic m)))))]
+      (walk (case variadic
+              :fold (reduce (fn [acc arg] (list fn-sym acc arg)) original-args)
+              :chain (let [names (mapv #(if (number? %) % (gensym "link__")) original-args)
+                           links (map (fn [[a b]] (list fn-sym a b)) (partition 2 1 names))]
+                       (list 'clojure.core/let
+                             (vec (mapcat (fn [n a] (when (symbol? n) [n a])) names original-args))
+                             (reduce (fn [later link] (list 'if link later false)) (reverse links)))))
+            ctx)
       ;; Standard path: try exact arity resolution
       (if-let [resolved (binding [*ns* source-ns]
                           (let [r (inf/try-resolve-call fn-sym original-args type-env extra-tags)]
@@ -1648,8 +1652,9 @@
                    (ctx-assoc-type ctx (:var guard) tag)
                    ctx)
         walked-then (walk then then-ctx)
-        walked-else (when else (walk else else-ctx))]
-    (if walked-else
+        ;; `false` is an else branch, not a missing one.
+        walked-else (when (some? else) (walk else else-ctx))]
+    (if (some? walked-else)
       (list 'if walked-test walked-then walked-else)
       (list 'if walked-test walked-then))))
 

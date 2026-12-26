@@ -271,9 +271,11 @@
   ;; [T T] (raster.numeric's mixed arithmetic), so the lazy JIT converts the
   ;; literal as the rule does.
   (doseq [d [:float :double]] (equals-lazy-jit #'int-scale-g d))
-  ;; n/max has no [long T] method: the lazy JIT throws at both carriers.
-  (is (thrown? Exception (int-max-g (float-array xf))))
-  (is (thrown? Exception (int-max-g (double-array xd))))
+  ;; n/max has no [long T] method. The lazy JIT promotes at run time, by its
+  ;; Number method; the walker's call is not the one the rule selects.
+  (is (= (lt/bits [(float (max 3.0 (reduce #(unchecked-float (+ (double %1) (double %2))) (float 0.0) xf)))])
+         (lt/bits [(int-max-g (float-array xf))])))
+  (is (= (lt/bits [(max 3.0 (double (reduce + 0.0 xd)))]) (lt/bits [(int-max-g (double-array xd))])))
   (doseq [c '[float double]]
     (is (= {:declined :literal-route :case :integer-operand :literal 3 :carrier c
             :op 'raster.numeric/max :walker ['long c]}

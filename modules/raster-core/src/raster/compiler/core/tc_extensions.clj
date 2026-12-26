@@ -364,7 +364,7 @@
 ;; adapts it to the carrier it meets). The checker types it by its JVM class,
 ;; so `(addt 0.1 x)` with x a Float matches no arm of a generic whose methods
 ;; are [Double Double] and [Float Float]. When no arm accepts the arguments as
-;; typed, a literal argument is checked against the parameter: a decimal
+;; typed, other than one that takes the literal as a Number, a literal argument is checked against the parameter: a decimal
 ;; literal fits Float and Double, an integer literal any numeric primitive.
 ;; The arm whose literal parameters are the other operands' carrier wins, or
 ;; the only arm that fits. Calls that check today are typed exactly as before.
@@ -417,6 +417,14 @@
                          candidates)))
         (when (= 1 (count candidates)) (first candidates)))))
 
+(defn- typed-literals?
+  "Whether the arm gives each literal argument a primitive carrier. A Number
+  or Any parameter would take it by its JVM class."
+  [{:keys [kind dom]} classes opts]
+  (or (not= :fixed kind)
+      (every? (fn [[c p]] (or (nil? c) (contains? (:integer literal-parameters) (rclass-name p opts))))
+              (map vector classes dom))))
+
 (defn- expected-arguments
   "As the normal application: keep function arguments in checking mode."
   [ftype n opts]
@@ -438,7 +446,8 @@
                         (or (expected-arguments ftype (count args) opts) (repeat nil)))
             types (mapv (comp r/ret-t u/expr-type) cargs)
             arms (when (r/FnIntersection? ftype) (:types ftype))
-            arm (when (and (seq arms) (not-any? #(arm-accepts? % types opts) arms))
+            arm (when (and (seq arms) (not-any? #(and (arm-accepts? % types opts)
+                                                      (typed-literals? % classes opts)) arms))
                   (literal-arm arms classes types opts))]
         (if arm
           (assoc expr :fn cfexpr :args cargs

@@ -8,7 +8,7 @@
 
 (deftm combine [x :- Long y :- Long] :- Double (double x))
 (deftm combine [x :- Double y :- Long] :- Double (+ x (double y)))
-(dispatch/set-reducible! #'combine)
+(dispatch/set-variadic! #'combine :fold)
 
 (deftest registered-arithmetic
   (doseq [[ann body result] '[[Integer (n/+ x x) int]
@@ -71,7 +71,7 @@
 
 (deftm fold-or-three [x :- Long y :- Long] :- Long (+ x y))
 (deftm fold-or-three [x :- Double y :- Double z :- Double] :- Double (+ x y z))
-(dispatch/set-reducible! #'fold-or-three)
+(dispatch/set-variadic! #'fold-or-three :fold)
 (deftm missing-three [x :- Long] (fold-or-three x x x))
 
 (defn- miss [f & args]
@@ -109,3 +109,15 @@
         (is (java.util.Objects/equals expected (promote/convert token x)))
         (is (java.util.Objects/equals expected (round-result x)))
         (is (java.util.Objects/equals (double expected) (round-then-widen x)))))))
+
+(deftm first-g (All [T] [xs :- (Array T)] :- (Array T) (raster.core/broadcast [xs] (n/+ xs xs))))
+(deftm second-g (All [T] [xs :- (Array T)] :- T (raster.core/reduce! [m 0.0] [xs] (n/max m xs))))
+
+(deftest a-compiled-method-replaces-no-other
+  (let [implementation (fn [v tags]
+                         (some #(when (= tags (:tags %)) (:typed-impl %))
+                               (get @(:raster.core/dispatch-table (meta v)) 1)))
+        before (implementation #'first-g '[doubles])]
+    (is (= 2.0 (double (second-g (float-array [1 2])))))
+    (is (identical? before (implementation #'first-g '[doubles])))
+    (is (= [2.0 4.0] (vec (first-g (double-array [1 2])))))))

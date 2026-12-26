@@ -3,7 +3,7 @@
 
   Instead of a plain Clojure fn closure, the dispatch var holds an instance
   of a dynamically generated class that implements:
-    - clojure.lang.IFn (for Clojure interop, dispatch with boxing)
+    - clojure.lang.IFn (for Clojure interop, dispatch with boxing), as an AFunction
     - Every IFn__ interface from the dispatch table (typed fast path)
 
   This eliminates the instanceof-fails-to-slow-path problem. When a dispatch
@@ -22,7 +22,8 @@
 (def ^:private J-cd   (ClassDesc/ofDescriptor "J"))
 (def ^:private F-cd   (ClassDesc/ofDescriptor "F"))
 (def ^:private I-cd   (ClassDesc/ofDescriptor "I"))
-(def ^:private afn-cd (ClassDesc/of "clojure.lang" "AFn"))
+;; AFunction, as for a Clojure fn: it is also a Comparator, for (sort < xs).
+(def ^:private afn-cd (ClassDesc/of "clojure.lang" "AFunction"))
 (def ^:private ifn-cd (ClassDesc/of "clojure.lang" "IFn"))
 (def ^:private iseq-cd (ClassDesc/of "clojure.lang" "ISeq"))
 

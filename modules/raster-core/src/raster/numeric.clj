@@ -4,6 +4,13 @@
   Provides +, -, *, / as deftm generic functions that dispatch
   on argument types. Extend with deftm for custom numeric types.
 
+  They extend Clojure's operators, so a namespace can replace those by
+  these: where clojure.core returns a value for Long, Double, BigInt and
+  BigDecimal operands, at any arity, they return the same one, and where it
+  throws on nil they throw. Float and Integer stay narrow. A result type
+  never depends on the values, so three results differ: / of two integers
+  is a Double, and min and max of mixed operands have the promoted type.
+
   Usage:
     (ns my.solver
       (:refer-clojure :exclude [+ - * / zero? min max abs])
@@ -20,7 +27,7 @@
   (:require [raster.core :refer [deftm]]
             [raster.compiler.core.types :as types]
             [raster.compiler.core.inference :as inference]
-            [raster.compiler.core.dispatch :as dispatch :refer [set-reducible!]]
+            [raster.compiler.core.dispatch :as dispatch :refer [set-variadic!]]
             [raster.arrays :refer [aget aset alength aclone]]
             [raster.types.promote :as promote]))
 
@@ -29,6 +36,20 @@
 ;; Wrapping in a plain defn prevents the walker from resolving
 ;; the recursive (op px py) to a wrong specific method.
 (defn- redispatch [op x y] (op x y))
+
+;; Clojure's own operator on boxed Numbers, for the types this namespace has
+;; no method for. Called through a plain defn, so the compiler keeps the
+;; generic call and does not choose a primitive one.
+(defn- host ([op x] (op x)) ([op x y] (op x y)))
+
+(defn- promoted
+  "Apply op to the operands at their promoted type, or Clojure's operator
+  when no rule or no further method applies."
+  [op host-op x y]
+  (let [[px py] (promote/promote x y)]
+    (if (or (nil? px) (and (identical? (class px) (class x)) (identical? (class py) (class y))))
+      (host-op x y)
+      (op px py))))
 
 ;; ================================================================
 ;; Keep primitive semantics attached to the exact methods that establish
@@ -48,13 +69,7 @@
 (def ^:private float-sum (binary-method #'+ 'float))
 (def ^:private double-sum (binary-method #'+ 'double))
 (deftm + [x :- Integer, y :- Integer] :- Integer (unchecked-add-int x y))
-(deftm + [x :- Number, y :- Number] :- Number
-  (if-let [[px py] (promote/promote x y)]
-    (if (and (identical? (class px) (class x))
-             (identical? (class py) (class y)))
-      (clojure.core/+ x y)
-      (redispatch + px py))
-    (clojure.core/+ x y)))
+(deftm + [x :- Number, y :- Number] :- Number (promoted + clojure.core/+ x y))
 
 ;; ================================================================
 ;; Polymorphic subtraction
@@ -69,13 +84,7 @@
 (deftm - [x :- Float, y :- Float] :- Float (float (clojure.core/- x y)))
 (deftm - [x :- Integer] :- Integer (unchecked-negate-int x))
 (deftm - [x :- Integer, y :- Integer] :- Integer (unchecked-subtract-int x y))
-(deftm - [x :- Number, y :- Number] :- Number
-  (if-let [[px py] (promote/promote x y)]
-    (if (and (identical? (class px) (class x))
-             (identical? (class py) (class y)))
-      (clojure.core/- x y)
-      (redispatch - px py))
-    (clojure.core/- x y)))
+(deftm - [x :- Number, y :- Number] :- Number (promoted - clojure.core/- x y))
 
 ;; ================================================================
 ;; Polymorphic multiplication
@@ -105,13 +114,7 @@
 ;; Signed byte products widen before accumulation. Keep their result width
 ;; independent of whether a Number fallback or JVM widening would win.
 (deftm * [x :- Byte, y :- Byte] :- Long (clojure.core/* (long x) (long y)))
-(deftm * [x :- Number, y :- Number] :- Number
-  (if-let [[px py] (promote/promote x y)]
-    (if (and (identical? (class px) (class x))
-             (identical? (class py) (class y)))
-      (clojure.core/* x y)
-      (redispatch * px py))
-    (clojure.core/* x y)))
+(deftm * [x :- Number, y :- Number] :- Number (promoted * clojure.core/* x y))
 
 ;; ================================================================
 ;; Polymorphic division
@@ -122,13 +125,7 @@
 (deftm / [x :- Double, y :- Double] :- Double (clojure.core// x y))
 (deftm / [x :- Float, y :- Float] :- Float (float (clojure.core// x y)))
 (deftm / [x :- Integer, y :- Integer] :- Double (clojure.core// (double x) (double y)))
-(deftm / [x :- Number, y :- Number] :- Number
-  (if-let [[px py] (promote/promote x y)]
-    (if (and (identical? (class px) (class x))
-             (identical? (class py) (class y)))
-      (clojure.core// x y)
-      (redispatch / px py))
-    (clojure.core// x y)))
+(deftm / [x :- Number, y :- Number] :- Number (promoted / clojure.core// x y))
 
 ;; ================================================================
 ;; Promotion-only fallbacks for non-Number types (defvalue types)
@@ -219,11 +216,30 @@
 
 (def-mixed-arithmetic [int long float double] + - * /)
 
-;; Mark +, *, - as reducible (variadic via fold)
-(set-reducible! #'+)
-(set-reducible! #'*)
-(set-reducible! #'-)
-(set-reducible! #'/)
+;; The calls with no and with one argument.
+(deftm + [] :- Long 0)
+(deftm * [] :- Long 1)
+(deftm + [x :- Long] :- Long x)
+(deftm + [x :- Double] :- Double x)
+(deftm + [x :- Float] :- Float x)
+(deftm + [x :- Integer] :- Integer x)
+(deftm + [x :- Number] :- Number (host clojure.core/+ x))
+(deftm - [x :- Number] :- Number (host clojure.core/- x))
+(deftm * [x :- Long] :- Long x)
+(deftm * [x :- Double] :- Double x)
+(deftm * [x :- Float] :- Float x)
+(deftm * [x :- Integer] :- Integer x)
+(deftm * [x :- Number] :- Number (host clojure.core/* x))
+(deftm / [x :- Long] :- Double (clojure.core// 1.0 (double x)))
+(deftm / [x :- Double] :- Double (clojure.core// 1.0 x))
+(deftm / [x :- Float] :- Float (float (clojure.core// 1.0 x)))
+(deftm / [x :- Integer] :- Double (clojure.core// 1.0 (double x)))
+(deftm / [x :- Number] :- Number (host clojure.core// x))
+
+(set-variadic! #'+ :fold)
+(set-variadic! #'* :fold)
+(set-variadic! #'- :fold)
+(set-variadic! #'/ :fold)
 
 ;; ================================================================
 ;; Number tower: abs, sign, clamp, min, max, zero?
@@ -234,6 +250,7 @@
 (deftm abs [x :- Double] :- Double (Math/abs x))
 (deftm abs [x :- Float] :- Float (Math/abs (float x)))
 (deftm abs [x :- Integer] :- Integer (Math/abs (int x)))
+(deftm abs [x :- Number] :- Number (host clojure.core/abs x))
 
 (deftm sign "Return the sign of x: -1, 0, or 1."
   [x :- Long] :- Long (Long/signum x))
@@ -250,12 +267,27 @@
 (deftm min [x :- Double, y :- Double] :- Double (Math/min x y))
 (deftm min [x :- Float, y :- Float] :- Float (Math/min (float x) (float y)))
 (deftm min [x :- Integer, y :- Integer] :- Integer (Math/min (int x) (int y)))
+(deftm min [x :- Number, y :- Number] :- Number (promoted min clojure.core/min x y))
+(deftm min [x :- Long] :- Long x)
+(deftm min [x :- Double] :- Double x)
+(deftm min [x :- Float] :- Float x)
+(deftm min [x :- Integer] :- Integer x)
+(deftm min [x :- Number] :- Number x)
 
 (deftm max "Return the larger of two values."
   [x :- Long, y :- Long] :- Long (Math/max x y))
 (deftm max [x :- Double, y :- Double] :- Double (Math/max x y))
 (deftm max [x :- Float, y :- Float] :- Float (Math/max (float x) (float y)))
 (deftm max [x :- Integer, y :- Integer] :- Integer (Math/max (int x) (int y)))
+(deftm max [x :- Number, y :- Number] :- Number (promoted max clojure.core/max x y))
+(deftm max [x :- Long] :- Long x)
+(deftm max [x :- Double] :- Double x)
+(deftm max [x :- Float] :- Float x)
+(deftm max [x :- Integer] :- Integer x)
+(deftm max [x :- Number] :- Number x)
+
+(set-variadic! #'min :fold)
+(set-variadic! #'max :fold)
 
 (deftm sqrt "Return the square root of x."
   [x :- Double] :- Double (Math/sqrt x))
@@ -325,6 +357,7 @@
 (deftm zero? [x :- Double] (clojure.core/== x 0.0))
 (deftm zero? [x :- Float] (clojure.core/== x (float 0.0)))
 (deftm zero? [x :- Integer] (clojure.core/== x 0))
+(deftm zero? [x :- Number] :- Boolean (host clojure.core/zero? x))
 
 ;; ================================================================
 ;; Generic constructors
@@ -478,16 +511,21 @@
 (deftm mod [x :- Integer, y :- Integer] :- Integer (int (clojure.core/mod x y)))
 (deftm mod [x :- Double, y :- Double] :- Double (clojure.core/mod x y))
 (deftm mod [x :- Float, y :- Float] :- Float (float (clojure.core/mod x y)))
+(deftm mod [x :- Number, y :- Number] :- Number (promoted mod clojure.core/mod x y))
 
 (deftm rem "Return the remainder of x / y (truncated division)."
   [x :- Long, y :- Long] :- Long (clojure.core/rem x y))
 (deftm rem [x :- Integer, y :- Integer] :- Integer (int (clojure.core/rem x y)))
 (deftm rem [x :- Double, y :- Double] :- Double (clojure.core/rem x y))
+(deftm rem [x :- Float, y :- Float] :- Float (clojure.core/rem x y))
+(deftm rem [x :- Number, y :- Number] :- Number (promoted rem clojure.core/rem x y))
 
 (deftm quot "Return the integer quotient of x / y (truncated toward zero)."
   [x :- Long, y :- Long] :- Long (Math/divideExact x y))
 (deftm quot [x :- Integer, y :- Integer] :- Integer (Math/divideExact x y))
-(deftm quot [x :- Double, y :- Double] :- Double (double (clojure.core/quot x y)))
+(deftm quot [x :- Double, y :- Double] :- Double (clojure.core/quot x y))
+(deftm quot [x :- Float, y :- Float] :- Float (clojure.core/quot x y))
+(deftm quot [x :- Number, y :- Number] :- Number (promoted quot clojure.core/quot x y))
 
 ;; ================================================================
 ;; Bitwise operations
@@ -518,6 +556,10 @@
   (int (clojure.core/bit-xor (int x) (int y))))
 (deftm bit-not [x :- Integer] :- Integer
   (int (clojure.core/bit-not (int x))))
+
+(set-variadic! #'bit-and :fold)
+(set-variadic! #'bit-or :fold)
+(set-variadic! #'bit-xor :fold)
 
 ;; ================================================================
 ;; Comparison operators
@@ -553,23 +595,23 @@
 (deftm == [x :- Float, y :- Float] :- Boolean (clojure.core/== x y))
 (deftm == [x :- Integer, y :- Integer] :- Boolean (clojure.core/== x y))
 
-;; Cross-type comparisons via promotion
-(deftm < [x :- Number, y :- Number] :- Boolean
-  (if-let [[px py] (promote/promote x y)]
-    (clojure.core/< (.doubleValue ^Number px) (.doubleValue ^Number py))
-    (clojure.core/< (.doubleValue ^Number x) (.doubleValue ^Number y))))
-(deftm <= [x :- Number, y :- Number] :- Boolean
-  (if-let [[px py] (promote/promote x y)]
-    (clojure.core/<= (.doubleValue ^Number px) (.doubleValue ^Number py))
-    (clojure.core/<= (.doubleValue ^Number x) (.doubleValue ^Number y))))
-(deftm > [x :- Number, y :- Number] :- Boolean
-  (if-let [[px py] (promote/promote x y)]
-    (clojure.core/> (.doubleValue ^Number px) (.doubleValue ^Number py))
-    (clojure.core/> (.doubleValue ^Number x) (.doubleValue ^Number y))))
-(deftm >= [x :- Number, y :- Number] :- Boolean
-  (if-let [[px py] (promote/promote x y)]
-    (clojure.core/>= (.doubleValue ^Number px) (.doubleValue ^Number py))
-    (clojure.core/>= (.doubleValue ^Number x) (.doubleValue ^Number y))))
+;; Comparisons of mixed operands follow Clojure's rule, not promotion: a
+;; Long and a Float compare as doubles, a Long and a BigInt exactly.
+(deftm < [x :- Number, y :- Number] :- Boolean (host clojure.core/< x y))
+(deftm < [x :- Number] :- Boolean true)
+(set-variadic! #'< :chain)
+(deftm <= [x :- Number, y :- Number] :- Boolean (host clojure.core/<= x y))
+(deftm <= [x :- Number] :- Boolean true)
+(set-variadic! #'<= :chain)
+(deftm > [x :- Number, y :- Number] :- Boolean (host clojure.core/> x y))
+(deftm > [x :- Number] :- Boolean true)
+(set-variadic! #'> :chain)
+(deftm >= [x :- Number, y :- Number] :- Boolean (host clojure.core/>= x y))
+(deftm >= [x :- Number] :- Boolean true)
+(set-variadic! #'>= :chain)
+(deftm == [x :- Number, y :- Number] :- Boolean (host clojure.core/== x y))
+(deftm == [x :- Number] :- Boolean true)
+(set-variadic! #'== :chain)
 
 ;; ================================================================
 ;; Numeric predicates
@@ -578,19 +620,23 @@
 (deftm even? "Return true if x is even."
   [x :- Long] :- Boolean (clojure.core/even? x))
 (deftm even? [x :- Integer] :- Boolean (clojure.core/even? (int x)))
+(deftm even? [x :- Number] :- Boolean (host clojure.core/even? x))
 (deftm odd? "Return true if x is odd."
   [x :- Long] :- Boolean (clojure.core/odd? x))
 (deftm odd?  [x :- Integer] :- Boolean (clojure.core/odd? (int x)))
+(deftm odd? [x :- Number] :- Boolean (host clojure.core/odd? x))
 (deftm pos? "Return true if x is positive."
   [x :- Long] :- Boolean (clojure.core/pos? x))
 (deftm pos?  [x :- Double] :- Boolean (clojure.core/pos? x))
 (deftm pos?  [x :- Float] :- Boolean (clojure.core/pos? (float x)))
 (deftm pos?  [x :- Integer] :- Boolean (clojure.core/pos? (int x)))
+(deftm pos? [x :- Number] :- Boolean (host clojure.core/pos? x))
 (deftm neg? "Return true if x is negative."
   [x :- Long] :- Boolean (clojure.core/neg? x))
 (deftm neg?  [x :- Double] :- Boolean (clojure.core/neg? x))
 (deftm neg?  [x :- Float] :- Boolean (clojure.core/neg? (float x)))
 (deftm neg?  [x :- Integer] :- Boolean (clojure.core/neg? (int x)))
+(deftm neg? [x :- Number] :- Boolean (host clojure.core/neg? x))
 
 ;; ================================================================
 ;; Integer exponentiation
@@ -665,13 +711,16 @@
 ;; sensitivity analysis through standard solve(RK4, ...).
 ;; ================================================================
 
+;; nil matches a reference parameter, but it is no empty vector.
+(defn- present [v] (java.util.Objects/requireNonNull v))
+
 (deftm + [a :- clojure.lang.PersistentVector, b :- clojure.lang.PersistentVector]
-  (mapv + a b))
+  (mapv + (present a) (present b)))
 (deftm - [a :- clojure.lang.PersistentVector]
-  (mapv - a))
+  (mapv - (present a)))
 (deftm - [a :- clojure.lang.PersistentVector, b :- clojure.lang.PersistentVector]
-  (mapv - a b))
+  (mapv - (present a) (present b)))
 (deftm * [a :- Double, b :- clojure.lang.PersistentVector]
-  (mapv #(* a %) b))
+  (mapv #(* a %) (present b)))
 (deftm * [a :- clojure.lang.PersistentVector, b :- Double]
-  (mapv #(* % b) a))
+  (mapv #(* % b) (present a)))

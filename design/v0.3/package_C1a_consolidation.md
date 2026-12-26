@@ -94,6 +94,29 @@ the typed macros in the same step.
 
 Each step is reviewed by the other model family before the next starts.
 
+## Beside the steps: the operators
+
+2026-12-25, while step 3 waits for its review. `raster.numeric` now holds
+the contract in the [numerical model](numerical-model.md#rasters-operators-beside-clojures).
+The comparison with `clojure.core` found these silent errors, all closed and
+claimed in `raster.numeric-host-test` or `numeric-dispatch-test`:
+
+* `nil` passed to a `:- Double` parameter arrived as 0.0.
+* `(if c x false)` in a `deftm` returned `nil`, or threw, when `c` was false.
+* `quot` and `rem` in a `deftm` took their carrier from the first operand
+  and did not return Clojure's values on doubles.
+* `(n/< 9007199254740992 9007199254740993N)` was false.
+* Compiling a specialized method wrote its implementation into every
+  method of the namespace that had none. The checked route reads that
+  field.
+
+Root suites that use this code (1,055 tests, CPU) give the same result
+before and after: 31 failures in 23 tests. Without a BLAS library or OpenCL
+on this host 12 of those tests cannot pass. The other 11 are open and not yet
+attributed: ODE sensitivity over duals (3), multilevel heat (3), `Float`
+cotangents in `ad.laws-test` (2), `polymorphic-scalar-dtype-test` (2) and
+`jit-aot-differential-test` (1).
+
 ## What this narrows against 0.2
 
 | Rule | Refused or changed | Write instead |

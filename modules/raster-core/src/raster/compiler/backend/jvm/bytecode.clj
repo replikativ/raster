@@ -2071,6 +2071,36 @@
           ">" (.ifgt code label) ">=" (.ifge code label)
           "==" (.ifeq code label) "not=" (.ifne code label))))))
 
+(defn- emit-division
+  "rem and quot with clojure.core's results at the common carrier of both
+   operands. Two Floats stay Float."
+  [code op args locals ctx]
+  (when-not (= 2 (count args))
+    (throw (ex-info (str op " requires exactly 2 args, got " (count args))
+                    {:op op :arg-count (count args)})))
+  (let [ctx (dissoc ctx :void-context :object-result?)
+        left (emit-form code (first args) locals ctx)
+        right (emit-form code (second args) locals ctx)
+        carrier (source-arithmetic/comparison-carrier left right)
+        ;; Clojure computes the floating forms in double.
+        input (if (= carrier :float) :double carrier)
+        numbers (fn [result cd]
+                  (.invokestatic code (ClassDesc/of "clojure.lang.Numbers")
+                                 (case op "rem" "remainder" "quot" "quotient")
+                                 (MethodTypeDesc/of result (into-array ClassDesc [cd cd]))))]
+    (when (not= left input)
+      (let [saved (emit-completed-value-spill! code ctx (constantly right))]
+        (emit-coerce code left input)
+        (reload-completed-value! code saved)))
+    (when (not= right input) (emit-coerce code right input))
+    (case carrier
+      :int (if (= op "rem") (.irem code) (.idiv code))
+      :long (if (= op "rem") (.lrem code) (.ldiv code))
+      :ref (numbers number-cd obj-cd)
+      (:float :double) (do (numbers D-cd D-cd)
+                           (when (= carrier :float) (emit-coerce code :double :float))))
+    carrier))
+
 (defn- emit-comparison [code op args locals ctx]
   (when-not (= 2 (count args))
     (throw (ex-info "Binary comparison required" {:op op :arg-count (count args)})))
@@ -2670,47 +2700,8 @@
                            (MethodTypeDesc/of J-cd (into-array ClassDesc inputs)))
             :long))))
 
-    ;; ---- mod / rem / quot ----
-    "rem" (let [_ (when (not= 2 (count args))
-                    (throw (ex-info (str "rem requires exactly 2 args, got " (count args))
-                                    {:op "rem" :arg-count (count args)})))
-                t1 (emit-form code (first args) locals ctx)
-                use-long? (= t1 :long)]
-            (if use-long?
-              (do (let [t2 (emit-form code (second args) locals ctx)]
-                    (when (not= t2 :long) (emit-coerce code t2 :long)))
-                  (.lrem code) :long)
-              (if (= t1 :double)
-                (do (let [t2 (emit-form code (second args) locals ctx)]
-                      (when (not= t2 :double) (emit-coerce code t2 :double)))
-                    (.drem code) :double)
-                (if (= t1 :float)
-                  (do (let [t2 (emit-form code (second args) locals ctx)]
-                        (when (not= t2 :float) (emit-coerce code t2 :float)))
-                      (.frem code) :float)
-                  (do (when (not= t1 :int) (emit-coerce code t1 :int))
-                      (let [t2 (emit-form code (second args) locals ctx)]
-                        (when (not= t2 :int) (emit-coerce code t2 :int)))
-                      (.irem code) :int)))))
-
-    "quot" (let [_ (when (not= 2 (count args))
-                     (throw (ex-info (str "quot requires exactly 2 args, got " (count args))
-                                     {:op "quot" :arg-count (count args)})))
-                 t1 (emit-form code (first args) locals ctx)]
-             (case t1
-               :long (do (let [t2 (emit-form code (second args) locals ctx)]
-                           (when (not= t2 :long) (emit-coerce code t2 :long)))
-                         (.ldiv code) :long)
-               :double (do (let [t2 (emit-form code (second args) locals ctx)]
-                             (when (not= t2 :double) (emit-coerce code t2 :double)))
-                           (.ddiv code) (.d2l code) (.l2d code) :double)
-               :float (do (let [t2 (emit-form code (second args) locals ctx)]
-                            (when (not= t2 :float) (emit-coerce code t2 :float)))
-                          (.fdiv code) (.f2i code) (.i2f code) :float)
-               (do (when (not= t1 :int) (emit-coerce code t1 :int))
-                   (let [t2 (emit-form code (second args) locals ctx)]
-                     (when (not= t2 :int) (emit-coerce code t2 :int)))
-                   (.idiv code) :int)))
+    ;; ---- rem / quot ----
+    ("rem" "quot") (emit-division code head-name args locals ctx)
 
     ;; Delegate remaining intrinsics to sub-function
     (emit-predicate-intrinsic code head-name args locals ctx)))
@@ -6029,20 +6020,9 @@
                                                          (.aload code slot)
                                                          (cond
                                                            (= cpd "D")
-                                                           (let [num-lbl (.newLabel code)
-                                                                 end-lbl (.newLabel code)]
-                                        ;; instanceof Number guard — matches emit-coerce [:ref :double]
-                                                             (.dup code)
-                                                             (.instanceOf code number-cd)
-                                                             (.ifeq code num-lbl)
-                                                             (.checkcast code number-cd)
-                                                             (.invokevirtual code number-cd "doubleValue"
-                                                                             (MethodTypeDesc/of D-cd no-cd))
-                                                             (.goto_ code end-lbl)
-                                                             (.labelBinding code num-lbl)
-                                                             (.pop code)
-                                                             (.ldc code (double 0.0))
-                                                             (.labelBinding code end-lbl))
+                                                           (do (.checkcast code number-cd)
+                                                               (.invokevirtual code number-cd "doubleValue"
+                                                                               (MethodTypeDesc/of D-cd no-cd)))
                                                            (= cpd "J") (do (.checkcast code number-cd)
                                                                            (.invokevirtual code number-cd "longValue"
                                                                                            (MethodTypeDesc/of J-cd no-cd)))

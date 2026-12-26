@@ -148,7 +148,7 @@
   (doseq [v [#'const-seed #'let-seed #'term-seed] d '[float double]]
     (is (= [[d d]] (carries v (keyword d))) (str v " " d)))
   ;; A decimal seed over long elements: the carry is double, and max has no
-  ;; [double long] method. An integer seed takes the element carrier.
+  ;; typed [double long] method. An integer seed takes the element carrier.
   (is (= :checker (try (c/checked (method #'const-seed :long)) (catch clojure.lang.ExceptionInfo e (:declined (ex-data e))))))
   (doseq [d '[float double long]]
     (is (= [[d d]] (carries #'int-seed (keyword d))) (str d)))

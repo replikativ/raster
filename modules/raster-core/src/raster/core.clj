@@ -472,8 +472,10 @@
             ;; deftype instance. Find the generic function var and replace the
             ;; old impl with the new BC-compiled one.
                 (let [impl-ns (.ns ^clojure.lang.Var impl-var)]
-              ;; Walk all dispatch tables in this namespace
-                  (doseq [[_ v] (ns-interns impl-ns)]
+              ;; Walk all dispatch tables in this namespace. A first
+              ;; implementation replaces none: nil would match every entry
+              ;; that has no implementation, of any generic function.
+                  (doseq [[_ v] (when old-impl (ns-interns impl-ns))]
                     (when-let [table-atom (::dispatch-table (meta v))]
                       (swap! table-atom
                              (fn [table]
@@ -490,7 +492,7 @@
             ;; The typed dispatch class holds impl fields for each IFn__
             ;; interface — update the field that pointed to old-impl.
                 (let [impl-ns (.ns ^clojure.lang.Var impl-var)]
-                  (doseq [[_ v] (ns-interns impl-ns)]
+                  (doseq [[_ v] (when old-impl (ns-interns impl-ns))]
                     (when (::dispatch-table (meta v))
                       (let [dispatch-obj (.getRawRoot ^clojure.lang.Var v)]
                         (typed-dispatch/update-dispatch-impl! dispatch-obj old-impl impl)))))
@@ -1057,12 +1059,16 @@
                                       ~(if generate-typed? mangled-impl-var nil)
                                       ~(if generate-typed? `'~typed-iface-name nil)
                                       ~(if generate-typed?
-                                         `(fn [~'& ~'args]
+                                         (let [args (if (<= (count params) 20)
+                                                      (vec (repeatedly (count params) gensym))
+                                                      '[& args])]
+                                           `(fn ~args
                                         ;; Trigger lazy JIT if not yet compiled
-                                            (let [iv# (var ~mangled-impl-var)]
-                                              (ensure-bytecode-implementation! iv#))
+                                              (ensure-bytecode-implementation! (var ~mangled-impl-var))
                                         ;; Route through -impl (after JIT: compiled class with IFn)
-                                            (apply (deref (var ~mangled-impl-var)) ~'args))
+                                              ~(if (= '& (first args))
+                                                 `(apply (deref (var ~mangled-impl-var)) ~'args)
+                                                 `((deref (var ~mangled-impl-var)) ~@args))))
                                          nil)
                                       ~(meta fn-name)))))))
 
@@ -1611,10 +1617,10 @@
                  methods))))
     ;; Rebuild dispatch fn
     (let [m (meta fn-var)
-          reducible? (::reducible m)
+          variadic (::variadic m)
           fn-name (symbol (clojure.core/name (:name m)))]
       (dispatch/publish-dispatch! fn-var
-                                 (dispatch/make-dispatch-fn fn-name table-atom reducible?) table-atom))
+                                 (dispatch/make-dispatch-fn fn-name table-atom variadic) table-atom))
     (dispatch/bump-compiler-definition-revision!)
     fn-var))
 
@@ -1634,15 +1640,15 @@
              (vec (remove #(= (:tags %) tags) methods))))
     ;; Rebuild dispatch fn
     (let [m (meta fn-var)
-          reducible? (::reducible m)
+          variadic (::variadic m)
           fn-name (symbol (clojure.core/name (:name m)))]
       (dispatch/publish-dispatch! fn-var
-                                 (dispatch/make-dispatch-fn fn-name table-atom reducible?) table-atom))
+                                 (dispatch/make-dispatch-fn fn-name table-atom variadic) table-atom))
     (dispatch/bump-compiler-definition-revision!)
     fn-var))
 
 (defn unregister!
-  "Remove every overload, parametric template and reducible folding declaration
+  "Remove every overload, parametric template and variadic declaration
    of a deftm generic function.
    Keeps its Var available for redefinition, including a changed signature:
 

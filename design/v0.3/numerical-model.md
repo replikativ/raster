@@ -115,9 +115,9 @@ with `0.0` in `float`, and no constant widens it.
 * A typed parameter is typed whether or not the callee is a generic.
   Record fields and `(Fn ...)` parameters convert a literal argument.
 * A generic without a method for the resulting carriers is refused by
-  name. `(n/sqrt 2)` has no `long` method, and `(reduce! [m 0.0] [xs]
-  (n/max m xs))` over `long[]` has a `double` carry and no `[double long]`
-  method. Write the decimal literal, or the integer seed.
+  name: `(n/sqrt 2)` has no `long` method, and `(reduce! [m 0.0] [xs]
+  (n/max m xs))` over `long[]` has a `double` carry and no typed `[double
+  long]` method. Write the decimal literal, or the integer seed.
 * A conversion is typed: `(n/to-float 0.0)` is a `float` and
   `(n/to-double 0.1)` a `double`. So is a host call of literals
   (`(Math/sqrt 2.0)`), at its JVM type.
@@ -141,31 +141,40 @@ no knowledge of literals. No later pass models or repairs this decision.
 
 ### Raster's operators beside Clojure's
 
-Direction decided 2026-12-25, not yet implemented. Numerical code uses the
-operators of `raster.numeric`. A namespace opts in, with `ns-raster` or an
-explicit `:refer`; no other namespace changes. In a namespace that opted
-in, plain Clojure functions keep working, so the operators extend Clojure's:
+Decided and implemented 2026-12-25. Numerical code uses the operators of
+`raster.numeric`. A namespace opts in, with `ns-raster` or an explicit
+`:refer`; no other namespace changes. In a namespace that opted in, plain
+Clojure functions keep working, so the operators extend Clojure's:
 
-* Where `clojure.core` returns a value for `Long`, `Double`, `Ratio`,
-  `BigInt` and `BigDecimal` operands, at any arity and passed as a
-  function, the Raster operator returns the same value and type.
-* Where `clojure.core` throws on such operands or on `nil`, it throws.
+* Where `clojure.core` returns a value for `Long`, `Double`, `BigInt` and
+  `BigDecimal` operands, at any arity and passed as a function, the Raster
+  operator returns the same value and type. Where it throws on `nil`, so
+  does Raster's.
 * Beyond that it is Raster's own: `Float` and `Integer` stay narrow,
   arrays, duals and user types have methods.
-* Exception: `/` of two integers is a `Double`. Clojure's result type depends on the values (`Long`
-  or `Ratio`), which a typed kernel cannot have. `quot` is the integer
-  division. Proposed, to be confirmed.
-* An operator means the same in `defn` and in `deftm`, and costs about what
-  Clojure's does on `Long` and `Double` in a plain function.
+* A result type never depends on the operands' values, which a typed kernel
+  could not express. So two results differ. `/` of two integers is a
+  `Double`, where Clojure returns a `Long` or a `Ratio`; `quot` is the
+  integer division. `min` and `max` of mixed operands have the promoted
+  type, where Clojure returns the smaller or larger operand itself.
+* `Ratio` is outside the contract for now. Operands that are ratios go to
+  Clojure's operator.
+* Overflow: `(n/quot Long/MIN_VALUE -1)` throws, where Clojure wraps.
+  Division by zero is Clojure's compiled form: infinite for `/` of
+  doubles, an exception for `quot`, `rem` and `mod`.
+* More than two operands fold from the left, or chain for a comparison.
+  `set-variadic!` declares which; dispatch, the compiler and the checker's
+  signatures read the same declaration.
+* Comparison never rounds. A `Long` and a `Float` compare as doubles, a
+  `Long` and a `BigInt` exactly.
+* `nil` is no value of a parameter the JVM passes as a primitive. A
+  `:- Double` parameter refuses it; it used to receive 0.0.
 
-State on 2026-12-25, both operators over 14 by 14 values: binary `+ - *`
-agree on Clojure's types except beside `nil`. Missing are the forms with no
-argument and, except for `-`, with one; chained comparisons; three-argument
-`min` and `max`; mixed operands of `min max mod rem quot ==`; and `Ratio`,
-`BigInt` and `BigDecimal` for most predicates. One result is silently wrong:
-`(n/< 9007199254740992 9007199254740993N)` is false, because mixed
-comparisons go through `double`. In a plain function an operator costs about
-3 microseconds, against nanoseconds in `clojure.core`.
+`raster.numeric-host-test` compares both sets of operators over 23 by 23
+values. A generic call from a plain function costs about 100 ns, after 1,400
+to 3,200, against about 20 for Clojure's boxed `+`. The rest is dispatch.
+Clojure's inlined primitive arithmetic stays far cheaper, so a hot loop
+belongs in a `deftm`.
 
 ### Structured inputs are a useful first boundary
 
