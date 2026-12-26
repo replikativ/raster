@@ -166,12 +166,16 @@ imports that must first be separated. Current reverse AD mostly runs on V1 forms
 
 ### 5.1a Frontend nanopasses
 
+One traversal of the checker produces V1a with the facts of V1c and V1d
+recorded at its nodes: [the typed program](typed-program.md). The import
+translates and validates them. It decides none again.
+
 | Value | Producer | Invariant checked at handoff |
 |---|---|---|
-| V1a checked tree | TypedClojure under the defining namespace | No delayed or terminal errors. Evidence is attached to specific nodes. A clean root alone does not imply complete child evidence. |
+| V1a checked tree | TypedClojure under the defining namespace, with Raster's rules for calls, loops, branches and array forms | Every node has a type or is explicitly unknown. Failures of the checker and undecided literals are reported. A clean root alone does not imply complete child evidence. |
 | V1b resolved program | Lexical import | Scoped IDs preserve binding identity, argument order, branch scope, exceptions and simultaneous carries. No source reconstruction or second macro expansion. |
-| V1c selected program | Raster dispatch | Every static call records the selected definition, source operation, dependencies and guards. Otherwise retain an explicit dynamic call or decline. |
-| V1d represented program | Numerical representation | Each parameter, operand, result, branch join and loop carry has a compatible carrier or an explicit conversion. Representations follow the numerical contract. |
+| V1c selected program | Raster dispatch, asked by the checker's rule for calls | Every static call records the selected definition, source operation, dependencies and guards. Otherwise retain an explicit dynamic call or decline. |
+| V1d represented program | The literal rule and numerical representation | Each parameter, operand, result, branch join and loop carry has a compatible carrier or an explicit conversion. Representations follow the numerical contract. |
 
 These are refinements of V1, independent of device placement. Admission checks
 can reject unsupported boundary carriers before selection. Validate all
@@ -299,7 +303,7 @@ adds executable traces and four arithmetic lemmas with explicit assumptions.
 | B | B2 [checked frontend](package_B2_frontend.md) | V1 contracts, coverage and differential CPU experiment | independent review required |
 | B | B3 `raster-sci` | ported on core | Sol / Opus |
 | C | [C1](package_C1_array_programs.md) `raster-compiler` IR + [passes](compiler-passes.md#c1-extraction-and-rewrite-boundaries) | V2–V4 with validators, R2 test | Opus / Sol |
-| C | [C1a Consolidation](package_C1a_consolidation.md) | one literal pass, order-independent aliasing, preserved failures, one train step end to end. C1 slices 3–4, C3 and D wait for it | Opus / Sol |
+| C | [C1a Consolidation](package_C1a_consolidation.md) | one [typed program](typed-program.md), order-independent aliasing, preserved failures, one train step end to end. C1 slices 3–4, C3 and D wait for it | Opus / Sol |
 | C | C2 JVM/CPU AOT entry | `compile-aot` without gpu on the classpath | Opus / Sol |
 | C | [C3 Reverse AD](package_C3_reverse_ad.md) | ported onto C1; R7 | Opus / Sol |
 | D | D1 `raster-gpu` IR + emit | V5–V8, C-family emitters | Sol / Opus |
@@ -437,7 +441,7 @@ Baseline (G2):
    until [C1a](package_C1a_consolidation.md) passes; literals flow forward
    only; a destination shares storage with no other input. The checker
    relaxation proposed on 2026-12-19 is withdrawn: it rejected
-   `(n/+ 2 3)` at `long`. The literal pass is prototyped (C1a step 3) and
+   `(n/+ 2 3)` at `long`. The rule is implemented (C1a step 4) and
    will be adopted after review.
 8. Open: whether a compiled staged function is a pinned artifact or
    follows redefinition (today it silently keeps old code). C1a decides.

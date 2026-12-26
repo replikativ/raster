@@ -67,7 +67,7 @@ known differences.
 Revised 2026-12-25. Precision flows forward: it never depends on how a
 value is used later. Status: decided, not yet implemented; the present code
 infers a literal's carrier from its uses and is replaced by
-[package C1a](package_C1a_consolidation.md#step-4-the-literal-pass).
+[package C1a](package_C1a_consolidation.md#step-4-the-typed-program).
 
 A number literal has no precision of its own. A *literal value* is
 
@@ -111,7 +111,7 @@ with `0.0` in `float`, and no constant widens it.
   `float` compares with the `float` nearest to 0.1.
 * Conversion never removes, repeats or reorders an evaluation. In
   `(n/+ (do (log!) 0.1) x)` the 0.1 is converted and the call to `log!`
-  stays. The pass repairs nothing: a call with a wrong number of arguments
+  stays. The checker repairs nothing: a call with a wrong number of arguments
   or a malformed `let` fails as it would without the pass.
 * A carry is typed by the least carrier of its typed parts, seed and
   updates, found by
@@ -143,13 +143,13 @@ with `0.0` in `float`, and no constant widens it.
 * A conversion is typed: `(n/to-float 0.0)` is a `float` and
   `(n/to-double 0.1)` a `double`. So is a host call of literals
   (`(Math/sqrt 2.0)`), at its JVM type.
-* A literal the pass cannot decide, for instance beside a call without a
+* A literal the checker cannot decide, for instance beside a call without a
   declared result, is refused by the checked route. It is never guessed.
   The JVM route that is not checked leaves it as written, a `double` or a
   `long`, and dispatches on it.
 * Host arithmetic inside `deftm` keeps the operand carrier: `(* a b)` over
   `float` is `float`, as the bytecode compiler already computes it. Decided
-  2026-12-25. The checked route declines it until the literal pass types it
+  2026-12-25. The checked route declines it until the typed program types it
   this way. See the next section.
 * A value is not a literal because it is constant. A `Double` Var, a
   `:- Double` parameter and a host value passed into a kernel keep their
@@ -168,9 +168,10 @@ with `0.0` in `float`, and no constant widens it.
 * A macro is expanded once. It sees the lexical names and their hints in
   `&env`. What else a macro reads there is not specified.
 
-One pass decides literals and writes every conversion into the program.
-What follows it, type checking included, sees typed values only and needs
-no knowledge of literals. No later pass models or repairs this decision.
+The type checker decides literals, once, and the
+[typed program](typed-program.md) it returns holds every conversion. What
+follows sees typed values only and needs no knowledge of literals. No later
+pass models or repairs this decision.
 
 ### Raster's operators beside Clojure's
 

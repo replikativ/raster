@@ -37,7 +37,7 @@ Not a defect: the tangent of `1e308 / x` overflows in an intermediate at
 | 1 (done) | Every finding above is an executable claim. A generator compares interpreter, unfused and fused execution, with shared arrays and failures | The claims run in the port gate; a fixed one cannot regress |
 | 2 (done) | A destination shares storage with no other input | Finding 1 closed; generator clean |
 | 3 (done, reviewed) | Prototype: one forward literal pass before type checking, from parameter annotations and the dispatch tables, that writes explicit conversions | TypedClojure checks the result without the invoke override and the fold round trip; `nn/softmax` and `nn/cross-entropy` check at `float`; the walker can consume the same output |
-| 4 | Adopt it, or decide between a TypedClojure extension point and a fork | Findings 2, 3 and 9 closed; `stage`'s model of the walker deleted |
+| 4 | The rule inside the checker: [the typed program](typed-program.md) | Findings 2, 3 and 9 closed; `stage`'s model of the walker deleted |
 | 5 | Validation before rewriting, reserved names, extent range, structural zeros in JVP, the redefinition contract | Findings 4 to 8 and 10 closed |
 | 6 | One softmax and cross-entropy training step at `float`: gradients and an in-place update through frontend, V2, AD, fusion and storage | Equal to an independent reference within a stated bound; time and bytes per call reported beside 0.2 |
 
@@ -81,48 +81,56 @@ commits the checked and the lazy route would have given different numbers.
 The reviewed cases are the first tests of step 4. The rule was unclear in five
 places, now settled in the [numerical model](numerical-model.md#literals).
 
-### Step 4: the literal pass
+### Step 4: the typed program
 
-`raster.compiler.core.literals`, in `raster-core`. One function from the
-source of a method and its concrete parameter types to a source in which
-every number has its final type and every conversion is written. It runs
-once per method and carrier, after type variables are replaced and before
-type checking and walking.
-
-1. **Expand once.** Macros are expanded to the closed core that
-   `raster.compiler.ir.form` describes, with the lexical environment, before
-   anything is decided. `dotimes`, `ftm`, the `raster.par` forms and the
-   typed macros (`broadcast`, `reduce!`, `scan`, ...) stay. A local shadows a
-   macro. The pass, the type checker and the walker read this one expansion.
-2. **Decide.** Kinds flow forward through the closed core: typed, literal
-   (decimal or integer), function, unknown, no value. Knowledge of forms
-   comes from the form classifier, of generics from the dispatch tables, of
-   fields from the type registry. Nothing names an operator. A loop or fold
-   repeats the walk of its initial values, body and updates until the carry
-   types stand; the expansion is not repeated.
-3. **Convert in place.** A number or a name of one becomes the number at its
-   carrier. A conversion of `do`, `let*` or `if` converts the tail
-   expression and keeps the rest. Everything else is wrapped in a conversion
-   call. Every evaluation of the source happens once and in its order.
-4. **Report.** The pass returns the undecided literals with their reason. The
-   checked route refuses them. A form the pass does not know is reported and
-   left alone, never skipped silently.
+Decided 2026-12-26, after two attempts. The first was a separate pass from
+source to source, `raster.compiler.core.literals`. It is correct after its
+review, and nothing calls it. It has to infer types itself, beside
+TypedClojure, and most defects of its review came from that second
+inference: guesses about what a call, a field or a carry holds. Array forms
+would also be described twice. The second attempt is the trial below.
 
 | Slice | Content | Done when |
 | --- | --- | --- |
-| 4a | The pass with its tests, called by nothing | The reviewed cases, the 97 methods of the prototype table and a generator of small programs: with every literal replaced by an effect that logs and returns it, source and converted source log the same |
-| 4b | One entry from source to walked code: the lazy JIT, `ftm`, `defn*`, both specializers and `compile-aot` all go through `frontend` | Done. `walk-body` has one other caller, which walks code again after AD. No result changed, except that the element specializer expands the macros of a body once instead of twice. A `float` method without a declared result computes in `double` on the JVM, as does its element specialization. 4c changes both together |
-| 4c | The switch, one commit: all routes read the converted source | Findings 2, 3 and 9 closed. Deleted: the literal code of the type-checking extension and the importer, `stage`'s model of the walker, the casts in the typed macros, the loop repair and the method-wide element type of the walker. AD templates convert the literals they insert with the same pass. A map is allocated by the carrier of its body on every route. Root suites and the GPU suites pass |
-| 4d | The remaining forms: `product-reduce!`, `segmented-fold-map!`, `contract`, `stencil!`, `muladd` | None is reported as unknown |
+| 4a (done) | The separate pass with its tests | It is the reference for 4c and is then deleted |
+| 4b (done) | One entry from source to walked code: the lazy JIT, `ftm`, `defn*`, both specializers and `compile-aot` all go through `frontend` | `walk-body` has one other caller, which walks code again after AD. No result changed, except that the element specializer expands the macros of a body once instead of twice. A `float` method without a declared result computes in `double` on the JVM, as does its element specialization. 4d changes both together |
+| 4c | `typed-program` in `raster-core`, called by nothing | The [acceptance](typed-program.md#acceptance) of the page. The separate pass is deleted |
+| 4d | The switch, one commit: every route reads the typed program | Findings 2, 3 and 9 closed. Deleted: the literal code of the type-checking extension and the importer, the second check of the checked route, `stage`'s model of the walker, the casts in the typed macros, the loop repair and the method-wide element type of the walker. A map is allocated by the carrier of its body on every route. Root suites and the GPU suites pass |
+| 4e | The remaining forms: `contract`, `stencil!`, and `product-reduce!`, `segmented-fold-map!` and `muladd` in the checked route | None is reported as unknown |
 
-4c also covers what the C emitters do with a `double` constant in a `float`
+4d also covers what the C emitters do with a `double` constant in a `float`
 kernel: today they print it as `float`. After the switch such a constant is
 one that the source asked for, so the emitter declines without `double`
 support instead of narrowing. The rest of finding 9 (dropped accumulator,
-unequal lengths) is fixed at the typed macros in 4c.
+unequal lengths) is fixed at the typed macros in 4d.
 
-Each slice is reviewed by the other model family before the next starts,
-except 4a and 4b, which are reviewed together.
+Each slice is reviewed by the other model family before the next starts.
+
+### The trial in the checker
+
+2026-12-26, on a copy of the tree with TypedClojure 1.4.0, unpatched. Every
+registered method with a source, and each generic template at `float` and
+`double`: 2,483 methods.
+
+| | Trial | Today |
+| --- | --- | --- |
+| Accepted | 2,130 fully typed, 307 with unknown values, 46 with a failure inside the checker | 1,609 pass, 874 fail |
+| Time per method, median and sum | 4.8 ms, 32.5 s | 12.3 ms, 56.4 s |
+| Numbers and conversions against the separate pass | equal on all | |
+
+* 1,500 generated programs and the cases of the rule: no wrong value,
+  class, bit or order of effects.
+* Of 145 method and carrier rows, 132 equal the reference through the lazy
+  JIT and 110 through the checked route after a second check; none is
+  wrong there. One differs in the JIT, `par/dot-product`, which is written
+  with Clojure's own operators. Given straight to the importer, 44 are
+  equal: it does not read the array forms of the tree yet (4d).
+* Not solved: a macro that reads the hint of a local from `&env` gets
+  another answer than in Clojure for a `String`. 4c finds the cause.
+* Part of the advantage in accepted methods needs no new rule. With the
+  literals converted, the class of a value-type parameter as its hint and
+  the right result type of `unchecked-add-int` and its siblings, today's
+  check fails on 552 methods instead of 874.
 
 ## Beside the steps: the operators
 
@@ -162,5 +170,5 @@ declines on 0.2 as well.
 | --- | --- | --- |
 | Destinations are exclusive | `axpy` into `y` called with `x` and `y` the same array | A program with that array as one input |
 | Literals flow forward | `(n/+ 0.1 0.2)` at `float` may differ in the last bit | `(n/+ (n/to-float 0.1) 0.2)` |
-| A map has the carrier of its body | Nine generic methods combine a `float` array with a `Double` scalar and store the `double` result at `float`: `gbm-drift`, `gbm-diffusion`, `em-step`, `scale-clamp-exp`, `ddpm-sample-step`, `predict-x0`, `forward-noise`, `mse-grad`, and `par/scale`, which documents it | Declare the scalar `:- T`, or convert the result in the body with `oftype`. Step 4 edits them and keeps their result types |
+| A map has the carrier of its body | Nine generic methods combine a `float` array with a `Double` scalar and store the `double` result at `float`: `gbm-drift`, `gbm-diffusion`, `em-step`, `scale-clamp-exp`, `ddpm-sample-step`, `predict-x0`, `forward-noise`, `mse-grad`, and `par/scale`, which documents it | Declare the scalar `:- T`, or convert the result in the body with `oftype`. Slice 4d edits them and keeps their result types |
 | An undecided literal is refused | A literal beside a `deftm` call without declared result, or beside an element of a vector | Declare the result |
