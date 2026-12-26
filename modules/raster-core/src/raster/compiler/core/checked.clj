@@ -6,6 +6,7 @@
             [raster.types.promote :as promote]
             [raster.compiler.core.dispatch :as dispatch]
             [raster.compiler.core.inference :as inf]
+            [raster.compiler.core.literals :as literals :refer [carrier? default-carrier fit join-carriers]]
             [raster.compiler.core.method-entry :as me]
             [raster.compiler.core.resolved :as ir]
             [raster.compiler.core.types :as types]))
@@ -195,61 +196,26 @@
 ;; literals stays one; a literal that meets nothing is `double` (decimal) or
 ;; `long` (integer). A decimal literal never takes an integer carrier.
 
-;; The carriers and their order are raster.types.promote's lattice: a
-;; carrier is a primitive number tag whose class promotes with Double,
-;; carriers join by promotion, and a carrier is floating when Float
-;; promotes into it.
-
-(defn- carrier? [c]
-  (when-let [cls (types/primitive-info c)]
-    (= Double (promote/promote-type cls Double))))
-
-(def ^:private carriers (filterv carrier? (keys types/primitive-info)))
+;; The carriers, their order and what makes a call a literal value are those
+;; of raster.compiler.core.literals. A kind is a carrier or
+;; {:lit :decimal|:integer}.
 
 (def ^:private class-tags
   "The carrier of a host method's primitive parameter class."
-  (into {} (map (juxt types/tag->java-class identity)) carriers))
-
-(def ^:private boxed-tags (into {} (map (juxt types/primitive-info identity)) carriers))
-
-(defn- floating? [c]
-  (let [cls (types/primitive-info c)] (= cls (promote/promote-type cls Float))))
+  (into {} (map (juxt types/tag->java-class identity)) literals/carriers))
 
 (defn- lit? [k] (map? k))
-
-(defn- default-carrier [k] (if (= :decimal (:lit k)) 'double 'long))
-
-(defn- fit
-  "The carrier a literal of kind k takes when it meets carrier c."
-  [k c]
-  (if (and (= :decimal (:lit k)) (carrier? c) (not (floating? c))) 'double c))
-
-(defn- join-carriers
-  "One carrier, or the carrier a set of carriers promotes to."
-  [cs]
-  (let [cs (distinct cs)]
-    (cond (= 1 (count cs)) (first cs)
-          (and (seq cs) (every? carrier? cs))
-          (boxed-tags (reduce promote/promote-type (map types/primitive-info cs))))))
 
 (defn literal-value
   "The literal v at carrier c, rounded to nearest (`l2f`, `l2d`, `d2f`).
   A finite literal that becomes infinite, or a nonzero literal that becomes
   zero, is refused with {:declined :literal-range :literal v :carrier c}."
   [v c]
-  (let [x (case c
-            double (double v)
-            float (unchecked-float v)
-            long (when (instance? Long v) v)
-            int (when (and (instance? Long v) (<= Integer/MIN_VALUE v Integer/MAX_VALUE)) (int v))
-            nil)
-        d (double v)]
-    (when-not (and (some? x)
-                   (or (not (Double/isFinite d))
-                       (and (Double/isFinite (double x)) (= (zero? d) (zero? (double x))))))
+  (let [{:keys [value refused]} (literals/constant-at v c)]
+    (when (or (nil? value) (= :constant-range refused))
       (throw (ex-info "Outside checked frontend fragment"
                       {:declined :literal-range :literal v :carrier c})))
-    x))
+    value))
 
 (defn- call-return
   "The declared result of the registered method selected for exactly these
@@ -291,14 +257,11 @@
   (some->> (seq (filter carrier? cs)) join-carriers (fit k)))
 
 (defn- literal-term?
-  "A call of literals of kinds ks is itself a literal term when, for each
-  carrier they all fit, the registered method there returns that carrier:
-  `(n/sqrt 2.0)`, `(n/neg-inf-val 0.0)`. A conversion is not one
-  (`(n/to-float 0.0)` is float at double), nor a call no method takes at
-  some carrier. The term then fits each consumer carrier (`settle`)."
+  "A call of literals of kinds ks is itself a literal term
+  (`literals/literal-call?`): `(n/sqrt 2.0)`, `(n/neg-inf-val 0.0)`, but not
+  a conversion. The term then fits each consumer carrier (`settle`)."
   [var ks]
-  (let [cs (filter (fn [c] (every? #(= c (fit % c)) ks)) carriers)]
-    (boolean (and (seq cs) (every? #(= % (call-return var (vec (repeat (count ks) %)))) cs)))))
+  (literals/literal-call? #(call-return var %) ks))
 
 (defn- literal-pass
   "One forward pass. `fixed` holds the carriers already decided for literal

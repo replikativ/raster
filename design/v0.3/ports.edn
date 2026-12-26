@@ -13,7 +13,8 @@
              raster.compiler.core.walker raster.compiler.core.callee-identity
              raster.compiler.core.tc-extensions raster.compiler.core.macroexpand
              raster.compiler.core.typed-macros raster.compiler.core.specialize]
-   :tests [raster.compiler.core.host-call-test raster.compiler.core.resolved-dispatch-test]}
+   :tests [raster.compiler.core.host-call-test raster.compiler.core.resolved-dispatch-test
+           raster.compiler.core.scoped-expansion-test]}
   {:owner :b1/values
    :sources [raster.compiler.core.model raster.compiler.core.params
              raster.compiler.core.params-flatten raster.compiler.core.value-completion]
@@ -46,6 +47,9 @@
   {:owner :b2/resolved
    :sources [raster.compiler.core.resolved]
    :tests [raster.compiler.core.resolved-test raster.compiler.core.resolved-dispatch-test]}
+  {:owner :c1a/literals
+   :sources [raster.compiler.core.literals]
+   :tests [raster.compiler.core.literals-test raster.compiler.core.literals-generator-test]}
   {:owner :b2/checked-importer
    :sources [raster.compiler.core.checked]
    :tests [raster.compiler.core.checked-test raster.compiler.core.checked-jvm raster.compiler.core.checked-jvm-test
