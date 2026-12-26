@@ -760,12 +760,24 @@
   (let [[let-sym bindings & body] form
         [new-bindings new-ctx]
         (reduce
-         (fn [[binds ctx] [sym init]]
+         (fn [[binds ctx] [[sym init] & later]]
            (let [rewritten-init (walk init ctx)
                  ;; ANF flattening: if a typed-macro expansion returns (let* [...] body),
                  ;; splice the inner bindings into the parent let and use the body as
                  ;; the init. This keeps the IR flat for fusion and bytecode compilation.
                  ;; Never splice into a loop: each binding is also a recur parameter.
+                 ;; A spliced name becomes visible to the later bindings and the
+                 ;; body. If they mean another binding by it, rename first.
+                 rewritten-init
+                 (if (and (form/let-head? let-sym)
+                          (seq? rewritten-init) (= 'let* (first rewritten-init))
+                          (let [names (set (take-nth 2 (second rewritten-init)))]
+                            (some (disj names sym)
+                                  (binding [util/*shadowing-locals* names]
+                                    (util/free-syms
+                                     (list* 'let* (vec (mapcat identity later)) body))))))
+                   (util/alpha-convert rewritten-init)
+                   rewritten-init)
                  [extra-binds rewritten-init]
                  (if (and (form/let-head? let-sym)
                           (seq? rewritten-init) (= 'let* (first rewritten-init)))
@@ -821,7 +833,7 @@
               (cond-> (ctx-assoc-type ctx sym tag)
                 elem-tag (update-in [:type-env sym] assoc :element elem-tag))]))
          [[] ctx]
-         (partition 2 bindings))]
+         (take-while seq (iterate next (partition 2 bindings))))]
     (let [walked-body (walk-forms body new-ctx)]
       (if-not (form/loop-head? let-sym)
         (list* let-sym (vec new-bindings) walked-body)
@@ -1468,12 +1480,21 @@
     ;; A variadic deftm called with more than two arguments and no method of
     ;; that arity becomes nested binary calls, as in the dispatch function:
     ;; a fold (+ a b c) -> (+ (+ a b) c), a chain (< a b c) -> (< a b) and
-    ;; (< b c). Each pair then devirtualizes on its own.
+    ;; (< b c). Each pair then devirtualizes on its own. A chain needs links
+    ;; that return a Boolean; when one is not known to, the call stays generic
+    ;; and the dispatch function checks the value.
     (if-let [variadic (when (> (count original-args) 2)
                         (when-let [v (ns-resolve source-ns fn-sym)]
                           (let [m (meta v)
                                 table (some-> (:raster.core/dispatch-table m) deref)]
-                            (when (and (get table 2) (not (get table (count original-args))))
+                            (when (and (get table 2) (not (get table (count original-args)))
+                                       (or (not= :chain (:raster.core/variadic m))
+                                           (binding [*ns* source-ns]
+                                             (every? (fn [[args tags]]
+                                                       (= 'Boolean (:return-tag (inf/try-resolve-call
+                                                                                 fn-sym args type-env tags))))
+                                                     (map vector (partition 2 1 original-args)
+                                                          (partition 2 1 extra-tags))))))
                               (:raster.core/variadic m)))))]
       (walk (case variadic
               :fold (reduce (fn [acc arg] (list fn-sym acc arg)) original-args)

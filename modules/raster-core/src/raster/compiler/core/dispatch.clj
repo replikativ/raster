@@ -16,7 +16,8 @@
             [raster.compiler.core.dispatch-errors :as errors]
             [raster.compiler.core.types :as types]
             [raster.compiler.core.method-entry]
-            [raster.compiler.core.specialize :as specialize]))
+            [raster.compiler.core.specialize :as specialize]
+            [raster.compiler.core.typed-dispatch :as typed-dispatch]))
 
 ;; ================================================================
 ;; Method Entry & Dispatch Table
@@ -72,16 +73,12 @@
   "JVM numeric widening conversions. Canonical copy in types.clj."
   types/numeric-widening)
 
-(def ^:private primitive-carried
-  "Classes of parameters the JVM passes as primitives."
-  (set (vals types/primitive-info)))
-
 (defn check-type
   "Check if arg matches expected-cls, considering instanceof, widening,
-  and subtype registry. nil is no value of a primitive carrier."
+  and subtype registry."
   [^Class expected-cls arg]
   (cond
-    (nil? arg) (not (or (.isPrimitive expected-cls) (contains? primitive-carried expected-cls)))
+    (nil? arg) (not (.isPrimitive expected-cls))
     (instance? expected-cls arg) true
     :else
     (or (when-let [wider (get numeric-widening (class arg))]
@@ -100,11 +97,22 @@
          (= (vec params) (types/shape arg)))
     true))
 
+(defn- takes?
+  "Whether a parameter with this tag and check class takes arg. Double and
+  java.lang.Double share a check class, but only the second is passed as a
+  reference and can be nil."
+  [tag check-class arg]
+  (if (nil? arg)
+    (not (contains? types/primitive-info tag))
+    (check-type check-class arg)))
+
+(defn- entry-takes? [entry i arg]
+  (takes? (nth (:tags entry) i) (nth (:check-classes entry) i) arg))
+
 (defn- entry-matches?
   "Does this method entry match the given argument types?"
   [entry args]
-  (let [classes (:check-classes entry)
-        n (:arity entry)]
+  (let [n (:arity entry)]
     (when (= n (count args))
       (if (:has-compound-tags entry)
         (let [tags (:tags entry)]
@@ -112,21 +120,26 @@
             (if (>= i n)
               true
               (let [arg (nth args i)]
-                (if (and (check-type (nth classes i) arg)
+                (if (and (entry-takes? entry i arg)
                          (shape-matches? (nth tags i) arg))
                   (recur (inc i))
                   false)))))
         (loop [i 0]
           (if (>= i n)
             true
-            (if (check-type (nth classes i) (nth args i))
+            (if (entry-takes? entry i (nth args i))
               (recur (inc i))
               false)))))))
+
+(defn- entry-target
+  "The function every call of this method runs."
+  [entry]
+  (or (:typed-target-fn entry) (:target-fn entry)))
 
 (defn- invoke-entry
   "Invoke a matched method entry with the given args."
   [entry a0 a1 a2 a3 args n]
-  (let [f (or (:typed-target-fn entry) (:target-fn entry))]
+  (let [f (entry-target entry)]
     (case n
       0 (f)
       1 (f a0)
@@ -150,6 +163,8 @@
 ;; Auto-specialization
 ;; ================================================================
 
+;; {generic name -> atom of {[method function, element class] -> state}}. The
+;; function identifies one definition of one signature.
 (defonce ^:private specialization-cache (atom {}))
 
 (def ^:dynamic *auto-specialize*
@@ -164,7 +179,7 @@
   32)
 
 (defn- claim-specialization!
-  [cache-atom elem-class]
+  [cache-atom key]
   (let [limit *auto-specialization-limit*]
     (when-not (and (integer? limit) (<= 0 limit))
       (throw (ex-info "automatic specialization limit must be a nonnegative integer"
@@ -173,20 +188,20 @@
       (let [entries @cache-atom
             claim (Object.)]
         (cond
-          (contains? entries elem-class) nil
+          (contains? entries key) nil
           (<= limit (count entries)) nil
           (compare-and-set! cache-atom entries
-                            (assoc entries elem-class {:fn nil :pending? true :claim claim})) claim
+                            (assoc entries key {:fn nil :pending? true :claim claim})) claim
           :else (recur))))))
 
 (defn- complete-specialization!
-  [cache-atom elem-class claim compiled]
+  [cache-atom key claim compiled]
   (swap! cache-atom
          (fn [entries]
            ;; Clearing/redefining a function revokes its old claims. An old compiler task must
            ;; not repopulate the cleared cache or overwrite a newly admitted specialization.
-           (if (identical? claim (get-in entries [elem-class :claim]))
-             (assoc entries elem-class {:fn compiled :pending? false})
+           (if (identical? claim (get-in entries [key :claim]))
+             (assoc entries key {:fn compiled :pending? false})
              entries))))
 
 (defn- get-specialization-cache [fn-key]
@@ -195,64 +210,75 @@
                  (fn [m] (if (contains? m fn-key) m (assoc m fn-key (atom {})))))
           (get @specialization-cache fn-key))))
 
-(defn clear-specialization-cache! [fn-key]
-  (when-let [cache-atom (get @specialization-cache fn-key)]
-    (reset! cache-atom {})))
+(defn- specialization-key [entry elem-class]
+  [(:target-fn entry) elem-class])
+
+(defn- drop-specializations!
+  "Forget every specialization and revoke the compiles in flight. One can
+  contain the code of any generic it calls, so each definition drops all."
+  []
+  (specialize/definitions-changed!)
+  (run! #(reset! % {}) (vals @specialization-cache)))
 
 (defn- has-objects-tag? [entry]
   (some #{'objects} (:tags entry)))
 
 (def ^:private object-array-class (class (object-array 0)))
 
+(defn- one-element-class
+  "The class of every element, given `found` for the elements before them.
+  false when there are several, a nil or an array."
+  [^objects elements found]
+  (let [n (alength elements)]
+    (loop [i 0 found found]
+      (if (= i n)
+        found
+        (let [^Class cls (class (aget elements i))]
+          (cond
+            (nil? cls) false
+            (identical? cls found) (recur (inc i) found)
+            (or found (.isArray cls)) false
+            :else (recur (inc i) cls)))))))
+
 (defn- detect-element-type
-  [entry a0 a1 a2 a3 args n]
+  "The class that all elements of all Object[] arguments share, or nil. A
+  primitive array has a fixed element type and takes the parametric path."
+  [entry a0 a1 a2 a3 args]
   (let [tags (:tags entry)]
-    (loop [i 0]
-      (when (< i (count tags))
-        (if (= 'objects (nth tags i))
-          ;; Only a genuine Object[] arg carries a per-element class to auto-
-          ;; specialize on (value classes like Dual). A primitive array
-          ;; (float[]/double[]) reaching an 'objects slot has a fixed element
-          ;; type handled by the parametric path — skip it here rather than CCE
-          ;; on the forced Object[] cast.
-          (let [arg (case (int i) 0 a0 1 a1 2 a2 3 a3 (nth args i))]
-            (when (instance? object-array-class arg)
-              (let [^objects arr arg]
-                (when (pos? (alength arr))
-                  (let [elem (aget arr 0)]
-                    (when (and elem (not (.isArray (class elem))))
-                      (class elem)))))))
-          (recur (inc i)))))))
+    (loop [i 0 found nil]
+      (cond
+        (false? found) nil
+        (= i (count tags)) found
+        :else
+        (let [arg (when (= 'objects (nth tags i))
+                    (case (int i) 0 a0 1 a1 2 a2 3 a3 (nth args i)))]
+          (recur (inc i)
+                 (if (instance? object-array-class arg) (one-element-class arg found) found)))))))
 
 (defn- try-auto-specialize!
-  "Attempt async specialization. Resolves specialize-fn! dynamically."
-  [dispatch-var elem-class cache-atom]
-  (let [cached (get @cache-atom elem-class)]
+  "Compile the method for one element class in the background and remember
+  the result. Returns the compiled function once there is one."
+  [dispatch-var entry elem-class cache-atom]
+  (let [key (specialization-key entry elem-class)
+        cached (get @cache-atom key)]
     (cond
-      (and cached (:fn cached)) (:fn cached)
-      (and cached (:pending? cached)) nil
+      (:fn cached) (:fn cached)
+      (:pending? cached) nil
       :else
-      (let [claim (claim-specialization! cache-atom elem-class)]
-        (when claim
-          (let [elem-sym (symbol (.getName ^Class elem-class))
-                var-ns (the-ns (:ns (meta dispatch-var)))
-                var-name (:name (meta dispatch-var))
-                elem-short (let [s (name elem-sym)]
-                             (symbol (last (str/split s #"\."))))]
-            (future
-              (try
-                (let [specialize! specialize/specialize-fn!]
-                  (when specialize!
-                    (binding [*ns* var-ns]
-                      (let [spec-sym (specialize! dispatch-var {:element-type elem-short :ns-obj var-ns})
-                            spec-var (ns-resolve var-ns spec-sym)
-                            spec-fn (when spec-var (deref spec-var))]
-                        (complete-specialization! cache-atom elem-class claim spec-fn)))))
-                (catch Exception e
-                  (complete-specialization! cache-atom elem-class claim nil)
-                  (binding [*out* *err*]
-                    (println (str "Auto-specialization failed for " var-name
-                                  " [" elem-sym "]: " (.getMessage e)))))))))
+      (when-let [claim (claim-specialization! cache-atom key)]
+        (let [var-ns (the-ns (:ns (meta dispatch-var)))]
+          (future
+            (try
+              (binding [*ns* var-ns]
+                (let [spec-sym (specialize/specialize-fn!
+                                dispatch-var {:tags (:tags entry) :element-class elem-class :ns-obj var-ns})]
+                  (complete-specialization! cache-atom key claim
+                                            (some->> spec-sym (ns-resolve var-ns) deref))))
+              (catch Exception e
+                (complete-specialization! cache-atom key claim nil)
+                (binding [*out* *err*]
+                  (println (str "Auto-specialization failed for " (:name (meta dispatch-var))
+                                " [" (.getName ^Class elem-class) "]: " (.getMessage e))))))))
         nil))))
 
 (declare try-parametric-dispatch)
@@ -303,17 +329,17 @@
       (let [m (first ms)]
         (if (or (app/logical? methods)
                 (case n
-                  1 (and (check-type (nth (:check-classes m) 0) a0)
+                  1 (and (entry-takes? m 0 a0)
                          (or (not (:has-compound-tags m))
                              (shape-matches? (nth (:tags m) 0) a0)))
-                  2 (and (check-type (nth (:check-classes m) 0) a0)
-                         (check-type (nth (:check-classes m) 1) a1)
+                  2 (and (entry-takes? m 0 a0)
+                         (entry-takes? m 1 a1)
                          (or (not (:has-compound-tags m))
                              (and (shape-matches? (nth (:tags m) 0) a0)
                                   (shape-matches? (nth (:tags m) 1) a1))))
-                  3 (and (check-type (nth (:check-classes m) 0) a0)
-                         (check-type (nth (:check-classes m) 1) a1)
-                         (check-type (nth (:check-classes m) 2) a2)
+                  3 (and (entry-takes? m 0 a0)
+                         (entry-takes? m 1 a1)
+                         (entry-takes? m 2 a2)
                          (or (not (:has-compound-tags m))
                              (and (shape-matches? (nth (:tags m) 0) a0)
                                   (shape-matches? (nth (:tags m) 1) a1)
@@ -331,17 +357,15 @@
             (cond
               ;; Auto-specialize for array element types
               (and *auto-specialize* dispatch-var (has-objects-tag? m))
-              (if-let [elem-class (detect-element-type m a0 a1 a2 a3 args n)]
+              (if-let [elem-class (detect-element-type m a0 a1 a2 a3 args)]
                 (let [fn-key (let [vm (meta dispatch-var)]
                                (symbol (str (ns-name (:ns vm))) (str (:name vm))))
                       cache-atom (get-specialization-cache fn-key)
-                      cached (get @cache-atom elem-class)]
-                  (if (and cached (:fn cached))
-                    (let [f (:fn cached)]
-                      (case n 0 (f) 1 (f a0) 2 (f a0 a1) 3 (f a0 a1 a2)
-                            4 (f a0 a1 a2 a3) (apply f args)))
-                    (do (try-auto-specialize! dispatch-var elem-class cache-atom)
-                        (invoke-entry m a0 a1 a2 a3 args n))))
+                      f (try-auto-specialize! dispatch-var m elem-class cache-atom)]
+                  (if f
+                    (case n 1 (f a0) 2 (f a0 a1) 3 (f a0 a1 a2)
+                          4 (f a0 a1 a2 a3) (apply f args))
+                    (invoke-entry m a0 a1 a2 a3 args n)))
                 (invoke-entry m a0 a1 a2 a3 args n))
 
               ;; Try parametric dispatch before generic Object catch-all.
@@ -398,7 +422,8 @@
   []
   (if *installing-derived-specialization*
     @compiler-definition-revision*
-    (swap! compiler-definition-revision* inc)))
+    (do (drop-specializations!)
+        (swap! compiler-definition-revision* inc))))
 
 (defn- gf-key [ns-sym fn-name]
   (symbol (str ns-sym) (str fn-name)))
@@ -446,6 +471,20 @@
                                 "  " (:tags new-entry) " [specificity=" (:specificity new-entry) "]\n"
                                 "  Define a more specific method to resolve.")))))
 
+(defn arrange-methods
+  "The methods of one arity in the order and with the index selection uses."
+  [methods]
+  (app/index-methods
+   (vec (sort (fn [a b]
+                (let [sa (:specificity a) sb (:specificity b)]
+                  (cond
+                    (> sa sb) -1
+                    (< sa sb) 1
+                    (app/narrower? a b) -1
+                    (app/narrower? b a) 1
+                    :else 0)))
+              methods))))
+
 (defn- add-method!
   ([fn-name table-atom tags target-fn]
    (add-method! fn-name table-atom tags target-fn nil nil nil nil nil))
@@ -460,18 +499,9 @@
          arity (count tags)]
      (swap! table-atom update arity
             (fn [methods]
-              (let [without (vec (remove #(= (:tags %) tags) (or methods [])))
-                    updated (vec (sort (fn [a b]
-                                         (let [sa (:specificity a) sb (:specificity b)]
-                                           (cond
-                                             (> sa sb) -1
-                                             (< sa sb) 1
-                                             (app/narrower? a b) -1
-                                             (app/narrower? b a) 1
-                                             :else 0)))
-                                       (conj without entry)))]
+              (let [without (vec (remove #(= (:tags %) tags) (or methods [])))]
                 (check-ambiguities! fn-name without entry)
-                (app/index-methods updated)))))))
+                (arrange-methods (conj without entry))))))))
 
 (deftype ^:private Selection [methods subtypes c0 c1 c2 target])
 
@@ -485,11 +515,7 @@
                 (some :has-compound-tags methods))
     (when-let [m (matching-entry methods values)]
       (when-not (or (parametric-priority? m) (has-objects-tag? m))
-        ;; A compiled implementation is itself callable. Installing it makes a
-        ;; new methods snapshot, so an earlier selection is not kept.
-        (let [{:keys [typed-impl typed-target-fn target-fn]} m]
-          (or (when (instance? clojure.lang.IFn typed-impl) typed-impl)
-              typed-target-fn target-fn))))))
+        (entry-target m)))))
 
 (def ^:private selection-slots 16)
 
@@ -514,21 +540,31 @@
         made))))
 
 (defn- chain
-  "Whether f holds for each neighbouring pair, as clojure.core/< does."
-  [f args]
+  "Whether f holds for each neighbouring pair, as clojure.core/< does.
+  Refused for links that are no Boolean, such as a symbolic comparison."
+  [fn-name f args]
   (loop [[a & [b :as more]] args]
-    (cond (nil? (next more)) (f a b)
-          (f a b) (recur more)
-          :else false)))
+    (let [link (f a b)]
+      (cond (not (boolean? link))
+            (throw (ex-info (str "`" fn-name "` with " (count args) " arguments needs Boolean results, but it returned "
+                                 (if (nil? link) "nil" (str "a " (.getName (class link))))
+                                 " for two of them. Combine binary comparisons instead.")
+                            {:reason :non-boolean-chain :name fn-name :args [a b] :result link}))
+            (and link (next more)) (recur more)
+            :else link))))
+
+(defn- variadic
+  "What a call with more arguments than any method means, see set-variadic!.
+  It is kept on the method table itself, so both change together."
+  [table]
+  (::variadic (meta table)))
 
 (defn make-dispatch-fn
   "Create a dispatch function that reads from the dispatch table atom.
-  `variadic` says what a call with more arguments than any method means:
-  :fold applies the binary methods from the left, :chain requires them of
-  each neighbouring pair, nil refuses it."
-  ([fn-name table-atom variadic]
-   (make-dispatch-fn fn-name table-atom variadic nil))
-  ([fn-name table-atom variadic target-ns]
+  `target-ns` is the namespace that defines the generic."
+  ([fn-name table-atom]
+   (make-dispatch-fn fn-name table-atom nil))
+  ([fn-name table-atom target-ns]
    (let [dispatch-var-ref (delay (when target-ns (ns-resolve target-ns fn-name)))
          slots1 (object-array selection-slots)
          slots2 (object-array selection-slots)
@@ -544,9 +580,9 @@
                       (::result boxed)
                       (throw-no-method fn-name args table-atom)))
          more-args (fn [dispatch table args]
-                     (case (when (get table 2) variadic)
+                     (case (when (get table 2) (variadic table))
                        :fold (reduce dispatch args)
-                       :chain (chain dispatch args)
+                       :chain (chain fn-name dispatch args)
                        (template args)))]
      (fn raster-dispatch
        ([]
@@ -669,15 +705,15 @@
   takes more As. Only claim signatures for concrete scalar methods. An
   explicit higher arity bypasses both, even when that arity has no matching
   entry."
-  [table ret-tags qsym]
-  (when-let [variadic (when (not-any? #(> % 2) (keys table))
-                        (:raster.core/variadic (meta (find-var qsym))))]
+  [table ret-tags]
+  (when-let [declared (when (not-any? #(> % 2) (keys table))
+                        (variadic table))]
     (let [scalars (set (map primitive-tc-ann (keys types/primitive-info)))
           results (into {} (for [{:keys [tags]} (get table 2)
                                  :when (every? types/primitive-info tags)]
                              [(mapv primitive-tc-ann tags) (get ret-tags tags)]))]
       (for [[[a b] r] results
-            :when (case variadic
+            :when (case declared
                     :fold (and (scalars r) (= r (get results [r b])))
                     :chain (= a b))]
         [a b b b :* :-> r]))))
@@ -698,7 +734,7 @@
         extra (->> (parametric-tc-sigs qsym)
                    (remove #(contains? registered (:tags %)))
                    (mapv :sig))
-        all (into (into sigs extra) (fold-signatures table ret-tags qsym))]
+        all (into (into sigs extra) (fold-signatures table ret-tags))]
     (when (seq all)
       (list* 'typed.clojure/IFn all))))
 
@@ -818,6 +854,52 @@
 ;; register-method!
 ;; ================================================================
 
+(defn- make-dispatcher
+  "The function object of a generic: its dispatch function, wrapped in a
+  class with the typed interfaces of its methods."
+  [simple-name table-atom target-ns]
+  (let [f (make-dispatch-fn simple-name table-atom target-ns)]
+    (try
+      (typed-dispatch/make-typed-dispatch simple-name table-atom f)
+      (catch Exception e
+        (when (System/getProperty "raster.debug")
+          (println "WARN: typed dispatch failed for" simple-name ":" (.getMessage e)))
+        f))))
+
+(defn publish-methods!
+  "Publish what follows from the methods of a generic after they changed:
+  its function object, arglists and flags, and the checker's signature.
+  Compiled specializations are dropped."
+  [fn-var table-atom]
+  (let [target-ns (:ns (meta fn-var))
+        simple-name (symbol (name (:name (meta fn-var))))
+        table @table-atom
+        methods (mapcat val table)]
+    (publish-dispatch! fn-var (make-dispatcher simple-name table-atom target-ns) table-atom)
+    (alter-meta! fn-var assoc
+                 :raster.core/generic-function true
+                 :raster.core/variadic (variadic table)
+                 ;; Host orchestration (JVM RNG objects, higher-order solver callbacks, mutable
+                 ;; caches) is an explicit source capability, not failed GPU coverage. A
+                 ;; generic is host-only only when every registered specialization is; the
+                 ;; mangled method var retains its own capability independently.
+                 :raster.compiler/host-only
+                 (boolean (and (seq methods)
+                               (every? #(true? (get-in % [:warning-meta :raster.compiler/host-only])) methods)))
+                 ;; No primitive type hints: Clojure's compiler emits an IFn$ checkcast
+                 ;; for ^long/^double arglists, but the dispatch class only implements
+                 ;; our IFn__ interfaces. Compiled code uses .invk.
+                 :arglists (seq (map (fn [{:keys [tags]}]
+                                       (mapv #(symbol (str "arg" %)) (range (count tags))))
+                                     methods)))
+    (bump-compiler-definition-revision!)
+    (swap! pending-tc-annotations assoc (gf-key (ns-name target-ns) simple-name)
+           [target-ns simple-name table-atom])
+    (when-not @tc-annotations-ready? (swap! pending-tc-annotation-version inc))
+    (when (or @tc-annotations-ready? (find-ns 'clojure.core.typed))
+      (emit-tc-ann! target-ns simple-name table-atom))
+    fn-var))
+
 (defn register-method!
   "Register a typed method and update the dispatch function."
   ([specialized-fn fn-name tags ns-obj]
@@ -835,82 +917,41 @@
          table-atom (get-or-create-table! k)]
      (add-method! simple-name table-atom tags specialized-fn typed-impl typed-iface typed-target-fn warning-meta
                   (ns-name ns-obj))
-     (bump-compiler-definition-revision!)
      ;; Register tag→Class mappings globally
      (doseq [tag tags]
        (let [cls (binding [*ns* ns-obj] (types/tag->check-class tag))]
          (when (and (symbol? tag) (not= cls Object))
            (swap! types/tag-class-registry assoc tag cls))))
-     (let [existing-var (ns-resolve target-ns-obj simple-name)
-           variadic (when existing-var (:raster.core/variadic (meta existing-var)))
-           dfn (make-dispatch-fn simple-name table-atom variadic target-ns-obj)
-           ;; Wrap in typed dispatch class (IFn + all IFn__ interfaces)
-           dispatch-obj (try
-                          (require 'raster.compiler.core.typed-dispatch)
-                          (let [make-td (resolve 'raster.compiler.core.typed-dispatch/make-typed-dispatch)]
-                            (make-td simple-name table-atom dfn))
-                          (catch Exception e
-                            (when (System/getProperty "raster.debug")
-                              (println "WARN: typed dispatch failed for" simple-name ":" (.getMessage e)))
-                            dfn))
-           v (intern target-ns-obj simple-name dispatch-obj)
-           ;; Set :arglists without primitive type hints. Clojure's compiler
-           ;; emits IFn$ checkcast when arglists have ^long/^double hints,
-           ;; but the dispatch class only implements our IFn__ interfaces.
-           ;; Boxed invoke is the correct slow path; compiled code uses .invk.
-           arglists (vec (for [[_arity methods] @table-atom
-                               {:keys [tags]} methods]
-                           (mapv #(symbol (str "arg" %)) (range (count tags)))))
-           methods (mapcat val @table-atom)
-           all-host-only? (and (seq methods)
-                               (every? #(true? (get-in % [:warning-meta
-                                                          :raster.compiler/host-only]))
-                                       methods))]
-       (publish-dispatch! v dispatch-obj table-atom)
-       (alter-meta! v assoc
-                    :raster.core/generic-function true
-                    :raster.core/dispatch-table table-atom
-                    :raster.core/variadic variadic
-                    ;; Propagate ^:no-inline explicitly. For unqualified names `intern`
-                    ;; copies it off `simple-name`'s meta, but for QUALIFIED/extension
-                    ;; names simple-name = (symbol (name fn-name)) strips the meta — so
-                    ;; without this the flag would silently drop and the op be inlinable.
-                    :no-inline (:no-inline (meta fn-name))
-                    ;; Host orchestration (JVM RNG objects, higher-order solver callbacks, mutable
-                    ;; caches) is an explicit source capability, not failed GPU coverage. A
-                    ;; generic is host-only only when every registered specialization is; the
-                    ;; mangled method var retains its own capability independently.
-                    :raster.compiler/host-only all-host-only?
-                    :arglists (seq arglists))
-       (clear-specialization-cache! k)
-       (if @tc-annotations-ready?
-         (emit-tc-ann! target-ns-obj simple-name table-atom)
-         (do (swap! pending-tc-annotations assoc k
-                    [target-ns-obj simple-name table-atom])
-             (swap! pending-tc-annotation-version inc)
-             (when (find-ns 'clojure.core.typed)
-               (emit-tc-ann! target-ns-obj simple-name table-atom))))
-       v))))
+     (let [v (intern target-ns-obj simple-name)]
+       ;; Propagate ^:no-inline explicitly. For unqualified names `intern`
+       ;; copies it off `simple-name`'s meta, but a qualified name loses its
+       ;; meta above.
+       (alter-meta! v assoc :no-inline (:no-inline (meta fn-name)))
+       (publish-methods! v table-atom)))))
 
 (defn set-variadic!
   "Say what a call with more than two arguments means when no method has
   that arity: :fold applies the binary methods from the left, :chain
   requires them of each neighbouring pair."
   [fn-var variadic]
-  (alter-meta! fn-var assoc :raster.core/variadic variadic)
-  (let [table-atom (:raster.core/dispatch-table (meta fn-var))
-        fn-name (symbol (name (:name (meta fn-var))))
-        target-ns (the-ns (:ns (meta fn-var)))
-        dfn (make-dispatch-fn fn-name table-atom variadic target-ns)
-        dispatch-obj (try
-                       (let [make-td (resolve 'raster.compiler.core.typed-dispatch/make-typed-dispatch)]
-                         (if make-td (make-td fn-name table-atom dfn) dfn))
-                       (catch Exception _ dfn))]
-    (publish-dispatch! fn-var dispatch-obj table-atom)
-    (when @tc-annotations-ready?
-      (emit-tc-ann! target-ns fn-name table-atom)))
-  (bump-compiler-definition-revision!)
-  fn-var)
+  (let [table-atom (:raster.core/dispatch-table (meta fn-var))]
+    (swap! table-atom vary-meta assoc ::variadic variadic)
+    (publish-methods! fn-var table-atom)))
+
+(defn replace-implementation!
+  "Put a newly compiled receiver in place of old-impl, in the generic's
+  method at exactly `tags` and in its function object."
+  [fn-var tags old-impl new-impl]
+  (let [replace-in (fn [entry]
+                     (if (and (= tags (:tags entry)) (identical? old-impl (:typed-impl entry)))
+                       (assoc entry :typed-impl new-impl)
+                       entry))]
+    (swap! (:raster.core/dispatch-table (meta fn-var))
+           (fn [table]
+             (if-let [methods (get table (count tags))]
+               (assoc table (count tags) (with-meta (mapv replace-in methods) (meta methods)))
+               table)))
+    (typed-dispatch/update-dispatch-impl! (.getRawRoot ^clojure.lang.Var fn-var) old-impl new-impl)))
 
 ;; ================================================================
 ;; Promotions
@@ -952,7 +993,7 @@
     (get-or-create-table! k)
     (when-not (ns-resolve target-ns simple-name)
       (let [table-atom (get-or-create-table! k)
-            dfn (make-dispatch-fn simple-name table-atom false target-ns)
+            dfn (make-dispatch-fn simple-name table-atom target-ns)
             v (intern target-ns simple-name dfn)]
         (publish-dispatch! v dfn table-atom)
         (alter-meta! v assoc
@@ -1078,11 +1119,12 @@
             ;; unresolved type vars (e.g. (Fn [(Array T)] Double)).
             ;; If so, skip validation — we'll verify after all vars are bound.
             (let [has-type-var? (some type-vars-set (flatten (if (sequential? ann) ann [ann])))
+                  tag (when-not has-type-var? (types/annotation->tag ann nil))
                   expected-class (when-not has-type-var?
-                                   (try (types/tag->check-class (types/annotation->tag ann nil))
+                                   (try (types/tag->check-class tag)
                                         (catch Exception _ Object)))]
               (if (or has-type-var?
-                      (check-type (or expected-class Object) arg)
+                      (takes? tag (or expected-class Object) arg)
                       ;; Check if arg is a parametric specialization of the expected type.
                       ;; e.g. RK4Cache__Multivector matches annotation RK4Cache
                       ;; (Julia: RK4Cache{Multivector} <: RK4Cache)
@@ -1419,19 +1461,9 @@
     ;; Remove templates as well as their concrete instances: otherwise the
     ;; no-method path could silently recreate a supposedly removed overload.
     (swap! parametric-registry dissoc key)
+    ;; The new table has no variadic declaration: a replacement generic must
+    ;; not inherit the old one, as ordinary extension does.
     (reset! table {})
-    (clear-specialization-cache! key)
-    (publish-dispatch! fn-var (make-dispatch-fn simple-name table false scope) table)
-    ;; A replacement generic must not inherit the old associative folding law.
-    ;; register-method! intentionally inherits this flag during ordinary extension.
-    (alter-meta! fn-var #(-> %
-                            (dissoc :raster.core/variadic :no-inline)
-                            (assoc :arglists nil :raster.compiler/host-only false)))
-    (bump-compiler-definition-revision!)
-    ;; Retain the empty table for future checker initialization, and replace
-    ;; an already published signature now when the checker is active.
-    (swap! pending-tc-annotations assoc key [scope simple-name table])
-    (swap! pending-tc-annotation-version inc)
-    (when @tc-annotations-ready?
-      (emit-tc-ann! scope simple-name table))
+    (publish-methods! fn-var table)
+    (alter-meta! fn-var dissoc :raster.core/variadic :no-inline)
     fn-var))

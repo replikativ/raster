@@ -281,8 +281,10 @@
             :op 'raster.numeric/max :walker ['long c]}
            (s/stage #'int-max-g {:dtype (keyword c)}))
         (str c)))
-  ;; n/pow has no [float long] method: the lazy JIT throws at float.
-  (is (thrown? Exception (int-pow-g (float-array xf))))
+  ;; The lazy JIT runs pow [float long], which rounds once to float. Like
+  ;; [double long] below it is no registered promotion.
+  (is (= (float (Math/pow (double (reduce #(unchecked-float (+ (double %1) (double %2))) (float 0.0) xf)) 2.0))
+         (int-pow-g (float-array xf))))
   (is (= {:declined :literal-route :case :integer-operand :literal 2 :carrier 'float
           :op 'raster.numeric/pow :walker '[float long]}
          (s/stage #'int-pow-g {:dtype :float})))

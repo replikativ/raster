@@ -104,7 +104,7 @@
               tv (eval-at test var-sym val)]
           (if (and (number? tv) (not (zero? tv)))
             (eval-at then var-sym val)
-            (eval-at (or else 0) var-sym val)))
+            (eval-at (if (= 3 (count args)) else 0) var-sym val)))
 
         :else
         (throw (ex-info (str "eval-at: unknown operation " op) {:op op}))))

@@ -18,14 +18,25 @@
 
 (def ^:private obj-cd (ClassDesc/of "java.lang" "Object"))
 (def ^:private V-cd   (ClassDesc/ofDescriptor "V"))
-(def ^:private D-cd   (ClassDesc/ofDescriptor "D"))
-(def ^:private J-cd   (ClassDesc/ofDescriptor "J"))
-(def ^:private F-cd   (ClassDesc/ofDescriptor "F"))
-(def ^:private I-cd   (ClassDesc/ofDescriptor "I"))
 ;; AFunction, as for a Clojure fn: it is also a Comparator, for (sort < xs).
 (def ^:private afn-cd (ClassDesc/of "clojure.lang" "AFunction"))
 (def ^:private ifn-cd (ClassDesc/of "clojure.lang" "IFn"))
 (def ^:private iseq-cd (ClassDesc/of "clojure.lang" "ISeq"))
+(def ^:private iobj-cd (ClassDesc/of "clojure.lang" "IObj"))
+(def ^:private imeta-cd (ClassDesc/of "clojure.lang" "IPersistentMap"))
+(def ^:private obj-array-cd (ClassDesc/ofDescriptor "[Ljava/lang/Object;"))
+
+(defn- method-type [ret & params]
+  (MethodTypeDesc/of ret (into-array ClassDesc params)))
+
+(defmacro ^:private with-code
+  "Define a public method whose body is emitted on `code`."
+  [cb method-name descriptor code & body]
+  `(.withMethodBody ~(with-meta cb {:tag `ClassBuilder}) ~method-name ~descriptor (int 0x0001)
+                    (reify java.util.function.Consumer
+                      (accept [~'_ code#]
+                        (let [~(with-meta code {:tag `CodeBuilder}) code#]
+                          ~@body)))))
 
 (def ^:private class-counter (atom 0))
 
@@ -36,18 +47,14 @@
       (ClassDesc/of (subs s 0 dot) (subs s (inc dot)))
       (ClassDesc/of "" s))))
 
-(defn- param-tag->cd [tag]
-  (case tag
-    (double Double) D-cd
-    (long Long)     J-cd
-    (float Float)   F-cd
-    (int Integer)   I-cd
-    doubles         (ClassDesc/ofDescriptor "[D")
-    floats          (ClassDesc/ofDescriptor "[F")
-    longs           (ClassDesc/ofDescriptor "[J")
-    ints            (ClassDesc/ofDescriptor "[I")
-    objects         (ClassDesc/ofDescriptor "[Ljava/lang/Object;")
-    obj-cd))
+(defn- bridge-parameters
+  "Parameter descriptors of the invk method an IFn__ interface declares."
+  [iface-tag]
+  (let [^Class iface (or (get-in @types/fn-interface-by-name [iface-tag :iface-class])
+                         (Class/forName (str iface-tag)))
+        ^java.lang.reflect.Method invk (first (filter #(= "invk" (.getName ^java.lang.reflect.Method %))
+                                                      (.getMethods iface)))]
+    (mapv #(ClassDesc/ofDescriptor (.descriptorString ^Class %)) (.getParameterTypes invk))))
 
 (defn- emit-load-params [^CodeBuilder code p-cds]
   (loop [slot 1, i 0]
@@ -63,25 +70,18 @@
 (defn make-typed-dispatch
   "Generate a typed dispatch instance implementing IFn + all IFn__ interfaces.
   Each .invk method loads the corresponding impl field and delegates.
-  IFn.invoke delegates to the stored dispatch-fn."
+  IFn.invoke delegates to the stored dispatch-fn. A copy with metadata has
+  the same interfaces and delegates .invk to the instance it was made from."
   [fn-name table-atom dispatch-fn]
   (let [table @table-atom
-        ;; Collect entries with typed interfaces
-        typed-entries (vec (for [[_arity methods] table
-                                 m methods
-                                 :when (:typed-iface m)]
-                             m))
-        ;; Deduplicate by interface name (multiple overloads may share an interface
-        ;; if they have the same param types after normalization)
-        iface-infos (->> typed-entries
-                         (map (fn [e] {:iface-tag (:typed-iface e)
-                                       :tags (:tags e)
-                                       :typed-impl (:typed-impl e)}))
-                         (reduce (fn [acc info]
-                                   (if (some #(= (:iface-tag %) (:iface-tag info)) acc)
-                                     acc
-                                     (conj acc info)))
-                                 []))]
+        ;; One entry per interface: overloads whose parameters are passed
+        ;; alike share it, and the first one wins.
+        iface-infos (vals (reduce (fn [acc {:keys [typed-iface] :as entry}]
+                                    (if (or (nil? typed-iface) (contains? acc typed-iface))
+                                      acc
+                                      (assoc acc typed-iface entry)))
+                                  (array-map)
+                                  (mapcat val table)))]
     (if (empty? iface-infos)
       ;; No typed interfaces — return plain dispatch fn
       dispatch-fn
@@ -92,83 +92,89 @@
                        "_" n)
             dot (.lastIndexOf cname (int \.))
             dispatch-cd (ClassDesc/of (subs cname 0 dot) (subs cname (inc dot)))
-            iface-cds (mapv #(iface-tag->cd (:iface-tag %)) iface-infos)
+            iface-cds (mapv #(iface-tag->cd (:typed-iface %)) iface-infos)
             field-names (mapv #(str "impl_" %) (range (count iface-infos)))
-            cf (ClassFile/of)
+            constructor-mt (method-type V-cd ifn-cd)
             bytes
-            (.build cf dispatch-cd
+            (.build (ClassFile/of) dispatch-cd
                     (reify java.util.function.Consumer
                       (accept [_ cb]
                         (let [^ClassBuilder cb cb]
                           (.withFlags cb (int 0x0011)) ;; PUBLIC FINAL
                           (.withSuperclass cb afn-cd)
                           (.withInterfaceSymbols cb (into-array ClassDesc iface-cds))
-                  ;; Fields: one per overload impl + dispatchFn
+                          ;; One field per interface. In a copy with metadata
+                          ;; they hold `origin`, the instance the compiler
+                          ;; gives its new implementations.
                           (doseq [[fname icd] (map vector field-names iface-cds)]
                             (.withField cb fname icd (int 0x0001)))
                           (.withField cb "dispatchFn" ifn-cd (int 0x0001))
-                  ;; Constructor
-                          (.withMethodBody cb "<init>"
-                                           (MethodTypeDesc/of V-cd (into-array ClassDesc [ifn-cd]))
-                                           (int 0x0001)
-                                           (reify java.util.function.Consumer
-                                             (accept [_ code]
-                                               (let [^CodeBuilder code code]
-                                                 (.aload code 0)
-                                                 (.invokespecial code afn-cd "<init>"
-                                                                 (MethodTypeDesc/of V-cd (into-array ClassDesc [])))
-                                                 (.aload code 0)
-                                                 (.aload code 1)
-                                                 (.putfield code dispatch-cd "dispatchFn" ifn-cd)
-                                                 (.return_ code)))))
-                  ;; .invk methods: one per unique method descriptor.
-                  ;; Multiple IFn__ interfaces may share the same invk signature
-                  ;; (e.g. IFn__Object_long and IFn__String_long both have invk(Object,long)→Object).
-                  ;; Emit each descriptor only once; first matching entry wins.
-                          (let [emitted-descs (atom #{})]
-                            (doseq [[{:keys [tags]} icd fname]
-                                    (map vector iface-infos iface-cds field-names)]
-                              (let [p-cds (mapv param-tag->cd tags)
-                                    invk-mt (MethodTypeDesc/of obj-cd (into-array ClassDesc p-cds))
-                                    desc (.descriptorString invk-mt)]
-                                (when-not (contains? @emitted-descs desc)
-                                  (swap! emitted-descs conj desc)
-                                  (.withMethodBody cb "invk" invk-mt (int 0x0001)
-                                                   (reify java.util.function.Consumer
-                                                     (accept [_ code]
-                                                       (let [^CodeBuilder code code]
-                                                         (.aload code 0)
-                                                         (.getfield code dispatch-cd fname icd)
-                                                         (emit-load-params code p-cds)
-                                                         (.invokeinterface code icd "invk" invk-mt)
-                                                         (.areturn code)))))))))
-                  ;; IFn.invoke overloads 0-20: delegate all to dispatchFn.
-                  ;; Must generate all arities because Clojure variadic fns
-                  ;; (e.g. (- a b c)) use direct invoke(3), not applyTo.
-                  ;; The dispatch fn handles variadic reduction internally.
-                          (doseq [arity (range 0 21)]
-                            (let [mt (MethodTypeDesc/of obj-cd (into-array ClassDesc (repeat arity obj-cd)))]
-                              (.withMethodBody cb "invoke" mt (int 0x0001)
-                                               (reify java.util.function.Consumer
-                                                 (accept [_ code]
-                                                   (let [^CodeBuilder code code]
-                                                     (.aload code 0)
-                                                     (.getfield code dispatch-cd "dispatchFn" ifn-cd)
-                                                     (dotimes [i arity] (.aload code (inc i)))
-                                                     (.invokeinterface code ifn-cd "invoke" mt)
-                                                     (.areturn code)))))))
-                  ;; applyTo: delegate to dispatchFn.applyTo(seq)
-                  ;; This preserves variadic/reduce semantics from the dispatch fn
-                          (let [apply-to-mt (MethodTypeDesc/of obj-cd (into-array ClassDesc [iseq-cd]))]
-                            (.withMethodBody cb "applyTo" apply-to-mt (int 0x0001)
-                                             (reify java.util.function.Consumer
-                                               (accept [_ code]
-                                                 (let [^CodeBuilder code code]
-                                                   (.aload code 0)
-                                                   (.getfield code dispatch-cd "dispatchFn" ifn-cd)
-                                                   (.aload code 1)
-                                                   (.invokeinterface code ifn-cd "applyTo" apply-to-mt)
-                                                   (.areturn code))))))))))
+                          (.withField cb "metadata" imeta-cd (int 0x0001))
+                          (.withField cb "origin" dispatch-cd (int 0x0001))
+                          (with-code cb "<init>" constructor-mt code
+                            (.aload code 0)
+                            (.invokespecial code afn-cd "<init>" (method-type V-cd))
+                            (.aload code 0)
+                            (.aload code 1)
+                            (.putfield code dispatch-cd "dispatchFn" ifn-cd)
+                            (.return_ code))
+                          (with-code cb "meta" (method-type imeta-cd) code
+                            (.aload code 0)
+                            (.getfield code dispatch-cd "metadata" imeta-cd)
+                            (.areturn code))
+                          (with-code cb "withMeta" (method-type iobj-cd imeta-cd) code
+                            (let [found (.newLabel code)]
+                              (.aload code 0)
+                              (.getfield code dispatch-cd "origin" dispatch-cd)
+                              (.astore code 2)
+                              (.aload code 2)
+                              (.ifnonnull code found)
+                              (.aload code 0)
+                              (.astore code 2)
+                              (.labelBinding code found))
+                            (.new_ code dispatch-cd)
+                            (.dup code)
+                            (.aload code 0)
+                            (.getfield code dispatch-cd "dispatchFn" ifn-cd)
+                            (.invokespecial code dispatch-cd "<init>" constructor-mt)
+                            (.astore code 3)
+                            (.aload code 3)
+                            (.aload code 1)
+                            (.putfield code dispatch-cd "metadata" imeta-cd)
+                            (doseq [[fname field-cd] (cons ["origin" dispatch-cd] (map vector field-names iface-cds))]
+                              (.aload code 3)
+                              (.aload code 2)
+                              (.putfield code dispatch-cd fname field-cd))
+                            (.aload code 3)
+                            (.areturn code))
+                          (doseq [[{:keys [typed-iface]} icd fname] (map vector iface-infos iface-cds field-names)]
+                            (let [p-cds (bridge-parameters typed-iface)
+                                  invk-mt (apply method-type obj-cd p-cds)]
+                              (with-code cb "invk" invk-mt code
+                                (.aload code 0)
+                                (.getfield code dispatch-cd fname icd)
+                                (emit-load-params code p-cds)
+                                (.invokeinterface code icd "invk" invk-mt)
+                                (.areturn code))))
+                          ;; Every IFn.invoke delegates to dispatchFn, which
+                          ;; handles all arities: 0 to 20 arguments, and 20
+                          ;; with an array of the others.
+                          (doseq [params (concat (map #(repeat % obj-cd) (range 0 21))
+                                                 [(concat (repeat 20 obj-cd) [obj-array-cd])])]
+                            (let [mt (apply method-type obj-cd params)]
+                              (with-code cb "invoke" mt code
+                                (.aload code 0)
+                                (.getfield code dispatch-cd "dispatchFn" ifn-cd)
+                                (dotimes [i (count params)] (.aload code (inc i)))
+                                (.invokeinterface code ifn-cd "invoke" mt)
+                                (.areturn code))))
+                          (let [mt (method-type obj-cd iseq-cd)]
+                            (with-code cb "applyTo" mt code
+                              (.aload code 0)
+                              (.getfield code dispatch-cd "dispatchFn" ifn-cd)
+                              (.aload code 1)
+                              (.invokeinterface code ifn-cd "applyTo" mt)
+                              (.areturn code)))))))
             cl (or me/*compilation-classloader*
                    (clojure.lang.DynamicClassLoader.
                     (.getContextClassLoader (Thread/currentThread))))
@@ -188,11 +194,7 @@
 (defn update-dispatch-impl!
   "Update impl fields on the dispatch object after JIT upgrade."
   [dispatch-obj old-impl new-impl]
-  (let [cls (class dispatch-obj)]
-    (doseq [f (.getDeclaredFields cls)]
-      (when (not= (.getName f) "dispatchFn")
-        (try
-          (.setAccessible f true)
-          (when (identical? (.get f dispatch-obj) old-impl)
-            (.set f dispatch-obj new-impl))
-          (catch Exception _ nil))))))
+  (doseq [^java.lang.reflect.Field f (.getDeclaredFields (class dispatch-obj))]
+    (when (and (str/starts-with? (.getName f) "impl_")
+               (identical? (.get f dispatch-obj) old-impl))
+      (.set f dispatch-obj new-impl))))

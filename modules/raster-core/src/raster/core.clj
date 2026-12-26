@@ -404,6 +404,15 @@
         (do (when failure (throw failure))
             {:implementation implementation :emission emission})))))
 
+(clojure.core/defn- owning-generic
+  "The Var of the generic a method belongs to, which can be of another
+  namespace than the method."
+  [method-var]
+  (when-let [generic (::generic (meta method-var))]
+    (when-let [scope (find-ns (symbol (namespace generic)))]
+      (let [v (.findInternedVar ^clojure.lang.Namespace scope (symbol (name generic)))]
+        (when (::dispatch-table (meta v)) v)))))
+
 (clojure.core/defn ^:no-doc do-bytecode-upgrade!
   "Compile a deftm body to bytecode and swap the -impl var.
   Julia model: re-walks from source body with TC at JIT time for
@@ -468,34 +477,11 @@
             (let [old-impl (.getRawRoot ^clojure.lang.Var impl-var)]
               (alter-var-root impl-var (constantly impl))
               (try
-            ;; Update dispatch table: the cached :typed-impl points to the old
-            ;; deftype instance. Find the generic function var and replace the
-            ;; old impl with the new BC-compiled one.
-                (let [impl-ns (.ns ^clojure.lang.Var impl-var)]
-              ;; Walk all dispatch tables in this namespace. A first
-              ;; implementation replaces none: nil would match every entry
-              ;; that has no implementation, of any generic function.
-                  (doseq [[_ v] (when old-impl (ns-interns impl-ns))]
-                    (when-let [table-atom (::dispatch-table (meta v))]
-                      (swap! table-atom
-                             (fn [table]
-                               (into {}
-                                     (map (fn [[arity entries]]
-                                            [arity (reduce-kv
-                                                    (fn [ms i entry]
-                                                      (if (identical? (:typed-impl entry) old-impl)
-                                                        (assoc-in ms [i :typed-impl] impl)
-                                                        ms))
-                                                    entries entries)])
-                                          table)))))))
-            ;; Update the dispatch object's impl field for this overload.
-            ;; The typed dispatch class holds impl fields for each IFn__
-            ;; interface — update the field that pointed to old-impl.
-                (let [impl-ns (.ns ^clojure.lang.Var impl-var)]
-                  (doseq [[_ v] (when old-impl (ns-interns impl-ns))]
-                    (when (::dispatch-table (meta v))
-                      (let [dispatch-obj (.getRawRoot ^clojure.lang.Var v)]
-                        (typed-dispatch/update-dispatch-impl! dispatch-obj old-impl impl)))))
+            ;; The generic's method entry and its function object hold the
+            ;; old receiver. A first implementation replaces none.
+                (when old-impl
+                  (when-let [generic (owning-generic source-var)]
+                    (dispatch/replace-implementation! generic tags old-impl impl)))
             ;; Invalidate MutableCallSites so C2 re-inlines with new impl
                 (@invalidate-callsites-fn impl-var impl)
                 ;; Compiler-owner data for paired primal/residual emission.
@@ -554,6 +540,17 @@
          (:walked-body spec) (the-ns (:source-ns-name spec)) (:typed-iface-name spec)
          :annotations (:annotations spec) :source-body (:source-body spec))
         (alter-meta! impl-var dissoc ::jit-spec)))))
+
+(clojure.core/defn ^:no-doc ready-implementation
+  "The current implementation in impl-var as a function, compiled if it is
+  not yet. Every call of a typed method goes through here, so it sees a new
+  root of the Var. The stub before the first compile is no IFn."
+  [impl-var]
+  (let [implementation (var-get impl-var)]
+    (if (instance? clojure.lang.IFn implementation)
+      implementation
+      (do (ensure-bytecode-implementation! impl-var)
+          (var-get impl-var)))))
 
 (clojure.core/defn ^:no-doc ensure-current-owned-bytecode!
   "Realize or renew an owned implementation without executing numerical code.
@@ -978,8 +975,7 @@
                 `(defn ~mangled ~@(when docstring [docstring])
                    [~'& ~args-sym]
                    (let [iv# (resolve '~impl-var-sym)]
-                     (ensure-bytecode-implementation! iv#)
-                     (apply (deref iv#) ~args-sym))))
+                     (apply (ready-implementation iv#) ~args-sym))))
           ;; No typed interface (rare): must use Clojure-compiled defn
               `(defn ~mangled ~@(when docstring [docstring]) ~hinted-params ~@walked-body))
        ;; Populate metadata from walked-body-registry (stored at macro time).
@@ -988,6 +984,7 @@
            (let [reg# (walked-body-for ~body-registry-key)]
              (alter-meta! (var ~mangled) assoc
                           ::deftm true
+                          ::generic '~(symbol (or (namespace fn-name) (str *ns*)) (name fn-name))
                           ::deftm-params '~params
                           ::deftm-tags '~tags
                           ::deftm-annotations '~(vec annotations)
@@ -1052,23 +1049,21 @@
                                                 :walked-body (or (:walked-body-typed reg#) (:walked-body reg#))
                                                 :source-ns-name '~(ns-name *ns*)
                                                 :typed-iface-name '~typed-iface-name})))]))
-       ;; Register: typed-target-fn triggers lazy JIT on first call,
-       ;; then routes through the -impl (which after JIT implements IFn).
-       ;; Julia model: first dispatch call triggers compilation.
+       ;; Register: typed-target-fn compiles on the first call and routes
+       ;; through the -impl. Julia model: first dispatch call triggers
+       ;; compilation.
            (dispatch/register-method! ~mangled '~fn-name '~tags *ns*
                                       ~(if generate-typed? mangled-impl-var nil)
                                       ~(if generate-typed? `'~typed-iface-name nil)
                                       ~(if generate-typed?
                                          (let [args (if (<= (count params) 20)
                                                       (vec (repeatedly (count params) gensym))
-                                                      '[& args])]
+                                                      '[& args])
+                                               ready `(ready-implementation (var ~mangled-impl-var))]
                                            `(fn ~args
-                                        ;; Trigger lazy JIT if not yet compiled
-                                              (ensure-bytecode-implementation! (var ~mangled-impl-var))
-                                        ;; Route through -impl (after JIT: compiled class with IFn)
                                               ~(if (= '& (first args))
-                                                 `(apply (deref (var ~mangled-impl-var)) ~'args)
-                                                 `((deref (var ~mangled-impl-var)) ~@args))))
+                                                 `(apply ~ready ~'args)
+                                                 `(~ready ~@args))))
                                          nil)
                                       ~(meta fn-name)))))))
 
@@ -1602,27 +1597,20 @@
             (throw (ex-info "prefer-method! requires a generic function var"
                             {:var fn-var})))
         arity (count preferred-tags)]
-    (swap! table-atom update arity
-           (fn [methods]
-             (let [pref-idx (some (fn [[i m]] (when (= (:tags m) preferred-tags) i))
-                                  (map-indexed vector methods))
-                   other-idx (some (fn [[i m]] (when (= (:tags m) other-tags) i))
-                                   (map-indexed vector methods))]
-               (if (and pref-idx other-idx (> pref-idx other-idx))
+    (swap! table-atom
+           (fn [table]
+             (let [methods (get table arity)
+                   position (fn [tags] (first (keep-indexed (fn [i m] (when (= tags (:tags m)) i)) methods)))
+                   preferred (position preferred-tags)
+                   other (position other-tags)]
+               (if (and preferred other (> preferred other))
                  ;; Move preferred before other by bumping its specificity
-                 (let [other-spec (:specificity (nth methods other-idx))
-                       methods (update-in (vec methods) [pref-idx :specificity]
-                                          (fn [s] (max s (inc other-spec))))]
-                   (vec (sort-by :specificity > methods)))
-                 methods))))
-    ;; Rebuild dispatch fn
-    (let [m (meta fn-var)
-          variadic (::variadic m)
-          fn-name (symbol (clojure.core/name (:name m)))]
-      (dispatch/publish-dispatch! fn-var
-                                 (dispatch/make-dispatch-fn fn-name table-atom variadic) table-atom))
-    (dispatch/bump-compiler-definition-revision!)
-    fn-var))
+                 (assoc table arity
+                        (dispatch/arrange-methods
+                         (update-in methods [preferred :specificity] max
+                                    (inc (:specificity (nth methods other))))))
+                 table))))
+    (dispatch/publish-methods! fn-var table-atom)))
 
 (defn remove-method!
   "Remove a method with the given tags from a generic function.
@@ -1635,17 +1623,14 @@
             (throw (ex-info "remove-method! requires a generic function var"
                             {:var fn-var})))
         arity (count tags)]
-    (swap! table-atom update arity
-           (fn [methods]
-             (vec (remove #(= (:tags %) tags) methods))))
-    ;; Rebuild dispatch fn
-    (let [m (meta fn-var)
-          variadic (::variadic m)
-          fn-name (symbol (clojure.core/name (:name m)))]
-      (dispatch/publish-dispatch! fn-var
-                                 (dispatch/make-dispatch-fn fn-name table-atom variadic) table-atom))
-    (dispatch/bump-compiler-definition-revision!)
-    fn-var))
+    (swap! table-atom
+           (fn [table]
+             (let [methods (into [] (remove #(= (:tags %) tags)) (get table arity))]
+               ;; An arity without methods is the same as one never defined.
+               (if (seq methods)
+                 (assoc table arity (dispatch/arrange-methods methods))
+                 (dissoc table arity)))))
+    (dispatch/publish-methods! fn-var table-atom)))
 
 (defn unregister!
   "Remove every overload, parametric template and variadic declaration
@@ -1930,6 +1915,7 @@
                   mangled-var (intern source-ns mangled-sym source-function)]
               (alter-meta! mangled-var assoc
                            ::deftm true
+                           ::generic (symbol (or (namespace fn-name) (str (ns-name source-ns))) (name fn-name))
                            :arglists '([& args])
                            ::deftm-params (vec params)
                            ::deftm-tags tags
@@ -1961,8 +1947,13 @@
                 (dispatch/register-method! @mangled-var fn-name tags source-ns
                                            @impl-var typed-iface-name
                                            ;; typed-target-fn: routes through -impl
-                                           (fn [& call-args]
-                                             (apply @impl-var call-args))
+                                           (fn
+                                             ([] (@impl-var))
+                                             ([a] (@impl-var a))
+                                             ([a b] (@impl-var a b))
+                                             ([a b c] (@impl-var a b c))
+                                             ([a b c d] (@impl-var a b c d))
+                                             ([a b c d & more] (apply @impl-var a b c d more)))
                                            (assoc (meta (ns-resolve source-ns (symbol (name fn-name))))
                                                   ::dispatch/parametric-annotations annotations
                                                   ::dispatch/parametric-bindings bindings))

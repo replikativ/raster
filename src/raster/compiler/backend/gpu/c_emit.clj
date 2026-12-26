@@ -1376,7 +1376,7 @@
        (let [[_ test-expr & clauses] expr
              test-str (emit-expr test-expr idx-sym array-syms opencl-idx)
              pairs (partition 2 clauses)
-             default (when (odd? (count clauses)) (last clauses))]
+             default (last clauses)]
          (str "({ " *scalar-type* " _r; switch ((int)(" test-str ")) { "
               (str/join " "
                         (map (fn [[val body]]
@@ -1384,7 +1384,7 @@
                                     (emit-expr body idx-sym array-syms opencl-idx)
                                     "; break; }"))
                              pairs))
-              (when default
+              (when (odd? (count clauses))
                 (str " default: { _r = "
                      (emit-expr default idx-sym array-syms opencl-idx)
                      "; break; }"))

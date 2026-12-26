@@ -367,12 +367,14 @@
   "Emit type coercion bytecode. Returns the target type."
   [code from-type to-type]
   (case [from-type to-type]
+    ;; A Boolean is no number: the cast to Number throws, as in Clojure.
+    ([:bool :double] [:bool :long] [:bool :float])
+    (emit-coerce code (emit-box-to-ref code :bool) to-type)
     [:ref :double]  (do ;; Cast to Number (throws CCE for non-Number) and unbox
                       (.checkcast code number-cd)
                       (.invokevirtual code number-cd "doubleValue" (MethodTypeDesc/of D-cd no-cd))
                       :double)
     [:int :double]  (do (.i2d code) :double)
-    [:bool :double] (do (.i2d code) :double)
     [:long :double] (do (.l2d code) :double)
     [:float :double] (do (.f2d code) :double)
     [:double :int]  (do (.d2i code) :int)
@@ -380,12 +382,10 @@
     [:float :int]   (do (.f2i code) :int)
     [:bool :int]    :int  ;; same JVM representation
     [:int :long]    (do (.i2l code) :long)
-    [:bool :long]   (do (.i2l code) :long)
     [:double :long] (do (.d2l code) :long)
     [:float :long]  (do (.f2l code) :long)
     [:double :float] (do (.d2f code) :float)
     [:int :float]   (do (.i2f code) :float)
-    [:bool :float]  (do (.i2f code) :float)
     [:long :float]  (do (.l2f code) :float)
     [:ref :float]   (do (.checkcast code number-cd)
                         (.invokevirtual code number-cd "floatValue" (MethodTypeDesc/of F-cd no-cd))
@@ -2038,38 +2038,39 @@
   (let [ctx (dissoc ctx :void-context :object-result?)
         operand (if (= op "not=") emit-object-value emit-form)
         left (operand code (first args) locals ctx)
-        right (operand code (second args) locals ctx)
-        target (source-arithmetic/comparison-carrier left right)
+        right (if (diverge? left) left (operand code (second args) locals ctx))
+        target (if (diverge? right) right (source-arithmetic/comparison-carrier left right))
         branch (if invert?
                  (case op "<" ">=" "<=" ">" ">" "<=" ">=" "<" "==" "not=" "not=" "==")
                  op)]
-    ;; Only the right operand needs spilling when converting the lower value.
-    (when (not= left target)
-      (let [saved (emit-completed-value-spill! code ctx (constantly right))]
-        (emit-coerce code left target)
-        (reload-completed-value! code saved)))
-    (when (not= right target) (emit-coerce code right target))
-    (case target
-      :ref
-      (let [unequal? (= op "not=")]
-        ;; Core not= complements general equivalence, including nil and
-        ;; collection values. Numeric == instead uses Numbers.equiv.
-        (.invokestatic code (ClassDesc/of (if unequal? "clojure.lang.Util" "clojure.lang.Numbers"))
-                       (case op "<" "lt" "<=" "lte" ">" "gt" ">=" "gte" "equiv")
-                       (MethodTypeDesc/of Z-cd (into-array ClassDesc [obj-cd obj-cd])))
-        (if (= unequal? invert?) (.ifne code label) (.ifeq code label)))
-      :int
-      (case branch
-        "<" (.if_icmplt code label) "<=" (.if_icmple code label)
-        ">" (.if_icmpgt code label) ">=" (.if_icmpge code label)
-        "==" (.if_icmpeq code label) "not=" (.if_icmpne code label))
-      (:long :float :double)
-      (do
-        (if (= target :long) (.lcmp code) (emit-floating-order code target op))
+    (when-not (diverge? target)
+      ;; Only the right operand needs spilling when converting the lower value.
+      (when (not= left target)
+        (let [saved (emit-completed-value-spill! code ctx (constantly right))]
+          (emit-coerce code left target)
+          (reload-completed-value! code saved)))
+      (when (not= right target) (emit-coerce code right target))
+      (case target
+        :ref
+        (let [unequal? (= op "not=")]
+          ;; Core not= complements general equivalence, including nil and
+          ;; collection values. Numeric == instead uses Numbers.equiv.
+          (.invokestatic code (ClassDesc/of (if unequal? "clojure.lang.Util" "clojure.lang.Numbers"))
+                         (case op "<" "lt" "<=" "lte" ">" "gt" ">=" "gte" "equiv")
+                         (MethodTypeDesc/of Z-cd (into-array ClassDesc [obj-cd obj-cd])))
+          (if (= unequal? invert?) (.ifne code label) (.ifeq code label)))
+        :int
         (case branch
-          "<" (.iflt code label) "<=" (.ifle code label)
-          ">" (.ifgt code label) ">=" (.ifge code label)
-          "==" (.ifeq code label) "not=" (.ifne code label))))))
+          "<" (.if_icmplt code label) "<=" (.if_icmple code label)
+          ">" (.if_icmpgt code label) ">=" (.if_icmpge code label)
+          "==" (.if_icmpeq code label) "not=" (.if_icmpne code label))
+        (:long :float :double)
+        (do
+          (if (= target :long) (.lcmp code) (emit-floating-order code target op))
+          (case branch
+            "<" (.iflt code label) "<=" (.ifle code label)
+            ">" (.ifgt code label) ">=" (.ifge code label)
+            "==" (.ifeq code label) "not=" (.ifne code label)))))))
 
 (defn- emit-division
   "rem and quot with clojure.core's results at the common carrier of both
@@ -2080,25 +2081,26 @@
                     {:op op :arg-count (count args)})))
   (let [ctx (dissoc ctx :void-context :object-result?)
         left (emit-form code (first args) locals ctx)
-        right (emit-form code (second args) locals ctx)
-        carrier (source-arithmetic/comparison-carrier left right)
+        right (if (diverge? left) left (emit-form code (second args) locals ctx))
+        carrier (if (diverge? right) right (source-arithmetic/comparison-carrier left right))
         ;; Clojure computes the floating forms in double.
         input (if (= carrier :float) :double carrier)
         numbers (fn [result cd]
                   (.invokestatic code (ClassDesc/of "clojure.lang.Numbers")
                                  (case op "rem" "remainder" "quot" "quotient")
                                  (MethodTypeDesc/of result (into-array ClassDesc [cd cd]))))]
-    (when (not= left input)
-      (let [saved (emit-completed-value-spill! code ctx (constantly right))]
-        (emit-coerce code left input)
-        (reload-completed-value! code saved)))
-    (when (not= right input) (emit-coerce code right input))
-    (case carrier
-      :int (if (= op "rem") (.irem code) (.idiv code))
-      :long (if (= op "rem") (.lrem code) (.ldiv code))
-      :ref (numbers number-cd obj-cd)
-      (:float :double) (do (numbers D-cd D-cd)
-                           (when (= carrier :float) (emit-coerce code :double :float))))
+    (when-not (diverge? carrier)
+      (when (not= left input)
+        (let [saved (emit-completed-value-spill! code ctx (constantly right))]
+          (emit-coerce code left input)
+          (reload-completed-value! code saved)))
+      (when (not= right input) (emit-coerce code right input))
+      (case carrier
+        :int (if (= op "rem") (.irem code) (.idiv code))
+        :long (if (= op "rem") (.lrem code) (.ldiv code))
+        :ref (numbers number-cd obj-cd)
+        (:float :double) (do (numbers D-cd D-cd)
+                             (when (= carrier :float) (emit-coerce code :double :float)))))
     carrier))
 
 (defn- emit-comparison [code op args locals ctx]
@@ -3372,8 +3374,11 @@
                             ;; the typed value, but C2 uses them as type proofs for downstream
                             ;; optimizations. Removing them causes 2x regression.
                             ;; Skip IFn__ types — handled by wrapper guard.
+                            ;; A primitive tag on a reference is an inferred numeric
+                            ;; domain, not the class of the box: no cast.
                             reference-class (when (and tag (= t :ref)
-                                         (not (typed-interface? tag)))
+                                         (not (typed-interface? tag))
+                                         (not (types/primitive-info tag)))
                                 (let [src-ns (or (:source-ns ctx) *ns*)
                                       cls (cond
                                             (= tag 'objects)

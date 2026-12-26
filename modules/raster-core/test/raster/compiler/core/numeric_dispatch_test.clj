@@ -2,6 +2,7 @@
   (:require [clojure.test :refer [deftest is testing]]
             [raster.core :refer [deftm]]
             [raster.numeric :as n]
+            [raster.par]
             [raster.types.promote :as promote]
             [raster.compiler.core.dispatch :as dispatch]
             [raster.compiler.core.inference :as inf]))

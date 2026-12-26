@@ -36,7 +36,7 @@ Not a defect: the tangent of `1e308 / x` overflows in an intermediate at
 | --- | --- | --- |
 | 1 (done) | Every finding above is an executable claim. A generator compares interpreter, unfused and fused execution, with shared arrays and failures | The claims run in the port gate; a fixed one cannot regress |
 | 2 (done) | A destination shares storage with no other input | Finding 1 closed; generator clean |
-| 3 (prototype done, review open) | Prototype: one forward literal pass before type checking, from parameter annotations and the dispatch tables, that writes explicit conversions | TypedClojure checks the result without the invoke override and the fold round trip; `nn/softmax` and `nn/cross-entropy` check at `float`; the walker can consume the same output |
+| 3 (done, reviewed) | Prototype: one forward literal pass before type checking, from parameter annotations and the dispatch tables, that writes explicit conversions | TypedClojure checks the result without the invoke override and the fold round trip; `nn/softmax` and `nn/cross-entropy` check at `float`; the walker can consume the same output |
 | 4 | Adopt it, or decide between a TypedClojure extension point and a fork | Findings 2, 3 and 9 closed; `stage`'s model of the walker deleted |
 | 5 | Validation before rewriting, reserved names, extent range, structural zeros in JVP, the redefinition contract | Findings 4 to 8 and 10 closed |
 | 6 | One softmax and cross-entropy training step at `float`: gradients and an in-place update through frontend, V2, AD, fusion and storage | Equal to an independent reference within a stated bound; time and bytes per call reported beside 0.2 |
@@ -71,32 +71,62 @@ scope, 145 look up facts. It is scratch code and not in the tree.
 * The pass takes about 5% of the time type checking takes.
 * Not tested: AD, `compile-aot`, GPU, performance, the root test suites.
 
-Step 4, in this order. Items 5 and 6 are one commit, because the lazy JIT
-and the staged route must not disagree in between.
+Review of step 3, 2026-12-25 (other model family): keep the rule and the
+forward pass, do not adopt the prototype code. It replaced a computed value
+that contains a constant by the constant, so an exception or a write inside
+it disappeared; it changed scopes and argument counts; it expanded macros
+several times; it left `catch`, `finally` and `letfn` unconverted; and it
+missed array element carriers. The planned order was wrong as well: for some
+commits the checked and the lazy route would have given different numbers.
+The reviewed cases are the first tests of step 4. The rule was unclear in five
+places, now settled in the [numerical model](numerical-model.md#literals).
 
-1. The pass in `raster-core`, with form knowledge from the form classifier
-   and none of its own. It types host arithmetic on `float` as `float`.
-2. Checked route: run it, refuse what it could not decide, accept typed
-   constants in the importer.
-3. Allocate a map by the carrier of its body in the checker, `stage` and
-   the walker (finding 9, first part).
-4. Delete the literal code of the type-checking extension and the importer.
-5. Run it in the lazy JIT, specialization and `compile-aot`. Delete the
-   casts in the typed macros and the walker's literal loop repair.
-6. Delete `stage`'s model of the walker.
-7. Convert the literals that AD templates insert. Only then delete the
-   walker's method-wide element type, which narrows them today.
-8. The remaining forms: `product-reduce!`, `segmented-fold-map!`,
-   `contract`, `stencil!`, `muladd`.
+### Step 4: the literal pass
 
-The rest of finding 9 (dropped accumulator, unequal lengths) is fixed at
-the typed macros in the same step.
+`raster.compiler.core.literals`, in `raster-core`. One function from the
+source of a method and its concrete parameter types to a source in which
+every number has its final type and every conversion is written. It runs
+once per method and carrier, after type variables are replaced and before
+type checking and walking.
 
-Each step is reviewed by the other model family before the next starts.
+1. **Expand once.** Macros are expanded to the closed core that
+   `raster.compiler.ir.form` describes, with the lexical environment, before
+   anything is decided. `dotimes`, `ftm`, the `raster.par` forms and the
+   typed macros (`broadcast`, `reduce!`, `scan`, ...) stay. A local shadows a
+   macro. The pass, the type checker and the walker read this one expansion.
+2. **Decide.** Kinds flow forward through the closed core: typed, literal
+   (decimal or integer), function, unknown, no value. Knowledge of forms
+   comes from the form classifier, of generics from the dispatch tables, of
+   fields from the type registry. Nothing names an operator. A loop or fold
+   repeats the walk of its initial values, body and updates until the carry
+   types stand; the expansion is not repeated.
+3. **Convert in place.** A number or a name of one becomes the number at its
+   carrier. A conversion of `do`, `let*` or `if` converts the tail
+   expression and keeps the rest. Everything else is wrapped in a conversion
+   call. Every evaluation of the source happens once and in its order.
+4. **Report.** The pass returns the undecided literals with their reason. The
+   checked route refuses them. A form the pass does not know is reported and
+   left alone, never skipped silently.
+
+| Slice | Content | Done when |
+| --- | --- | --- |
+| 4a | The pass with its tests, called by nothing | The reviewed cases, the 97 methods of the prototype table and a generator of small programs: with every literal replaced by an effect that logs and returns it, source and converted source log the same |
+| 4b | One entry from source to walked code: the lazy JIT, `ftm`, `defn*`, both specializers and `compile-aot` all go through `frontend/walk-source` | No other caller of `walk-body` has unwalked source; no result changes |
+| 4c | The switch, one commit: all routes read the converted source | Findings 2, 3 and 9 closed. Deleted: the literal code of the type-checking extension and the importer, `stage`'s model of the walker, the casts in the typed macros, the loop repair and the method-wide element type of the walker. AD templates convert the literals they insert with the same pass. A map is allocated by the carrier of its body on every route. Root suites and the GPU suites pass |
+| 4d | The remaining forms: `product-reduce!`, `segmented-fold-map!`, `contract`, `stencil!`, `muladd` | None is reported as unknown |
+
+4c also covers what the C emitters do with a `double` constant in a `float`
+kernel: today they print it as `float`. After the switch such a constant is
+one that the source asked for, so the emitter declines without `double`
+support instead of narrowing. The rest of finding 9 (dropped accumulator,
+unequal lengths) is fixed at the typed macros in 4c.
+
+Each slice is reviewed by the other model family before the next starts,
+except 4a and 4b, which are reviewed together.
 
 ## Beside the steps: the operators
 
-2026-12-25, while step 3 waits for its review. `raster.numeric` now holds
+2026-12-25. `raster.numeric` now holds
 the contract in the [numerical model](numerical-model.md#rasters-operators-beside-clojures).
 The comparison with `clojure.core` found these silent errors, all closed and
 claimed in `raster.numeric-host-test` or `numeric-dispatch-test`:
@@ -110,12 +140,21 @@ claimed in `raster.numeric-host-test` or `numeric-dispatch-test`:
   method of the namespace that had none. The checked route reads that
   field.
 
-Root suites that use this code (1,055 tests, CPU) give the same result
-before and after: 31 failures in 23 tests. Without a BLAS library or OpenCL
-on this host 12 of those tests cannot pass. The other 11 are open and not yet
-attributed: ODE sensitivity over duals (3), multilevel heat (3), `Float`
-cotangents in `ad.laws-test` (2), `polymorphic-scalar-dtype-test` (2) and
-`jit-aot-differential-test` (1).
+Root suites that use this code (CPU, 1,055 tests) had 31 failures. The same
+tests on the 0.2 code (`676ac1f2`) showed that ten of them were regressions
+of this branch. They are fixed:
+
+* Seven (ODE sensitivities over duals, periodic 2D heat, leaky ReLU) came from
+  `eb2c26ae`: a `let` local on the JVM was cast to the box of its inferred
+  number type. An inferred number type is no proof of the box's class.
+* Two (`Float` cotangents) had the tag of the primal but a `double` value.
+  A template's gradient is now projected where it is produced.
+* One was a missing `pow` of a `Float` and a `Long`.
+
+Most of the others failed for want of a BLAS library. With OpenBLAS given by
+`-Draster.openblas.path` the run has 1,070 tests and four failures. All four
+build an OpenCL kernel with trapping integer arithmetic, which that backend
+declines on 0.2 as well.
 
 ## What this narrows against 0.2
 

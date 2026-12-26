@@ -748,23 +748,6 @@ stable physical-leaf order on every backend."}
         (or (first (filter #(= (:tags %) arg-tags) matches))
             (first matches))))))
 
-(def ^:private class->dispatch-tag*
-  "Reverse of primitive-info: Class → dispatch tag symbol."
-  (into {} (map (fn [[k v]] [v k]) types/primitive-info)))
-
-(defn- promote-tag
-  "Given two dispatch tag symbols, return the promoted dispatch tag using the
-  canonical promotion registry (raster.types.promote). Returns nil if no rule exists.
-  Uses requiring-resolve to avoid cyclic load dependency (promote.clj → core.clj → inference.clj)."
-  [tag-a tag-b]
-  (when (and tag-a tag-b (not= tag-a tag-b))
-    (let [cls-a (get types/primitive-info tag-a)
-          cls-b (get types/primitive-info tag-b)]
-      (when (and cls-a cls-b)
-        (when-let [promote-type-fn (requiring-resolve 'raster.types.promote/promote-type)]
-          (when-let [result-cls (promote-type-fn cls-a cls-b)]
-            (get class->dispatch-tag* result-cls)))))))
-
 (defn- resolve-method-entry
   "Match the supplied tuple. Conversion belongs to the caller or to an
   applicable method body. A missing method must remain a dispatch miss."
@@ -988,23 +971,50 @@ stable physical-leaf order on every backend."}
 
 (def long-returning-core-ops
   "clojure.core ops whose result is a primitive long — integer index/counter
-   arithmetic (quot/rem/mod/bit-*/unchecked-*/count/alength). Both fully-qualified
+   arithmetic (bit-*/unchecked-*/count/alength). Both fully-qualified
    and bare spellings, since the walker sees either. Single source of truth for
    'this binding/expr is a long scalar', consumed by infer-expr-tag AND
-   infer-binding-tag so a `(quot in 32)` block-count local is stamped
+   infer-binding-tag so an `(alength xs)` block-count local is stamped
    :raster.type/tag long — which the GPU C emitter needs to declare it `int`
    instead of defaulting an untagged scalar to the kernel float element type."
-  '#{clojure.core/quot clojure.core/rem clojure.core/mod
-     clojure.core/bit-and clojure.core/bit-or clojure.core/bit-xor
+  '#{clojure.core/bit-and clojure.core/bit-or clojure.core/bit-xor
      clojure.core/bit-not clojure.core/bit-shift-left
      clojure.core/bit-shift-right clojure.core/unsigned-bit-shift-right
      clojure.core/unchecked-add clojure.core/unchecked-subtract
      clojure.core/unchecked-multiply clojure.core/unchecked-negate
      clojure.core/unchecked-inc clojure.core/unchecked-dec
      clojure.core/count clojure.core/alength
-     quot rem mod bit-and bit-or bit-xor bit-not
+     bit-and bit-or bit-xor bit-not
      bit-shift-left bit-shift-right unsigned-bit-shift-right
      count alength})
+
+(def ^:private integer-division-ops
+  '#{clojure.core/quot clojure.core/rem clojure.core/mod quot rem mod})
+
+(defn- arithmetic-tag
+  "Carrier of a clojure.core operator over operands with these tags. Nil unless
+   every operand is known to be a primitive number: one unknown operand can be
+   a dual, a symbol or a BigDecimal, and then the result is one too."
+  [op tags]
+  (when (and (seq tags) (every? #{'double 'float 'long 'int} tags))
+    (cond (some #{'double} tags) 'double
+          (some #{'float} tags) (if (some #{'long 'int} tags) 'double 'float)
+          (contains? '#{/ clojure.core//} op) 'double
+          :else 'long)))
+
+(defn- join-tags
+  "Tag of a value that has one of these tags, nil when that is not one number
+   type. A branch that yields nil or false has no tag here, so the join has
+   none either and later calls dispatch on the value."
+  [tags]
+  (cond (apply = tags) (first tags)
+        (every? #{'double 'float 'long 'int} tags) (arithmetic-tag nil tags)))
+
+(defn- value-branches
+  "The branches of an `if` whose value the form can have. A missing else yields
+   nil; recur and throw yield nothing."
+  [[_ _ then else]]
+  (remove #(and (seq? %) (contains? '#{recur throw} (first %))) [then else]))
 
 (defn infer-expr-tag
   "Infer the type tag of an arbitrary expression given type-env.
@@ -1038,6 +1048,8 @@ stable physical-leaf order on every backend."}
         ;; Clojure core fns with known long return type
         (contains? long-returning-core-ops head)
         'long
+        (contains? integer-division-ops head)
+        (arithmetic-tag head (map #(infer-expr-tag % type-env source-ns) (rest expr)))
         ;; deftm generic call: resolve dispatch and get return tag
         (and (symbol? head) (generic-fn?* source-ns head))
         (let [arg-tags (mapv #(infer-expr-tag % type-env source-ns) (rest expr))]
@@ -1058,14 +1070,9 @@ stable physical-leaf order on every backend."}
         ;; T=double DEFAULT — a double attention output that a float linear-nb
         ;; can't consume (the F5 composed-attention-block non-residency root).
         (descriptor/scalar-op? head)
-        (let [arg-tags (keep #(infer-expr-tag % type-env source-ns) (rest expr))]
-          (cond
-            (descriptor/alength-op? head) 'long
-            (some #{'double} arg-tags) 'double
-            (some #{'float} arg-tags) 'float
-            (some #{'long} arg-tags) 'long
-            (empty? arg-tags) nil
-            :else 'long))
+        (if (descriptor/alength-op? head)
+          'long
+          (arithmetic-tag head (map #(infer-expr-tag % type-env source-ns) (rest expr))))
         ;; Unknown
         :else nil))))
 
@@ -1121,14 +1128,8 @@ stable physical-leaf order on every backend."}
                                   (descriptor/aget-op? h) (infer-aget-type a type-env)
                                   :else (infer-rewritten-tag a nil type-env))))
                             (literal-tag a)
-                            (when (symbol? a) (type-env-tag type-env a))))
-          arg-tags (mapv operand-tag (rest form))]
-      (when (and (seq arg-tags)
-                 (every? #{'double 'float 'long 'int} arg-tags))
-        (cond
-          (some #{'double} arg-tags) 'double
-          (some #{'float} arg-tags) 'float
-          :else 'long)))))
+                            (when (symbol? a) (type-env-tag type-env a))))]
+      (arithmetic-tag head (map operand-tag (rest form))))))
 
 (defn- prim-class->tag
   "Map a (boxed or primitive) numeric Class to a raster type tag, else nil."
@@ -1199,18 +1200,8 @@ stable physical-leaf order on every backend."}
           (= 'if head)
           (let [branch-tag (fn [b] (or (infer-rewritten-tag b nil type-env)
                                        (literal-tag b)
-                                       (when (symbol? b) (type-env-tag type-env b))))
-                then-tag (branch-tag (nth rewritten-form 2 nil))
-                else-tag (when (>= (count rewritten-form) 4)
-                           (branch-tag (nth rewritten-form 3)))
-                rank '{int 1 long 2 float 3 double 4}]
-            (cond
-              (nil? else-tag) then-tag
-              (nil? then-tag) else-tag
-              (= then-tag else-tag) then-tag
-              (and (rank then-tag) (rank else-tag))
-              (if (>= (rank then-tag) (rank else-tag)) then-tag else-tag)
-              :else (or (promote-tag then-tag else-tag) then-tag else-tag)))
+                                       (when (symbol? b) (type-env-tag type-env b))))]
+            (some->> (value-branches rewritten-form) seq (map branch-tag) join-tags))
 
            ;; Devirtualized call (a var) — or a Java static method (Class/method)
           (and (symbol? head) (not= '.invk head))
@@ -1334,15 +1325,18 @@ stable physical-leaf order on every backend."}
    (when-let [t (when (and (seq? init) (contains? types/primitive-info (first init)))
                   (first init))]
      (trace-inferred sym t :cast))
-   ;; Long-returning clojure.core op (quot/rem/mod/bit-*/count/alength) — an
+   ;; Long-returning clojure.core op (bit-*/count/alength) — an
    ;; integer index/counter binding. infer-expr-tag already classifies these; the
-   ;; binder must too, else a `(quot in 32)` block-count local stays untagged and
+   ;; binder must too, else an `(alength xs)` count local stays untagged and
    ;; the GPU C emitter defaults it to the kernel's float element type (wrong for
    ;; index arithmetic). Stamps :raster.type/tag long (never Clojure :tag —
    ;; compute-binding-hint drops primitives).
    (when-let [t (when (and (seq? init) (contains? long-returning-core-ops (first init)))
                   'long)]
      (trace-inferred sym t :long-op))
+   (when-let [t (when (and (seq? init) (contains? integer-division-ops (first init)))
+                  (infer-expr-tag init type-env (or source-ns *ns*)))]
+     (trace-inferred sym t :integer-division))
    ;; Array allocation — cheap structural check
    (when-let [t (when (and (seq? init) (contains? alloc-sym->array-tag (first init)))
                   (get alloc-sym->array-tag (first init)))]
@@ -1800,24 +1794,7 @@ stable physical-leaf order on every backend."}
                        (:tag (meta v))))
                  (catch Exception _ nil))
             (= 'if head)
-            (let [[_ _test then-branch else-branch] expr
-                  recur? (fn [f] (and (seq? f) (= 'recur (first f))))
-                  then-tag (when (and then-branch (not (recur? then-branch)))
-                             (infer-arg-tag then-branch env))
-                  else-tag (when (and else-branch (not (recur? else-branch)))
-                             (infer-arg-tag else-branch env))]
-              (cond
-                (nil? then-tag) else-tag
-                (nil? else-tag) then-tag
-                (= then-tag else-tag) then-tag
-                (and (contains? #{'double 'float 'long 'int} then-tag)
-                     (contains? #{'double 'float 'long 'int} else-tag))
-                (cond
-                  (or (= then-tag 'double) (= else-tag 'double)) 'double
-                  (or (= then-tag 'float) (= else-tag 'float))
-                  (if (or (= then-tag 'long) (= else-tag 'long)) 'double 'float)
-                  :else 'long)
-                :else (or then-tag else-tag)))
+            (some->> (value-branches expr) seq (map #(infer-arg-tag % env)) join-tags)
             (= 'do head)
             (when-let [last-expr (last (rest expr))]
               (infer-arg-tag last-expr env))
@@ -1846,14 +1823,9 @@ stable physical-leaf order on every backend."}
                   type-arg (nth (rest expr) arg-idx nil)]
               (when type-arg (infer-arg-tag type-arg env)))
             (descriptor/scalar-op? head)
-            (let [arg-tags (keep #(infer-arg-tag % env) (rest expr))]
-              (cond
-                (descriptor/alength-op? head) 'long
-                (some #{'double} arg-tags) 'double
-                (some #{'float} arg-tags) 'float
-                (some #{'long} arg-tags) 'long
-                (empty? arg-tags) nil
-                :else 'long))
+            (if (descriptor/alength-op? head)
+              'long
+              (arithmetic-tag head (map #(infer-arg-tag % env) (rest expr))))
             (= 'new head) (when-let [cls-sym (second expr)] (symbol (str cls-sym)))
             ;; Constructor sugar (ClassName. args) → the class name. The guard
             ;; must EXCLUDE the degenerate dot heads that also end in ".":

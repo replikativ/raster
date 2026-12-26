@@ -218,9 +218,10 @@
       primal tag is PRESENT — absent tags leave the emission untouched.
    2. RHS: resolve fully-tagged backward calls at emission
       (resolve-emitted-expr), threading earlier tagged LHS syms as env.
-   3. RHS call forms get the binding's tag as :raster.type/tag when known,
-      so downstream consumers (walker signature-result-tag,
-      resolve-generic-deftm-calls) read it instead of re-deriving.
+   3. An RHS call is projected to the binding's tag: a rule computes at the
+      promoted type of the cotangent and the primals, and the tag alone is
+      no proof of the value's carrier. The projection is the identity when
+      the call already has that type.
   Returns [bindings' grad-syms']."
   [new-bindings actual-params grad-syms]
   (let [;; Positional Π map for RETURNED grad syms still untagged; a sym
@@ -244,10 +245,11 @@
                      (let [s (stamp-sym s)
                            t (when (symbol? s) (:raster.type/tag (meta s)))
                            e (resolve-emitted-expr e env)
-                           e (if (and t (seq? e)
-                                      (nil? (:raster.type/tag (meta e))))
-                               (vary-meta e assoc :raster.type/tag t)
-                           e)
+                           own (when (seq? e)
+                                 (or (:raster.type/tag (meta e))
+                                     (inference/infer-arg-tag e env)))
+                           e (cond-> e own (vary-meta assoc :raster.type/tag own))
+                           e (if (and t (seq? e)) (tangent/project-expr t e) e)
                            ;; Preserve result facts of earlier intermediate
                            ;; expressions for subsequent call selection. This
                            ;; uses the compiler's existing inference, not the

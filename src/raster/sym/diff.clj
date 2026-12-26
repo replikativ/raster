@@ -208,7 +208,8 @@
         ;; --- Conditional ---
         (= 'if op)
         (let [[test then else] args]
-          (list 'if test (diff then var-sym) (when else (diff else var-sym))))
+          (cond-> (list 'if test (diff then var-sym))
+            (= 3 (count args)) (concat [(diff else var-sym)])))
 
         ;; --- FMA: fma(a,b,c) = a*b + c ---
         (contains? #{'fma 'raster.math/fma 'Math/fma} op)

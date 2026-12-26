@@ -35,7 +35,10 @@
   (testing "Int8 mixed with a wider type widens to that type (never stays int8)"
     (is (= 15 (rn/+ (int8 10) (long 5))))
     (is (= -3 (rn/+ (int8 -8) (long 5))))
-    (is (= 30 (rn/* (int8 6) (long 5))))))
+    (is (= 30 (rn/* (int8 6) (long 5)))))
+  (testing "and to the floating types"
+    (is (= 5.0 (rn/+ (int8 2) 3.0)))
+    (is (= (float 1) (rn/+ (int8 -2) (float 3))))))
 
 (deftest int8-widening-dot-interpreted
   (testing "int8×int8 → i64 accumulate matches reference (interpreted)"

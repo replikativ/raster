@@ -51,6 +51,22 @@
       (host-op x y)
       (op px py))))
 
+(defn- extremum
+  "Clojure's min or max of the operands, which compares them exactly, at the
+  type both promote to. Without a rule that is the type of their sum, except
+  for ratios, which stay as they are."
+  [op host-op x y]
+  (promoted op
+            (fn [x y]
+              (let [z (host-op x y)]
+                (cond
+                  (or (identical? (class x) (class y)) (ratio? x) (ratio? y)) z
+                  (or (float? x) (float? y)) (double z)
+                  (or (decimal? x) (decimal? y)) (bigdec z)
+                  (and (integer? x) (integer? y)) (bigint z)
+                  :else z)))
+            x y))
+
 ;; ================================================================
 ;; Keep primitive semantics attached to the exact methods that establish
 ;; them. A later overload, even with identical tags, is a different method.
@@ -125,7 +141,24 @@
 (deftm / [x :- Double, y :- Double] :- Double (clojure.core// x y))
 (deftm / [x :- Float, y :- Float] :- Float (float (clojure.core// x y)))
 (deftm / [x :- Integer, y :- Integer] :- Double (clojure.core// (double x) (double y)))
-(deftm / [x :- Number, y :- Number] :- Number (promoted / clojure.core// x y))
+
+(defn- integer-quotient
+  "x / y of two integers as a Double. Beyond the range of Double it is the
+  exact quotient that is converted."
+  [x y]
+  (let [dx (double x) dy (double y)]
+    (if (or (clojure.core/zero? dy) (and (Double/isFinite dx) (Double/isFinite dy)))
+      (clojure.core// dx dy)
+      (double (clojure.core// x y)))))
+
+(defn- quotient
+  "x / y for operands without a method of their own."
+  ([x] (if (integer? x) (integer-quotient 1 x) (clojure.core// x)))
+  ([x y] (if (and (integer? x) (integer? y))
+           (integer-quotient x y)
+           (promoted / clojure.core// x y))))
+
+(deftm / [x :- Number, y :- Number] :- Number (quotient x y))
 
 ;; ================================================================
 ;; Promotion-only fallbacks for non-Number types (defvalue types)
@@ -134,23 +167,16 @@
 ;; ================================================================
 
 (deftm + [x :- Object, y :- Object]
-  (cond
-    ;; Fast path for array types (common in AD backward accumulation)
-    (and (.isArray (class x)) (.isArray (class y))
-         (identical? (class x) (class y)))
-    (redispatch + x y)
-    ;; Promotion path for custom types
-    :else
-    (if-let [[px py] (promote/promote x y)]
-      (if (and (identical? (class px) (class x))
-               (identical? (class py) (class y)))
-        (throw (ex-info (str "No method for + with same-type " (class x))
-                        {:types [(class x) (class y)]}))
-        (redispatch + px py))
-      (throw (ex-info (str "No promotion rule for + with types "
-                           (.getSimpleName (class x)) " and "
-                           (.getSimpleName (class y)))
-                      {:types [(class x) (class y)]})))))
+  (if-let [[px py] (promote/promote x y)]
+    (if (and (identical? (class px) (class x))
+             (identical? (class py) (class y)))
+      (throw (ex-info (str "No method for + with same-type " (class x))
+                      {:types [(class x) (class y)]}))
+      (redispatch + px py))
+    (throw (ex-info (str "No promotion rule for + with types "
+                         (.getSimpleName (class x)) " and "
+                         (.getSimpleName (class y)))
+                    {:types [(class x) (class y)]}))))
 
 (deftm - [x :- Object, y :- Object]
   (if-let [[px py] (promote/promote x y)]
@@ -234,7 +260,7 @@
 (deftm / [x :- Double] :- Double (clojure.core// 1.0 x))
 (deftm / [x :- Float] :- Float (float (clojure.core// 1.0 x)))
 (deftm / [x :- Integer] :- Double (clojure.core// 1.0 (double x)))
-(deftm / [x :- Number] :- Number (host clojure.core// x))
+(deftm / [x :- Number] :- Number (quotient x))
 
 (set-variadic! #'+ :fold)
 (set-variadic! #'* :fold)
@@ -267,7 +293,7 @@
 (deftm min [x :- Double, y :- Double] :- Double (Math/min x y))
 (deftm min [x :- Float, y :- Float] :- Float (Math/min (float x) (float y)))
 (deftm min [x :- Integer, y :- Integer] :- Integer (Math/min (int x) (int y)))
-(deftm min [x :- Number, y :- Number] :- Number (promoted min clojure.core/min x y))
+(deftm min [x :- Number, y :- Number] :- Number (extremum min clojure.core/min x y))
 (deftm min [x :- Long] :- Long x)
 (deftm min [x :- Double] :- Double x)
 (deftm min [x :- Float] :- Float x)
@@ -279,7 +305,7 @@
 (deftm max [x :- Double, y :- Double] :- Double (Math/max x y))
 (deftm max [x :- Float, y :- Float] :- Float (Math/max (float x) (float y)))
 (deftm max [x :- Integer, y :- Integer] :- Integer (Math/max (int x) (int y)))
-(deftm max [x :- Number, y :- Number] :- Number (promoted max clojure.core/max x y))
+(deftm max [x :- Number, y :- Number] :- Number (extremum max clojure.core/max x y))
 (deftm max [x :- Long] :- Long x)
 (deftm max [x :- Double] :- Double x)
 (deftm max [x :- Float] :- Float x)
@@ -297,6 +323,7 @@
   [x :- Double, n :- Double] :- Double (Math/pow x n))
 (deftm pow [x :- Double, n :- Long] :- Double (Math/pow x (double n)))
 (deftm pow [x :- Float, n :- Float] :- Float (float (Math/pow (double x) (double n))))
+(deftm pow [x :- Float, n :- Long] :- Float (float (Math/pow (double x) (double n))))
 
 (deftm fast-pow
   "Fast approximate x^n for x > 0, via 2^(n·log2 x) with degree-5 minimax-fit

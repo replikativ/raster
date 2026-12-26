@@ -22,11 +22,10 @@
             [raster.arrays]
             [raster.types.promote :as promote :refer [register-promote-rule! register-type-tag!]]))
 
-;; Import the integer promotion tags from raster.types.promote's namespace.
-(when-let [c (get (.getMappings (the-ns 'raster.types.promote)) (symbol "TInteger"))]
-  (.importClass (the-ns *ns*) ^Class c))
-(when-let [c (get (.getMappings (the-ns 'raster.types.promote)) (symbol "TLong"))]
-  (.importClass (the-ns *ns*) ^Class c))
+;; Import the promotion tags from raster.types.promote's namespace.
+(doseq [tag '[TInteger TLong TFloat TDouble]]
+  (when-let [c (get (.getMappings (the-ns 'raster.types.promote)) tag)]
+    (.importClass (the-ns *ns*) ^Class c)))
 
 ;; ================================================================
 ;; Int8 value type — stores the signed byte
@@ -80,6 +79,10 @@
   (int (.val x)))
 (deftm raster.types.promote/convert [t :- TLong, x :- Int8] :- Long
   (long (.val x)))
+(deftm raster.types.promote/convert [t :- TFloat, x :- Int8] :- Float
+  (float (.val x)))
+(deftm raster.types.promote/convert [t :- TDouble, x :- Int8] :- Double
+  (double (.val x)))
 
 ;; lattice: Int8 mixed with a wider type widens to that type (never stays int8)
 (register-promote-rule! Int8 Integer Integer)

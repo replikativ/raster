@@ -15,23 +15,38 @@
             [raster.compiler.passes.reverse :as r]
             [raster.compiler.passes.reverse-test :as rt]))
 
-(def ^:private pool
+(def ^:private special
   [0.37 -1.25 -0.0 2.5 ##NaN 1e300 ##-Inf 0.0 -3.75 4.9e-324 ##Inf 0.125 -7.0])
 
-(defn- element [dtype adversarial? j]
-  (let [x (if adversarial? (pool (mod (+ 3 (* 5 j)) (count pool))) (- (* 0.37 (inc j)) 1.1))]
+(def ^:private finite (mapv #(- (* 0.37 %) 1.1) (range 13)))
+
+(def ^:private lane-pool
+  "A pool, shuffled again for every lane."
+  (memoize
+   (fn [adversarial? lane]
+     (let [pool (java.util.ArrayList. ^java.util.Collection (if adversarial? special finite))]
+       (java.util.Collections/shuffle pool (java.util.Random. (* 7919 (inc lane))))
+       (vec pool)))))
+
+(defn- element
+  "Element `lane` of input number `input`. The inputs of a lane take
+  different members of its pool."
+  [dtype adversarial? input lane]
+  (let [pool (lane-pool adversarial? lane) x (pool (mod input (count pool)))]
     (if (= :float dtype) (unchecked-float x) x)))
 
 (defn arguments
-  "Interpreter arguments (vectors) for a program at extent k."
+  "Interpreter arguments (vectors) for a program at extent k. No two
+  inputs have related contents."
   [[_ {:keys [inputs values]}] k adversarial?]
-  (mapv (fn [id]
+  (vec (map-indexed
+        (fn [input id]
           (let [{:keys [dtype shape]} (values id)]
-            (cond (empty? shape) (element dtype adversarial? 1)
+            (cond (empty? shape) (element dtype adversarial? input 0)
                   (= :long dtype) (vec (repeat k 0))
                   :else (let [m (if (symbol? (first shape)) k (first shape))]
-                          (mapv #(element dtype adversarial? %) (range m))))))
-        inputs))
+                          (mapv #(element dtype adversarial? input %) (range m))))))
+        inputs)))
 
 (defn native
   "The arguments as the compiled function takes them."
@@ -42,9 +57,18 @@
             x))
         inputs args))
 
-(defn bits [xs]
-  (mapv #(if (instance? Float %) [:f (Float/floatToRawIntBits %)] [:d (Double/doubleToRawLongBits %)])
-        (flatten (map #(if (or (vector? %) (.isArray (class %))) (vec %) %) xs))))
+(defn number-bits
+  "Carrier and bits of a number. A NaN is any NaN of its carrier: the JVM
+  leaves the sign and payload of a computed one open."
+  [x]
+  (cond (instance? Float x) [:f (Float/floatToIntBits x)]
+        (instance? Double x) [:d (Double/doubleToLongBits x)]
+        :else [:l (long x)]))
+
+(defn bits
+  "The bits of each result: of a number, or of the elements of an array."
+  [xs]
+  (mapv #(if (number? %) (number-bits %) (mapv number-bits %)) xs))
 
 (defn- outputs [program y] (if (= 1 (count (nth program 3))) [y] y))
 

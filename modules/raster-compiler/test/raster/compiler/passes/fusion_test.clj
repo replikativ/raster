@@ -119,7 +119,7 @@
 ;; Map producers. Programs over sizes n and m, inputs x y [n], z [m],
 ;; start [] and idx [n] (long); regions with short operation names.
 
-(def ^:private ops '{+ raster.numeric/+ * raster.numeric/* - raster.numeric/-})
+(def ^:private ops '{+ raster.numeric/+ * raster.numeric/* - raster.numeric/- / raster.numeric//})
 
 (defn- over [extent] {:index 'i :extent extent})
 

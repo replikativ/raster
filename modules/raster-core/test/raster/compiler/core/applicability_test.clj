@@ -15,7 +15,7 @@
         concrete (entry 'long :long)
         methods (app/index-methods [logical concrete])
         table (atom {1 methods})
-        f (dispatch/make-dispatch-fn 'probe table false)]
+        f (dispatch/make-dispatch-fn 'probe table)]
     (with-redefs [app/subtype-registry (atom {Long #{Logical}})]
       (is (identical? concrete (app/exact-method methods [Long])))
       (is (identical? concrete (app/select methods [Long])))

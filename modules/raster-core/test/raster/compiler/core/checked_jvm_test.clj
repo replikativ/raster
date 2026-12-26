@@ -351,7 +351,7 @@
                 (dispatch/make-method-entry '[Logical Logical] (constantly :broad)))
         exact (dispatch/make-method-entry '[long long] +)
         table (atom {2 (app/index-methods [broad exact])})
-        dynamic (dispatch/make-dispatch-fn 'probe table false)
+        dynamic (dispatch/make-dispatch-fn 'probe table)
         linked (#'b/link {:args (:tags exact) :entry exact :table table
                           :owner (me/var-snapshot #'n/+) :subtypes @registry})]
     (with-redefs [app/subtype-registry registry dispatch/subtype-registry registry]

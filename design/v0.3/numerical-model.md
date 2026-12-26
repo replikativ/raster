@@ -65,9 +65,9 @@ known differences.
 ### Literals
 
 Revised 2026-12-25. Precision flows forward: it never depends on how a
-value is used later. Status: decided, not yet implemented. The code at
-`f747da92` infers a literal's carrier from its uses and is replaced by
-[package C1a](package_C1a_consolidation.md).
+value is used later. Status: decided, not yet implemented; the present code
+infers a literal's carrier from its uses and is replaced by
+[package C1a](package_C1a_consolidation.md#step-4-the-literal-pass).
 
 A number literal has no precision of its own. A *literal value* is
 
@@ -99,16 +99,31 @@ with `0.0` in `float`, and no constant widens it.
   the parameter type that all matching methods agree on.
 * A decimal literal value never takes an integer carrier. Beside a `long`
   both become `double`.
-* A constant that is finite and would become infinite in its carrier, or
-  nonzero and would become zero, is refused at compile time.
-* A carry is typed by the least carrier of its typed updates, found by
+* A constant is a number literal or an alias of one. Converting it is
+  checked at compile time: a decimal constant that would become infinite or
+  zero is refused, and an integer constant that its carrier cannot hold
+  exactly is refused (`(n/* x 16777217)` at `float`; `16777217.0` says that
+  rounding is meant). A computed literal value converts at run time like any
+  other value.
+* A comparison converts a literal like any other call: `(n/< x 0.1)` at
+  `float` compares with the `float` nearest to 0.1.
+* Conversion never removes, repeats or reorders an evaluation. In
+  `(n/+ (do (log!) 0.1) x)` the 0.1 is converted and the call to `log!`
+  stays. The pass repairs nothing: a call with a wrong number of arguments
+  or a malformed `let` fails as it would without the pass.
+* A carry is typed by the least carrier of its typed parts, seed and
+  updates, found by
   repeating the forward pass until nothing changes. The order in which
-  carries are listed does not matter.
+  carries are listed does not matter. As in Clojure, a later initial value
+  that names an earlier carry reads the converted value in its slot.
+* A literal `if` or carry with a decimal and an integer part is decimal.
+* More than two operands are nested binary calls, folded from the left or
+  chained, and each binary call decides alone.
 * `(n/+ 0.1 0.2)` meeting a `float` is a `double` sum rounded once. The
   inherited walker adds in `float` and can differ in the last bit. This
   is accepted.
-* When the update types of a carry differ, a typed update is widened to the
-  carry's carrier. Outside promotion this is the only conversion of a
+* When the typed parts of a carry differ, the narrower ones are widened to
+  the carry's carrier. Outside promotion this is the only conversion of a
   typed value.
 * An array operand counts with its element carrier and an index counts for
   nothing: `(aset xs i 0.1)` over `float[]` stores a `float`.
@@ -123,6 +138,8 @@ with `0.0` in `float`, and no constant widens it.
   (`(Math/sqrt 2.0)`), at its JVM type.
 * A literal the pass cannot decide, for instance beside a call without a
   declared result, is refused by the checked route. It is never guessed.
+  The JVM route that is not checked leaves it as written, a `double` or a
+  `long`, and dispatches on it.
 * Host arithmetic inside `deftm` keeps the operand carrier: `(* a b)` over
   `float` is `float`, as the bytecode compiler already computes it. Decided
   2026-12-25. The checked route declines it until the literal pass types it
@@ -164,11 +181,19 @@ Clojure functions keep working, so the operators extend Clojure's:
   doubles, an exception for `quot`, `rem` and `mod`.
 * More than two operands fold from the left, or chain for a comparison.
   `set-variadic!` declares which; dispatch, the compiler and the checker's
-  signatures read the same declaration.
+  signatures read the same declaration. In a `deftm` a fold evaluates like
+  Clojure's inlined `+`: an operand is evaluated just before the call that
+  uses it, so when `a + b` throws, `c` was not evaluated. A chain evaluates
+  all operands first and needs links that return a Boolean; symbolic
+  comparisons are combined explicitly.
 * Comparison never rounds. A `Long` and a `Float` compare as doubles, a
   `Long` and a `BigInt` exactly.
 * `nil` is no value of a parameter the JVM passes as a primitive. A
-  `:- Double` parameter refuses it; it used to receive 0.0.
+  `:- Double` parameter refuses it, and `java.lang.Double` accepts it. A
+  Boolean is no number: `(double false)` throws.
+* A local whose value may be `nil`, `false` or a number, or that comes from
+  an operand of unknown type, has no static type. Calls on it dispatch at
+  run time.
 
 `raster.numeric-host-test` compares both sets of operators over 23 by 23
 values. A generic call from a plain function costs about 100 ns, after 1,400

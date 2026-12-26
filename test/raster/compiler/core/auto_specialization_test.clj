@@ -6,6 +6,13 @@
 
 (defn subject [x] x)
 (defn compiled-subject [x] [:compiled x])
+(def ^:private method (dispatch/make-method-entry ['objects] subject))
+(defn- specialization
+  "The cache key of the method for one element class."
+  [cls]
+  (#'dispatch/specialization-key method cls))
+(defn- request! [cls cache]
+  (#'dispatch/try-auto-specialize! #'subject method cls cache))
 
 (deftest admission-limit-preserves-the-generic-dispatch-result
   (let [entry (dispatch/make-method-entry ['objects] (fn [xs] [:generic (vec xs)]))
@@ -27,14 +34,14 @@
                                                (swap! calls inc)
                                                'compiled-subject)]
         (doseq [cls [String String Long Long Double]]
-          (is (nil? (#'dispatch/try-auto-specialize! #'subject cls cache))))
+          (is (nil? (request! cls cache))))
         (is (= 2 (count @tasks)))
-        (is (= #{String Long} (set (keys @cache))))
+        (is (= (set (map specialization [String Long])) (set (keys @cache))))
         (run! (fn [task] (task)) @tasks)
         (is (= 2 @calls))
         (is (= [:compiled :value]
-               ((#'dispatch/try-auto-specialize! #'subject String cache) :value)))
-        (is (nil? (#'dispatch/try-auto-specialize! #'subject Double cache)))
+               ((request! String cache) :value)))
+        (is (nil? (request! Double cache)))
         (is (= 2 (count @tasks)))))))
 
 (deftest rejected-and-failed-attempts-cannot-grow-the-cache
@@ -46,11 +53,11 @@
               *err* (java.io.StringWriter.)]
       (with-redefs [clojure.core/future-call (fn [task] (swap! tasks conj task) nil)
                     specialize/specialize-fn! (fn [& _] (throw (ex-info "fixture failure" {})))]
-        (#'dispatch/try-auto-specialize! #'subject String cache)
+        (request! String cache)
         ((first @tasks))
-        (is (= {:fn nil :pending? false} (get @cache String)))
-        (#'dispatch/try-auto-specialize! #'subject String cache)
-        (#'dispatch/try-auto-specialize! #'subject Long cache)
+        (is (= {:fn nil :pending? false} (get @cache (specialization String))))
+        (request! String cache)
+        (request! Long cache)
         (is (= 1 (count @tasks)))
         (is (= 1 (count @cache)))))
     (doseq [limit [-1 1.5 nil "2"]]

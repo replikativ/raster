@@ -9,54 +9,108 @@
   [0 7 -3 Long/MAX_VALUE 9007199254740992 0.0 -0.0 2.5 -7.5 0.1 1e19 1e300 ##NaN ##Inf 4.9e-324
    (float 1.1) (float 3) (int 3) (int -2) 10N 9007199254740993N 1.5M nil])
 
+(defn- power [b e] (reduce *' (repeat e b)))
+(def ^:private integers
+  [0 7 -3 Long/MAX_VALUE Long/MIN_VALUE (int 3) (int -2) (int 0) (short 5) (byte -4) (byte 0)
+   0N 10N 9007199254740993N (biginteger 12) (biginteger 0) (power 10N 400) (- (power 10N 399)) (power 2N 1000)])
+
 (def ^:private host-type? #{Long Double clojure.lang.BigInt java.math.BigDecimal})
 (defn- narrow? [x] (or (instance? Float x) (instance? Integer x)))
 
-(defn- outcome [f args]
-  (try (let [x (apply f args)]
-         [(class x) (if (instance? Double x) (Double/doubleToLongBits x) x)])
-       (catch Exception _ :throws)))
+(defn- observed [x] [(class x) (if (instance? Double x) (Double/doubleToLongBits x) x)])
 
-(defn- floating-zero-division? [args]
-  (and (some #(instance? Double %) args) (every? some? args)))
+(defn- outcome [f args]
+  (try (observed (apply f args)) (catch Exception _ :throws)))
 
 (defn- operator [sym] [(ns-resolve 'clojure.core sym) (ns-resolve 'raster.numeric sym)])
 
+(defn- zero-valued? [x] (and (number? x) (== 0 x)))
+
 (deftest the-operators-agree-with-clojure
-  (doseq [op '[+ - * min max mod rem quot < <= > >= == bit-and bit-or bit-xor]
+  (doseq [op '[+ - * mod rem quot < <= > >= == bit-and bit-or bit-xor]
           :let [[host raster] (operator op)]
           a operands b operands
           :when (not-any? narrow? [a b])
           :let [args [a b] expected (outcome host args) actual (outcome raster args)]]
-    (is (or (= expected actual)
-            ;; min and max of mixed operands have the promoted type.
-            (and ('#{min max} op) (not= (class a) (class b))
-                 (vector? expected) (vector? actual)
-                 (== (apply host args) (apply raster args)))
-            ;; Clojure's own compiled and boxed forms differ in the sign of
-            ;; a zero, (- -0.0 0) for example.
-            (and (vector? expected) (vector? actual)
-                 (= Double (first expected) (first actual))
-                 (== 0.0 (apply host args) (apply raster args)))
-            ;; They also differ in whether nil beside a NaN throws.
-            (and (some nil? args) (some #(and (double? %) (Double/isNaN %)) args)
-                 (some #{:throws} [expected actual])))
-        (pr-str op args))))
+    (if (and (= ['- 0] [op b]) (= (observed -0.0) (observed a)))
+      ;; IEEE subtraction, as in Clojure's compiled form. Its boxed form
+      ;; adds the negated operand and loses the sign.
+      (is (= (observed -0.0) actual))
+      (is (= expected actual) (pr-str op args)))))
+
+(def ^:private rank {Integer 0 Long 1 clojure.lang.BigInt 2 java.math.BigDecimal 3 Double 4})
+(def ^:private converter
+  {Integer int Long long clojure.lang.BigInt bigint java.math.BigDecimal bigdec Double double Float float})
+
+(defn- promoted-class [a b]
+  (let [classes [(class a) (class b)]]
+    (cond (apply = classes) (class a)
+          (some #{Float} classes) (if (every? #{Float Integer Long} classes) Float Double)
+          :else (apply max-key rank classes))))
+
+(defn- nil-and-nan?
+  "Clojure returns NaN for nil and NaN. Here nil also fits the reference
+  parameter of a loaded extension such as Dual, whose method then throws."
+  [args]
+  (and (some nil? args) (some #(and (double? %) (Double/isNaN %)) args)))
+
+(deftest extrema-have-the-promoted-class
+  (doseq [op '[min max] :let [[host raster] (operator op)]
+          a operands b operands :let [args [a b] actual (outcome raster args)]]
+    (cond
+      (nil-and-nan? args) (is (contains? #{(observed ##NaN) :throws} actual) (pr-str op args))
+      (some nil? args) (is (= (outcome host args) actual) (pr-str op args))
+      ;; Math.min orders the two zeros; Clojure returns either operand.
+      (and (every? zero-valued? args) (some double? args))
+      (is (and (= Double (first actual)) (== 0.0 (raster a b))) (pr-str op args))
+      :else (let [convert (converter (promoted-class a b))]
+              (is (= (observed (convert (host a b))) actual) (pr-str op args)))))
+  ;; Both operands are compared exactly and only the result is rounded.
+  (is (= [9007199254740992N 9007199254740993N 9007199254740992.0]
+         [(n/min 9007199254740992 9007199254740993N) (n/max 9007199254740992 9007199254740993N)
+          (n/max 9007199254740993N 1.0)]))
+  (is (= [1N 2N 1M 2M 2.0 3.0 1.0]
+         [(n/min 1 2N) (n/min 3 2N) (n/min 1 2M) (n/min 3 2M) (n/max 1.0 2M) (n/max 3.0 2M) (n/min 1 2N 3.0)])))
+
+(defn- quotient [a b]
+  (let [x (double a) y (double b)]
+    (if (or (zero? y) (and (Double/isFinite x) (Double/isFinite y)))
+      (clojure.core// x y)
+      (double (clojure.core// a b)))))
 
 (deftest division
-  (doseq [a operands b operands :when (not-any? narrow? [a b])
+  (testing "two integers of any class"
+    (doseq [a integers b integers]
+      (is (= (observed (quotient a b)) (outcome n// [a b])) (pr-str a b)))
+    (doseq [a integers]
+      (is (= (observed (quotient 1 a)) (outcome n// [a])) (pr-str a)))
+    (is (= [0.5 2.0 0.5 0.25 10.0 1e300 0.0 ##Inf ##-Inf ##Inf]
+           [(n// 1N 2N) (n// 4N 2N) (n// 1N 2) (n// 4N) (n// (power 10N 400) (power 10N 399))
+            (n// (power 10N 400) (power 10N 100)) (n// 3 (power 10N 400)) (n// (power 10N 400) 3)
+            (n// (- (power 10N 400)) 3) (n// (power 10N 400) 0N)])))
+  (doseq [a operands b operands
+          :when (not (or (some narrow? [a b]) (every? integer? [a b])))
           :let [args [a b] expected (outcome / args) actual (outcome n// args)]]
     (cond
-      (every? #(instance? Long %) args)
-      (is (= [Double (Double/doubleToLongBits (clojure.core// (double a) (double b)))] actual) (pr-str args))
       ;; Clojure's compiled division of doubles is IEEE division; only its
       ;; boxed form throws at zero.
-      (and (floating-zero-division? args) (zero? b) (every? #(or (instance? Double %) (instance? Long %)) args))
-      (is (= [Double (Double/doubleToLongBits (clojure.core// (double a) (double b)))] actual) (pr-str args))
-      ;; Beside a NaN, Clojure's compiled form throws and its boxed form
-      ;; does not.
-      (some nil? args) (is (or (= :throws actual) (= expected actual)) (pr-str args))
+      (and (zero-valued? b) (some double? args) (every? #(or (double? %) (int? %)) args))
+      (is (= (observed (clojure.core// (double a) (double b))) actual) (pr-str args))
+      (nil-and-nan? args) (is (contains? #{(observed ##NaN) :throws} actual) (pr-str args))
       :else (is (= expected actual) (pr-str args)))))
+
+(deftm big-quotient [x :- clojure.lang.BigInt y :- Long] :- Object (n// x y))
+(deftm big-minimum [x :- clojure.lang.BigInt y :- Long] :- Object (n/min x y))
+
+(deftest compiled-calls-promote-alike
+  (is (= [2.5 2N 3N] [(big-quotient 5N 2) (big-minimum 3N 2) (big-minimum 3N 4)])))
+
+(deftest arrays-without-a-method-are-refused
+  (doseq [op [n/+ n/- n/* n//]
+          args [[(long-array [1]) (long-array [2])] [(object-array [1]) (object-array [2])]
+                [(double-array [1]) (float-array [2])]]]
+    (is (thrown-with-msg? clojure.lang.ExceptionInfo #"No (method|promotion rule)" (apply op args))))
+  (is (= [3.0] (vec (n/+ (double-array [1]) (double-array [2]))))))
 
 (deftest one-operand
   (doseq [op '[+ - * min max abs zero? pos? neg? even? odd? < == bit-not]
