@@ -79,7 +79,7 @@
   for want of a method leaves later checks with other operands for the call,
   so that note stays."
   [{:keys [form]} n opts step]
-  (loop [state (rule/first-round (mapv #(vector (::depth opts 0) %) (range n))), kept []]
+  (loop [state (rule/first-round (mapv #(str (::depth opts 0) "." %) (range n))), kept []]
     (let [log (volatile! [])
           carries (mapv rule/carry-kind (:carries state))
           types (mapv #(nodes/carry-type % opts) carries)

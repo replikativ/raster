@@ -106,6 +106,7 @@
         array (when like (kind like opts))]
     (cond (nil? like) node
           (element-of array) (nodes/declared node form (:tag array) opts)
+          (:open array) (typed node (nodes/waiting (:open array)))
           :else (do (when (::nodes/with-element node)
                       (note! opts :beside-unknown form (first form) [array (kind node opts)]))
                     (typed (assoc (dissoc node ::nodes/with-element) ::element nil) (nodes/unknown-type :like))))))

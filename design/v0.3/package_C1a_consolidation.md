@@ -93,7 +93,7 @@ would also be described twice. The second attempt is the trial below.
 | --- | --- | --- |
 | 4a (done) | The separate pass with its tests | It was the reference for 4c and is deleted |
 | 4b (done) | One entry from source to walked code: the lazy JIT, `ftm`, `defn*`, both specializers and `compile-aot` all go through `frontend` | `walk-body` has one other caller, which walks code again after AD. No result changed, except that the element specializer expands the macros of a body once instead of twice. A `float` method without a declared result computes in `double` on the JVM, as does its element specialization. 4d changes both together |
-| 4c (done, review open) | `typed-program` in `raster-core`, called by nothing | The [acceptance](typed-program.md#acceptance) of the page. The separate pass is deleted |
+| 4c (done) | `typed-program` in `raster-core`, called by nothing | The [acceptance](typed-program.md#acceptance) of the page. The separate pass is deleted |
 | 4d | The switch, one commit: every route reads the typed program | Findings 2, 3 and 9 closed. Deleted: the literal code of the type-checking extension and the importer, the second check of the checked route, `stage`'s model of the walker, the casts in the typed macros, the loop repair and the method-wide element type of the walker. A map is allocated by the carrier of its body on every route. Root suites and the GPU suites pass |
 | 4e | The remaining forms: `contract`, `stencil!`, and `product-reduce!`, `segmented-fold-map!` and `muladd` in the checked route | None is reported as unknown |
 
@@ -153,10 +153,15 @@ carries it waits for, and the walk over the tree is deleted. A decimal beside
 an integer is no longer taken for a `double` while it may still become a
 `float`, and a decimal default is refused for a field of integers. No library
 method changed.
+A third review found one more missing dependency (`par/map` with `:like`)
+and led to two sharper sentences in the rule: a call waits for all its
+operands, and what checking again may change.
 
 What the switch (4d) has to bring besides the table above:
 
 * The walker reads `letfn*`, which an expanded source contains.
+* A keyword read of a number field throws where the receiver is `nil`. Today
+  the `nil` goes on until something uses it.
 * An `ftm` called as a plain function runs its body unwalked today:
   `reduce!` throws, and a `par/map` over floats returns doubles.
 * The annotations of `jet-const` and three functions of `raster.ga.core` in

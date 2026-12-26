@@ -21,7 +21,7 @@
     ::looked-up  the lexical names that a loop around has looked up
     ::settling?  whether the carries of a loop around are still looked for"
   (:require [clojure.core.typed.util-vars :as vs]
-            [clojure.edn :as edn]
+            [clojure.string :as str]
             [typed.clj.checker.parse-unparse :as prs]
             [typed.cljc.runtime.env :as env]
             [typed.cljc.analyzer.ast :as ast]
@@ -70,7 +70,7 @@
 (defn waiting
   "The type of a value that has none before the carries `names` have."
   [names]
-  (r/-unchecked (symbol "unsettled" (pr-str (sort names)))))
+  (r/-unchecked (symbol "unsettled" (str/join " " (sort names)))))
 
 (defn- class-type [^Class c opts]
   (let [sym (symbol (.getName c))]
@@ -138,7 +138,7 @@
     (cond
       (r/Unchecked? t) (let [reason (:vsym t)]
                          (cond (simple-symbol? reason) {:unknown (keyword reason)}
-                               (some-> reason namespace (= "unsettled")) (rule/unsettled (set (edn/read-string (name reason))))
+                               (some-> reason namespace (= "unsettled")) (rule/unsettled (set (str/split (name reason) #" ")))
                                :else {:unknown :undeclared}))
       (r/Value? t) (let [v (:val t)]
                      (cond (instance? Double v) {:lit :decimal :const v}

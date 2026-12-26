@@ -11,7 +11,7 @@
             [typed.cljc.checker.proposition-rep :as fl]
             [typed.cljc.checker.type-rep :as r]
             [raster.arrays :as ra]
-            [raster.core :refer [deftm ftm]]
+            [raster.core :refer [deftm defvalue ftm]]
             [raster.numeric :as n]
             [raster.par :as par]
             [raster.compiler.core.literal-rule :as rule]
@@ -103,6 +103,8 @@
            (settled '[a b] (fn [[a b]] [[float-kind b] [double-kind (if (= a b) b {:type #{:a}})]]))))
     (is (= [float-kind] (settled '[a] (fn [[a]] [[float-kind (if (:tag a) float-kind a)]])))))
   (is (= [unsettled] (settled '[a] (fn [[a]] [[a]]))))
+  (testing "and the reason is the one of the part"
+    (is (= [{:unknown :call} {:unknown :call}] (settled '[a b] (fn [[a]] [[{:unknown :call}] [a]])))))
   (is (= [{:none true}] (settled '[a] (fn [_] [[{:none true}]])))))
 
 (deftest another-value-has-the-union-of-its-parts
@@ -168,8 +170,16 @@
           (par/reduce h (n/* x (inc i)) j 1 0.0)
           (let [a (par/map [j 1] (n/* x (inc i)))] (ra/aget a 0))
           (let [a (par/map [j 1] (n/* x (inc i)))] (raster.core/reduce! [h 0.0] [a] (n/+ h a)))
-          (let [f (ftm [v :- Double] (n/* x (inc i)))] (f 0.5))]
-   :step '[(try (inc i) (finally s)) (do s (inc i)) (let [u s] (inc i)) (case s 1 (inc i) (inc i)) (if (n/< s 1.0) (inc i) (inc i))]})
+          (let [f (ftm [v :- Double] (n/* x (inc i)))] (f 0.5))
+          (let [a (par/map [j 1] (n/* x (inc i)))] (ra/aget (par/map [j 1] :like a 0.0) 0))
+          (let [^Object j (inc i)] (n/* x j))
+          (of-truth (n/< x i 1))]
+   :step '[(first-of i s) (try (inc i) (finally s)) (do s (inc i)) (let [u s] (inc i)) (case s 1 (inc i) (inc i)) (if (n/< s 1.0) (inc i) (inc i))]})
+
+(defvalue Tally [q :- Long z :- Float])
+(definline first-of [a _] `(inc ~a))
+(definline too-large [a] `(n/* ~a 1e50))
+(deftm of-truth [v :- Boolean] :- Float (n/to-float 1))
 
 (deftest a-carry-waits-for-what-its-value-depends-on
   (doseq [[step sum] (concat (map #(vector '(inc i) %) (:sum in-turn)) (map #(vector % '(n/* x (inc i))) (:step in-turn)))
@@ -181,6 +191,18 @@
       (is (= (programs/exact again) (programs/exact (first (typed-source/source (check again))))) (pr-str form))))
   (testing "also by way of a literal call"
     (is (= {:tag 'float} (:result (check '(loop [i 0 s 0.0 b 16777216.0] (if c (recur (inc i) (n/* x (inc i)) (n/+ s 1.0)) (n/- (n/+ b 1.0) b))))))))
+  (testing "a call waits for every operand"
+    (is (= {:tag 'float} (:result (check '(loop [i 0 s 16777216.0] (if c (recur (n/to-float i) (n/+ s i)) (n/- (n/+ s 1.0) s)))))))
+    (is (= {:tag 'long} (:result (check '(loop [i 0 j 0 b 0] (if c (recur (inc i) (inc j) (if c (inc i) (inc j))) b)))))))
+  (testing "but not where its type is declared"
+    (doseq [form '[(loop [f (ftm [v :- Float] :- Float v) s 16777216.0] (if c (recur f (f s)) (n/- (n/+ s 1.0) s)))
+                   (loop [s 16777216.0] (if c (recur (:z (->Tally k x) s)) (n/- (n/+ s 1.0) s)))]]
+      (is (= {:tag 'float} (:result (check form))) (pr-str form))))
+  (testing "and a constant of an inline function is refused after the loop too"
+    (is (= {:unknown :refused} (:result (check '(loop [a x] (if c (recur a) (too-large x))))))))
+  (testing "whatever the printer is set to"
+    (binding [*print-length* 1, *print-level* 1]
+      (is (= {:tag 'float} (:result (check '(loop [i 0 s 16777216.0] (if c (recur (inc i) (n/* x (inc i))) (n/- (n/+ s 1.0) s)))))))))
   (testing "so its seed is refused at the carrier that it gets"
     (is (= [:constant-range]
            (map :reason (:undecided (check '(loop [i 0 s 1e50] (if c (recur (inc i) (loop [h 0.0] (if (neg? k) (recur (n/* x (inc i))) h))) s)))))))))

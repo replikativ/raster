@@ -131,7 +131,9 @@
 ;; end its waiting, see `next-round`.
 
 (def ^:private number-kind? (some-fn :lit :tag))
-(defn- untyped? [{:keys [unknown open]}] (and unknown (not open)))
+(defn- untyped? "Whether a value has no type, and why is known."
+  [{:keys [unknown]}]
+  (and unknown (not= :unsettled unknown)))
 
 (defn- seen-kind
   "The kind of a number with parts of the kinds `seen`. While the carry is not

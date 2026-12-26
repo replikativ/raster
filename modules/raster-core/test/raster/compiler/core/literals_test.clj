@@ -619,6 +619,7 @@
     (testing "and a decimal one does not fit a field of integers, which stays as it is"
       (let [counted '[o :- Counted]]
         (is (= [:decimal-at-integer] (source counted '(:n o 0.5))))
+        (is (= {:unknown :decimal-at-integer} (:result (convert-in counted nil ['(:n o 0.5)]))))
         (is (= {:tag 'long} (:result (convert-in counted nil ['(:n o 1)])))))))
   (is (= [:beside-unknown] (source x '(n/+ 1.0 (:other/a (->Pair 0.1 0.2) 16777216.0)))))
   (is (= [[Double 16777217.0] []] (run x '(n/+ 1.0 (:other/a (->Pair 0.1 0.2) 16777216.0)) one))))

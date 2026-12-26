@@ -127,9 +127,11 @@ with `0.0` in `float`, and no constant widens it.
      parts of a carry. It makes both `double` if everything open in it
      stays literal, but `(n/+ k a)` is a `float` once `a` is one. So it has no
      type yet either, and such a carry is still open.
-  2. A value *waits* for the open carries its own value is computed from. The
-     value of a statement, of `finally`, of a test or of a name that is not
-     used counts for nothing. When nothing changes any more, open carries are
+  2. A value that has no type yet, or is an open literal, *waits* for open
+     carries: a call for those of all its operands, a collection for those of
+     all its elements, any other form for those of the parts that give its
+     value. Which operand a function uses is not asked. A statement,
+     `finally`, a test or a name that is not used gives no value. When nothing changes any more, open carries are
      *closed*, first those that wait for no other one, and those that wait
      for each other together. One that waits for a carry of a loop around is
      left open, and its value waits for that carry in turn. A closed carry is
@@ -141,10 +143,11 @@ with `0.0` in `float`, and no constant widens it.
      without one. An update that had none in an earlier round only does not.
 
   So the rounds end, and the order in which carries are listed does not
-  matter. Checking the converted program again changes nothing where every
-  generic returns the carrier of its operands or a wider one. Beside one that
-  returns a narrower one it may: a converted carry is evidence from the first
-  round on, and can select another method. As in Clojure, a later initial
+  matter. Checking the converted program again changes nothing, unless a
+  generic has a narrower result where an operand is wider, as with `[Long
+  Long]` to `Double` and `[Long Float]` to `Float`. Then the round in which a
+  value was still narrow counts in the first check and is missing in the
+  second. Such a generic is legal, and the first check decides. As in Clojure, a later initial
   value that names an earlier carry reads the converted value in its slot. A carry that is no
   number has the class its parts share; what one round adds to the structure
   of a type (a function returning a function returning ...) is dropped.
@@ -198,7 +201,9 @@ with `0.0` in `float`, and no constant widens it.
   With a default it is typed like an `if` between the field and the default,
   since a value of a class may be `nil`: a literal default takes the carrier
   of the field. The field itself is not converted, so a decimal default is
-  refused for a field of integers.
+  refused for a field of integers. Without a default the read of a number
+  field is a number, and a receiver that is `nil` is an error there, as when
+  a `nil` is unboxed.
   Anything else is unknown, and a refused constant leaves an unknown value.
 * A macro is expanded once. It sees the lexical names and their hints in
   `&env`. What else a macro reads there is not specified.
