@@ -78,10 +78,12 @@ the release that has the fix. Known today, at 1.4.0:
 | Change | Kind |
 | --- | --- |
 | `case` on a `long`: the Integer keys of `case*` count as never equal, so the arm is skipped as unreachable | Defect |
-| `deref` of an `Unchecked` value fails with "No bounds for x" | Defect |
+| A union drops an `Unchecked` member: `(if c unknown nil)` has the type `nil` | Defect |
+| An `Unchecked` operand selects the first arity of a signature, and makes a predicate true: after `(string? unknown)` the name is a string | Defect |
+| `deref` of an `Any` value fails with "No bounds for x" | Defect |
 | Emitting a map changes the order of its entries, emitting a set drops equal ones | Defect |
-| A supported option for the function that checks a node, and for one step of macro expansion. Raster replaces both through internal keys today | Extension |
-| An option to check unreachable branches | Extension |
+| An option to check branches that count as unreachable | Extension |
+| A supported option for the function that checks a node, and for one step of macro expansion. Raster sets both through internal keys today | Extension |
 
 A patched version is used before a release only when a defect cannot be
 worked around in one place.
@@ -112,8 +114,7 @@ every annotated method, so the checker is no new cost there.
 * Every library method: the numbers and conversions of the separate pass,
   or a difference explained by the numerical model. The pass is then
   deleted.
-* Failures inside the checker over the library: a listed number that only
-  goes down. The trial has 46 methods.
+* Failures inside the checker over the library: none.
 * The type of every binding and call that the tree gives equals the class
   of the value at run time, over generated programs and the hand-written
   methods.

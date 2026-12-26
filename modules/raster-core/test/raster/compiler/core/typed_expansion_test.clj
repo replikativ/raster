@@ -1,15 +1,18 @@
-(ns raster.compiler.core.scoped-expansion-test
-  "`macroexpand/expand-scoped`: macros, lexical names and the forms that stay."
+(ns raster.compiler.core.typed-expansion-test
+  "The expansion of a typed program, read from its source: macros, lexical
+  names and the forms that stay."
   (:require [clojure.test :refer [are deftest is testing]]
             [raster.core :as r :refer [broadcast ftm reduce!]]
             [raster.par :as par]
-            [raster.compiler.core.macroexpand :as mex]))
+            [raster.compiler.core.typed-program :as typed-program]
+            [raster.compiler.core.typed-source :as typed-source]))
 
 (def ^:private here (ns-name *ns*))
 
 (defn- expand
   ([form] (expand form #{}))
-  ([form locals] (mex/expand-scoped form here locals)))
+  ([form locals]
+   (first (typed-source/source (typed-program/check-expression (zipmap locals (repeat nil)) form here)))))
 
 (def ^:private calls (atom []))
 (defmacro noted [x] (swap! calls conj x) x)

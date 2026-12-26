@@ -6,7 +6,7 @@
             [raster.types.promote :as promote]
             [raster.compiler.core.dispatch :as dispatch]
             [raster.compiler.core.inference :as inf]
-            [raster.compiler.core.literals :as literals :refer [carrier? default-carrier fit join-carriers]]
+            [raster.compiler.core.literal-rule :as rule :refer [carrier? default-carrier fit join-carriers]]
             [raster.compiler.core.method-entry :as me]
             [raster.compiler.core.resolved :as ir]
             [raster.compiler.core.source-arithmetic :as source-arithmetic]
@@ -198,12 +198,12 @@
 ;; `long` (integer). A decimal literal never takes an integer carrier.
 
 ;; The carriers, their order and what makes a call a literal value are those
-;; of raster.compiler.core.literals. A kind is a carrier or
+;; of raster.compiler.core.literal-rule. A kind is a carrier or
 ;; {:lit :decimal|:integer}.
 
 (def ^:private class-tags
   "The carrier of a host method's primitive parameter class."
-  (into {} (map (juxt types/tag->java-class identity)) literals/carriers))
+  (into {} (map (juxt types/tag->java-class identity)) rule/carriers))
 
 (defn- lit? [k] (map? k))
 
@@ -259,10 +259,10 @@
 
 (defn- literal-term?
   "A call of literals of kinds ks is itself a literal term
-  (`literals/literal-call?`): `(n/sqrt 2.0)`, `(n/neg-inf-val 0.0)`, but not
+  (`rule/literal-call?`): `(n/sqrt 2.0)`, `(n/neg-inf-val 0.0)`, but not
   a conversion. The term then fits each consumer carrier (`settle`)."
   [var ks]
-  (literals/literal-call? #(call-return var %) ks))
+  (rule/literal-call? #(call-return var %) ks))
 
 (defn- literal-pass
   "One forward pass. `fixed` holds the carriers already decided for literal

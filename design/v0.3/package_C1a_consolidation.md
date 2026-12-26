@@ -84,17 +84,16 @@ places, now settled in the [numerical model](numerical-model.md#literals).
 ### Step 4: the typed program
 
 Decided 2026-12-26, after two attempts. The first was a separate pass from
-source to source, `raster.compiler.core.literals`. It is correct after its
-review, and nothing calls it. It has to infer types itself, beside
-TypedClojure, and most defects of its review came from that second
+source to source. It was correct after its review, and nothing called it. It
+had to infer types itself, beside TypedClojure, and most defects of its review came from that second
 inference: guesses about what a call, a field or a carry holds. Array forms
 would also be described twice. The second attempt is the trial below.
 
 | Slice | Content | Done when |
 | --- | --- | --- |
-| 4a (done) | The separate pass with its tests | It is the reference for 4c and is then deleted |
+| 4a (done) | The separate pass with its tests | It was the reference for 4c and is deleted |
 | 4b (done) | One entry from source to walked code: the lazy JIT, `ftm`, `defn*`, both specializers and `compile-aot` all go through `frontend` | `walk-body` has one other caller, which walks code again after AD. No result changed, except that the element specializer expands the macros of a body once instead of twice. A `float` method without a declared result computes in `double` on the JVM, as does its element specialization. 4d changes both together |
-| 4c | `typed-program` in `raster-core`, called by nothing | The [acceptance](typed-program.md#acceptance) of the page. The separate pass is deleted |
+| 4c (done, review open) | `typed-program` in `raster-core`, called by nothing | The [acceptance](typed-program.md#acceptance) of the page. The separate pass is deleted |
 | 4d | The switch, one commit: every route reads the typed program | Findings 2, 3 and 9 closed. Deleted: the literal code of the type-checking extension and the importer, the second check of the checked route, `stage`'s model of the walker, the casts in the typed macros, the loop repair and the method-wide element type of the walker. A map is allocated by the carrier of its body on every route. Root suites and the GPU suites pass |
 | 4e | The remaining forms: `contract`, `stencil!`, and `product-reduce!`, `segmented-fold-map!` and `muladd` in the checked route | None is reported as unknown |
 
@@ -125,12 +124,29 @@ registered method with a source, and each generic template at `float` and
   wrong there. One differs in the JIT, `par/dot-product`, which is written
   with Clojure's own operators. Given straight to the importer, 44 are
   equal: it does not read the array forms of the tree yet (4d).
-* Not solved: a macro that reads the hint of a local from `&env` gets
-  another answer than in Clojure for a `String`. 4c finds the cause.
 * Part of the advantage in accepted methods needs no new rule. With the
   literals converted, the class of a value-type parameter as its hint and
   the right result type of `unchecked-add-int` and its siblings, today's
   check fails on 552 methods instead of 874.
+
+### Slice 4c
+
+2026-12-26. Nine namespaces, `literal-rule` and `typed-*`, none over 450
+lines. Before the separate pass was deleted, both were compared on 2,483
+library methods and 5,000 generated programs: the same numbers,
+conversions and undecided literals in all of them. Six methods have a
+result type that the pass did not know. No method fails inside the checker.
+Median 4.9 ms per method, 31 s for all.
+
+What the switch (4d) has to bring besides the table above:
+
+* The walker reads `letfn*`, which an expanded source contains.
+* An `ftm` called as a plain function runs its body unwalked today:
+  `reduce!` throws, and a `par/map` over floats returns doubles.
+* The annotations of `jet-const` and three functions of `raster.ga.core` in
+  `tc_extensions.clj` have wrong arities, and the ones for Clojure functions
+  are lost when they load before the first use of the checker. The copies in
+  `typed-annotations` then go.
 
 ## Beside the steps: the operators
 

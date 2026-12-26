@@ -1,0 +1,405 @@
+(ns raster.compiler.core.literal-rule
+  "The rule of design/v0.3/numerical-model.md, \"Literals\", as functions of
+  kinds and signatures. It knows no program, no source and no checker.
+
+  A kind is what is known of a value:
+
+    {:tag t}                          a value of dispatch tag t
+    {:lit :decimal|:integer :const v} a literal value, held as a double or a
+                                      long. `:const` only on a number and on
+                                      a name bound to one
+    {:unknown reason}                 a value without a static type
+    {:none true}                      no value: `recur`, `throw`
+
+  A function's kind holds the `:arities` it declares, {:tags :ret}. A
+  signature is {:tags :ret :definition}: the tags of its parameters, the kind
+  of its result and the method it belongs to."
+  (:require [raster.compiler.core.dispatch :as dispatch]
+            [raster.compiler.core.inference :as inf]
+            [raster.compiler.core.macroexpand :as mex]
+            [raster.compiler.core.source-arithmetic :as arithmetic]
+            [raster.compiler.core.types :as types]))
+
+;; ================================================================
+;; Carriers
+;; ================================================================
+
+(def carriers
+  "The number carriers, each promoting to every later one."
+  (mapv (comp symbol name) arithmetic/carriers))
+
+(def rank
+  "The place of a carrier in `carriers`."
+  (zipmap carriers (range)))
+
+(def converter
+  "The generic that converts a value to a carrier."
+  (into {} (for [c carriers] [c (symbol "raster.numeric" (str "to-" c))])))
+
+(defn carrier? [tag] (contains? rank tag))
+(defn floating? [tag] (contains? '#{float double} tag))
+(defn- integral? [tag] (and (carrier? tag) (not (floating? tag))))
+
+(defn default-carrier
+  "The carrier a literal value of kind k is held and computed at."
+  [k]
+  (if (= :decimal (:lit k)) 'double 'long))
+
+(defn held-carrier
+  "The carrier of a value of kind k, nil when it is no number."
+  [k]
+  (if (:lit k) (default-carrier k) (when (carrier? (:tag k)) (:tag k))))
+
+(defn fit
+  "The carrier a literal value of kind k takes where it meets carrier c: c,
+  but a decimal beside an integer makes both `double`."
+  [k c]
+  (if (and (= :decimal (:lit k)) (integral? c)) 'double c))
+
+(defn join-carriers
+  "The one tag of `tags`, or the carrier their carriers promote to."
+  [tags]
+  (let [tags (distinct tags)]
+    (cond (= 1 (count tags)) (first tags)
+          (and (seq tags) (every? carrier? tags)) (apply max-key rank tags))))
+
+(defn joint
+  "The kind of literal values taken together: decimal when one of them is."
+  [kinds]
+  {:lit (if (some #(= :decimal (:lit %)) kinds) :decimal :integer)})
+
+(defn element-of
+  "The tag of the elements of an array of this kind."
+  [kind]
+  (types/primitive-array-element-types (:tag kind)))
+
+(defn operand-carrier
+  "The carrier the typed operands of a call promote to. An array counts with
+  its elements, and an integer beside an array is an index."
+  [kinds]
+  (let [scalars (filter carrier? (map :tag kinds))
+        elements (filter carrier? (keep element-of kinds))]
+    (join-carriers (if (seq elements) (concat elements (filter floating? scalars)) scalars))))
+
+(defn join-kinds
+  "The kind of the parts of a carry or `if`: literal while all of them are,
+  else the carrier the typed ones promote to."
+  [kinds]
+  (let [parts (map #(dissoc % :const) (remove :none kinds))
+        literals (filter :lit parts)
+        others (distinct (remove :lit parts))
+        c (join-carriers (map :tag others))]
+    (cond (empty? parts) {:none true}
+          (some :unknown others) (first (filter :unknown others))
+          (empty? others) (joint literals)
+          (and (= 1 (count others)) (empty? literals)) (first others)
+          (carrier? c) {:tag (fit (joint literals) c)}
+          :else {:unknown :parts})))
+
+;; ================================================================
+;; Kinds of tags, classes, values and hints
+;; ================================================================
+
+(def ^:private primitive-tag
+  (into {} (map (fn [[tag c]] [c tag])) types/tag->java-class))
+
+(def ^:private boxed-tag
+  (into {} (map (fn [[tag c]] [c tag])) types/primitive-info))
+
+(defn- open? [tag] (contains? '#{Object java.lang.Object java.lang.Number} tag))
+
+(defn tag-class
+  "The class a dispatch tag names, nil for `Object` and for no class."
+  ^Class [tag]
+  (or (types/tag->java-class tag)
+      (try (let [c (types/tag->check-class tag false)] (when-not (= Object c) c))
+           (catch Exception _ nil))))
+
+(defn- fields-of
+  "The declared fields of a value type, {name tag}."
+  [tag]
+  (get @inf/field-type-registry tag))
+
+(defn tag-kind [tag]
+  (let [tag (get types/boxed->primitive-tag tag tag)]
+    (if (or (nil? tag) (= 'Number tag) (open? tag) (not (or (tag-class tag) (fields-of tag))))
+      {:unknown :undeclared}
+      {:tag tag})))
+
+(defn declared-kind
+  "The kind of a parameter from its annotation and dispatch tag."
+  [annotation tag]
+  (if-let [{:keys [param-tags ret-tag]} (types/annotation->fn-info annotation)]
+    {:tag tag :arities [{:tags param-tags :ret ret-tag}]}
+    (tag-kind tag)))
+
+(defn class-tag
+  "The dispatch tag of a class. A value type has its simple name."
+  [^Class c]
+  (let [simple (symbol (.getSimpleName c))]
+    (cond (primitive-tag c) (primitive-tag c)
+          (and (fields-of simple) (= c (tag-class simple))) simple
+          :else (symbol (.getName c)))))
+
+(defn class-kind
+  "The kind of a value declared to be of class c. A boxed one may be nil."
+  [^Class c]
+  (if (or (boxed-tag c) (= Object c) (= Number c)) {:unknown :undeclared} {:tag (class-tag c)}))
+
+(defn instance-kind
+  "The kind of a value that is an instance of class c."
+  [^Class c]
+  (if-let [tag (boxed-tag c)] {:tag tag} (class-kind c)))
+
+(defn value-kind [v] (if (nil? v) {:tag 'void} (instance-kind (class v))))
+
+(defn hint-kind
+  "The kind a `:tag` hint written in namespace `ns` declares."
+  [ns tag]
+  (let [c (if (class? tag) tag (mex/resolve-head ns tag))]
+    (cond (class? c) (class-kind c)
+          (symbol? tag) (tag-kind tag)
+          :else {:unknown :undeclared})))
+
+(defn class-field
+  "The kind of the public field of class c with this name, nil for none."
+  [^Class c field]
+  (try (class-kind (.getType (.getField c (munge field)))) (catch NoSuchFieldException _ nil)))
+
+(defn field-kind
+  "The kind of field `field` of a value of kind `receiver`."
+  [receiver field]
+  (or (some-> (get (fields-of (:tag receiver)) field) tag-kind)
+      (some-> (:tag receiver) tag-class (class-field field))
+      {:unknown :field}))
+
+(defn key-kind
+  "The kind of the value under keyword k in a value of kind `receiver`: that
+  of the field its type declares under exactly this key."
+  [receiver k]
+  (let [c (some-> (:tag receiver) tag-class)]
+    (if (and (nil? (namespace k))
+             (or (get (fields-of (:tag receiver)) (name k))
+                 (and c (.isAssignableFrom clojure.lang.IRecord c))))
+      (field-kind receiver (name k))
+      {:unknown :key})))
+
+;; ================================================================
+;; Signatures
+;; ================================================================
+
+(defn hinted-arity
+  "The arity a parameter vector with hints declares. Only a primitive hint is
+  a typed parameter. `ret` is the hint that counts where the vector has none."
+  [ns params ret]
+  (let [fixed (take-while #(not= '& %) params)]
+    {:tags (mapv #(let [t (:tag (meta %))] (if ('#{double long} t) t 'Object)) fixed)
+     :least (when-not (= (count fixed) (count params)) (count fixed))
+     :ret (:tag (hint-kind ns (or (:tag (meta params)) ret)))}))
+
+(defn arity-signature
+  "The signature of the one of `arities` that takes n operands, those of a
+  rest parameter with a tag each. nil when there is none."
+  [arities n definition]
+  (when-let [{:keys [tags least ret]}
+             (or (first (filter #(and (nil? (:least %)) (= n (count (:tags %)))) arities))
+                 (first (filter #(and (:least %) (<= (:least %) n)) arities)))]
+    {:tags (if least (vec (repeat n 'Object)) tags) :ret (tag-kind ret) :definition definition}))
+
+(defn- executable-signatures [ms n ret]
+  (for [^java.lang.reflect.Executable m ms :when (= n (.getParameterCount m))]
+    {:tags (mapv #(or (boxed-tag %) (class-tag %)) (.getParameterTypes m)) :ret (ret m) :definition m}))
+
+(defn method-signatures
+  "The signatures of the methods of class c with this name and n parameters."
+  [^Class c method static? n]
+  (vec (executable-signatures
+        (filter (fn [^java.lang.reflect.Method m]
+                  (and (= method (.getName m)) (not (.isBridge m))
+                       (= static? (java.lang.reflect.Modifier/isStatic (.getModifiers m)))))
+                (.getMethods c))
+        n (fn [^java.lang.reflect.Method m] (class-kind (.getReturnType m))))))
+
+(defn constructor-signatures [^Class c n]
+  (executable-signatures (.getConstructors c) n (constantly {:tag (class-tag c)})))
+
+(defn- template-tags
+  "The parameter tags of a parametric template at operands of `kinds`. A
+  variable that only literal values reach takes their fit at c."
+  [{:keys [type-var-list annotations] :as template} kinds c]
+  (let [tvs (set type-var-list)]
+    (when-let [bound (dispatch/type-bindings annotations kinds tvs)]
+      (let [open? (fn [[a k]] (and (tvs a) (:lit k) (not (contains? bound a))))
+            met (group-by first (filter open? (map vector annotations kinds)))
+            fits (for [[v pairs] met :let [k (joint (map second pairs))]]
+                   [v (fit k (or c (default-carrier k)))])]
+        (:tags (dispatch/template-signature template (into bound fits)))))))
+
+(defn- method-tags [v n]
+  (map :tags (get @(:raster.core/dispatch-table (meta v)) n)))
+
+(defn takes-operands?
+  "Whether the generic in v has a method or a template for n operands."
+  [v n]
+  (boolean (or (seq (method-tags v n)) (seq (dispatch/parametric-templates (symbol v) n)))))
+
+(defn- generic-signatures [v kinds c]
+  (let [n (count kinds)]
+    (for [tags (concat (method-tags v n)
+                       (keep #(template-tags % kinds c) (dispatch/parametric-templates (symbol v) n)))]
+      {:tags tags})))
+
+(defn selected-method
+  "What dispatch answers for a call of the generic in v at operands of
+  `kinds`, nil where it has no method or a tag is not known."
+  [v kinds]
+  (let [tags (mapv :tag kinds)]
+    (when (every? some? tags)
+      (dispatch/selected-method (symbol v) kinds (inf/registered-call-selection (symbol v) tags)))))
+
+;; ================================================================
+;; The carriers of a call's literal operands
+;; ================================================================
+
+(defn- accepts?
+  "Whether a parameter of tag p takes an operand of tag `tag`. A generic
+  widens an `int` to `long`; `host` widens every carrier, and its value
+  `:only` converts any, as for a method without overloads. `Number` takes no
+  carrier here: a method for numbers in general is not a method at the
+  operands' carriers."
+  [host p tag]
+  (cond (or (nil? p) (open? p) (= p tag)) true
+        (and (carrier? p) (carrier? tag)) (case host
+                                            :only true
+                                            :overloaded (<= (rank tag) (rank p))
+                                            nil (= '[int long] [tag p]))
+        (carrier? tag) false
+        :else (dispatch/accepts-tag? p tag)))
+
+(defn- takes? [match {:keys [tags]} operands]
+  (every? true? (map #(or (nil? %2) (match %1 %2)) tags operands)))
+
+(defn- choose
+  "The carrier of each literal operand (nil for the others) in one of
+  `signatures`: its fit at c where a method has it, else the parameter all
+  matching methods agree on. Methods whose parameters are the typed operands'
+  tags hide the others. Beside an unknown operand all methods must agree.
+  `open` is the carrier for an `Object` parameter: `:meet` or `:hold`."
+  [signatures kinds c {:keys [open host]}]
+  (let [operands (map :tag kinds)
+        matching (filter #(takes? (partial accepts? host) % operands) signatures)
+        exact (filter #(takes? = % operands) matching)
+        held (default-carrier (joint kinds))
+        wish (fn [k] (fit k (or c held)))
+        cell (fn [p k]
+               (cond (not (:lit k)) :other
+                     (carrier? p) (when (= p (fit k p)) p)
+                     (or (open? p) (= 'Number p)) (if (= :hold open) (default-carrier k) (wish k))))
+        rows (distinct (filter #(every? some? %)
+                               (map #(mapv cell (:tags %) kinds) (or (seq exact) matching))))
+        row (when (seq rows)
+              (apply mapv (fn [k & column]
+                            (cond (some #{(wish k)} column) (wish k)
+                                  (apply = column) (first column)))
+                     kinds rows))]
+    (when (and (some #{row} rows) (or (= 1 (count rows)) (not-any? :unknown kinds)))
+      (mapv #(when (carrier? %) %) row))))
+
+(defn- operand-tags
+  "The carriers operands of `kinds` are converted to in a call with one of
+  the signatures that `signatures-at` gives at kinds and their carrier, nil
+  where that is not decided. A decimal beside an integer makes both `double`
+  where no method takes them as they are."
+  [signatures-at kinds options]
+  (let [c (operand-carrier kinds)
+        pick (fn [kinds c] (choose (signatures-at kinds c) kinds c options))
+        tags (pick kinds c)
+        widen? (and (integral? c) (some #(= :decimal (:lit %)) kinds)
+                    (not= tags (mapv #(when (:lit %) (fit % c)) kinds))
+                    (not-any? :unknown kinds) (not-any? element-of kinds))
+        wide (map #(if (carrier? (:tag %)) {:tag 'double} %) kinds)]
+    (or (when widen?
+          (some->> (pick wide 'double) (mapv #(or %2 (:tag %1)) wide)))
+        tags)))
+
+(defn- decide
+  "The decision about a call: the `:tags` its operands are converted to, the
+  `:kind` of its value and the selected `:definition`, or the `:reason` why
+  it is open. `answer` gives the kind and definition for operands of given
+  kinds, nil where the call has no method for them."
+  [signatures-at kinds options answer]
+  (let [c (operand-carrier kinds)
+        literal? (some :lit kinds)
+        tags (when literal? (operand-tags signatures-at kinds options))
+        found (when (or tags (not literal?))
+                (answer (mapv #(if %1 {:tag %1} %2) (or tags (repeat nil)) kinds)))
+        decimal-at-integer? (fn [k p] (and (= :decimal (:lit k)) (or (integral? c) (integral? p))))]
+    (cond found (assoc found :tags tags)
+          (some :unknown kinds) {:reason :beside-unknown}
+          (some #(some true? (map decimal-at-integer? kinds (:tags %))) (signatures-at kinds c))
+          {:reason :decimal-at-integer}
+          :else {:reason :no-method})))
+
+(defn literal-call?
+  "Whether a call of literal values of `kinds` is one itself: its generic
+  returns the operands' carrier at every carrier they all fit. `return`
+  gives the result tag at a vector of tags."
+  [return kinds]
+  (let [cs (filter (fn [c] (every? #(= c (fit % c)) kinds)) carriers)]
+    (boolean (and (seq kinds) (every? :lit kinds) (seq cs)
+                  (every? #(= % (return (vec (repeat (count kinds) %)))) cs)))))
+
+(defn generic-decision
+  "The decision about a call of the generic in v (`decide`), for which
+  `select` answers as `selected-method` does. A call of literal values that is
+  one has a literal `:kind`. One whose operands are all numbers or arrays
+  needs a method at their carriers, or one for numbers in general that
+  declares its result."
+  [v kinds select]
+  (let [number? #(or (carrier? (:tag %)) (element-of %))]
+    (if (literal-call? #(:return-tag (select (mapv tag-kind %))) kinds)
+      (let [k (joint kinds)]
+        {:kind k :definition (:definition (select (map (constantly {:tag (default-carrier k)}) kinds)))})
+      (decide #(generic-signatures v %1 %2) kinds {:open :meet}
+              (fn [kinds]
+                (let [{:keys [tags return-tag definition]} (select kinds)
+                      kind (tag-kind return-tag)]
+                  (when-not (and (:unknown kind) (some (comp carrier? :tag) kinds) (every? number? kinds)
+                                 (or (nil? tags) (some #{'Number} tags)))
+                    {:kind kind :definition definition})))))))
+
+(defn signature-decision
+  "The decision about a call with one of `signatures` (`decide`), those of a
+  host method, a constructor or a typed function. Several methods that may
+  take the operands and disagree leave the value unknown."
+  [signatures kinds]
+  (let [host (if (next signatures) :overloaded :only)]
+    (decide (constantly signatures) kinds {:open :hold :host host}
+            (fn [kinds]
+              (let [operands (map :tag kinds)
+                    accepted (filter #(takes? (partial accepts? host) % operands) signatures)
+                    classes (fn [tags] (map #(or (some-> % tag-class) %) tags))
+                    possible (or (seq (filter #(= (classes operands) (classes (:tags %))) accepted)) accepted)
+                    [ret & others] (distinct (map :ret possible))]
+                (cond-> {:kind (if (and ret (empty? others)) ret {:unknown :host-method})}
+                  (= 1 (count possible)) (assoc :definition (:definition (first possible)))))))))
+
+(defn arithmetic-decision
+  "The decision about a call of the host arithmetic `method`: literal
+  operands meet the typed ones as in a generic call, and the result is the
+  bytecode compiler's. Beside an unknown operand it has a reason, and the
+  kind of its value where any operand gives the same."
+  [method kinds]
+  (let [c (or (operand-carrier kinds) (when (every? :lit kinds) (default-carrier (joint kinds))))
+        ;; A method for one carrier takes a decimal beside an integer when both are `double`.
+        widen? (and c (= :operand (:result (arithmetic/host-methods method)))
+                    (some #(= :decimal (:lit %)) kinds))
+        tags (mapv #(cond (:lit %) (if c (fit % c) (default-carrier %))
+                          (and widen? (carrier? (:tag %))) (fit (joint kinds) (:tag %))
+                          :else (:tag %))
+                   kinds)
+        result (arithmetic/host-result method (map #(some-> % name keyword) tags))
+        kind (case result nil {:unknown :operand} :bool {:tag 'boolean} {:tag (symbol (name result))})]
+    (if (and (some :lit kinds) (some :unknown kinds))
+      {:reason :beside-unknown :kind kind}
+      {:tags (mapv #(when (carrier? %) %) tags) :kind kind})))

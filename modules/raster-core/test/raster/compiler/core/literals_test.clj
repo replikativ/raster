@@ -1,6 +1,6 @@
 (ns raster.compiler.core.literals-test
-  "The literal pass against design/v0.3/numerical-model.md, \"Literals\".
-  Converted source is compared as printed, or evaluated by Clojure."
+  "The literal rule of design/v0.3/numerical-model.md, \"Literals\", in typed
+  programs. Converted source is compared as printed, or evaluated by Clojure."
   (:require [clojure.test :refer [are deftest is testing]]
             [clojure.walk :as walk]
             [raster.arrays :as ra]
@@ -9,8 +9,10 @@
             [raster.par :as par]
             [raster.types.promote :as promote]
             [raster.compiler.core.dispatch :as dispatch]
-            [raster.compiler.core.literals :as literals]
-            [raster.compiler.core.macroexpand :as mex]
+            [raster.compiler.core.literal-rule :as rule]
+            [raster.compiler.core.typed-calls :as typed-calls]
+            [raster.compiler.core.typed-program :as typed-program]
+            [raster.compiler.core.typed-source :as typed-source]
             [raster.compiler.core.types :as types])
   (:import [clojure.lang ArityException]))
 
@@ -32,12 +34,18 @@
                            :else x))
                    form)))
 
+(defn- convert
+  "A checked method with its converted `:body`."
+  [method]
+  (let [program (typed-program/check-program method)]
+    (assoc program :body (typed-source/source program))))
+
 (defn- convert-in [params ret body]
   (let [{:keys [params annotations]} (types/parse-typed-params params)
         method {:params params :annotations annotations
                 :tags (types/extract-tags params annotations) :ret ret :body body :ns here}
-        converted (literals/convert method)
-        again (literals/convert (assoc method :body (:body converted)))]
+        converted (convert method)
+        again (convert (assoc method :body (:body converted)))]
     (is (= (shown (:body converted)) (shown (:body again))) "converting twice changes nothing")
     converted))
 
@@ -293,17 +301,17 @@
 
 (deftest the-carriers-are-the-promotion-lattice
   (let [tag (into {} (map (fn [[t c]] [c t])) types/primitive-info)]
-    (doseq [a literals/carriers b literals/carriers]
+    (doseq [a rule/carriers b rule/carriers]
       (is (= (tag (promote/promote-type (types/primitive-info a) (types/primitive-info b)))
-             (literals/join-carriers [a b]))))
-    (is (= (set literals/carriers)
+             (rule/join-carriers [a b]))))
+    (is (= (set rule/carriers)
            (set (filter #(= Double (promote/promote-type (types/primitive-info %) Double))
                         (keys types/primitive-info)))))))
 
 (deftest one-expression
   (is (= '(n/* f0.5 (n/+ a b))
-         (shown (first (:body (literals/convert-expression '{a float b float}
-                                                           '(n/* 0.5 (n/+ a b)) here)))))))
+         (shown (first (typed-source/source (typed-program/check-expression '{a float b float}
+                                                                         '(n/* 0.5 (n/+ a b)) here)))))))
 
 ;; ---- evaluation is kept --------------------------------------------
 
@@ -383,7 +391,7 @@
     (let [method {:params '[x] :annotations '[Float] :tags '[float] :ns here
                   :body '[(loop [i 0 a 0.0] (if (< i 1) (recur (inc i) (n/+ x (tick))) a))]}]
       (is (= '[(loop* [i 0 a f0.0] (if (< i 1) (recur (inc i) (n/+ x f1.0)) a))]
-             (shown (:body (literals/convert method)))))
+             (shown (:body (convert method)))))
       (is (= [:expand] @events)))))
 
 ;; ---- carriers that need the whole form -----------------------------
@@ -685,11 +693,11 @@
               (let [[a b] (map #(symbol (str % depth)) "ab")]
                 (list 'loop [a 0.0 b 1.0] (list 'if 'c (list 'recur b (nested (dec depth))) a)))))
           (walks [depth]
-            (let [calls (atom 0), kept-form mex/kept-form]
-              (with-redefs [mex/kept-form (fn [form ns env]
-                                            (when (= '(n/+ x 0.1) form) (swap! calls inc))
-                                            (kept-form form ns env))]
-                (literals/convert-expression '{x float c boolean} (nested depth) here))
+            (let [calls (atom 0), check-invoke typed-calls/check-invoke]
+              (with-redefs [typed-calls/check-invoke (fn [node opts]
+                                                       (when (= '(n/+ x 0.1) (:form node)) (swap! calls inc))
+                                                       (check-invoke node opts))]
+                (typed-program/check-expression '{x float c boolean} (nested depth) here))
               @calls))]
     (is (= '(loop* [a1 f0.0 b1 f1.0] (if c (recur b1 (n/+ x f0.1)) a1)) (source carried (nested 1))))
     (is (= (walks 2) (walks 3) (walks 8)) "the inner loop sees no carry of an outer one"))
@@ -750,5 +758,5 @@
                     :when ('#{raster.arrays raster.numeric raster.par} (ns-name (the-ns (:source-ns template))))
                     elem '[float double]
                     :let [method (instantiate template elem)
-                          {:keys [undecided result]} (literals/convert method)]]
+                          {:keys [undecided result]} (convert method)]]
                 [v (:tags method) (:ret method) (or (seq (map :reason undecided)) (:tag result))])))))

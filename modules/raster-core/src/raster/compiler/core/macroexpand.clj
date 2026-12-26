@@ -6,10 +6,7 @@
    backend macroexpands at the LAST moment, before emission, turning those into the
    ~12 special forms (`let*`/`loop*`/`case*`/`if`). `clojure.walk/macroexpand-all`
    would strip metadata (the :raster.type/tag, :raster.op/original the backends
-   rely on), so we re-implement it preserving meta.
-
-   `expand-scoped` expands method source with its lexical names, before the
-   walker."
+   rely on), so we re-implement it preserving meta."
   (:refer-clojure :exclude [])
   (:require [raster.compiler.core.typed-macros :as typed-macros]
             [raster.compiler.core.types :as types]
@@ -284,13 +281,6 @@
           (and (symbol? member) (or (= 3 (count form)) (not (.startsWith (name member) "-")))))
       true)))
 
-(defn- local-binding [sym]
-  (let [tag (:tag (meta sym))]
-    (clojure.lang.Compiler$LocalBinding. 0 sym (when (symbol? tag) tag) nil false nil)))
-
-(defn- add-locals [locals syms]
-  (reduce (fn [m s] (assoc (dissoc m s) s (local-binding s))) locals syms))
-
 (defn rebuild-collection
   "The collection literal `form` with `parts` as its element expressions, a
   map's keys and values alternating. They are evaluated in the order of
@@ -308,90 +298,3 @@
     (let [names (repeatedly (count parts) #(gensym "element__"))]
       (list 'let* (vec (interleave names parts))
             (with-meta (if (map? form) (apply array-map names) (set names)) (meta form))))))
-
-(declare expand)
-
-(defn- expand-scope
-  "Expand the parts of a form with scopes. Initializers see the binders
-  before them, or all of them where the scope is recursive."
-  [ns locals {:keys [scopes outer rebuild sequential? rec?]}]
-  (rebuild (mapv (fn [{:keys [binders inits] :as scope}]
-                   (let [inner (add-locals locals binders)
-                         [_ inits] (reduce (fn [[seen out] [b init]]
-                                             [(cond-> seen sequential? (add-locals [b]))
-                                              (conj out (expand ns (if rec? inner seen) init))])
-                                           [locals []] (map vector binders inits))]
-                     (-> scope
-                         (assoc :inits inits)
-                         (update :body #(mapv (partial expand ns inner) %)))))
-                 scopes)
-           (mapv (partial expand ns locals) outer)))
-
-(defn- expand-case
-  "The test, the default and each arm once: a clause of several constants
-  holds the same arm several times."
-  [ns locals [head test shift mask default clauses & more]]
-  (let [arms (java.util.IdentityHashMap.)
-        arm (fn [a] (if (.containsKey arms a)
-                      (.get arms a)
-                      (let [out (expand ns locals a)] (.put arms a out) out)))]
-    (list* head (expand ns locals test) shift mask (expand ns locals default)
-           (into (empty clauses) (map (fn [[k [constant a]]] [k [constant (arm a)]])) clauses) more)))
-
-(defn- expand-special [ns locals [head a b & more :as form]]
-  (let [ex (partial expand ns locals)]
-    (case head
-      (quote var import* def deftype*) form
-      (let* loop* letfn* reify* catch) (expand-scope ns locals (form/scope-info form))
-      fn* (expand-scope ns (cond-> locals (symbol? a) (add-locals [a])) (form/scope-info form))
-      case* (expand-case ns locals form)
-      new (list* head a (map ex (nnext form)))
-      . (if (and (seq? b) (empty? more))
-          (list head (ex a) (list* (first b) (map ex (rest b))))
-          (list* head (ex a) b (map ex more)))
-      (cons head (map ex (rest form))))))
-
-(defn- expand-macro
-  "The form its macro returns, or `form` itself when the macro refuses it."
-  [ns locals v form]
-  (try (let [out (binding [*ns* ns] (apply @v form (not-empty locals) (rest form)))]
-         (if (or (identical? out form) (not (instance? clojure.lang.IObj out)))
-           out
-           (with-meta out (merge (meta out) (meta form)))))
-       (catch Exception _ form)))
-
-(defn- expand-seq [ns locals form]
-  (let [head (first form)
-        same (fn [out] (with-meta (apply list out) (meta form)))
-        v (when-not (contains? locals head) (resolve-head ns head))
-        kept (kept-form form ns locals)]
-    (cond
-      (and (symbol? head) (special-symbol? head))
-      (if (well-formed? form) (same (expand-special ns locals form)) form)
-
-      kept (if-let [scope (:scope kept)] (expand-scope ns locals scope) form)
-
-      (and (var? v) (:macro (meta v)))
-      (let [out (expand-macro ns locals v form)]
-        (if (identical? out form) form (expand ns locals out)))
-
-      :else (same (map (partial expand ns locals) form)))))
-
-(defn- expand [ns locals form]
-  (cond
-    (and (seq? form) (seq form)) (expand-seq ns locals form)
-    (record? form) form
-    (and (coll? form) (not (seq? form)))
-    (rebuild-collection form (doall (map (partial expand ns locals)
-                                         (if (map? form) (mapcat identity form) form))))
-    :else form))
-
-(defn expand-scoped
-  "Expand every macro call of `form` once, in namespace `ns`, where the
-  symbols `locals` are lexical names: a local hides a macro of its name, and
-  a macro sees them in `&env`. The result is the closed core, with
-  `dotimes`, `ftm`, `raster.par` forms and typed macros kept as written and
-  only their parts expanded. A form its macro or compiler would refuse stays
-  as it is. Metadata is kept and quoted data is not touched."
-  [form ns locals]
-  (expand (the-ns ns) (add-locals {} (if (map? locals) (keys locals) locals)) form))

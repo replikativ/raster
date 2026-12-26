@@ -1357,9 +1357,10 @@
 (defn selected-method
   "The method a call of the generic OP selects at OPERANDS (`type-bindings`)
    whose tags are all known: its `:tags`, its `:return-tag`, nil when it
-   declares no result, and in `:selection` whether it is `:registered` or a
-   `:parametric` template. nil when no method takes them. `selection` is the
-   registered method inference selects."
+   declares no result, in `:selection` whether it is `:registered` or a
+   `:parametric` template, and the method entry or the template itself as
+   `:definition`. nil when no method takes them. `selection` is the registered
+   method inference selects."
   [op operands selection]
   (or (when (parametric-priority? selection)
         (when-let [{:keys [template bindings]}
@@ -1369,10 +1370,11 @@
                              ;; A function parameter that names a variable takes any function.
                              (or (names-variable? annotation type-vars)
                                  (accepts-tag? (types/annotation->tag annotation nil) tag)))))]
-          (assoc (template-signature template bindings) :selection :parametric)))
-      (when selection
-        {:tags (:tags selection) :return-tag (:return-tag (:signature selection))
-         :selection :registered})))
+          (assoc (template-signature template bindings) :selection :parametric :definition template)))
+      (when-let [{:keys [tags signature]} selection]
+        {:tags tags :return-tag (:return-tag signature) :selection :registered
+         :definition (first (filter #(= tags (:tags %))
+                                    (get @(:raster.core/dispatch-table (meta (resolve op))) (count tags))))})))
 
 (defn signature-result-tag
   "Derive a result tag from the applicable declared parametric signature.

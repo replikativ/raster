@@ -1,5 +1,5 @@
 (ns raster.compiler.core.literals-generator-test
-  "Random programs through the literal pass, against a small evaluator of
+  "The literals of random typed programs, against a small evaluator of
   the rule of design/v0.3/numerical-model.md, \"Literals\". The evaluator
   works on program trees, decides kinds before anything is printed as
   source, and shares no code with the pass.
@@ -24,7 +24,9 @@
             [raster.core :refer [deftm ftm]]
             [raster.numeric :as n]
             [raster.par :as par]
-            [raster.compiler.core.literals :as literals]))
+            [raster.compiler.core.typed-program :as typed-program]
+            [raster.compiler.core.typed-source :as typed-source]
+            [raster.compiler.core.typed-values :as typed-values]))
 
 (def ^:private here (ns-name *ns*))
 (def ^:private parameters '{x :float y :double k :long i :int xs :floats})
@@ -385,7 +387,11 @@
         f (binding [*ns* (the-ns here)] (eval (list* 'fn (:params signature) body)))]
     (outcome #(apply f (map (arguments) (:params signature))))))
 
-(defn- convert [form] (literals/convert (assoc signature :body [form] :ns here)))
+(defn- convert-body [body]
+  (let [program (typed-program/check-program (assoc signature :body body :ns here))]
+    (assoc program :body (typed-source/source program))))
+
+(defn- convert [form] (convert-body [form]))
 
 (def ^:private reported
   "The refusals of the rule that the pass notes. A program whose types do
@@ -398,13 +404,18 @@
   (let [{[out] :body :keys [result]} (convert (list 'par/map '[j 2] form))]
     [(:raster.type/element (meta out)) (:tag result)]))
 
+(defn- the-rule
+  "What the evaluator makes of a program: its `:kind`, or why it `:stopped`."
+  [t]
+  (attempt #(typed t (update-vals parameters (fn [c] {:kind c})))))
+
 (defn- check-program
   "What the rule says of a program, and nil or how the pass differs."
   [t]
   (let [form (source t)
         {:keys [body undecided result]} (convert form)
         reasons (set (map :reason undecided))
-        rule (attempt #(typed t (update-vals parameters (fn [c] {:kind c}))))
+        rule (the-rule t)
         fail (fn [what & data] {:what what :form form :body body :undecided undecided :data data})]
     (cond
       (:stopped rule)
@@ -427,7 +438,7 @@
                (not= result (if (literal? (:kind rule)) {:lit (:kind rule)} {:tag carrier}))
                (fail :result (:kind rule) result)
                (not= elements (element-kinds form)) (fail :elements elements (element-kinds form))
-               (not= (exact body) (exact (:body (literals/convert (assoc signature :body body :ns here)))))
+               (not= (exact body) (exact (:body (convert-body body))))
                (fail :twice))]))))
 
 (defn- check-programs [seeds change]
@@ -447,3 +458,13 @@
   (let [results (check-programs (range 10000 10200) with-events)]
     (is (empty? (take 3 (keep second results))))
     (is (< 70 (count (filter #(= :decided (first %)) results))))))
+
+(deftest every-binding-and-call-has-the-class-its-type-tells
+  (let [results (for [seed (range 20000 20150)
+                      :let [random (java.util.Random. seed)
+                            t (tree random (+ 2 (.nextInt random 3)) '[x y k i])]
+                      :when (:kind (the-rule t))
+                      :let [form (source t)]]
+                  (assoc (typed-values/wrong-types (convert form) evaluate) :form form))]
+    (is (empty? (take 3 (filter (comp seq :wrong) results))))
+    (is (< 500 (reduce + (map :seen results))))))
