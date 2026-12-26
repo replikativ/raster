@@ -105,7 +105,8 @@ every annotated method, so the checker is no new cost there.
 * An expression costs 15 to 20 times as much to check as in the separate
   pass. A part of a loop is checked again only when the types or the
   propositions of the names it reads have changed, so nested loops stay
-  linear in their depth.
+  linear in their depth. What a part reads is recorded where a name is
+  looked up, and nowhere else.
 
 ## Acceptance
 
@@ -117,5 +118,10 @@ every annotated method, so the checker is no new cost there.
 * Failures inside the checker over the library: none.
 * The type of every binding and call that the tree gives equals the class
   of the value at run time, over generated programs and the hand-written
-  methods.
+  methods. The promise holds for code Raster compiles. Clojure's compiler
+  keeps a `float` loop local as a `double`, so typed code never goes through
+  it once a route reads the tree.
+* Checking the emitted source again gives the same types and no further
+  conversion.
+* The check of a loop with remembered parts equals the check without.
 * No use of the checker outside `typed-program` and the import of its tree.

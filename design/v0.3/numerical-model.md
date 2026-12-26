@@ -100,7 +100,8 @@ with `0.0` in `float`, and no constant widens it.
 * A decimal literal value never takes an integer carrier. Beside a `long`
   both become `double`. This comes before the parameter that all methods
   agree on: with methods only for `[Long Float]` and `[Double Double]`, a
-  call with a `long` and `0.1` takes the second.
+  call with a `long` and `0.1` takes the second. With `[Long Float]` alone
+  all methods agree, and `0.1` becomes a `float`.
 * A constant is a number literal or an alias of one. Converting it is
   checked at compile time: a decimal constant that would become infinite or
   zero is refused, and an integer constant that its carrier cannot hold
@@ -113,14 +114,25 @@ with `0.0` in `float`, and no constant widens it.
   `(n/+ (do (log!) 0.1) x)` the 0.1 is converted and the call to `log!`
   stays. The checker repairs nothing: a call with a wrong number of arguments
   or a malformed `let` fails as it would without the pass.
-* A carry is typed by the least carrier of its typed parts, seed and
-  updates, found by
-  repeating the forward pass until nothing changes. Only the parts of the
-  last pass count: a carrier that an earlier pass assumed is no part. Where
-  no assignment is stable, because a generic returns a narrower carrier for
-  a wider operand, the carry is undecided. The order in which
-  carries are listed does not matter. As in Clojure, a later initial value
-  that names an earlier carry reads the converted value in its slot.
+* A carry is typed by its seed and its updates. The program is checked
+  repeatedly, and in each round all carries take the type of their parts of
+  the round before.
+  1. A carry whose parts are all literal so far is *open*. An open value is
+     no evidence: a call whose operands are open or literal, and which is no
+     literal value itself (`(Math/abs a)`), has no type yet. Beside a typed
+     operand it is a literal like any other, so `(n/+ a x)` is typed by `x`.
+  2. When nothing changes any more, the carries still open are literal
+     values, and the rounds go on from there.
+  3. A carrier only gets wider. A carry that would have to get narrower,
+     because a generic returns a narrower carrier for a wider operand, is
+     undecided. Write its seed at the carrier that is meant.
+
+  So the rounds end, the order in which carries are listed does not matter,
+  and checking the converted program again changes nothing. As in Clojure, a
+  later initial value that names an earlier carry reads the converted value
+  in its slot. A carry that is no number has the class its parts share; what
+  one round adds to the structure of a type (a function returning a function
+  returning ...) is dropped.
 * A literal `if` or carry with a decimal and an integer part is decimal.
   Its integer constant is held as a `double`, exactly or it is refused.
   From there the value is a decimal one, and meeting a `float` rounds it.
@@ -160,10 +172,15 @@ with `0.0` in `float`, and no constant widens it.
   convert. The declared result type and the array given as `:like` declare
   the element type: a literal body takes it, a typed body of another
   carrier is refused. Where the form names a cast (`par/pmap`, `par/map!`),
-  the source asks for that conversion and the cast is the element type.
+  the source asks for that conversion and the cast is the element type,
+  qualified or not. An element type that is no carrier (`short`) is refused
+  as the declared result of a map; store into such an array with `par/map!`.
 * A kind is evidence. What a call returns is known only from the method that
   dispatch selects for it, from a declaration, or from the JVM. A keyword
   read is known only for a field the type declares under exactly that key.
+  With a default it is typed like an `if` between the field and the default,
+  since a value of a class may be `nil`: a literal default takes the carrier
+  of the field.
   Anything else is unknown, and a refused constant leaves an unknown value.
 * A macro is expanded once. It sees the lexical names and their hints in
   `&env`. What else a macro reads there is not specified.
