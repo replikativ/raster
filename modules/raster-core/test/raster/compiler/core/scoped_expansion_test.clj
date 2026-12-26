@@ -61,8 +61,9 @@
              (case a (1 2 3) (noted 2) (noted 3))
              (loop [i (noted 4)] (when (< i 3) (recur (noted 5))))
              {(noted 6) (noted 7)}
-             #{(noted 8)}))
-  (is (= [1 2 3 4 5 6 7 8] (sort @calls))))
+             #{(noted 8) (noted 9)}
+             #{[(noted 10)]}))
+  (is (= (range 1 11) (sort @calls))))
 
 (deftest quoted-data-is-data
   (are [form] (= form (expand form))
@@ -79,7 +80,14 @@
     '(fn* a (when a b))
     '(par/reduce a 0 i)
     '(reduce! [a 0 b 1] [xs] (when a b))
-    '(par/contract out [[i m]] [[k n]] (when a b))))
+    '(par/contract out [[i m]] [[k n]] (when a b))
+    '(try (when a b) (finally c) (catch E e d))
+    '(try (when a b) (finally c) (finally d))
+    '(try (when a b) (catch E))
+    '(try (when a b) (catch E e c) d)
+    '(. (when a b) -field c)
+    '(. (when a b) (method) c)
+    '(. a 1)))
 
 (deftest metadata-stays
   (let [form (with-meta (list 'when 'a (with-meta '(-> b f) {:line 7 :raster.type/tag 'float}))
@@ -96,4 +104,11 @@
     (let [[op bindings m] (expand '{(-> 1 f) a (f 1) b})]
       (is (= 'let* op))
       (is (= '[(f 1) a (f 1) b] (take-nth 2 (rest bindings))))
-      (is (= (partition 2 (take-nth 2 bindings)) (map seq m))))))
+      (is (= (partition 2 (take-nth 2 bindings)) (map seq m)))))
+  (testing "a set holds the expanded parts"
+    (is (= '#{a 1 b} (expand '#{a 1 (-> b)})))
+    (is (= {:line 3} (meta (expand (with-meta '#{a (-> b)} {:line 3})))))
+    (let [[op bindings s] (expand '#{(-> 1 f) (f 1)})]
+      (is (= 'let* op))
+      (is (= '[(f 1) (f 1)] (take-nth 2 (rest bindings))))
+      (is (= (set (take-nth 2 bindings)) s)))))

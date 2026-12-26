@@ -261,19 +261,27 @@
 (defn well-formed?
   "Whether a special form has the shape its compiler takes."
   [[head a & more :as form]]
-  (let [arity? #(and (seq? %) (vector? (first %)) (every? symbol? (first %)))]
+  (let [arity? #(and (seq? %) (vector? (first %)) (every? symbol? (first %)))
+        clause #(when (seq? %) (#{'catch 'finally} (first %)))
+        member (first more)]
     (case head
       (let* loop* letfn*) (and (vector? a) (even? (count a)) (every? simple-symbol? (take-nth 2 a)))
       fn* (let [arities (if (symbol? a) more (rest form))]
             (or (arity? arities) (and (seq arities) (every? arity? arities))))
       reify* (and (vector? a) (every? #(and (seq? %) (symbol? (first %)) (arity? (rest %))) more))
-      catch (and (symbol? a) (simple-symbol? (first more)))
+      try (let [[catches last] (split-with #(= 'catch (clause %))
+                                           (drop-while (complement clause) (rest form)))]
+            (and (every? (fn [[_ c e]] (and (symbol? c) (simple-symbol? e))) catches)
+                 (or (empty? last) (and (= 'finally (clause (first last))) (nil? (next last))))))
       case* (and (<= 7 (count form)) (map? (nth form 5)) (every? vector? (vals (nth form 5))))
       if (<= 3 (count form) 4)
       throw (= 2 (count form))
       set! (= 3 (count form))
       new (symbol? a)
-      . (<= 3 (count form))
+      ;; Field syntax takes no operands.
+      . (if (seq? member)
+          (and (symbol? (first member)) (= 3 (count form)))
+          (and (symbol? member) (or (= 3 (count form)) (not (.startsWith (name member) "-")))))
       true)))
 
 (defn- local-binding [sym]
@@ -293,7 +301,9 @@
     (vector? form) (with-meta (vec parts) (meta form))
     (and (map? form) (apply distinct? (take-nth 2 parts)))
     (with-meta (apply array-map parts) (meta form))
-    (and (set? form) (not-any? coll? parts)) form
+    ;; A set has an order of its own, which matters to calls only.
+    (and (set? form) (apply distinct? parts) (not-any? coll? parts))
+    (with-meta (set parts) (meta form))
     :else
     (let [names (repeatedly (count parts) #(gensym "element__"))]
       (list 'let* (vec (interleave names parts))

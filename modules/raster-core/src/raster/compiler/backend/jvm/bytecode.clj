@@ -1969,7 +1969,7 @@
         :float  (do (.fneg code) :float)
         :double (do (.dneg code) :double)
         (:ref :bool) (do (when (= t :bool) (emit-box-to-ref code t))
-                         (.invokestatic code (ClassDesc/of "clojure.lang.Numbers") "minus"
+                         (.invokestatic code (ClassDesc/of "clojure.lang.Numbers") (source-arithmetic/host-method op)
                                 (MethodTypeDesc/of number-cd (into-array ClassDesc [obj-cd])))
                  :ref)))
 
@@ -2056,7 +2056,7 @@
           ;; Core not= complements general equivalence, including nil and
           ;; collection values. Numeric == instead uses Numbers.equiv.
           (.invokestatic code (ClassDesc/of (if unequal? "clojure.lang.Util" "clojure.lang.Numbers"))
-                         (case op "<" "lt" "<=" "lte" ">" "gt" ">=" "gte" "equiv")
+                         (source-arithmetic/host-method op)
                          (MethodTypeDesc/of Z-cd (into-array ClassDesc [obj-cd obj-cd])))
           (if (= unequal? invert?) (.ifne code label) (.ifeq code label)))
         :int
@@ -2087,7 +2087,7 @@
         input (if (= carrier :float) :double carrier)
         numbers (fn [result cd]
                   (.invokestatic code (ClassDesc/of "clojure.lang.Numbers")
-                                 (case op "rem" "remainder" "quot" "quotient")
+                                 (source-arithmetic/host-method op)
                                  (MethodTypeDesc/of result (into-array ClassDesc [cd cd]))))]
     (when-not (diverge? carrier)
       (when (not= left input)

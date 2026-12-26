@@ -10,6 +10,7 @@
             [raster.types.promote :as promote]
             [raster.compiler.core.dispatch :as dispatch]
             [raster.compiler.core.literals :as literals]
+            [raster.compiler.core.macroexpand :as mex]
             [raster.compiler.core.types :as types])
   (:import [clojure.lang ArityException]))
 
@@ -26,6 +27,7 @@
     (walk/postwalk (fn [x]
                      (cond (instance? Float x) (symbol (str "f" x))
                            (instance? Integer x) (symbol (str "i" x))
+                           (and (double? x) (= "-0.0" (str x))) (symbol "-0.0")
                            (and (symbol? x) (re-find #"__\d+" (name x))) (rename x)
                            :else x))
                    form)))
@@ -434,11 +436,302 @@
   (testing "an integer product keeps its own overflow"
     (is (= [ArithmeticException []] (run x '(n/+ 0.5 (n/* 3037000500 3037000500)) one)))))
 
+;; ---- forms keep their parts ----------------------------------------
+
+(deftest a-conversion-goes-into-the-tail-of-a-typed-value
+  (are [form out] (= out (source '[x :- Float y :- Double k :- Long c :- Boolean] form))
+    '(try k (catch Exception e 0.5))
+    '(try (raster.numeric/to-double k) (catch Exception e 0.5))
+    '(try 0.5 (catch Exception e (log! :caught) k) (finally (log! :end)))
+    '(try 0.5 (catch Exception e (log! :caught) (raster.numeric/to-double k)) (finally (log! :end)))
+    '(if c (do (log! :a) k) 0.5) '(if c (do (log! :a) (raster.numeric/to-double k)) 0.5)
+    '(loop [a 0.1] (if c (recur y) (let [b (log! 1)] x)))
+    '(loop* [a 0.1] (if c (recur y) (let* [b (log! 1)] x)))
+    '(loop [a y] (if c (recur (loop [b x] (if c (recur b) b))) a))
+    '(loop* [a y] (if c (recur (loop* [b x] (if c (recur b) (raster.numeric/to-double b)))) a))
+    '(n/max 0.5 (loop [b k] (if c (recur b) b)))
+    '(n/max 0.5 (loop* [b k] (if c (recur b) (raster.numeric/to-double b)))))
+  (is (= [[Double 1.6777217E7] []]
+         (run '[k :- Long] '(try k (catch Exception e 0.5)) 16777217)))
+  (is (= [[Double 3.0] [:caught :end]]
+         (run '[k :- Long] '(try (if (n/< k 9) (throw (Exception.)) 0.5)
+                                 (catch Exception e (log! :caught) k) (finally (log! :end))) 3))))
+
+(deftest a-chain-keeps-its-operands-and-reasons
+  (are [form] (= [[:constant-inexact nil [:integer 'float]]] (reported xy form))
+    '(< (do (log! :a) x) 16777217 (do (log! :b) y))
+    '(n/< (do (log! :a) x) 16777217 (do (log! :b) y))
+    '(n/< x 16777217)
+    '(n/< 1 x (do (log! :c) 16777217)))
+  (doseq [form '[(< (do (log! :a) x) 16777217 (do (log! :b) y)) (n/< (do (log! :a) x) 16777217 (do (log! :b) y))]]
+    (is (= form (first (:body (convert-in xy nil [form])))))
+    (is (= '{:unknown :refused} (:result (convert-in xy nil [form]))))
+    (is (= [true [:a :b]] (run xy form one 1e9))))
+  (testing "a link beside an unknown value, by its own operands"
+    (is (= '[[:beside-unknown raster.numeric/< [:unknown :integer]]]
+           (reported x '(n/< x (untyped x) 1)))))
+  (is (= [true [1 2 3]] (run x '(< (do (log! 1) 0) (do (log! 2) x) (do (log! 3) 2)) one))))
+
+(deftest a-form-that-cannot-be-rebuilt-stays
+  (are [form failure log]
+       (let [out (run x form one)]
+         (and (= form (first (:body (convert-in x nil [form]))))
+              (= out (written x form one) [failure log])))
+    '(.-a (->Pair 0.1 0.2) (log! 3)) IllegalArgumentException [3]
+    '(. (->Pair 0.1 0.2) -a (log! 3)) IllegalArgumentException [3]
+    '(try 0.0 (finally (log! 2)) (catch Exception e 1.0)) RuntimeException []
+    '(try 0.0 (finally (log! 1)) (finally (log! 2))) RuntimeException []
+    '(try 0.0 (catch Exception)) IllegalArgumentException []))
+
+(deftest statements-stay-in-order
+  (is (= [[Float one] [:a :b :c]] (run x '(do (log! :a) (log! :b) (log! :c) x) one)))
+  (is (= '(do (log! :a) (log! :b) x) (source x '(do (log! :a) (log! :b) x)))))
+
+;; ---- carries -------------------------------------------------------
+
+(def ^:private carried '[x :- Float k :- Long c :- Boolean])
+
+(deftest a-carry-has-only-the-parts-of-the-last-walk
+  (are [form out] (= out (source carried form))
+    '(loop [a 0.0 b 16777216.0] (if c (recur x (n/+ k a)) (n/- (n/+ b 1.0) b)))
+    '(loop* [a f0.0 b f1.6777216E7] (if c (recur x (n/+ k a)) (n/- (n/+ b f1.0) b)))
+    '(loop [b 16777216.0 a 0.0] (if c (recur (n/+ k a) x) (n/- (n/+ b 1.0) b)))
+    '(loop* [b f1.6777216E7 a f0.0] (if c (recur (n/+ k a) x) (n/- (n/+ b f1.0) b)))
+    '(loop [a 0.1 b (Math/abs a)] (if c (recur x b) b))
+    '(loop* [a f0.1 b (Math/abs a)] (if c (recur x b) b))
+    '(loop [a 0.0 b 0.0] (if c (recur (n/+ x b) (n/+ b (Math/abs a))) b))
+    '(loop* [a f0.0 b f0.0] (if c (recur (n/+ x b) (n/+ b (Math/abs a))) b)))
+  (is (= [[Float (float 0)] []]
+         (run carried '(loop [a 0.0 b 16777216.0] (if c (recur x (n/+ k a)) (n/- (n/+ b 1.0) b))) one 1 false)))
+  (let [{[map-form] :body :keys [result]}
+        (convert-in carried nil '[(par/map [j 2] (loop [a 0.0 b 1.0] (if c (recur x (n/+ k a)) b)))])]
+    (is (= '[float {:tag floats}] [(:raster.type/element (meta map-form)) result]))))
+
+(deftm flip [a :- Float] :- Double (n/to-double a))
+(deftm flip [a :- Double] :- Float (n/to-float a))
+
+(deftest a-carry-without-a-stable-kind-is-undecided
+  (is (= '[[:unstable-carry loop* [:decimal :unknown]]]
+         (reported carried '(loop [a 0.1] (if c (recur (flip a)) a)))))
+  (is (= '{:unknown :unstable-carry} (:result (convert-in carried nil '[(loop [a 0.1] (if c (recur (flip a)) a))]))))
+  (testing "beside one that settles"
+    (is (= [:unstable-carry] (source carried '(loop [a 0.1 b 0.0] (if c (recur (flip a) (n/+ b x)) b)))))
+    (is (= '{:tag float}
+           (:result (convert-in carried nil '[(loop [a 0.1 b 0.0] (if c (recur (flip a) (n/+ b x)) b))]))))))
+
+(deftest a-refused-part-leaves-the-loop-without-a-kind
+  (are [form] (= [[:constant-range] {:unknown :refused}]
+                 ((juxt (comp (partial mapv :reason) :undecided) :result) (convert-in carried nil [form])))
+    '(loop [a 1e50] (if c (recur x) a))
+    '(loop [a x] (if c (recur 1e-50) a))
+    '(par/reduce a 1e50 j 2 (n/+ a x))))
+
+;; ---- a kind needs evidence -----------------------------------------
+
+(deftm hide [a :- Float] (n/to-double a))
+(deftm hide (All [T] [a :- T] :- T a))
+(deftm same-type (All [T] [a :- T b :- T] :- T a))
+(deftm two-types (All [T U] [xs :- (Array T) ys :- (Array U) a :- T b :- U] :- T a))
+(deftm applied (All [T] [f :- (Fn [T] T) a :- T] :- T (f a)))
+(deftm mixed [a :- Long b :- Float] :- Float b)
+(deftm mixed [a :- Double b :- Double] :- Double b)
+(deftm alike [a :- Long b :- Long] :- Boolean (n/== a b))
+(deftm alike [a :- Number b :- Number] :- Boolean false)
+
+(deftest dispatch-selects-the-one-method
+  (testing "a method without a declared result hides a template that has one"
+    (is (= '[[:beside-unknown raster.numeric/+ [:decimal :unknown]]] (reported x '(n/+ 0.1 (hide x)))))
+    (is (= '{:unknown :undeclared} (:result (convert-in x nil '[(hide x)]))))
+    (is (= [[Double 1.1] []] (run x '(n/+ 0.1 (hide x)) one))))
+  (testing "the template takes what the method does not"
+    (is (= '(n/+ 0.1 (hide y)) (source xy '(n/+ 0.1 (hide y)))))
+    (is (= '{:tag double} (:result (convert-in xy nil '[(hide y)])))))
+  (testing "a template that no operands fit is no method"
+    (is (= '[[:no-method raster.compiler.core.literals-test/same-type [float double]]]
+           (reported xy '(same-type x y))))
+    (is (= '(same-type x f0.1) (source xy '(same-type x 0.1)))))
+  (testing "a method for numbers in general declares its result too"
+    (is (= '{:tag boolean} (:result (convert-in xy nil '[(alike x y)]))))
+    (is (= '(alike x y) (source xy '(alike x y)))))
+  (testing "every variable by itself"
+    (is (= '(two-types xs ys f0.1 0.2)
+           (source '[xs :- (Array float) ys :- (Array double)] '(two-types xs ys 0.1 0.2))))
+    (is (= '(two-types xs ys 0.1 f0.2)
+           (source '[ys :- (Array float) xs :- (Array double)] '(two-types xs ys 0.1 0.2)))))
+  (testing "a variable that a function tells"
+    (is (= '(applied (ftm [q :- Float] :- Float q) f0.1)
+           (source x '(applied (ftm [q :- Float] :- Float q) 0.1)))))
+  (testing "a decimal beside an integer before the parameter all methods share"
+    (is (= '(mixed (raster.numeric/to-double k) 0.1) (source '[k :- Long] '(mixed k 0.1))))
+    (is (= '(mixed k f2.0) (source '[k :- Long] '(mixed k 2))))))
+
+(deftest a-key-is-read-where-the-type-declares-it
+  (let [pair '(->Pair 0.1 0.2)]
+    (are [form out] (= out (:result (convert-in x nil [form])))
+      (list :a pair) '{:tag float}
+      (list :b pair 1.0) '{:tag double}
+      (list :other/a pair 2.0) '{:unknown :key}
+      (list :c pair 2.0) '{:unknown :key}
+      '(:x (java.awt.Point.)) '{:unknown :key}))
+  (is (= [:beside-unknown] (source x '(n/+ 1.0 (:other/a (->Pair 0.1 0.2) 16777216.0)))))
+  (is (= [[Double 16777217.0] []] (run x '(n/+ 1.0 (:other/a (->Pair 0.1 0.2) 16777216.0)) one))))
+
+(deftest elements-are-of-the-body-the-declaration-or-the-cast
+  (let [both #(let [{[form] :body :keys [result undecided]} (convert-in '[x :- Float xs :- (Array float) o :- Object] %1 [%2])]
+                [(:raster.type/element (meta form)) result (mapv :reason undecided)])]
+    (are [ret form out] (= out (both ret form))
+      nil '(par/map [j 2] 0.5) '[double {:tag doubles} []]
+      nil '(par/map [j 2] (n/+ j 1)) '[long {:tag longs} []]
+      'floats '(par/map [j 2] 0.5) '[float {:tag floats} []]
+      'floats '(broadcast [xs] 1.0) '[float {:tag floats} []]
+      'floats '(par/map [j 2] 1e50) '[float {:unknown :refused} [:constant-range]]
+      'doubles '(par/map [j 2] x) '[float {:unknown :refused} [:element-conflict]]
+      'floats '(broadcast [xs] (n/to-double xs)) '[double {:unknown :refused} [:element-conflict]]
+      nil '(par/map [j 2] :like xs 0.5) '[float {:tag floats} []]
+      nil '(par/map [j 2] :like xs x) '[float {:tag floats} []]
+      nil '(par/map [j 2] :like xs (n/to-double x)) '[double {:unknown :refused} [:element-conflict]]
+      nil '(par/map [j 2] :like o 0.5) '[nil {:unknown :like} [:beside-unknown]]
+      nil '(par/pmap j 2 float (n/to-double x)) '[float {:tag floats} []]
+      nil '(par/pmap j 2 nil x) '[double {:tag doubles} []]
+      nil '(par/map! xs j 2 float (n/to-double x)) '[float {:tag floats} []]
+      nil '(par/map! xs j 2 nil 0.5) '[float {:tag floats} []]
+      nil '(par/map! xs j 2 nil (n/to-double x)) '[float {:unknown :refused} [:element-conflict]]
+      nil '(par/map! xs j 2 double x) '[double {:unknown :refused} [:element-conflict]]
+      nil '(par/map! o j 2 nil 0.5) '[nil {:unknown :undeclared} [:beside-unknown]]
+      nil '(par/scan xs a 0.0 j 2 nil (n/+ a x)) '[float {:tag floats} []]
+      nil '(par/scan xs a 0.0 j 2 nil (n/+ a (n/to-double x))) '[double {:unknown :refused} [:element-conflict]]))
+  (is (= '(par/map [j 2] :like xs f0.5) (source '[xs :- (Array float)] '(par/map [j 2] :like xs 0.5))))
+  (is (= '(let* [a (par/pmap j 2 float x)] (n/+ f0.1 (ra/aget a 0)))
+         (source x '(let [a (par/pmap j 2 float x)] (n/+ 0.1 (ra/aget a 0))))))
+  (testing "an annotation the pass does not prove is removed"
+    (let [form (with-meta '(par/map [j 2] (untyped x)) {:raster.type/element 'float :line 7})]
+      (is (= {:line 7} (meta (first (:body (convert-in x nil [form])))))))))
+
+(deftest a-local-function-keeps-its-hints
+  (are [form out] (= out (source x form))
+    '(let [f (fn [^double u] u)] (f 1)) '(let* [f (fn* ([u] u))] (f 1.0))
+    '(let [f (fn [^double u] u)] (f 9007199254740993)) [:constant-inexact]
+    '(let [f (fn [^long u] u)] (f 0.5)) [:decimal-at-integer]
+    '((fn [^double u] u) 9007199254740993) [:constant-inexact]
+    '(let [f (fn ^double [u] 1)] (n/+ x (f 0.1))) '(let* [f (fn* ([u] 1.0))] (n/+ x (f 0.1)))
+    '(letfn [(g [^double u] u)] (g 1)) '(letfn* [g (fn* g ([u] u))] (g 1.0))
+    '(let [f (fn ([^double u] u) ([^double u & more] u))] (f 1)) '(let* [f (fn* ([u] u) ([u & more] u))] (f 1.0))
+    '(let [f (fn [u] u)] (f 9007199254740993)) '(let* [f (fn* ([u] u))] (f 9007199254740993)))
+  (is (= '{:tag double} (:result (convert-in x nil '[(let [f (fn ^double [u] 1)] (f x))])))))
+
+(deftest a-literal-for-an-unknown-target-is-reported
+  (are [form op operands] (= [[:beside-unknown op operands]] (reported '[o :- Object] form))
+    '(.setFloat o 0 0.1) 'setFloat [:integer :decimal]
+    '(. o setFloat 0.1) 'setFloat [:decimal]
+    '(set! (.-a o) 0.1) 'set! [:unknown :decimal]
+    '(ra/aset o 0 0.1) 'raster.arrays/aset [:unknown :integer :decimal])
+  (testing "a function takes it boxed"
+    (are [form] (= form (source '[o :- Object] form))
+      '(o 0.1) '(untyped 0.1) '(:k o 0.1) '(.close o))))
+
+(deftest a-refused-conversion-leaves-no-kind
+  (are [ret form] (= '{:unknown :refused} (:result (convert-in x ret [form])))
+    'float '1e60
+    'float '(do (log! 1) 1e60)
+    nil '(n/* x 1e60)
+    nil '(let [a (n/* x 1e60)] a)
+    nil '(->Pair 1e60 0.1)
+    nil '(Math/max x 1e60)
+    nil '(if (n/< x 1) x 1e60)
+    nil '(n/+ 0.1 9007199254740993))
+  (is (= [[:constant-range nil [:decimal 'float]]] (reported x '(n/+ 1.0 (n/* x 1e60))))))
+
+(definterface Sized (size []) (scaled [^float by]))
+(deftype Field [^double size] Sized (size [_] "large") (scaled [_ by] by))
+(defn ^{:inline (fn [a b c] `(raster.numeric/+ (raster.numeric/to-double (raster.numeric/* ~a ~b))
+                                               (raster.numeric/* ~a ~c)))}
+  at-two-types [a b c] [a b c])
+(defn ^{:inline (fn [a] `(raster.numeric/* ~a ~a))} squared [a] a)
+(defn ^{:inline (fn [a b] `(let [c# ~b] (raster.numeric/* ~a c#)))} renamed [a b] a)
+(defn ^{:inline (fn [a b] `(raster.numeric/* ~a ~b))} multiplied [a b] a)
+
+(deftest the-jvm-tells-the-rest
+  (testing "a name without a dash is the method where there is one"
+    (are [form out] (= out (:result (convert-in '[p :- Field s :- String] nil [form])))
+      '(.-size p) '{:tag double}
+      '(.size p) '{:unknown :undeclared}
+      '(.length s) '{:tag int}))
+  (testing "an operand of an inline expansion at two carriers, or converted under another name"
+    (is (= [:inline-expansion] (source xy '(at-two-types 0.1 x y))))
+    (is (= '(at-two-types f0.1 x x) (source x '(at-two-types 0.1 x x))))
+    (is (= [:inline-expansion] (source x '(renamed x 0.1))))
+    (is (= '(multiplied x f0.1) (source x '(multiplied x 0.1)))))
+  (is (= '{:tag float} (:result (convert-in x nil '[(squared x)]))))
+  (testing "integers stay where a typed one is"
+    (is (= '(n/+ i i-1) (source '[i :- Integer] '(n/+ i -1))))
+    (is (= [:constant-inexact] (source '[i :- Integer] '(n/+ i 2147483648))))
+    (is (= [:constant-inexact] (source '[i :- Integer] '(n/+ i -2147483649)))))
+  (testing "the sign of zero"
+    (is (= '(n/* x f-0.0) (source x '(n/* x -0.0))))
+    (is (= Integer/MIN_VALUE (Float/floatToIntBits (second (ffirst (list (run x '(n/* x -0.0) one)))))))))
+
+(deftest results-of-branches
+  (are [form out] (= out (:result (convert-in xy nil [form])))
+    '(case 3 (1 2) 0.1 x) '{:tag float}
+    '(case 3 1 0.1 2) '{:lit :decimal}
+    '(case 3 1 y 0.1) '{:tag double}
+    '(try x (catch Exception e 0.1)) '{:tag float}
+    '(if (n/< x y) x) '{:unknown :branches}))
+
+(deftest a-nested-loop-is-walked-once-for-the-kinds-of-its-names
+  (letfn [(nested [depth]
+            (if (zero? depth)
+              '(n/+ x 0.1)
+              (let [[a b] (map #(symbol (str % depth)) "ab")]
+                (list 'loop [a 0.0 b 1.0] (list 'if 'c (list 'recur b (nested (dec depth))) a)))))
+          (walks [depth]
+            (let [calls (atom 0), kept-form mex/kept-form]
+              (with-redefs [mex/kept-form (fn [form ns env]
+                                            (when (= '(n/+ x 0.1) form) (swap! calls inc))
+                                            (kept-form form ns env))]
+                (literals/convert-expression '{x float c boolean} (nested depth) here))
+              @calls))]
+    (is (= '(loop* [a1 f0.0 b1 f1.0] (if c (recur b1 (n/+ x f0.1)) a1)) (source carried (nested 1))))
+    (is (= (walks 2) (walks 3) (walks 8)) "the inner loop sees no carry of an outer one"))
+  (testing "one form object under names of other constants"
+    (let [shared '(loop* [a h] (if c (recur x) (n/* a h)))
+          under (fn [& constants] (cons 'do (map #(list 'let* ['h %] shared) constants)))]
+      (is (= (shown '(do (let* [h 0.0] (loop* [a f0.0] (if c (recur x) (n/* a f0.0))))
+                         (let* [h -0.0] (loop* [a f-0.0] (if c (recur x) (n/* a f-0.0))))))
+             (source carried (under 0.0 -0.0)))))))
+
 ;; ---- coverage ------------------------------------------------------
 
-(def ^:private undecided-methods
-  "Generic methods of raster.par with an undecided literal, and why."
-  {})
+(def ^:private library
+  "The parametric methods of this module at float and double: the qualified
+  method, the tags of its parameters and declared result, and the tag of its
+  value or why it is undecided."
+  '#{[raster.arrays/alloc-like [floats long] floats floats]
+     [raster.arrays/alloc-like [doubles long] doubles doubles]
+     [raster.numeric/add! [floats floats floats] floats floats]
+     [raster.numeric/add! [doubles doubles doubles] doubles doubles]
+     [raster.numeric/axpy! [floats floats float floats] floats floats]
+     [raster.numeric/axpy! [doubles doubles double doubles] doubles doubles]
+     [raster.numeric/scale! [floats float floats] floats floats]
+     [raster.numeric/scale! [doubles double doubles] doubles doubles]
+     [raster.numeric/sub! [floats floats floats] floats floats]
+     [raster.numeric/sub! [doubles doubles doubles] doubles doubles]
+     [raster.par/amax [floats] double double]
+     [raster.par/amax [doubles] double double]
+     [raster.par/amin [floats] double double]
+     [raster.par/amin [doubles] double double]
+     [raster.par/axpy [float floats floats] floats floats]
+     [raster.par/axpy [double doubles doubles] doubles doubles]
+     [raster.par/dot-product [floats floats] double float]
+     [raster.par/dot-product [doubles doubles] double double]
+     [raster.par/fill [floats float] floats floats]
+     [raster.par/fill [doubles double] doubles doubles]
+     [raster.par/norm [floats] double double]
+     [raster.par/norm [doubles] double double]
+     [raster.par/scale [float floats] floats floats]
+     [raster.par/scale [double doubles] doubles doubles]
+     [raster.par/sum [floats] double double]
+     [raster.par/sum [doubles] double double]})
 
 (defn- instantiate
   "A parametric template at element type `elem` as an input of the pass."
@@ -451,11 +744,11 @@
      :body [(at body)] :ns source-ns}))
 
 (deftest library-methods-convert
-  (let [methods (for [[v templates] @dispatch/parametric-registry
-                      :when (= "raster.par" (namespace v))
-                      t templates elem '[float double]]
-                  [[(symbol (name v)) elem] (literals/convert (instantiate t elem))])]
-    (is (< 10 (count methods)))
-    (is (= undecided-methods
-           (into {} (for [[id {:keys [undecided]}] methods :when (seq undecided)]
-                      [id (mapv :reason undecided)]))))))
+  (is (= library
+         (set (for [[v templates] @dispatch/parametric-registry
+                    template templates
+                    :when ('#{raster.arrays raster.numeric raster.par} (ns-name (the-ns (:source-ns template))))
+                    elem '[float double]
+                    :let [method (instantiate template elem)
+                          {:keys [undecided result]} (literals/convert method)]]
+                [v (:tags method) (:ret method) (or (seq (map :reason undecided)) (:tag result))])))))

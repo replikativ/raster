@@ -1201,45 +1201,62 @@
 ;;
 ;; The `unify-type-var` / `unify-parametric` machinery above unifies a
 ;; parametric (All [T]) signature against runtime CLASSES (for dispatch).
-;; `signature-result-tag` is the compile-time TAG-level twin: it unifies the
-;; declared signature against the argument dispatch TAGS a pass already knows
-;; (floats/doubles/long/…) and substitutes the bound type vars into the RETURN
+;; `type-bindings` is the compile-time TAG-level twin: it unifies the declared
+;; signature against the argument dispatch TAGS a pass already knows
+;; (floats/doubles/long/…). `selected-method` answers for a call with it, and
+;; `signature-result-tag` substitutes the bound type vars into the RETURN
 ;; annotation to derive the op's result tag — deriving what a :result-type
 ;; op-descriptor facet would otherwise hand-restate. It is the single mechanism
 ;; the walker and late inference route through (facet is the fallback).
 ;; ================================================================
 
-(defn- tag-unify-type-var
-  "Tag-level twin of `unify-type-var`: unify a single param ANNOTATION against an
-   argument dispatch TAG (a symbol like 'floats/'double/'long, or nil).
-   Returns:
-     - a binding map {T elem}      when the annotation binds a type variable
-                                   ((Array T) vs 'floats → {T float}; bare T vs
-                                    'float → {T float})
-     - {}                          when the annotation is concrete and CONSISTENT
-                                   with arg-tag (no variable to bind)
-     - nil                         on any mismatch / underdetermined (nil) tag —
-                                   the caller then yields nil and the facet speaks."
-  [annotation arg-tag type-vars]
-  (cond
-    (nil? arg-tag) nil
+(defn- names-variable? [annotation type-vars]
+  (some type-vars (flatten [annotation])))
 
-    ;; (Array T) — bind T to the array tag's element type ('floats → 'float)
-    (and (sequential? annotation) (= 'Array (first annotation))
-         (symbol? (second annotation))
-         (contains? type-vars (second annotation)))
-    (when-let [elem (get types/primitive-array-element-types arg-tag)]
-      {(second annotation) elem})
+(declare type-bindings)
 
-    ;; bare T — bind T directly to the (scalar element) arg tag ('float/'double)
-    (and (symbol? annotation) (contains? type-vars annotation))
-    {annotation arg-tag}
+(defn- bind-annotation
+  "What a parameter ANNOTATION binds at an operand: {} when it names no
+   variable or the operand's tag is not known, nil when it does not match."
+  [annotation {:keys [tag arities]} type-vars]
+  (let [[head a b] (when (sequential? annotation) annotation)]
+    (cond
+      (nil? tag) {}
+      (contains? type-vars annotation) {annotation tag}
+      (and (= 'Array head) (contains? type-vars a))
+      (when-let [elem (get types/primitive-array-element-types tag)] {a elem})
+      (and (= 'Fn head) (names-variable? [a b] type-vars))
+      (when-let [{:keys [tags ret]} (or (first arities)
+                                        (when-let [entry (get @types/fn-interface-by-name tag)]
+                                          {:tags (:param-tags entry)}))]
+        (when (= (count a) (count tags))
+          ;; An interface keeps `Object` for a type it cannot name.
+          (type-bindings (conj (vec a) b)
+                         (map #(when-not (= 'Object %) {:tag %}) (conj (vec tags) ret))
+                         type-vars)))
+      :else {})))
 
-    ;; concrete annotation (no variable) — consistency check by tag equality.
-    ;; Strict: a mismatch yields nil so the facet fallback speaks rather than a
-    ;; possibly-wrong signature tag.
-    :else
-    (when (= (types/annotation->tag annotation nil) arg-tag) {})))
+(defn type-bindings
+  "The type variables that parameter ANNOTATIONS bind at OPERANDS, or nil when
+   one does not match or two disagree. An operand is a map of its dispatch
+   `:tag`, absent when it is not known, and of the `:arities` {:tags :ret} of a
+   function. A variable that no known tag reaches stays open."
+  [annotations operands type-vars]
+  (reduce (fn [bound [annotation operand]]
+            (let [found (bind-annotation annotation operand type-vars)]
+              (if (and found (every? (fn [[v tag]] (= tag (get bound v tag))) found))
+                (merge bound found)
+                (reduced nil))))
+          {} (map vector annotations operands)))
+
+(defn template-signature
+  "The `:tags` and the `:return-tag` of a parametric template under BINDINGS.
+   nil stands for one that keeps an open variable, or is not declared."
+  [{:keys [type-var-list annotations ret-annotation]} bindings]
+  (let [tag (fn [annotation]
+              (let [a (substitute-type-var-raw annotation bindings)]
+                (when-not (names-variable? a (set type-var-list)) (types/annotation->tag a nil))))]
+    {:tags (mapv tag annotations) :return-tag (when ret-annotation (tag ret-annotation))}))
 
 (defn- op->parametric-qname
   "Resolve an op (var or symbol) to the qualified symbol key used in
@@ -1255,36 +1272,44 @@
                      op)
     :else nil))
 
+(defn parametric-templates
+  "The templates of the operation OP with N parameters, in registration order."
+  [op n]
+  (filter #(= n (count (:annotations %)))
+          (or (get @parametric-registry (op->parametric-qname op))
+              (when (symbol? op) (get @parametric-registry op)))))
+
+(defn- applicable-templates
+  "The templates that take OPERANDS, as {:template :bindings}. `takes?` decides
+   for an annotation, a tag and the type variables where nothing is bound."
+  [op operands takes?]
+  (keep (fn [{:keys [type-var-list annotations] :as template}]
+          (let [tvs (set type-var-list)
+                bindings (type-bindings annotations operands tvs)]
+            (when (and bindings
+                       (every? true? (map (fn [annotation {:keys [tag]}]
+                                            (boolean (or (contains? tvs annotation)
+                                                         (and (sequential? annotation) (= 'Array (first annotation))
+                                                              (contains? tvs (second annotation)))
+                                                         (takes? annotation tag tvs))))
+                                          annotations operands)))
+              {:template template :bindings bindings})))
+        (parametric-templates op (count operands))))
+
 (defn- parametric-call-signatures
-  "Applicable declared signatures in registration order, without execution."
+  "Applicable declared signatures in registration order, without execution.
+   Every tag has to be known and to equal a parameter's, and every variable to
+   be bound: a mismatch yields nothing, so that a facet speaks instead."
   [op arg-tags]
-  (let [qn        (op->parametric-qname op)
-        templates (or (and qn (get @parametric-registry qn))
-                      (when (symbol? op) (get @parametric-registry op)))
-        arg-tags  (vec arg-tags)]
-    (when (seq templates)
-      (keep
-       (fn [{:keys [type-var-list annotations ret-annotation] :as template}]
-         (when (= (count annotations) (count arg-tags))
-           (let [tvs (set type-var-list)
-                 bindings
-                 (reduce
-                  (fn [acc [ann tag]]
-                    (let [b (tag-unify-type-var ann tag tvs)]
-                      (if (or (nil? b)
-                              (not (every? (fn [[k v]]
-                                             (or (not (contains? acc k))
-                                                 (= (get acc k) v)))
-                                           b)))
-                        (reduced nil)
-                        (merge acc b))))
-                  {} (map vector annotations arg-tags))]
-             (when (and bindings (every? #(contains? bindings %) tvs))
-               {:template template :bindings bindings
-                :return-tag (when ret-annotation
-                              (types/annotation->tag
-                               (substitute-type-var ret-annotation bindings) nil))}))))
-       templates))))
+  (when (every? some? arg-tags)
+    (for [{:keys [template bindings]}
+          (applicable-templates op (map #(array-map :tag %) arg-tags)
+                                (fn [annotation tag _] (= (types/annotation->tag annotation nil) tag)))
+          :when (every? #(contains? bindings %) (:type-var-list template))
+          :let [ret-annotation (:ret-annotation template)]]
+      {:template template :bindings bindings
+       :return-tag (when ret-annotation
+                     (types/annotation->tag (substitute-type-var ret-annotation bindings) nil))})))
 
 (defn parametric-call-signature
   "Query declared parametric applicability without specialization or execution.
@@ -1318,6 +1343,36 @@
         (assoc parametric :selection :parametric)
         (when-let [registered (:signature selection)]
           (assoc registered :selection :registered))))))
+
+(defn accepts-tag?
+  "Whether a parameter of tag PARAM takes a value of tag TAG, as at run time."
+  [param tag]
+  (if (= 'void tag)
+    (not (contains? types/primitive-info param))
+    (let [expected (types/tag->check-class param false)
+          actual (types/tag->check-class tag false)]
+      (boolean (or (app/assignable-from? expected actual)
+                   (contains? (get numeric-widening actual) expected))))))
+
+(defn selected-method
+  "The method a call of the generic OP selects at OPERANDS (`type-bindings`)
+   whose tags are all known: its `:tags`, its `:return-tag`, nil when it
+   declares no result, and in `:selection` whether it is `:registered` or a
+   `:parametric` template. nil when no method takes them. `selection` is the
+   registered method inference selects."
+  [op operands selection]
+  (or (when (parametric-priority? selection)
+        (when-let [{:keys [template bindings]}
+                   (first (applicable-templates
+                           op operands
+                           (fn [annotation tag type-vars]
+                             ;; A function parameter that names a variable takes any function.
+                             (or (names-variable? annotation type-vars)
+                                 (accepts-tag? (types/annotation->tag annotation nil) tag)))))]
+          (assoc (template-signature template bindings) :selection :parametric)))
+      (when selection
+        {:tags (:tags selection) :return-tag (:return-tag (:signature selection))
+         :selection :registered})))
 
 (defn signature-result-tag
   "Derive a result tag from the applicable declared parametric signature.

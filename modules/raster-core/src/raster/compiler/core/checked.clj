@@ -9,6 +9,7 @@
             [raster.compiler.core.literals :as literals :refer [carrier? default-carrier fit join-carriers]]
             [raster.compiler.core.method-entry :as me]
             [raster.compiler.core.resolved :as ir]
+            [raster.compiler.core.source-arithmetic :as source-arithmetic]
             [raster.compiler.core.types :as types]))
 
 (defn- host-evidence [node]
@@ -211,7 +212,7 @@
   A finite literal that becomes infinite, or a nonzero literal that becomes
   zero, is refused with {:declined :literal-range :literal v :carrier c}."
   [v c]
-  (let [{:keys [value refused]} (literals/constant-at v c)]
+  (let [{:keys [value refused]} (source-arithmetic/constant-at v (keyword c))]
     (when (or (nil? value) (= :constant-range refused))
       (throw (ex-info "Outside checked frontend fragment"
                       {:declined :literal-range :literal v :carrier c})))
