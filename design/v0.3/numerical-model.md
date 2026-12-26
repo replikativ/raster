@@ -98,7 +98,9 @@ with `0.0` in `float`, and no constant widens it.
   carrier they promote to. When the generic has no method there, it takes
   the parameter type that all matching methods agree on.
 * A decimal literal value never takes an integer carrier. Beside a `long`
-  both become `double`.
+  both become `double`. This comes before the parameter that all methods
+  agree on: with methods only for `[Long Float]` and `[Double Double]`, a
+  call with a `long` and `0.1` takes the second.
 * A constant is a number literal or an alias of one. Converting it is
   checked at compile time: a decimal constant that would become infinite or
   zero is refused, and an integer constant that its carrier cannot hold
@@ -113,10 +115,15 @@ with `0.0` in `float`, and no constant widens it.
   or a malformed `let` fails as it would without the pass.
 * A carry is typed by the least carrier of its typed parts, seed and
   updates, found by
-  repeating the forward pass until nothing changes. The order in which
+  repeating the forward pass until nothing changes. Only the parts of the
+  last pass count: a carrier that an earlier pass assumed is no part. Where
+  no assignment is stable, because a generic returns a narrower carrier for
+  a wider operand, the carry is undecided. The order in which
   carries are listed does not matter. As in Clojure, a later initial value
   that names an earlier carry reads the converted value in its slot.
 * A literal `if` or carry with a decimal and an integer part is decimal.
+  Its integer constant is held as a `double`, exactly or it is refused.
+  From there the value is a decimal one, and meeting a `float` rounds it.
 * More than two operands are nested binary calls, folded from the left or
   chained, and each binary call decides alone.
 * `(n/+ 0.1 0.2)` meeting a `float` is a `double` sum rounded once. The
@@ -149,8 +156,17 @@ with `0.0` in `float`, and no constant widens it.
   carrier; converting them is explicit (`oftype`, `to-float`).
 * A backend without `double` declines a literal value that is not a
   compile-time constant.
-* A map's element type is the carrier of its body. A declared result type
-  is checked against it. A store does not convert.
+* A map's element type is the carrier of its body. A store does not
+  convert. The declared result type and the array given as `:like` declare
+  the element type: a literal body takes it, a typed body of another
+  carrier is refused. Where the form names a cast (`par/pmap`, `par/map!`),
+  the source asks for that conversion and the cast is the element type.
+* A kind is evidence. What a call returns is known only from the method that
+  dispatch selects for it, from a declaration, or from the JVM. A keyword
+  read is known only for a field the type declares under exactly that key.
+  Anything else is unknown, and a refused constant leaves an unknown value.
+* A macro is expanded once. It sees the lexical names and their hints in
+  `&env`. What else a macro reads there is not specified.
 
 One pass decides literals and writes every conversion into the program.
 What follows it, type checking included, sees typed values only and needs
