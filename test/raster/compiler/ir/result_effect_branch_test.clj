@@ -1,5 +1,6 @@
 (ns raster.compiler.ir.result-effect-branch-test
-  (:require [clojure.test :refer [deftest is testing]]
+  (:require [raster.par]
+            [clojure.test :refer [deftest is testing]]
             [raster.compiler.ir.abstract-value :as av]
             [raster.compiler.ir.soac-dialect :as dialect]
             [raster.compiler.backend.gpu.segop-opencl :as emit]

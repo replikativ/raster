@@ -22,12 +22,12 @@ esac > "$work/list"
 [ -s "$work/list" ] || { echo "no namespaces"; exit 2; }
 tool plan "$work/list" $seconds "$workers" "$work/todo" || exit 2
 
-# The namespaces of $work/todo$1, at most 100 for each JVM.
+# The namespaces of $work/todo$1, at most 300 for each JVM.
 worker() {
   local todo=$work/todo$1 out=$work/results$1 log=$work/log$1
   : > "$out"; : > "$log"
   while [ -s "$todo" ]; do
-    head -100 "$todo" > "$todo.part"
+    head -300 "$todo" > "$todo.part"
     ${ROOT_TEST_RUN:-} timeout 1800 clojure ${ROOT_TEST_OPTS:-} -Srepro \
       -M:test:check-roots run "$todo.part" "$out" >> "$log" 2>&1
     # A namespace that ended its JVM or hung counts as started.

@@ -25,6 +25,13 @@
 
 (defn elapsed-ms [since] (quot (- (System/nanoTime) since) 1000000))
 
+(defn cpu-ms
+  "Processor time of this JVM. Unlike the clock it does not count other work of the machine."
+  []
+  (quot (.getProcessCpuTime ^com.sun.management.OperatingSystemMXBean
+                            (java.lang.management.ManagementFactory/getOperatingSystemMXBean))
+        1000000))
+
 (defmethod test/report :begin-test-var [m]
   (reset! current (:name (meta (:var m))))
   (reset! started (System/nanoTime)))
@@ -44,9 +51,9 @@
   (reset! slow {})
   (reset! current nil)
   (try
-    (let [since (System/nanoTime)
+    (let [since (cpu-ms)
           _ (require n)
-          load-ms (elapsed-ms since)
+          load-ms (- (cpu-ms) since)
           selected? #(let [m (meta %)] (and (:test m) (not (:perf m)) (not (:statistical m))))]
       (binding [test/*report-counters* (ref test/*initial-report-counters*)]
         (reset! counters test/*report-counters*)
@@ -60,8 +67,10 @@
   (doseq [n (map symbol (str/split-lines (slurp in)))]
     (spit out (str (pr-str {:start n}) "\n") :append true)
     (let [since (System/nanoTime)
+          cpu (cpu-ms)
           result (test-namespace n)]
-      (spit out (str (pr-str (assoc result :ns n :seconds (quot (elapsed-ms since) 1000))) "\n")
+      (spit out (str (pr-str (assoc result :ns n :cpu-ms (- (cpu-ms) cpu)
+                                    :seconds (quot (elapsed-ms since) 1000))) "\n")
             :append true))))
 
 (defn root-namespaces [known]
@@ -73,13 +82,13 @@
          (remove skipped)
          sort)))
 
-;; A namespace is slow from three seconds of its own, without what it loads.
+;; A namespace is slow from five processor seconds of its own, without what it loads.
 (defn slow-seconds [out]
   (with-open [r (io/reader out)]
     (into (sorted-map)
-          (for [{n :ns :keys [seconds load-ms]} (map edn/read-string (line-seq r))
-                :let [own (when n (- seconds (quot (or load-ms 0) 1000)))]
-                :when (and n (<= 3 own))]
+          (for [{n :ns :keys [cpu-ms load-ms]} (map edn/read-string (line-seq r))
+                :let [own (when n (quot (- cpu-ms (or load-ms 0)) 1000))]
+                :when (and n (<= 5 own))]
             [n own]))))
 
 (defn plan [in seconds n prefix]
@@ -115,7 +124,7 @@
              "list" (do (run! println (root-namespaces a)) 0)
              "quick" (do (run! println (remove (edn/read-string (slurp b)) (root-namespaces a))) 0)
              "plan" (do (plan a b (parse-long c) d) 0)
-             "seconds" (do (println ";; Seconds of the slow root test namespaces, from bin/check-roots.")
+             "seconds" (do (println ";; Processor seconds of the slow root test namespaces, from bin/check-roots.")
                            (pprint/pprint (slow-seconds a)) 0)
              "run" (do (run a b) 0)
              "compare" (compare-known a b))]
