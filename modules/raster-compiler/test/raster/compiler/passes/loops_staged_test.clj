@@ -149,8 +149,8 @@
 
 (deftest slice-2-fusion-gate
   ;; map then reduce: one reduce, no array besides the inputs, and a
-  ;; small constant per call (the boxed result and the argument seq; 88 to
-  ;; 112 bytes measured, the spread is warm-up, not length). The smallest
+  ;; small constant per call (the boxed result and the argument seqs of
+  ;; `applyTo`; 152 bytes measured, 24 for a direct call). The smallest
   ;; array it could allocate, 1,024 doubles, is 8,208 bytes. map then map:
   ;; one map whose result is the one array (32,784 bytes at 4,096 doubles).
   (let [chain (jvm/compile-staged #'w/chain)
@@ -162,8 +162,8 @@
     (is (= {:kinds '[reduce] :arrays [] :reasons [:no-producer :compose]} (shape chain)))
     (is (= {:kinds '[map] :arrays '[row1] :reasons [:no-producer :compose]} (shape two-maps)))
     (is (= '[reduce scalar] (:kinds (shape (jvm/compile-staged #'par/norm :dtype :double)))))
-    (is (< short 128))
-    (is (< long 128))
+    (is (< short 256))
+    (is (< long 256))
     (is (< 32784 maps (+ 32784 256)))))
 
 (r/deftm shifted [xs :- (Array double)] :- (Array double)
@@ -184,6 +184,7 @@
       (is (= [2.0 4.0] (vec ((:fn (jvm/compile-staged #'shifted)) xs))))
       (finally (redefine! 'n/+))))
   ;; A replaced operation Var: staging selects again and declines, because
-  ;; the live root is no longer the registered dispatcher.
-  (is (= :dispatcher (:declined (with-redefs-fn {#'n/to-double identity}
+  ;; the live root is no longer the registered dispatcher and nothing is
+  ;; known of its value.
+  (is (= :unknown-value (:declined (with-redefs-fn {#'n/to-double identity}
                              #(jvm/compile-staged #'par/sum :dtype :double))))))

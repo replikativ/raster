@@ -240,12 +240,10 @@
                  [x :- Double] :- Double x)))
       (is (= [1.0 1.0 1] [(extended 1.0) (extended 1.0) (extended 1)]))
       (let [implementation @(ns-resolve extension 'extended_m_double-impl)
-            field (.getDeclaredField (class extended)
-                                     (some #(when (= "raster.fn.IFn__double" (.getName (.getType %))) (.getName %))
-                                           (.getDeclaredFields (class extended))))]
+            {:keys [typed-impl receiver]} (entry #'extended '[double])]
         (is (ifn? implementation))
-        (is (identical? implementation (:typed-impl (entry #'extended '[double]))))
-        (is (identical? implementation (.get field extended))))
+        (is (identical? implementation typed-impl))
+        (is (identical? implementation (.get receiver))))
       (finally (r/remove-method! #'extended '[double])
                (remove-ns (ns-name extension))))))
 

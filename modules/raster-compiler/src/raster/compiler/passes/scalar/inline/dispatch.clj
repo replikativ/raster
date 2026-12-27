@@ -1,10 +1,11 @@
 (ns raster.compiler.passes.scalar.inline.dispatch
   "Late resolution of generic deftm calls whose argument tags are statically
    known, to their mangled implementations or typed `.invk` receivers."
-  (:require [raster.compiler.core.types :as types]
+  (:require [raster.compiler.core.dispatch :as dispatch]
             [raster.compiler.core.op-descriptor :as op]
             [raster.compiler.core.inference :as inf]
             [raster.compiler.core.util :as util]
+            [raster.compiler.core.world :as world]
             [raster.compiler.ir.form :as form]))
 
 (defn- try-resolve-dispatch
@@ -14,32 +15,19 @@
   (when (and (seq? expr) (symbol? (first expr)) (namespace (first expr))
              (not (.contains ^String (name (first expr)) "_m_")))
     (when-let [v (try (resolve (first expr)) (catch Exception _ nil))]
-      (when-let [dt-atom (:raster.core/dispatch-table (meta v))]
-        (let [dt @dt-atom
-              args (rest expr)
-              arg-tags (mapv #(inf/infer-arg-tag % env) args)
-              entries (get dt (count args))]
-          (when (seq entries)
+      (when (dispatch/live-table v)
+        (let [args (rest expr)
+              arg-tags (mapv #(inf/infer-arg-tag % env) args)]
+          (when (dispatch/method-arity? v (count args))
             ;; Only resolve when ALL arg types are known and concrete
-            (let [all-known? (every? some? arg-tags)
-                  match (when all-known?
-                          (or (first (filter (fn [e]
-                                               (= (vec arg-tags) (vec (:tags e))))
-                                             entries))
-                              ;; No exact match — try parametric specialization for (All [T]) functions
-                              (when (inf/try-parametric-specialize!
-                                     (symbol (namespace (first expr)) (name (first expr))) arg-tags)
-                                (let [new-entries (get @dt-atom (count args))]
-                                  (first (filter (fn [e]
-                                                   (= (vec arg-tags) (vec (:tags e))))
-                                                 new-entries))))))]
+            (let [match (when (every? some? arg-tags)
+                          (inf/exact-or-specialized-method v arg-tags))]
               (when match
-                (let [mn (str (types/mangle (symbol (name (first expr))) (:tags match)))
-                      ms (symbol (str (:mangled-ns match)) mn)
-                      ms-impl (symbol (str (:mangled-ns match)) (str mn "-impl"))]
+                (let [ms (some-> (dispatch/backing-var v match) symbol)
+                      ms-impl (when ms (symbol (namespace ms) (str (name ms) "-impl")))]
                   ;; Emit .invk form for typed dispatch (like the walker does)
                   ;; This avoids IFn boxing — calls the typed interface directly
-                  (when (try (resolve ms) (catch Exception _ nil))
+                  (when ms
                     (let [impl-v (try (resolve ms-impl) (catch Exception _ nil))
                           typed-iface (:typed-iface match)
                           ret-tag (:raster.core/return-tag
@@ -90,11 +78,12 @@
                (let [val @v]
                  (when (and (var? v)
                             (not (fn? val))
+                            (not (:dynamic (meta v)))
                             (not (:raster.core/generic-function (meta v)))
                             ;; Only resolve primitive constants (numbers, strings, etc.)
                             ;; Don't resolve Java objects (impl singletons, arrays, etc.)
                             (or (number? val) (string? val) (boolean? val) (nil? val)))
-                   val)))
+                   (world/read-value! v))))
              (catch Exception _ nil))
         expr)
     ;; Vectors in value position (e.g. a binding init `[result pullback-fn]`,

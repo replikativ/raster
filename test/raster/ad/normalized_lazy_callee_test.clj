@@ -20,8 +20,9 @@
       (with-redefs [core/do-bytecode-upgrade!
                     (fn [& args]
                       (is (= [v 'lazy '[x] '[double] 'double '[x] source-ns nil
-                              :annotations nil :source-body nil] (vec args)))
+                              :annotations nil :source-body nil :lookups nil :old old] (vec args)))
                       (swap! calls inc)
+                      (alter-meta! v dissoc :raster.core/jit-spec)
                       (alter-var-root v (constantly compiled)))]
         (core/ensure-bytecode-implementation! v)
         (core/ensure-bytecode-implementation! v))
@@ -52,7 +53,8 @@
       (alter-meta! v assoc :raster.core/jit-spec (spec source-ns))
       (let [guard! (with-redefs [core/do-bytecode-upgrade!
                                 (fn [& _] (swap! calls inc)
-                                  (alter-var-root v (constantly compiled)))]
+                                  (alter-meta! v dissoc :raster.core/jit-spec)
+                      (alter-var-root v (constantly compiled)))]
                      (normalized/execution-guard source-ns (normalized/revisions)
                        [{:parameters '[x] :body '(lazy x)}]))]
         (is (= 1 @calls))

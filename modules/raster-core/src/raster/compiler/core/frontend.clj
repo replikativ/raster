@@ -3,13 +3,15 @@
   specializers, `ftm`, `defn*` and AOT compilation all take it."
   (:require [raster.compiler.core.walker :as walker]))
 
-(def ^:private checker
-  ;; Typed Clojure takes seconds to load, and the checker requires raster.core.
-  (delay (mapv requiring-resolve '[raster.compiler.core.typed-program/check-program
-                                   raster.compiler.core.typed-source/source
-                                   raster.compiler.core.typed-source/binding-kinds
-                                   raster.compiler.core.typed-source/expansion
-                                   raster.compiler.core.typed-source/clojure-source])))
+(def ^:no-doc checker-parts
+  "Typed Clojure takes seconds to load, and the checker requires raster.core."
+  '[raster.compiler.core.typed-program/check-program
+    raster.compiler.core.typed-source/source
+    raster.compiler.core.typed-source/binding-kinds
+    raster.compiler.core.typed-source/expansion
+    raster.compiler.core.typed-source/clojure-source])
+
+(def ^:private checker (delay (mapv requiring-resolve checker-parts)))
 
 (defn- without-failures
   "`program`, unless something failed inside the checker. A form that is refused

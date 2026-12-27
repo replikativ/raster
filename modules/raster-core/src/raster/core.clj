@@ -47,6 +47,7 @@
   (:require [clojure.string :as str]
             [raster.compiler.core.types :as types]
             [raster.compiler.core.dispatch :as dispatch]
+            [raster.compiler.core.world :as world]
             [raster.compiler.core.dispatch-errors :as errors]
             [raster.compiler.core.frontend :as frontend]
             [raster.compiler.core.inference :as inf]
@@ -59,17 +60,21 @@
 (def ^:private simplify-fn
   (delay (requiring-resolve 'raster.compiler.passes.scalar.simplify/simplify)))
 
-(def ^:private simd-pass-fn
-  (delay (requiring-resolve 'raster.compiler.backend.jvm.par-simd/simd-pass)))
+(def ^:private simd-pass (atom nil))
+
+(clojure.core/defn- simd-pass-fn
+  "No part of raster-core. Without it a parallel form runs as a scalar loop. Not
+  a delay: loading takes a lock, and a delay has one too."
+  []
+  (or @simd-pass
+      (reset! simd-pass (try (requiring-resolve 'raster.compiler.backend.jvm.par-simd/simd-pass)
+                             (catch java.io.FileNotFoundException _ (fn [form] {:form form}))))))
 
 (def ^:private compile-typed-impl-fn
   (delay (requiring-resolve 'raster.compiler.backend.jvm.bytecode/compile-typed-impl!)))
 
 (def ^:private inline-ad-applications-fn
   (delay (requiring-resolve 'raster.ad.inline/inline-ad-applications)))
-
-(def ^:private invalidate-callsites-fn
-  (delay (requiring-resolve 'raster.runtime.callsites/invalidate!)))
 
 (clojure.core/defn- simplify-form [form]
   (@simplify-fn form))
@@ -245,11 +250,6 @@
 ;; Bytecode-compiled typed impls (opt-in, lazy-loaded)
 ;; ================================================================
 
-(def ^:dynamic *jit-silent-fallback?*
-  "When false (default), bytecode compilation errors are thrown instead of
-  silently falling back to the deftype impl."
-  false)
-
 (clojure.core/defn ^:no-doc jit-walk-with-tc
   "Check and walk the source of a method for JIT compilation.
   Julia model: type inference + devirtualization happens at first invocation,
@@ -287,7 +287,7 @@
     walked-body
     (binding [*ns* (or source-ns *ns*)]
       (mapv (fn [form]
-              (try (:form (@simd-pass-fn form))
+              (try (:form ((simd-pass-fn) form))
                    (catch Throwable _ form)))
             walked-body))))
 
@@ -303,7 +303,7 @@
           ((requiring-resolve 'raster.compiler.backend.jvm.bytecode/retain-invocation-occurrences) body)
           dependencies ((requiring-resolve 'raster.compiler.backend.jvm.bytecode/emission-input-snapshots)
                         body source-ns)
-          revision (dispatch/compiler-definition-revision)
+          revision (world/revision)
           inputs (atom {:static [] :values [] :reduction-sources reduction-catalog})
           implementation
           (binding [me/*emission-inputs* inputs]
@@ -325,7 +325,7 @@
                     :typed-interface typed-interface
                     :dependency-snapshots (into dependencies (:values @inputs))
                     :static-inputs (:static @inputs) :definition-revision revision
-                    :completed-definition-revision (dispatch/compiler-definition-revision)}
+                    :completed-definition-revision (world/revision)}
           failure (when implementation
                     (try (me/assert-emission-inputs-current! emission) nil
                          (catch clojure.lang.ExceptionInfo e e)))]
@@ -334,151 +334,267 @@
         (do (when failure (throw failure))
             {:implementation implementation :emission emission})))))
 
-(clojure.core/defn- owning-generic
-  "The Var of the generic a method belongs to, which can be of another
-  namespace than the method."
-  [method-var]
-  (when-let [generic (::generic (meta method-var))]
-    (when-let [scope (find-ns (symbol (namespace generic)))]
-      (let [v (.findInternedVar ^clojure.lang.Namespace scope (symbol (name generic)))]
-        (when (::dispatch-table (meta v)) v)))))
+;; ----------------------------------------------------------------
+;; An implementation in its Var
+;;
+;; The Var of an implementation holds a stub until the first call, then the
+;; compiled code. A change of the world (`world/advance!`) puts the stub back,
+;; and the next call asks whether the code still holds. `::jit-spec` is there
+;; while the stub is, `::lazy` always:
+;;
+;;   :stub :spec  what stands there before the first call, and how to compile
+;;   :generic     the symbol of the generic that the method belongs to
+;;   :made        an atom with the code compiled last, as `world/settle` gives it
+;; ----------------------------------------------------------------
+
+(clojure.core/defn- load-compiler!
+  "Load what a compile needs and `raster.core` cannot require. Loading takes a
+  lock of its own, that of `requiring-resolve`, which a thread may hold that
+  loads a namespace and compiles a method there. So this comes before
+  `world/definitions` is taken, and resolves outside of a delay."
+  []
+  (run! requiring-resolve frontend/checker-parts)
+  (requiring-resolve 'raster.compiler.backend.jvm.bytecode/compile-typed-impl!)
+  (when *jit-simd?* (simd-pass-fn))
+  (when (contains? (loaded-libs) 'raster.ad.reverse) (requiring-resolve 'raster.ad.inline/inline-ad-applications)))
+
+(defmacro ^:private with-definitions
+  "Evaluate body while no other thread changes a method or compiles one."
+  [& body]
+  `(do (load-compiler!) (locking world/definitions ~@body)))
+
+(clojure.core/defn- put-implementation!
+  "Put new in place of old in impl-var and in the method of its generic, and
+  change the metadata of impl-var by f. Call it under the monitor of impl-var
+  while old is its root. The root comes last: its watches run in this call, and
+  one of them may change the method again. Compiled callers are linked to the
+  new root by such a watch (`raster.runtime.callsites`)."
+  [impl-var generic tags old new f]
+  (when-let [table (get @dispatch/dispatch-tables generic)]
+    (dispatch/replace-implementation! table tags old new))
+  (alter-meta! impl-var f)
+  (world/put-derived! impl-var new))
+
+(clojure.core/defn- compiled-implementation [made]
+  (get-in made [:result :implementation]))
+
+(clojure.core/defn ^:no-doc restore-stub!
+  "Put the stub back in impl-var if compiled code is there. A change of the
+  world comes here under the monitor of the Var that changed, so this takes no
+  monitor but that of impl-var."
+  [impl-var]
+  (locking impl-var
+    (when-let [{:keys [stub spec generic made]} (::lazy (meta impl-var))]
+      (let [compiled (compiled-implementation @made)]
+        (when (and compiled (identical? compiled (.getRawRoot ^clojure.lang.Var impl-var)))
+          (put-implementation! impl-var generic (:tags spec) compiled stub #(assoc % ::jit-spec spec)))))))
+
+(clojure.core/defn- install-made!
+  "Put the code of the settled `made` in place of old in impl-var, whose
+  readers are registered (`world/read-by!`). It is put there only while its
+  basis holds: a change that comes later finds it and puts the stub back. If the
+  definition itself was replaced, or others keep changing, it is not put there.
+  Returns the code. That is right for a call that began before the change and for
+  no other."
+  [impl-var generic tags old made f]
+  (let [implementation (compiled-implementation made)]
+    (loop [made made, attempt 0]
+      (when-not (locking impl-var
+                  (cond
+                    (not (identical? old (.getRawRoot ^clojure.lang.Var impl-var))) :replaced
+                    (world/current? made)
+                    (do (when-let [{kept :made} (::lazy (meta impl-var))] (reset! kept made))
+                        (put-implementation! impl-var generic tags old implementation #(f (dissoc % ::jit-spec)))
+                        :installed)))
+        (when-let [made (and (< attempt 8) (world/renewed made))]
+          ;; The change that was counted meanwhile has dropped this reader.
+          (world/read-by! impl-var (:basis made))
+          (recur made (inc attempt)))))
+    implementation))
+
+(declare ensure-walked-body!)
+
+(clojure.core/defn- compile-failure
+  "A readable error message with source context."
+  [e impl-var mangled-sym params tags return-tag source-ns]
+  (let [text (str mangled-sym)
+        idx (clojure.string/index-of text "_m_")
+        base-name (when idx (subs text 0 idx))
+        type-sig (when idx (subs text (+ idx 3)))
+        cause-msg (loop [t e]
+                    (if-let [c (.getCause ^Throwable t)] (recur c) (.getMessage ^Throwable t)))]
+    (ex-info (str "Bytecode compilation failed for `"
+                  (or base-name mangled-sym) "`"
+                  (when type-sig (str " [" (clojure.string/replace type-sig "_" ", ") "]"))
+                  " in " (ns-name source-ns) ".\n"
+                  "  Cause: " cause-msg "\n"
+                  "  Params: " (pr-str (mapv vector params tags)))
+             {:var impl-var
+              :function (or base-name mangled-sym)
+              :ns (ns-name source-ns)
+              :params params
+              :tags tags
+              :return-tag return-tag}
+             e)))
+
+(declare ensure-walked-body!)
+
+(clojure.core/defn- compile-walked
+  "Compile a walked method: {:implementation :emission}."
+  [body mangled-sym params tags return-tag source-ns typed-iface-name]
+  (let [;; Use the same retained AD program as AOT, without expanding ordinary
+        ;; helper boundaries or rewalking its typed conversions. Lazy resolution
+        ;; avoids the raster.ad.inline -> raster.core namespace cycle.
+        body (if (some '#{raster.ad.reverse/value+grad raster.ad.reverse/grad} (tree-seq coll? seq body))
+               (binding [*ns* source-ns]
+                 (mapv #(@inline-ad-applications-fn % (zipmap params tags)) body))
+               body)
+        ;; Vectorize par/map + par/reduce out of the box (scalar fallback inside).
+        body (simd-expand-jit-body body source-ns)
+        class-name (str "raster.compiled.DT_" (.replace (str mangled-sym) "." "_")
+                        "_" (bit-and (hash body) 0x7FFFFFFF)
+                        "_" (mod (System/nanoTime) 1000000))]
+    (emit-owned-bytecode! @compile-typed-impl-fn class-name params tags return-tag
+                          body source-ns typed-iface-name mangled-sym)))
+
+(clojure.core/defn- compile-method
+  "Walk the method of impl-var and compile it: {:implementation :emission}.
+  Required source walking must succeed before optional bytecode compilation;
+  never uses a stale body after a failed walk."
+  [impl-var mangled-sym params tags return-tag walked-body source-ns typed-iface-name annotations source-body lookups]
+  (let [source-var (ns-resolve source-ns mangled-sym)
+        source-entry (me/capture-source-entry
+                      source-var {:params params :tags tags :annotations annotations
+                                  :source-body source-body :source-ns source-ns
+                                  :typed-interface typed-iface-name :return-tag return-tag})
+        compile (fn [entry]
+                  ;; The walked body is kept before the emission captures its
+                  ;; dependencies: a later reader that fills this cache must not
+                  ;; invalidate the code. It never holds the AD/SIMD-transformed body.
+                  (let [body (cond entry (ensure-walked-body! source-var)
+                                   (and source-body annotations)
+                                   (do (dispatch/check-lookups! source-ns lookups mangled-sym)
+                                       (jit-walk-with-tc (vec source-body) params tags annotations source-ns return-tag))
+                                   :else walked-body)]
+                    (try (compile-walked body mangled-sym params tags return-tag source-ns typed-iface-name)
+                         (catch Exception e
+                           (util/rethrow-compiler-invariant! e)
+                           (throw (compile-failure e impl-var mangled-sym params tags return-tag source-ns))))))
+        made (when source-entry
+               (try (compile source-entry)
+                    (catch Throwable e
+                      (when (me/source-entry-current? source-entry) (throw e)))))]
+    ;; Original source lineage was captured BEFORE walking. The emitted
+    ;; :body is transformed code and cannot reconstruct this evidence.
+    ;; Where another definition is being put in place, its walked body may
+    ;; have been used: compile this one from its own source, without evidence.
+    (if (and made (me/source-entry-current? source-entry))
+      (assoc-in made [:emission :source-entry] source-entry)
+      (compile nil))))
 
 (clojure.core/defn ^:no-doc do-bytecode-upgrade!
-  "Compile a deftm body to bytecode and swap the -impl var.
-  Julia model: checks and walks the source body at JIT time. Required source walking must succeed before
-  optional bytecode compilation; never uses a stale body after a failed walk."
+  "Compile a deftm body to bytecode in the current world and swap the -impl var
+  while its root is `old`, that of the definition the body belongs to.
+  Julia model: checks and walks the source body at JIT time. Returns the
+  implementation. Call it under `world/definitions`."
   [impl-var mangled-sym params tags return-tag walked-body source-ns typed-iface-name
-   & {:keys [annotations source-body]}]
-  (let [;; Create compilation DCL if not already in a compilation scope.
-        ;; Required walking retains the same loader as subsequent emission.
-          needs-cl? (nil? me/*compilation-classloader*)
-          cl (when needs-cl?
-               (clojure.lang.DynamicClassLoader.
-                (.getContextClassLoader (Thread/currentThread))))]
-    (binding [me/*compilation-classloader* (or me/*compilation-classloader* cl)]
-      (let [source-var (ns-resolve source-ns mangled-sym)
-            source-entry (me/capture-source-entry
-                          source-var {:params params :tags tags :annotations annotations
-                                      :source-body source-body :source-ns source-ns
-                                      :typed-interface typed-iface-name :return-tag return-tag})
-            fresh-body (if (and source-body annotations)
-                         (jit-walk-with-tc (vec source-body) params tags annotations source-ns return-tag)
-                         walked-body)]
-        (try
-        (let [;; Publish the genuine source-walk cache before emission captures
-              ;; dependencies. A later AOT cache fill must not invalidate code
-              ;; solely by materializing this same derived compiler output.
-              ;; Never cache the AD/SIMD-transformed body as source walking.
-              _ (when (and source-entry source-body annotations)
-                  (me/assert-source-entry-current! source-entry)
-                  (alter-meta! source-var
-                               (fn [metadata]
-                                 (me/assert-source-entry-current! source-entry)
-                                 (if (seq (::deftm-walked-body metadata))
-                                   metadata
-                                   (assoc metadata ::deftm-walked-body (vec fresh-body)))))
-                  (me/assert-source-entry-current! source-entry))
-              effective-body fresh-body
-              ;; Use the same retained AD program as AOT, without expanding ordinary
-              ;; helper boundaries or rewalking its typed conversions. Lazy resolution
-              ;; avoids the raster.ad.inline -> raster.core namespace cycle.
-              effective-body
-              (if (some '#{raster.ad.reverse/value+grad raster.ad.reverse/grad}
-                        (tree-seq coll? seq effective-body))
-                (binding [*ns* (or source-ns *ns*)]
-                  (mapv #(@inline-ad-applications-fn % (zipmap params tags)) effective-body))
-                effective-body)
-              ;; Vectorize par/map + par/reduce out of the box (scalar fallback inside).
-              effective-body (simd-expand-jit-body effective-body source-ns)
-              class-name (str "raster.compiled.DT_"
-                              (.replace (str mangled-sym) "." "_")
-                              "_" (bit-and (hash effective-body) 0x7FFFFFFF)
-                              "_" (mod (System/nanoTime) 1000000))
-              {:keys [implementation emission]}
-              (emit-owned-bytecode! @compile-typed-impl-fn class-name params tags return-tag
-                                    effective-body source-ns typed-iface-name mangled-sym)
-              impl implementation]
-          (when impl
-            ;; Original source lineage was captured BEFORE walking. The emitted
-            ;; :body is transformed code and cannot reconstruct this evidence.
-            (when source-entry (me/assert-source-entry-current! source-entry))
-            (let [old-impl (.getRawRoot ^clojure.lang.Var impl-var)]
-              (alter-var-root impl-var (constantly impl))
-              (try
-            ;; The generic's method entry and its function object hold the
-            ;; old receiver. A first implementation replaces none.
-                (when old-impl
-                  (when-let [generic (owning-generic source-var)]
-                    (dispatch/replace-implementation! generic tags old-impl impl)))
-            ;; Invalidate MutableCallSites so C2 re-inlines with new impl
-                (@invalidate-callsites-fn impl-var impl)
-                ;; Compiler-owner data for paired primal/residual emission.
-                ;; This is the actual input consumed by the successful bytecode
-                ;; emitter, not a reconstructed source body or a source-policy
-                ;; assertion. Consumers must match the implementation by identity
-                ;; and retain the ordinary selected-definition/dependency guards.
-                ;; Attach only after successful dispatch/callsite publication.
-                (alter-meta! impl-var assoc ::bytecode-emission
-                             (cond-> emission source-entry (assoc :source-entry source-entry)))
-                impl
-                (catch Exception e
-              ;; Rollback var to old impl on dispatch table or callsite failure
-                  (alter-var-root impl-var (constantly old-impl))
-                  (throw e))))))
-    (catch Exception e
-      (util/rethrow-compiler-invariant! e)
-      (if *jit-silent-fallback?*
-        (do (when (System/getProperty "raster.debug")
-              (println "WARN: bytecode compile failed for" mangled-sym
-                       ":" (.getMessage e)))
-            nil)
-        ;; Build a readable error message with source context
-        (let [base-name (when-let [idx (clojure.string/index-of (str mangled-sym) "_m_")]
-                          (subs (str mangled-sym) 0 idx))
-              type-sig  (when-let [idx (clojure.string/index-of (str mangled-sym) "_m_")]
-                          (subs (str mangled-sym) (+ idx 3)))
-              cause-msg (loop [t e]
-                          (if-let [c (.getCause t)]
-                            (recur c)
-                            (.getMessage t)))]
-          (throw (ex-info (str "Bytecode compilation failed for `"
-                               (or base-name mangled-sym) "`"
-                               (when type-sig (str " [" (clojure.string/replace type-sig "_" ", ") "]"))
-                               " in " (ns-name source-ns) ".\n"
-                               "  Cause: " cause-msg "\n"
-                               "  Params: " (pr-str (mapv vector params tags)) "\n"
-                               "  Set raster.core/*jit-silent-fallback?* to true to fall back to deftype.")
-                          {:var impl-var
-                           :function (or base-name mangled-sym)
-                           :ns (ns-name source-ns)
-                           :params params
-                           :tags tags
-                           :return-tag return-tag}
-                          e))))))))))
+   & {:keys [annotations source-body lookups old]
+      :or {old (.getRawRoot ^clojure.lang.Var impl-var)}}]
+  ;; Create a compilation DCL if not already in a compilation scope.
+  ;; Required walking retains the same loader as subsequent emission.
+  (binding [me/*compilation-classloader* (or me/*compilation-classloader*
+                                             (clojure.lang.DynamicClassLoader.
+                                              (.getContextClassLoader (Thread/currentThread))))]
+    (let [{:keys [basis] {:keys [emission]} :result :as made}
+          (world/settle nil #(compile-method impl-var mangled-sym params tags return-tag walked-body source-ns
+                                             typed-iface-name annotations source-body lookups))]
+      (world/read-by! impl-var basis)
+      ;; Compiler-owner data for paired primal/residual emission.
+      ;; This is the actual input consumed by the successful bytecode
+      ;; emitter, not a reconstructed source body or a source-policy
+      ;; assertion. Consumers must match the implementation by identity
+      ;; and retain the ordinary selected-definition/dependency guards.
+      (install-made! impl-var (::generic (meta (ns-resolve source-ns mangled-sym))) tags old made
+                     #(assoc % ::bytecode-emission emission)))))
 
 (clojure.core/defn ^:no-doc ensure-bytecode-implementation!
-  "Realize an existing lazy typed implementation without invoking its numerical body.
-   Uses the same first-call lock and failure policy as ordinary deftm dispatch."
+  "The implementation in impl-var, compiled if it is not yet or if what it was
+  compiled from has changed. Does not invoke its numerical body. The code is
+  that of a definition current during this call, and may be replaced by now."
   [impl-var]
-  (when (::jit-spec (meta impl-var))
-    (locking impl-var
-      (when-let [spec (::jit-spec (meta impl-var))]
-        (do-bytecode-upgrade!
-         impl-var (:mangled-sym spec) (:params spec) (:tags spec) (:return-tag spec)
-         (:walked-body spec) (the-ns (:source-ns-name spec)) (:typed-iface-name spec)
-         :annotations (:annotations spec) :source-body (:source-body spec))
-        (alter-meta! impl-var dissoc ::jit-spec)))))
+  (if-not (::jit-spec (meta impl-var))
+    (.getRawRoot ^clojure.lang.Var impl-var)
+    (with-definitions
+      (let [[{::keys [jit-spec lazy]} root] (locking impl-var
+                                              [(meta impl-var) (.getRawRoot ^clojure.lang.Var impl-var)])
+            kept (some-> (:made lazy) deref world/renewed)]
+        (cond
+          (nil? jit-spec) root
+          kept (do (world/read-by! impl-var (:basis kept))
+                   (install-made! impl-var (:generic lazy) (:tags jit-spec) root kept identity))
+          :else
+          (let [{:keys [mangled-sym params tags return-tag walked-body source-ns-name typed-iface-name
+                        annotations source-body lookups]} jit-spec]
+            (do-bytecode-upgrade!
+             impl-var mangled-sym params tags return-tag walked-body (the-ns source-ns-name) typed-iface-name
+             :annotations annotations :source-body source-body :lookups lookups :old root)))))))
 
 (clojure.core/defn ^:no-doc ready-implementation
   "The current implementation in impl-var as a function, compiled if it is
   not yet. Every call of a typed method goes through here, so it sees a new
-  root of the Var. The stub before the first compile is no IFn."
+  root of the Var. The stub is no IFn."
   [impl-var]
-  (let [implementation (var-get impl-var)]
-    (if (instance? clojure.lang.IFn implementation)
-      implementation
-      (do (ensure-bytecode-implementation! impl-var)
-          (var-get impl-var)))))
+  (loop [attempt 0]
+    (let [implementation (.getRawRoot ^clojure.lang.Var impl-var)]
+      (if (instance? clojure.lang.IFn implementation)
+        implementation
+        (let [compiled (ensure-bytecode-implementation! impl-var)]
+          (cond
+            (instance? clojure.lang.IFn compiled) compiled
+            ;; Another thread is putting something in place: wait for it.
+            (< attempt 1000) (do (locking impl-var) (recur (inc attempt)))
+            :else (throw (ex-info (str "No implementation of " impl-var)
+                                  {:reason :no-implementation :var impl-var}))))))))
+
+(defonce ^:private stub-makers (atom {}))
+
+(clojure.core/defn ^:no-doc lazy-implementation!
+  "Give impl-var a stub, with the plan `spec` to compile the method. The stub
+  is an object of the typed interface, whose call compiles the method and goes
+  to its code. One class serves all methods with this interface."
+  [impl-var generic {:keys [typed-iface-name] :as spec}]
+  (let [make (or (get @stub-makers typed-iface-name)
+                 (let [{:keys [param-tags]} (get @types/fn-interface-by-name typed-iface-name)
+                       arguments (types/interface-params (repeatedly (count param-tags) #(gensym "arg__")) param-tags)
+                       make (eval `(fn [v#]
+                                     (reify ~typed-iface-name
+                                       (~'invk [this# ~@arguments]
+                                         ;; Clojure calls more than 20 arguments as a list.
+                                         (~@(when (< 20 (count arguments)) [`apply]) (ready-implementation v#)
+                                          ~@(map #(with-meta % nil) arguments)
+                                          ~@(when (< 20 (count arguments)) [nil]))))))]
+                   (get (swap! stub-makers #(if (contains? % typed-iface-name) % (assoc % typed-iface-name make)))
+                        typed-iface-name)))
+        stub (make impl-var)]
+    (locking impl-var
+      (alter-meta! impl-var #(-> % (dissoc ::bytecode-emission)
+                                 (assoc ::jit-spec spec
+                                        ::lazy {:stub stub :spec spec :generic generic :made (atom nil)})))
+      (.bindRoot ^clojure.lang.Var impl-var stub))
+    stub))
+
+(clojure.core/defn ^:no-doc register-lazy-method!
+  "`dispatch/register-method!` for the method whose implementation is in
+  impl-var, returning the generic. The method table gets what stands there when it
+  is registered: a call, or a change, may have come since the stub was put there."
+  [source fn-name tags source-ns impl-var iface target warning-meta]
+  (locking world/definitions
+    (let [{:keys [stub generic]} (::lazy (meta impl-var))
+          registered (dispatch/register-method! source fn-name tags source-ns stub iface target warning-meta)]
+      (locking impl-var
+        (dispatch/replace-implementation! (get @dispatch/dispatch-tables generic) tags stub
+                                          (.getRawRoot ^clojure.lang.Var impl-var)))
+      registered)))
 
 (clojure.core/defn ^:no-doc ensure-current-owned-bytecode!
   "Realize or renew an owned implementation without executing numerical code.
@@ -486,8 +602,8 @@
    an old artifact's observations. Enclosing owners must discard/retry after
    any dependency change, and previously returned executables remain stale."
   [impl-var]
-  (locking impl-var
-    (binding [me/*emission-inputs* nil *jit-silent-fallback?* false]
+  (with-definitions
+    (binding [me/*emission-inputs* nil]
       (ensure-bytecode-implementation! impl-var))
     (let [emission (::bytecode-emission (meta impl-var))
           _ (when-not (and (= :jvm-bytecode (:backend emission))
@@ -523,11 +639,11 @@
             ;; Do not lend an enclosing stale proof owner to dependency
             ;; compilation, and do not synthesize source from transformed body.
             (binding [me/*emission-inputs* nil
-                      me/*compilation-classloader* (.getClassLoader (class (:implementation emission)))
-                      *jit-silent-fallback?* false]
+                      me/*compilation-classloader* (.getClassLoader (class (:implementation emission)))]
               (do-bytecode-upgrade! impl-var source-name params tags return-tag nil
                                     source-ns typed-interface
-                                    :annotations annotations :source-body source-body))
+                                    :annotations annotations :source-body source-body
+                                    :old (:implementation emission)))
             (let [fresh (::bytecode-emission (meta impl-var))]
               (when-not (and (not (identical? fresh emission))
                              (not (identical? (:implementation fresh) (:implementation emission)))
@@ -551,17 +667,33 @@
   [key]
   (get @walked-body-registry key))
 
-(clojure.core/defn- source-lookups
-  "The Vars the source names in `body` resolve to in `source-ns`. A later
-  checker may see different refers or aliases in this very namespace.
-  Collect only resolved source names. This is conservative for lexical
-  shadows, never dispatch."
-  [source-ns body]
-  (into {} (keep (fn [x]
-                   (when (symbol? x)
-                     (when-let [v (ns-resolve source-ns x)]
-                       (when (var? v) [x v])))))
-        (tree-seq coll? seq body)))
+(clojure.core/defn ^:no-doc source-metadata
+  "The metadata of the method in v, for a reader of its source. A function of
+  `defn*` whose Var holds another one by now has none."
+  [v]
+  (world/ask (or (dispatch/owning-generic v) v) [:source v]
+             #(let [{::keys [deftm-root] :as m} (meta v)]
+                (if (or (nil? deftm-root) (identical? deftm-root (.getRawRoot ^clojure.lang.Var v)))
+                  m
+                  (dissoc m ::deftm ::deftm-raw-body ::deftm-walked-body)))
+             #(world/very (or (::deftm-source-body %) (::deftm-raw-body %)))))
+
+(declare walk-plain-source)
+
+(clojure.core/defn- walk-source
+  "Walk the source of a method, given its metadata. The names in it mean what
+  they meant when it was defined."
+  [{::keys [deftm-source-body deftm-raw-body deftm-source-ns deftm-params deftm-tags deftm-annotations deftm-lookups
+            return-tag]
+    :keys [ns name arglists]}]
+  (let [source-ns (or (some-> deftm-source-ns find-ns)
+                      (throw (ex-info "Retained source namespace is unavailable"
+                                      {:reason :missing-deftm-source-namespace
+                                       :var (ns-resolve ns name) :source-ns deftm-source-ns})))]
+    (dispatch/check-lookups! source-ns deftm-lookups name)
+    (vec (if deftm-source-body
+           (jit-walk-with-tc (vec deftm-source-body) deftm-params deftm-tags deftm-annotations source-ns return-tag)
+           (walk-plain-source deftm-raw-body deftm-params deftm-tags (:tag (meta (first arglists))) source-ns)))))
 
 ;; resolve-deftm-var is defined much later (it needs the parametric-monomorphize
 ;; machinery); ensure-walked-body! forward-references it to resolve-first.
@@ -590,28 +722,43 @@
                        (util/rethrow-compiler-invariant! e)
                        (when-not (= :ambiguous-deftm-overload (:reason (ex-data e)))
                          (throw e)))) v))]
-    (or (seq (::deftm-walked-body (meta v)))
-        (locking v
-          (or (seq (::deftm-walked-body (meta v)))
-              (when-let [src (::deftm-source-body (meta v))]
-                (let [m (meta v)
-                      source-ns (some-> (::deftm-source-ns m) find-ns)
-                      _ (when-not source-ns
-                          (throw (ex-info "Retained source namespace is unavailable"
-                                          {:reason :missing-deftm-source-namespace
-                                           :var v :source-ns (::deftm-source-ns m)})))
-                      walked (jit-walk-with-tc (vec src)
-                                               (::deftm-params m)
-                                               (::deftm-tags m)
-                                               (::deftm-annotations m)
-                                               source-ns
-                                               (::return-tag m))]
-                  (alter-meta! v assoc ::deftm-walked-body (vec walked))
-                  (vec walked))))))))
+    (let [{::keys [deftm-walked-body walk] :as m} (source-metadata v)
+          ;; Another producer may have put its own body there.
+          kept #(when (and %2 (identical? %1 (:result @%2))) @%2)
+          made (kept deftm-walked-body walk)]
+      (cond
+        (and (seq deftm-walked-body) (nil? made)) deftm-walked-body
+        (nil? (or (::deftm-source-body m) (::deftm-raw-body m))) nil
+        :else
+        (let [made (if (and made (world/current? made))
+                     made
+                     (with-definitions
+                       (let [{::keys [deftm-walked-body walk] :as m} (meta v)
+                             last (kept deftm-walked-body walk)
+                             {:keys [result] :as made} (world/settle last #(walk-source m))]
+                         (cond (identical? made last) nil
+                               (identical? result (:result last)) (reset! walk made)
+                               :else (alter-meta! v (fn [now]
+                                                      (cond-> now
+                                                        (and (identical? (::deftm-source-body m) (::deftm-source-body now))
+                                                             (identical? (::deftm-raw-body m) (::deftm-raw-body now)))
+                                                        (assoc ::deftm-walked-body result ::walk (atom made))))))
+                         made)))]
+          (world/include! (:basis made))
+          (seq (:result made)))))))
 
 ;; ================================================================
 ;; Public API: defn — Clojure defn with walked body for compiler inlining
 ;; ================================================================
+
+(clojure.core/defn- walk-plain-source
+  "Walk the body of a Clojure function, whose parameters have the hints `tags`
+  and whose result has the hint `ret`."
+  [body params tags ret source-ns]
+  (binding [*ns* source-ns]
+    (frontend/walk-source (vec body) params nil
+                          {:source-ns source-ns :tags tags :ret ('#{double long} ret)
+                           :type-env (zipmap params (map #(array-map :tag %) tags))})))
 
 (defmacro defn*
   "Like clojure.core/defn but stores walked body for compile-aot inlining.
@@ -645,13 +792,9 @@
                                'Object))
                            params)
                 clean-params (mapv #(if (symbol? %) (with-meta % nil) %) params)
-                flat-env (into {} (map (fn [p t] [(with-meta p nil) t]) params tags))
-                type-env (reduce-kv (fn [m s t] (assoc m s {:tag t})) {} flat-env)
                 ;; The body is closed to the core (let*/loop*/case*...) like every
                 ;; other walked body, as the readers of ::deftm-walked-body expect.
-                walked (try (frontend/walk-source (vec body) clean-params nil
-                                                  {:type-env type-env :tags tags
-                                                   :ret ('#{double long} (:tag (meta params)))})
+                walked (try (world/settle nil #(vec (walk-plain-source body clean-params tags (:tag (meta params)) *ns*)))
                             (catch Exception e
                               ;; What the walker refuses has no body to inline.
                               (util/rethrow-compiler-invariant! e)))]
@@ -663,23 +806,27 @@
                       attr-map                `(clojure.core/defn ~name ~attr-map ~@fdecl)
                       :else                   `(clojure.core/defn ~name ~@fdecl))]
       (if walked
-        (let [reg-key (str *ns* "/" name)]
+        (let [reg-key (str *ns* "/" (gensym (str name "__")))]
           ;; Store walked body in registry — avoids quoting large walked bodies
           ;; as literals, which hits Clojure's 64KB method limit when the body
           ;; has many .invk calls with metadata (same pattern as deftm).
           (swap! walked-body-registry assoc reg-key
-                 {:walked-body (vec walked)
+                 {:walk walked
+                  :lookups (dispatch/source-lookups *ns* body clean-params)
                   :source-body (vec body)})
           `(do ~defn-form
                (let [reg# (walked-body-for ~reg-key)]
                  (alter-meta! (var ~name) assoc
                               ::deftm true
-                              ::deftm-walked-body (:walked-body reg#)
+                              ::deftm-walked-body (:result (:walk reg#))
+                              ::walk (atom (:walk reg#))
                               ::deftm-raw-body (:source-body reg#)
+                              ::deftm-root (.getRawRoot (var ~name))
+                              ::deftm-lookups (:lookups reg#)
                               ::deftm-source-ns '~(symbol (str *ns*))
                               ::deftm-params '~(vec clean-params)
                               ::deftm-tags '~tags))
-               (dispatch/bump-compiler-definition-revision!)
+               (world/advance! (var ~name))
                (var ~name)))
         ;; Multi-arity or walk failed — store only params/tags
         (if clean-params
@@ -688,7 +835,7 @@
                             ::deftm-source-ns '~(symbol (str *ns*))
                             ::deftm-params '~(vec clean-params)
                             ::deftm-tags '~tags)
-               (dispatch/bump-compiler-definition-revision!)
+               (world/advance! (var ~name))
                (var ~name))
           defn-form)))))
 
@@ -853,24 +1000,24 @@
                       (str "deftm requires a parameter vector, got: " (pr-str (first rest-args))))
             {:keys [params annotations tags ret-tag body interface]}
             (parse-method param-vec (rest rest-args) (str "deftm " fn-name))
-            {:keys [iface-name param-tags]} interface
+            {:keys [iface-name]} interface
             simple-name (if (qualified-symbol? fn-name) (symbol (name fn-name)) fn-name)
             mangled (types/mangle simple-name tags)
             impl (symbol (str mangled "-impl"))
-            impl-type (symbol (str mangled "_Impl"))
             qualified-impl (symbol (str (ns-name *ns*)) (str impl))
             ;; A macro expansion may be evaluated after another expansion of the
             ;; same name. Both emitted code and producer evidence must retain
             ;; THIS declaration's bodies, not a name-keyed replacement.
             body-registry-key (str (ns-name *ns*) "/" (gensym (str mangled "__")))
-            arguments (types/interface-params (repeatedly (count params) #(gensym "arg__")) param-tags)
             fn-params? (some #(when % (types/annotation->fn-info %)) annotations)]
         ;; The body goes into the registry when the macro expands. Quoted into
         ;; the expansion, a large one would hit Clojure's 64KB method limit.
         (swap! walked-body-registry assoc body-registry-key
-               {:lookups (source-lookups *ns* body)
+               {:lookups (dispatch/source-lookups *ns* body params)
                 :source-body (vec body)})
         `(do
+           (dispatch/check-method-name! *ns* '~mangled '~tags
+                                        '~(symbol (or (namespace fn-name) (str *ns*)) (name fn-name)))
            ;; A plain call of the mangled name compiles the method on the first
            ;; one and goes to its implementation.
            (clojure.core/defn ~mangled ~@(when docstring [docstring])
@@ -903,23 +1050,20 @@
              (alter-meta! source# assoc ::typed-source-entry lineage#))
            ~(when fn-params?
               `(alter-meta! (var ~mangled) assoc ::has-fn-params true))
-           ;; The implementation before the first call. Calling it compiles the
-           ;; method, which replaces it by the compiled class.
            (import ~iface-name)
-           (deftype ~impl-type []
-             ~iface-name
-             (~'invk [this# ~@arguments] (~mangled ~@arguments)))
-           (def ~(vary-meta impl assoc :tag iface-name) (new ~impl-type))
-           (alter-meta! (var ~impl) assoc
-                        ::jit-spec {:mangled-sym '~mangled
-                                    :params '~params
-                                    :tags '~tags
-                                    :annotations '~annotations
-                                    :return-tag '~(or ret-tag 'Object)
-                                    :source-body (:source-body (walked-body-for ~body-registry-key))
-                                    :source-ns-name '~(ns-name *ns*)
-                                    :typed-iface-name '~iface-name})
-           (dispatch/register-method! ~mangled '~fn-name '~tags *ns* ~impl '~iface-name
+           ;; A `def` of a Var that exists drops its plan before the new one is there.
+           (when-not (some-> (resolve '~qualified-impl) bound?) (def ~(vary-meta impl assoc :tag iface-name)))
+           (lazy-implementation! (var ~impl) '~(symbol (or (namespace fn-name) (str *ns*)) (name fn-name))
+                                 {:mangled-sym '~mangled
+                                  :params '~params
+                                  :tags '~tags
+                                  :annotations '~annotations
+                                  :return-tag '~(or ret-tag 'Object)
+                                  :source-body (:source-body (walked-body-for ~body-registry-key))
+                                  :lookups (:lookups (walked-body-for ~body-registry-key))
+                                  :source-ns-name '~(ns-name *ns*)
+                                  :typed-iface-name '~iface-name})
+           (register-lazy-method! ~mangled '~fn-name '~tags *ns* (var ~impl) '~iface-name
                                       ~(let [ready `(ready-implementation (var ~impl))]
                                          (if (<= (count params) 20)
                                            (let [args (vec (repeatedly (count params) gensym))]
@@ -1465,7 +1609,7 @@
             (throw (ex-info "prefer-method! requires a generic function var"
                             {:var fn-var})))
         arity (count preferred-tags)]
-    (swap! table-atom
+    (dispatch/change-methods! fn-var
            (fn [table]
              (let [methods (get table arity)
                    position (fn [tags] (first (keep-indexed (fn [i m] (when (= tags (:tags m)) i)) methods)))
@@ -1477,8 +1621,7 @@
                         (dispatch/arrange-methods
                          (update-in methods [preferred :specificity] max
                                     (inc (:specificity (nth methods other))))))
-                 table))))
-    (dispatch/publish-methods! fn-var table-atom)))
+                 table))))))
 
 (clojure.core/defn remove-method!
   "Remove a method with the given tags from a generic function.
@@ -1491,14 +1634,13 @@
             (throw (ex-info "remove-method! requires a generic function var"
                             {:var fn-var})))
         arity (count tags)]
-    (swap! table-atom
+    (dispatch/change-methods! fn-var
            (fn [table]
              (let [methods (into [] (remove #(= (:tags %) tags)) (get table arity))]
                ;; An arity without methods is the same as one never defined.
                (if (seq methods)
                  (assoc table arity (dispatch/arrange-methods methods))
-                 (dissoc table arity)))))
-    (dispatch/publish-methods! fn-var table-atom)))
+                 (dissoc table arity)))))))
 
 (clojure.core/defn unregister!
   "Remove every overload, parametric template and variadic declaration
@@ -1593,6 +1735,16 @@
 ;; core generates the concrete deftm.
 ;; ================================================================
 
+(defn- declared-implementation
+  "The implementation Var of the method that is declared at exactly `tags`,
+  which no template replaces."
+  [fn-name tags]
+  (let [v (resolve fn-name)
+        {:keys [warning-meta] :as method} (when v (dispatch/method-at v tags))]
+    (when (and method (not (contains? warning-meta ::dispatch/parametric-bindings)))
+      (when-let [backing (dispatch/backing-var v method)]
+        (ns-resolve (:ns (meta backing)) (symbol (str (:name (meta backing)) "-impl")))))))
+
 (defn- register-parametric-specialization!
   "Generate + register a concrete deftm specialization for a parametric template
   under the given type-var bindings, and return its bytecode-compiled -impl var.
@@ -1601,10 +1753,15 @@
 
   Uses the bytecode compiler directly instead of Clojure eval. This ensures
   the invoke(Object) path is a bytecoded unboxing bridge (like manual deftm),
-  not a Clojure-compiled fn with TC type hints that break array interop."
+  not a Clojure-compiled fn with TC type hints that break array interop.
+
+  Nil when the template was replaced or removed meanwhile: whoever found it has
+  to look again."
   [fn-name template bindings args]
-  (binding [dispatch/*installing-derived-specialization* true]
-    (let [{:keys [annotations ret-annotation params body source-ns]} template
+  (with-definitions
+    (when (dispatch/current-template? template)
+     (let [{:keys [annotations ret-annotation params body source-ns lookups]} template
+        _ (dispatch/check-lookups! source-ns lookups fn-name)
         ;; Specialize parametric value types (defvalue with All [T])
         ;; Value-class specialization tag: any NON-double binding (float/int/long
         ;; or a non-primitive like Sym). double uses the base specialization;
@@ -1758,22 +1915,23 @@
             ;; throwing placeholder replaced afterwards cannot describe the
             ;; original inputs consumed by the owned bytecode emitter. Keep the
             ;; variadic boundary for wide (>20 parameter) specializations.
-            (let [impl-var-sym (symbol (str mangled-sym "-impl"))
-                  _ (binding [*ns* source-ns] (eval (list 'def impl-var-sym nil)))
-                  impl-var (ns-resolve source-ns impl-var-sym)
-                  source-function (fn [& call-args] (apply @impl-var call-args))
-                  mangled-var (intern source-ns mangled-sym source-function)]
+            (or (declared-implementation fn-name tags)
+             (let [impl-var-sym (symbol (str mangled-sym "-impl"))
+                  impl-var (intern source-ns (with-meta impl-var-sym {:tag typed-iface-name}))
+                  generic (symbol (or (namespace fn-name) (str (ns-name source-ns))) (name fn-name))
+                  mangled-var (intern source-ns mangled-sym
+                                      (fn [& call-args] (apply (ready-implementation impl-var) call-args)))]
               (alter-meta! mangled-var assoc
                            ::deftm true
-                           ::generic (symbol (or (namespace fn-name) (str (ns-name source-ns))) (name fn-name))
+                           ::generic generic
                            :arglists '([& args])
                            ::deftm-params (vec params)
                            ::deftm-tags tags
                            ::return-tag ret-tag
-                           ::deftm-walked-body walked-body
+                           ::deftm-walked-body nil
                            ::deftm-source-body body-forms
                            ::deftm-annotations concrete-anns
-                           ::deftm-lookups (source-lookups source-ns body-forms)
+                           ::deftm-lookups (dispatch/source-lookups source-ns body-forms params)
                            ::deftm-source-ns (ns-name source-ns))
               ;; The derived method's own source lineage: the template body with
               ;; T substituted and its concrete annotations. Redefining the
@@ -1783,27 +1941,25 @@
                             mangled-var {:params (vec params) :tags tags :annotations concrete-anns
                                          :return-tag ret-tag :source-body body-forms
                                          :source-ns source-ns :typed-interface typed-iface-name}))
-                ;; Bytecode compile: creates invk (typed) + invoke(Object) bridge
-                ;; This is the same path as lazy JIT — no Clojure compiler involved
-                (do-bytecode-upgrade!
-                 impl-var mangled-sym params tags ret-tag
-                 walked-body source-ns typed-iface-name
-                 :annotations concrete-anns
-                 :source-body body-forms)
-                ;; Register in dispatch table
-                ;; Match ordinary deftm registration: MethodEntry contains
-                ;; concrete function/implementation objects, not a name and a
-                ;; mutable Var. JIT upgrades already refresh those objects.
-                (dispatch/register-method! @mangled-var fn-name tags source-ns
-                                           @impl-var typed-iface-name
-                                           ;; typed-target-fn: routes through -impl
+              ;; Compiled before it is registered: a template that does not
+              ;; compile at these types gives no method.
+              (lazy-implementation! impl-var generic
+                                    {:mangled-sym mangled-sym :params params :tags tags :annotations concrete-anns
+                                     :return-tag ret-tag :source-body body-forms
+                                     :lookups (::deftm-lookups (meta mangled-var))
+                                     :source-ns-name (ns-name source-ns) :typed-iface-name typed-iface-name})
+              (ensure-bytecode-implementation! impl-var)
+              ;; Match ordinary deftm registration: MethodEntry contains
+              ;; concrete function/implementation objects, not a name and a
+              ;; mutable Var.
+              (register-lazy-method! @mangled-var fn-name tags source-ns impl-var typed-iface-name
                                            (fn
-                                             ([] (@impl-var))
-                                             ([a] (@impl-var a))
-                                             ([a b] (@impl-var a b))
-                                             ([a b c] (@impl-var a b c))
-                                             ([a b c d] (@impl-var a b c d))
-                                             ([a b c d & more] (apply @impl-var a b c d more)))
+                                             ([] ((ready-implementation impl-var)))
+                                             ([a] ((ready-implementation impl-var) a))
+                                             ([a b] ((ready-implementation impl-var) a b))
+                                             ([a b c] ((ready-implementation impl-var) a b c))
+                                             ([a b c d] ((ready-implementation impl-var) a b c d))
+                                             ([a b c d & more] (apply (ready-implementation impl-var) a b c d more)))
                                            ;; `:no-inline` belongs to the declared methods;
                                            ;; a copy here would outlive its removal.
                                            (assoc (dissoc (meta (ns-resolve source-ns (symbol (name fn-name)))) :no-inline)
@@ -1812,17 +1968,18 @@
                 ;; Return the compiled -impl var; the caller decides whether to
                 ;; invoke it (runtime dispatch) or just keep the registration
                 ;; (compile-time specialization).
-                impl-var)
+                impl-var))
             (finally
-              (.setContextClassLoader (Thread/currentThread) prev-tcl)))))))))
+              (.setContextClassLoader (Thread/currentThread) prev-tcl))))))))))
 
 (defn- parametric-specialize!
   "Runtime dispatch entry: register the concrete specialization for these arg
   types, then invoke it directly (avoiding a re-dispatch through the generic
   function, which could fail on first call if the args predate the class cache)."
   [fn-name template bindings args]
-  (let [impl-var (register-parametric-specialization! fn-name template bindings args)]
-    (apply @impl-var args)))
+  (if-let [impl-var (register-parametric-specialization! fn-name template bindings args)]
+    (apply (ready-implementation impl-var) args)
+    (apply (deref (resolve fn-name)) args)))
 
 (def ^:dynamic *ensuring-specializations*
   "Set of [qualified-fn-sym dtype] pairs currently being ensured. Guards the
@@ -1897,12 +2054,12 @@
                                 (dispatch/substitute-type-var ann bindings)))
                              (:annotations template))
                        (:params template))
-            mangled (symbol (str (types/mangle fq tags)))
             src-ns (:source-ns template)
             src-ns-obj (if (instance? clojure.lang.Namespace src-ns)
-                         src-ns (the-ns src-ns))]
+                         src-ns (the-ns src-ns))
+            registered #(some->> (dispatch/method-at f-var tags) (dispatch/backing-var f-var))]
         ;; Idempotent: reuse an already-registered specialization.
-        (or (ns-resolve src-ns-obj mangled)
+        (or (registered)
             (binding [*ensuring-specializations*
                       (conj *ensuring-specializations* [fq dtype])]
               ;; Bottom-up: ensure every parametric callee at the same dtype
@@ -1911,7 +2068,7 @@
               (doseq [callee-var (parametric-callee-vars (:body template) src-ns-obj)]
                 (ensure-dtype-specialization! callee-var dtype))
               (register-parametric-specialization! fq template bindings [])
-              (ns-resolve src-ns-obj mangled)))))))
+              (registered)))))))
 
 ;; Register the callbacks with dispatch — breaks the cycle. The specializer
 ;; invokes (runtime dispatch); the register-only path just compiles + registers
@@ -1960,36 +2117,39 @@
      @f-var
 
      :else
-     (if-let [dt (::dispatch-table (meta f-var))]
-       (let [specialized (when dtype (ensure-dtype-specialization! f-var dtype))
-             all-methods (mapcat val @dt)
-             ns-obj (:ns (meta f-var))
-             fn-name (:name (meta f-var))
-             dtype-tag (case dtype :float 'floats :double 'doubles nil)
-             direct (when dtype-tag
-                      (first (filter #(some #{dtype-tag} (:tags %)) all-methods)))]
-         ;; Bind the template's type variables, not any coincidentally matching fixed array
-         ;; argument. A Float specialization may legitimately also contain Double scratch.
-         (if specialized
-           specialized
-           (if (and dtype-tag (nil? direct))
-           ;; dtype requested but no concrete overload: monomorphize the parametric
-           ;; template (narrows T for the whole compile pass), else fall back to any
-           ;; registered method (legacy non-parametric behavior).
-           (or (ensure-dtype-specialization! f-var dtype)
-               (ns-resolve ns-obj (types/mangle fn-name (:tags (first all-methods)))))
-           (let [method (or direct
-                            (if (= 1 (count all-methods))
-                              (first all-methods)
-                              (case ambiguity
-                                :first (first all-methods)
-                                (throw (ex-info
-                                        (str "Ambiguous overload for `" fn-name "`: "
-                                             (count all-methods) " overloads"
-                                             (when ambiguity-hint (str ". " ambiguity-hint))
-                                             "\nAvailable: " (mapv :tags all-methods))
-                                        {:reason :ambiguous-deftm-overload
-                                         :var f-var :methods (mapv :tags all-methods)})))))]
-             (ns-resolve ns-obj (types/mangle fn-name (:tags method)))))))
+     (if-let [dt (dispatch/live-table f-var)]
+       (world/ask
+        f-var [:backing dtype ambiguity]
+        (fn []
+          (let [specialized (when dtype (ensure-dtype-specialization! f-var dtype))
+                all-methods (mapcat val @dt)
+                fn-name (:name (meta f-var))
+                dtype-tag (case dtype :float 'floats :double 'doubles nil)
+                direct (when dtype-tag
+                         (first (filter #(some #{dtype-tag} (:tags %)) all-methods)))]
+            ;; Bind the template's type variables, not any coincidentally matching fixed array
+            ;; argument. A Float specialization may legitimately also contain Double scratch.
+            (if specialized
+              specialized
+              (if (and dtype-tag (nil? direct))
+              ;; dtype requested but no concrete overload: monomorphize the parametric
+              ;; template (narrows T for the whole compile pass), else fall back to any
+              ;; registered method (legacy non-parametric behavior).
+              (or (ensure-dtype-specialization! f-var dtype)
+                  (some->> (first all-methods) (dispatch/backing-var f-var)))
+              (let [method (or direct
+                               (if (= 1 (count all-methods))
+                                 (first all-methods)
+                                 (case ambiguity
+                                   :first (first all-methods)
+                                   (throw (ex-info
+                                           (str "Ambiguous overload for `" fn-name "`: "
+                                                (count all-methods) " overloads"
+                                                (when ambiguity-hint (str ". " ambiguity-hint))
+                                                "\nAvailable: " (mapv :tags all-methods))
+                                           {:reason :ambiguous-deftm-overload
+                                            :var f-var :methods (mapv :tags all-methods)})))))]
+                (dispatch/backing-var f-var method))))))
+        world/very)
        ;; no dispatch table
        (case on-miss :self f-var nil)))))

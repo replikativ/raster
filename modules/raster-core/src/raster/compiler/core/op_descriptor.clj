@@ -14,7 +14,8 @@
             [raster.compiler.support.mangled :as mangled]
             [raster.compiler.core.method-entry :as method-entry]
             [raster.compiler.core.dtype :as dtype]
-            [raster.compiler.core.types :as types]))
+            [raster.compiler.core.types :as types]
+            [raster.compiler.core.world :as world]))
 
 (defonce ^:private descriptor-registry (atom {}))
 
@@ -24,16 +25,8 @@
   (let [[before after] (swap-vals! descriptor-registry update op-sym #(merge % descriptor))]
     (when (not= (select-keys (get before op-sym) [:intrinsic])
                 (select-keys (get after op-sym) [:intrinsic]))
-      ;; Initial declarations may load before dispatch itself. No compiled artifacts exist then.
-      ;; Runtime semantic changes use the existing compiler epoch, not an intrinsic cache epoch.
-      (when-let [dispatch-ns (find-ns 'raster.compiler.core.dispatch)]
-        (when-let [advance (ns-resolve dispatch-ns 'bump-compiler-definition-revision!)]
-          (when (bound? advance)
-            ;; A primitive contract changes semantics even when published while a derived
-            ;; specialization is being installed. Only method materialization is exempt.
-            (if-let [derived (ns-resolve dispatch-ns '*installing-derived-specialization*)]
-              (with-bindings {derived false} (advance))
-              (advance)))))))
+      ;; An intrinsic changes what an operation means.
+      (world/advance!)))
   nil)
 
 (defn get-op-descriptor
@@ -96,8 +89,7 @@
    Returns a buffer-semantics map or nil."
   [v]
   (let [m (meta v)
-        walked-body (or (:raster.core/deftm-walked-body m)
-                        ((requiring-resolve 'raster.core/ensure-walked-body!) v))
+        walked-body ((requiring-resolve 'raster.core/ensure-walked-body!) v)
         params (:raster.core/deftm-params m)
         parameter-types (zipmap params (:raster.core/deftm-tags m))
         ;; A one-argument constructor can also consume initializer data. Its
@@ -845,8 +837,7 @@
           (when (and (var? v) (:raster.core/deftm (meta v)))
             ;; Lazy walking may publish metadata. Complete that compiler-owned analysis before
             ;; snapshotting the definition rather than making admission depend on REPL warmth.
-            (when-not (:raster.core/deftm-walked-body (meta v))
-              ((requiring-resolve 'raster.core/ensure-walked-body!) v))
+            ((requiring-resolve 'raster.core/ensure-walked-body!) v)
             (let [root (.getRawRoot ^clojure.lang.Var v)
                   metadata (meta v)
                   selected (select!)

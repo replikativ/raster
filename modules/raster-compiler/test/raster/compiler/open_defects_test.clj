@@ -18,12 +18,9 @@
             [raster.par]
             [raster.compiler.core.closure :as closure]
             [raster.compiler.ir.ordered :as ir]
-            [raster.compiler.ir.ordered-test :as fixture]
             [raster.compiler.jvm :as jvm]
-            [raster.compiler.passes.forward :as f]
-            [raster.compiler.passes.fusion :as fusion]
-            [raster.compiler.passes.fusion-test :as ft]
-            [raster.compiler.passes.reverse :as rev]))
+            [raster.compiler.passes.forward :as forward]
+            [raster.compiler.passes.fusion-test :as ft]))
 
 (defn- show
   "A value as data that `=` compares: an array with its tag, a float
@@ -81,173 +78,11 @@
            (map observe [#(long-array [0 1]) #(float ##NaN) #(throw (ex-info "" {:reason :size}))
                          #(throw (RuntimeException. (ex-info "" {:declined :size}))) #(quot 1 0)])))))
 
-(defn- in-fresh-namespace
-  "Evaluate `forms` in a namespace of their own, call `f` with a function
-  that evaluates one more form there, and remove the namespace."
-  [forms f]
-  (let [home (create-ns (gensym "raster.compiler.open-defects-fixture"))
-        run #(binding [*ns* home] (eval %))]
-    (try (binding [*ns* home]
-           (refer 'clojure.core)
-           (require '[raster.core :refer [deftm broadcast reduce!]] '[raster.numeric :as n]))
-         (run! run forms)
-         (f run)
-         (finally (remove-ns (ns-name home))))))
-
 (defn- function
   "The compiled function, or the decline thrown."
   [result]
   (let [f (if (map? result) (:fn result) result)]
     (or f (throw (ex-info "Declined" result)))))
-
-(defn- maps
-  "Maps in a chain over input `in` of extent `n`; each expression reads
-  the element a."
-  [in n outputs & expressions]
-  (let [rows (mapv #(symbol (str "y" %)) (range (count expressions)))
-        ids (mapv #(symbol (str "m" %)) (range (count expressions)))
-        t (fixture/tensor [n])]
-    (list 'soac-program
-          {:inputs [in] :effects #{} :sizes (if (symbol? n) [n] [])
-           :values (into {in t} (map #(vector % t)) rows)
-           :equations (zipmap ids (repeat {:effects #{} :aliases {}}))}
-          (mapv (fn [id row from e]
-                  (list '= id [row] (list 'map {:index 'k :extent n} [from] []
-                                          (list 'lambda '[a] (list 'region [] [e])))))
-                ids rows (cons in rows) expressions)
-          outputs)))
-
-(def ^:private twice '(raster.numeric/+ a a))
-(def ^:private square '(raster.numeric/* a a))
-
-;; 4. A compiled staged function after its source is redefined.
-
-(defn- versioned [offset]
-  (list 'deftm 'versioned
-        (list 'All '[T] '[xs :- (Array T)] :- 'T
-              (list 'n/+ offset '(reduce! [a 0.0] [xs] (n/+ a xs))))))
-
-(defn- after-redefinition []
-  (in-fresh-namespace
-   [(versioned 3.0)]
-   (fn [run]
-     (let [v (run '(var versioned))
-           f (function (jvm/compile-staged v :dtype :double))
-           xs (double-array [1 2])]
-       (is (= 6.0 (f xs) (v xs)))
-       (run (versioned 9.0))
-       (is (= 12.0 (v xs)))
-       (f xs)))))
-
-(def ^:private redefinition
-  [{:finding 4 :claim "a compiled staged function after a redefinition"
-    :run after-redefinition :today {:value 6.0}
-    ;; The contract is open: the new answer or a refusal.
-    :required #(or (= {:value 12.0} %) ((refused-for :stale-source) %))}])
-
-;; 5. A dead equation that cannot be evaluated: round returns a long,
-;; which no double row holds.
-
-(def ^:private dead-failure
-  (let [p (maps 'x 1 '[x] '(raster.math/round a) 'a)]
-    [{:finding 5 :claim "a dead equation with a result of another carrier, interpreted and compiled"
-      :run (fn [] [(observe #(ir/interpret p [[3.3]]))
-                   (observe #((function (jvm/compile-program p)) (double-array [3.3])))])
-      :today {:value [{:refused :result-carrier} {:value '[doubles 3.3]}]}
-      ;; Refused by both, when it runs or when it is validated.
-      :required (fn [{[interpreted compiled] :value}]
-                  (and (= interpreted compiled)
-                       ((refused-for :result-carrier :operation-dtype) interpreted)))}]))
-
-;; 6. Names of a program that a pass or the JVM also uses.
-
-(defn- through [pass p & args]
-  #(ir/interpret (pass p) (vec args)))
-
-(def ^:private size-names
-  ;; [pass size expressions arguments result]
-  (for [[pass label names expressions args result]
-        [[fusion/fuse "fusion" '[i s0] [twice twice] [[2.0]] [[8.0]]]
-         [f/jvp "jvp" '[s0] [twice twice] [[2.0] [1.0]] [[8.0] [4.0]]]
-         [rev/vjp "vjp" '[i d0] [twice twice] [[2.0] [1.0]] [[8.0] [4.0]]]
-         ;; The derivative of a product reads the primal parameter p0.
-         [rev/vjp "vjp" '[p0] [square] [[2.0] [1.0]] [[4.0] [4.0]]]]
-        n (cons 'n names)
-        :let [last-row [(symbol (str "y" (dec (count expressions))))]]]
-    {:name n :label label :result {:value result}
-     :run (apply through pass (apply maps 'x n last-row expressions) args)}))
-
-(deftest an-ordinary-size-name
-  (doseq [{:keys [name label run result]} size-names :when (= 'n name)]
-    (is (= result (observe run)) label)))
-
-(def ^:private names
-  (concat
-   (for [{:keys [name label run result]} size-names :when (not= 'n name)]
-     {:finding 6 :claim (str label " of a program with the size " name)
-      :run run :today {:refused :size} :required result})
-   (for [[input today] '[[a.b java.lang.ClassFormatError] [& clojure.lang.ExceptionInfo]]]
-     {:finding 6 :claim (str "compilation of a program with the input " input)
-      :run #((function (jvm/compile-program (maps input 'n '[y0] twice))) (double-array [2.0]))
-      :today {:threw today} :required {:value '[doubles 4.0]}})))
-
-;; 7. A constant extent has to be an index of the JVM. These programs
-;; allocate nothing at that extent.
-
-(defn- counted
-  "`y` is `start` after `n` steps that keep it."
-  [n]
-  (list 'soac-program
-        {:inputs '[start] :effects #{} :sizes [] :values (zipmap '[start y] (repeat (fixture/tensor [])))
-         :equations {'m {:effects #{} :aliases {}}}}
-        [(list '= 'm '[y]
-               (list 'reduce {:index 'k :extent n :order :left :accumulators '[a]
-                              :identities '[start] :dtypes [:double]}
-                     [] [] '(lambda [a] (region [] [a]))))]
-        '[y]))
-
-(defn- beside-dead-maps
-  "`counted` for one step, and two maps over `n` that fusion removes."
-  [n]
-  (let [[tag facts body outputs] (counted 1)
-        constant (fn [id row from]
-                   (list '= id [row] (list 'map {:index 'k :extent n} from []
-                                           (list 'lambda from '(region [] [1.0])))))]
-    (list tag (-> facts
-                  (update :values into (zipmap '[u v] (repeat (fixture/tensor [n]))))
-                  (update :equations into (zipmap '[d0 d1] (repeat {:effects #{} :aliases {}}))))
-          (into [(constant 'd0 'u []) (constant 'd1 'v '[u])] body)
-          outputs)))
-
-(def ^:private extents
-  (for [[claim program today] [["" counted {:threw 'java.lang.ArithmeticException}]
-                               [" of an equation that fusion removes" beside-dead-maps {:value 0.5}]]]
-    {:finding 7 :claim (str "compilation at the extent 2^31" claim)
-     :run #(let [f (function (jvm/compile-program (program 2147483648)))]
-             {:compiled (observe (fn [] (f 0.5)))})
-     :today {:value {:compiled today}}
-     ;; Refused before a rewrite can remove the equation.
-     :required (refused-for :extent :size :domain)}))
-
-(deftest the-largest-extent-compiles
-  (doseq [program [counted beside-dead-maps]]
-    (is (fn? (jvm/compile-program (program 2147483647))))))
-
-;; 8. The derivative of a product with a literal, at infinity.
-
-(defn- slope [pass expression x]
-  #(first (last (ir/interpret (pass (maps 'x 1 '[y0] expression)) [[x] [1.0]]))))
-
-(def ^:private scaled '[(raster.numeric/* a 2.0) (raster.numeric/* 2.0 a)])
-
-(deftest reverse-of-a-literal-factor-at-infinity
-  (doseq [e scaled x [##Inf ##-Inf]]
-    (is (= {:value 2.0} (observe (slope rev/vjp e x))) (pr-str e x))))
-
-(def ^:private at-infinity
-  (for [e scaled x [##Inf ##-Inf]]
-    {:finding 8 :claim (str "jvp of " (pr-str e) " at " x)
-     :run (slope f/jvp e x) :today {:value :NaN} :required {:value 2.0}}))
 
 ;; 10. The parameters of the helpers that the JVM backend outlines.
 
@@ -274,5 +109,17 @@
                   (let [tags (set (flatten parameters))]
                     (and (= '[doubles 7.0] result) (tags 'double) (not (tags 'Object)) (not (tags nil)))))}]))
 
+;; 13. The start of a fold that is a literal has no tangent, but the carry of
+;; the tangent starts at a number.
+
+(def ^:private seeds
+  (let [p (@#'ft/program
+           '[[e0 [a] reduce {:index i :extent n :order :left :accumulators [r] :dtypes [:double] :identities [2.0]}
+              [x] [] [r x] [(* r x)]]] '[a])]
+    [{:finding 13 :claim "the derivative of `(* 2.0 x)` at infinity, computed by a fold"
+      :run #(ir/interpret (forward/jvp p) [[##Inf] [0.0] [0.0] 0.0 [0] [1.0] [0.0] [0.0] 0.0])
+      :today {:value [##Inf :NaN]}
+      :required {:value [##Inf 2.0]}}]))
+
 (deftest open-claims
-  (run! check! (concat redefinition dead-failure names extents at-infinity captures)))
+  (run! check! (concat captures seeds)))

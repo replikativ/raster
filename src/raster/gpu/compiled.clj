@@ -20,7 +20,7 @@
    here hardcodes `:ze`."
   (:refer-clojure :exclude [compile])
   (:require [clojure.set :as set]
-            [raster.compiler.core.dispatch :as dispatch]
+            [raster.compiler.core.world :as world]
             [raster.compiler.core.types :as types]
             [raster.compiler.core.dtype :as dtype]
             [raster.compiler.equation-artifact-store :as equation-artifact-store]
@@ -491,7 +491,7 @@
   (let [request-observer *compilation-template-observer*
         request-owner *compilation-template-owner*]
     (loop [attempt 1]
-      (let [revision-before (dispatch/compiler-definition-revision)
+      (let [revision-before (world/revision)
             report (atom nil)
             owner (atom nil)
             key (key-for-revision revision-before)
@@ -507,7 +507,7 @@
                 (when request-observer (request-observer @report))
                 (throw error))
             value (:value outcome)
-            revision-after (dispatch/compiler-definition-revision)
+            revision-after (world/revision)
             _ (when (not= revision-before revision-after)
                 ;; No future request can legally use an entry built across an epoch change. A
                 ;; concurrent waiter already holds its delay and will independently retry.
@@ -556,7 +556,7 @@
         current-owner? (fn []
                          (and (identical? entry (get @compilation-template-cache key))
                               (= (get-in key [:guards :compiler-revision])
-                                 (dispatch/compiler-definition-revision))
+                                 (world/revision))
                               (= (get-in key [:guards :pipeline-identity])
                                  (weak-identity @#'equation-first/compile))
                               (identical? compilation @(:value entry))))]

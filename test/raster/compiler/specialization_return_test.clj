@@ -58,7 +58,8 @@
     (try
       (binding [*ns* source] (refer 'clojure.core) (intern source 'Target Number))
       (binding [*ns* caller] (refer 'clojure.core) (intern caller 'Target String))
-      (with-redefs [core/do-bytecode-upgrade! (fn [& _] (throw emission))]
+      (with-redefs [core/do-bytecode-upgrade! (fn [& _] (throw emission))
+                    dispatch/current-template? (constantly true)]
         (binding [*ns* caller]
           (is (identical? emission
                           (thrown #(#'core/register-parametric-specialization!

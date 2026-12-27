@@ -56,6 +56,7 @@
             [raster.compiler.passes.parallel.patterns :as patterns]
             [raster.compiler.core.util :as util]
             [raster.compiler.core.dispatch :as dispatch]
+            [raster.compiler.core.world :as world]
             [raster.compiler.support.mangled :as mangled]
             [raster.core :as rcore]
             [raster.arrays :as arrays]
@@ -4282,10 +4283,11 @@
           revisions (requiring-resolve 'raster.ad.normalized-scalar/revisions)
           capture (requiring-resolve 'raster.ad.normalized-scalar/execution-guard)
           expected (revisions)
+          definition-revision (world/revision)
           cache-key [::paired-helper implementation active-indices emission expected]
           cache @vjp-cache
           cached (when (and (= (:template-revision expected) (:registry-revision cache))
-                            (= (:compiler-revision expected) (:definition-revision cache)))
+                            (= definition-revision (:definition-revision cache)))
                    (get-in cache [:entries cache-key]))]
       (if cached
         (do ((:guard cached)) cached)
@@ -4357,16 +4359,16 @@
                  (fn [current]
                    (cond
                      (and (= (:template-revision expected) (:registry-revision current))
-                          (= (:compiler-revision expected) (:definition-revision current)))
+                          (= definition-revision (:definition-revision current)))
                      (assoc-in current [:entries cache-key] result)
 
                      (or (and (:registry-revision current)
                               (> (:registry-revision current) (:template-revision expected)))
                          (and (:definition-revision current)
-                              (> (:definition-revision current) (:compiler-revision expected)))) current
+                              (> (:definition-revision current) definition-revision))) current
 
                      :else {:registry-revision (:template-revision expected)
-                            :definition-revision (:compiler-revision expected)
+                            :definition-revision definition-revision
                             :entries {cache-key result}})))
           result)))))
 
@@ -4536,7 +4538,7 @@
   [resolved]
   (loop []
     (let [registry-revision (tmpl/registry-revision)
-          definition-revision (dispatch/compiler-definition-revision)
+          definition-revision (world/revision)
           m (meta resolved)
           params (or (:raster.core/deftm-params m)
                      (throw (ex-info "vjp requires a deftm var"
@@ -4555,7 +4557,7 @@
         ;; Walking or metadata acquisition can itself span a redefinition.
         ;; Do not return an old cache hit after observing that boundary drift.
         (or (not= registry-revision (tmpl/registry-revision))
-            (not= definition-revision (dispatch/compiler-definition-revision)))
+            (not= definition-revision (world/revision)))
         (recur)
 
         cached cached
@@ -4616,7 +4618,7 @@
             ;; assembled from more than one registry snapshot. Do not publish or
             ;; return it: retry against the new monotonic revision instead.
             (if (or (not= registry-revision (tmpl/registry-revision))
-                    (not= definition-revision (dispatch/compiler-definition-revision)))
+                    (not= definition-revision (world/revision)))
               (recur)
               (do
                 (swap! vjp-cache
@@ -5625,9 +5627,7 @@
           ;; observed dependencies WITHOUT evaluating their bodies, then let
           ;; the existing owner reject/rebuild the whole construction if its
           ;; historical observations changed. Never restamp the old closure.
-          _ (binding [rcore/*jit-silent-fallback?* false]
-              (method-entry/prepare-pending-definition-inputs!
-               rcore/ensure-bytecode-implementation!))
+          _ (method-entry/prepare-pending-definition-inputs! rcore/ensure-bytecode-implementation!)
           proof-inputs @method-entry/*emission-inputs*]
 
     ;; Return a function that takes [args-vec v-vec] -> [value Hv-vec]

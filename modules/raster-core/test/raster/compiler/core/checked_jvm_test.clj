@@ -5,7 +5,6 @@
             [raster.core :as r]
             [raster.compiler.core.applicability :as app]
             [raster.compiler.core.dispatch :as dispatch]
-            [raster.compiler.core.method-entry :as me]
             [raster.compiler.core.types :as types]
             [raster.numeric :as n]
             [raster.math :as math]))
@@ -336,8 +335,9 @@
         exact (dispatch/make-method-entry '[long long] +)
         table (atom {2 (app/index-methods [broad exact])})
         dynamic (dispatch/make-dispatch-fn 'probe table)
-        linked (#'b/link {:args (:tags exact) :entry exact :table table
-                          :owner (me/var-snapshot #'n/+) :subtypes @registry})]
+        generic (intern 'raster.compiler.core.checked-jvm-test
+                        (with-meta 'probe {:raster.core/dispatch-table table}) dynamic)
+        linked (#'b/link {:args (:tags exact) :entry exact :table table :var generic :subtypes @registry})]
     (with-redefs [app/subtype-registry registry dispatch/subtype-registry registry]
       (is (= 3 (dynamic 1 2) (linked 1 2)))
       (swap! table assoc-in [2 1 :target-fn] -)

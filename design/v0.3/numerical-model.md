@@ -350,11 +350,88 @@ A compiled caller may hold the receiver of a late call as a constant only
 while a notification of every change to that binding relinks it before
 the next call. On the JVM the root of an implementation Var is such a
 constant. Replacing a method of the same signature takes effect at the
-next call of an already compiled caller. Two gaps remain against the
-paragraphs above. A new, more specific method is not seen by an already
-compiled caller, because the selected implementation is fixed when the
-caller is compiled. Unbinding a root does not notify, so the caller keeps
-the old root until it is invalidated explicitly.
+next call of an already compiled caller.
+
+### Live and linked code
+
+The words are those of Klara's contract (`klara-lang/contract/language.md`,
+"Worlds and reload"), so that Raster's code can move there.
+
+* The **world** is every definition, method table and declaration that a
+  compiler reads. Clojure's Vars are mutable, so there is one current world and
+  a **revision** that counts its changes. In Klara a world is an immutable
+  value, and several can be used side by side.
+* The **basis** of compiled code is the questions its compiler asked of the
+  world, with the answers: which method these operands select, the declared
+  result of a callee, the source of an inlined or differentiated method, the
+  value of a Var that became a constant. That no better method exists is part of
+  an answer. Compiled code is valid as long as every question has the same
+  answer. A definition made again from equal text is another answer.
+* Compiled code is **live** by default. A call uses the definitions of one
+  world that is current at some time after the call starts. After a change, only code of which an answer changed
+  is compiled again, at its next call. If the new definition is outside a
+  compiler's fragment, the call runs the method in the ordinary way.
+* **Linked** code would keep the definitions it was made from. Linking shall
+  always be explicit and is not built. An ordered program is no linked value:
+  it names its operations, and `compile-program` takes the methods that these
+  have when it runs.
+* The names of a definition are resolved when it is evaluated. An alias or a
+  referral that changes later does not change the compiled code. If the method
+  has to be compiled again and one of its names now means another Var, the call
+  fails with `:moved-names` and asks for the definition to be evaluated again.
+  Raster never compiles a source under another meaning of its names.
+* What only follows from definitions counted before is no change of the world:
+  making a method from a registered template, compiling a method, and putting
+  its code in place.
+* A change has taken effect when the form that made it returns. A call on
+  another thread may still use the old code until then.
+* Code is made in one world. If a definition changes while a compiler runs and
+  gives another answer, the compiler starts again. After eight attempts it gives up with the last failure,
+  or with `:unstable-definitions`.
+* An answer counts only in one world too. To ask can make a method from a
+  template; then all questions are asked again.
+* Whoever changes the methods of a generic, and whoever compiles one, holds one
+  lock (`world/definitions`). So no compiler reads a method table that is being
+  changed. A `def` takes no lock and is found by the questions.
+
+A call that has started keeps the code it entered with. Definitions inlined in
+that code therefore belong to one world. A late call inside it reads its
+receiver when it is reached, so it can see a definition that changed during the
+call. Klara gives the whole call one world. Raster promises that only for one
+compiled unit.
+
+A value read from a Var is live too, also with `^:const`: Clojure and Klara
+keep such a value in code compiled before, Raster compiles the reader again. A
+dynamic Var is read at each use, in the binding of the thread.
+
+Not covered:
+
+* Unbinding a root and `alter-meta!` notify nobody. A caller sees them after the
+  next counted change of the same Var. Annotations of Typed Clojure (`t/ann`)
+  are not tracked at all.
+* The functions of `clojure.core` are taken as fixed.
+* A macro is expanded when its caller is compiled, which for a method is its
+  first call. A redefined macro does not reach callers compiled before.
+* Operation descriptors, typed macros and promotion rules are not questions of a
+  basis yet. Their changes are counted, but the code made with them is kept.
+* A namespace holds one method per simple name and tags. A second generic with
+  the same simple name needs its method for the same tags in another namespace;
+  the definition is refused with `:shared-method-name`.
+* The Var of an implementation (`…-impl`) belongs to Raster: no watch,
+  validator or other root on it is supported.
+* A watch on a Var, and a macro when it is expanded, may run while a method is
+  compiled or changed. A watch must not define or call typed methods, and a
+  macro must not load a namespace, while another thread does so: both can wait
+  for each other.
+
+Implementation: [world](../../modules/raster-core/src/raster/compiler/core/world.clj)
+(revision, questions, readers), [live entries](../../modules/raster-core/src/raster/compiler/core/live.clj)
+for `compile-aot` and `compile-staged`. An entry compares the revision on each
+call, and asks its questions again only when it differs. A method compiled at its first call has
+no such check. A change puts the compiled methods that asked about the changed
+definition back to their state before the first call, and asks nothing itself.
+Their next call asks whether the kept code still holds, and compiles only if it
+does not.
 
 ## 3. Effects and control
 

@@ -502,8 +502,7 @@
         params (or (:raster.core/deftm-params m)
                    (throw (ex-info "Not a deftm var" {:var v})))
         tags (:raster.core/deftm-tags m)
-        walked-body (or (:raster.core/deftm-walked-body m)
-                        (rcore/ensure-walked-body! v))
+        walked-body (rcore/ensure-walked-body! v)
         return-tag (:raster.core/return-tag m)
         _ (when-not walked-body
             (throw (ex-info "No walked body on deftm var" {:var v})))

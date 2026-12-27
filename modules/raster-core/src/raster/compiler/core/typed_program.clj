@@ -26,6 +26,7 @@
             [raster.compiler.core.typed-forms :as forms]
             [raster.compiler.core.typed-nodes :as nodes :refer [check delegate kind type-of typed unknown-type]]
             [raster.compiler.core.types :as types]
+            [raster.compiler.core.world :as world]
             [raster.compiler.ir.form :as form])
   (:import [java.util IdentityHashMap]))
 
@@ -144,7 +145,7 @@
   "A Var as a value. A number in it is a value of its class, not a literal."
   [{v :var :as node} opts]
   (typed node (if (and (bound? v) (not (:dynamic (meta v))) (number? @v))
-                (nodes/kind-type (rule/value-kind @v) opts)
+                (nodes/kind-type (rule/value-kind (world/read-value! v)) opts)
                 (or (nodes/var-type v node opts) (unknown-type :symbol)))))
 
 ;; ================================================================

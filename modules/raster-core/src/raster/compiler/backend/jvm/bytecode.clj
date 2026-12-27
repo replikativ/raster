@@ -19,6 +19,7 @@
             [raster.compiler.core.macroexpand :as mex]
             [raster.compiler.core.util :as util]
             [raster.compiler.core.dispatch :as dispatch]
+            [raster.compiler.core.world :as world]
             [raster.compiler.backend.jvm.split :as split]
             [raster.runtime.callsites :as callsites])
   (:import (java.lang.classfile ClassFile ClassFile$ClassHierarchyResolverOption ClassFile$Option)
@@ -154,6 +155,24 @@
         (DynamicConstantDesc/ofNamed ConstantDescs/BSM_INVOKE "_"
                                      (ClassDesc/ofDescriptor "Lclojure/lang/Var;")
                                      (into-array ConstantDesc [rt-var-handle ns-name sym-name]))))
+
+(defn- emit-var-read!
+  "Push the current value of `v`, as Clojure's compiler does: the binding of the
+   thread for a dynamic Var, otherwise the root."
+  [code ^clojure.lang.Var v]
+  (emit-var-constant! code (str (.name (.ns v))) (str (.sym v)))
+  (.invokevirtual code (ClassDesc/ofDescriptor "Lclojure/lang/Var;")
+                  (if (world/ask v :dynamic #(.isDynamic v)) "get" "getRawRoot")
+                  (MethodTypeDesc/of obj-cd no-cd)))
+
+(defn- constant-root
+  "The number in `v` that compiled code holds itself, or nil. The value of a
+   dynamic Var belongs to a thread."
+  [^clojure.lang.Var v]
+  (when-not (.isDynamic v)
+    (let [root (.getRawRoot v)]
+      (when (or (instance? Double root) (instance? Long root) (instance? Float root) (instance? Integer root))
+        root))))
 
 (defn- emit-root-read!
   "Push the current root of the Var `ns-name`/`sym-name`, read through an
@@ -2912,6 +2931,7 @@
   [source artifact]
   (when me/*emission-inputs*
     (swap! me/*emission-inputs* update :static conj {:source-var source :artifact artifact}))
+  (world/include! (:basis artifact))
   artifact)
 
 (defn- current-cached-deftm!
@@ -2924,7 +2944,7 @@
                                         :missing-emission-input-observations}
                                       (:reason (ex-data e)))
                          nil (throw e))))]
-    (or current (compile-and-cache-deftm! v))))
+    (if (and current (world/holds? (:basis current))) current (compile-and-cache-deftm! v))))
 
 (defn- emit-deftm-call
   "Use the same invocation boundary on cache miss and hit. The call owns
@@ -3175,8 +3195,7 @@
                     (when-let [ns-sym (namespace head)]
                       (when-let [ns-obj (find-ns (symbol ns-sym))]
                         (ns-resolve ns-obj (symbol (name head))))))]
-          (emit-var-constant! code (str (.name (.ns ^clojure.lang.Var v))) (str (.sym ^clojure.lang.Var v)))
-          (.invokevirtual code var-cd "getRawRoot" (MethodTypeDesc/of obj-cd no-cd))
+          (emit-var-read! code v)
           (.checkcast code ifn-cd)
           (emit-boxed-ifn-call code args locals ctx))
 
@@ -3706,15 +3725,11 @@
     (if-let [v (try (ns-resolve (or (:source-ns ctx) *ns*) form)
                     (catch Exception _ nil))]
       (if (var? v)
-        (let [root (try (.getRawRoot ^clojure.lang.Var v) (catch Exception _ nil))
-              _ (when (and me/*emission-inputs*
-                           (or (instance? Double root) (instance? Long root)
-                               (instance? Float root) (instance? Integer root)))
+        (let [root (when (constant-root v) (world/read-value! v))
+              _ (when (and me/*emission-inputs* root)
                   (let [snapshot (assoc (me/emission-definition-snapshot v)
+                                        :value root
                                         :lookups #{[(or (:source-ns ctx) *ns*) form]})]
-                    (when-not (identical? root (:value snapshot))
-                      (throw (ex-info "numeric global has different effective and emitted root values"
-                                      {:reason :thread-bound-emission-constant :symbol form})))
                     (swap! me/*emission-inputs* update :values conj snapshot)))]
           (cond
             (instance? Double root)  (do (.ldc code (double root)) :double)
@@ -3722,9 +3737,7 @@
             (instance? Float root)   (do (.ldc code (float root)) :float)
             (instance? Integer root) (do (.ldc code (int root)) :int)
             :else
-            (do (emit-var-constant! code (str (.name (.ns ^clojure.lang.Var v))) (str (.sym ^clojure.lang.Var v)))
-                (.invokevirtual code var-cd "getRawRoot" (MethodTypeDesc/of obj-cd no-cd))
-                :ref)))
+            (do (emit-var-read! code v) :ref)))
         (if (class? v)
           (do (.ldc code (class-desc-of v)) :ref)
           (throw (ex-info (str "Unresolved symbol in bytecode emit: " form)
@@ -5388,7 +5401,7 @@
       (throw (ex-info (str "Cycle detected compiling deftm: " var-sym)
                       {:var var-sym})))
     (loop [attempt 0]
-      (let [walked-body ((requiring-resolve 'raster.core/ensure-walked-body!) deftm-var)
+      (let [[walked-body walk-basis] (world/recording #((requiring-resolve 'raster.core/ensure-walked-body!) deftm-var))
           m (meta deftm-var)
           params      (:raster.core/deftm-params m)
           tags        (:raster.core/deftm-tags m)
@@ -5397,19 +5410,22 @@
           source-snapshot (me/emission-definition-snapshot deftm-var)
           dependency-snapshots (emission-input-snapshots walked-body source-ns)
           emitted-inputs (atom {:static [] :values []})
-          definition-revision (dispatch/compiler-definition-revision)
+          definition-revision (world/revision)
           class-name  (str (ns-name source-ns) "." (:name m) (gensym "__DeftmBC"))
-          bc-info     (binding [*compiling-deftms* (conj *compiling-deftms* var-sym)
-                               me/*emission-inputs* emitted-inputs]
-                        (compile-deftm-method! class-name "invoke"
-                                               params tags return-tag walked-body source-ns))
-          bc-info (assoc bc-info :raster.compiler/emission-inputs
+          [bc-info basis] (binding [*compiling-deftms* (conj *compiling-deftms* var-sym)
+                                    me/*emission-inputs* emitted-inputs]
+                            (world/recording
+                             (fn []
+                               (world/include! walk-basis)
+                               (compile-deftm-method! class-name "invoke"
+                                                      params tags return-tag walked-body source-ns))))
+          bc-info (assoc bc-info :basis basis :raster.compiler/emission-inputs
                          {:source-snapshot source-snapshot
                           :body walked-body :params params :tags tags :return-tag return-tag
                           :dependency-snapshots (into dependency-snapshots (:values @emitted-inputs))
                           :static-inputs (:static @emitted-inputs)
                           :definition-revision definition-revision
-                          :completed-definition-revision (dispatch/compiler-definition-revision)})
+                          :completed-definition-revision (world/revision)})
           failure (try (me/assert-static-emission-current! deftm-var bc-info) nil
                        (catch clojure.lang.ExceptionInfo e e))]
         (if (and failure (< attempt 2)
@@ -5478,11 +5494,7 @@
                              (when-let [v (try (ns-resolve source-ns sym)
                                                (catch Exception _ nil))]
                                (when (var? v)
-                                 (let [root (try (.getRawRoot ^clojure.lang.Var v)
-                                                 (catch Exception _ nil))]
-                                   (or (instance? Double root)
-                                       (instance? Long root)
-                                       (instance? Integer root)))))))
+                                 (constant-root v)))))
         helpers (atom [])
         helper-counter (atom 0)
         extract-par (fn [form visible-locals]

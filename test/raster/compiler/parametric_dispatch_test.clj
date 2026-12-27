@@ -10,7 +10,7 @@
   the compiled IFn__ instance, matching ordinary methods and JIT upgrades."
   (:require [clojure.test :refer [deftest testing is]]
             [raster.core :as rcore :refer [deftm]]
-            [raster.compiler.core.dispatch :as dispatch]
+            [raster.compiler.core.world :as world]
             ;; deftm bodies use raster.numeric/raster.arrays ops — load them so a
             ;; single-ns test run can bytecode-compile the specializations.
             [raster.numeric]
@@ -42,10 +42,10 @@
     ;; a resolver-only repair must not mask the stale generic dispatch object.
     (is (== 2.0 (@generic (float 0.0))))
     (is (== 2.0 (@generic 0.0)))
-    (let [before (dispatch/compiler-definition-revision)
+    (let [before (world/revision)
           resolved (rcore/ensure-dtype-specialization! generic :float)]
       (is (== 2.0 (@resolved (float 0.0))))
-      (is (= before (dispatch/compiler-definition-revision))
+      (is (= before (world/revision))
           "refreshing a derived dtype must not create another semantic source epoch"))))
 
 (deftest template-redefinition-preserves-explicit-concrete-overloads
@@ -73,10 +73,10 @@
 
 (deftest derived-parametric-specialization-preserves-semantic-epoch
   (testing "materializing a dtype from an already-versioned template is cache population"
-    (let [before (dispatch/compiler-definition-revision)
+    (let [before (world/revision)
           resolved (rcore/resolve-deftm-var #'derived-epoch-probe
                                             {:dtype :float :ambiguity :throw})
-          after (dispatch/compiler-definition-revision)]
+          after (world/revision)]
       (is (var? resolved))
       (is (= before after)
           "a derived float method must not invalidate unrelated compiler templates"))))
@@ -140,13 +140,13 @@
         m (meta source)
         input (float-array [1.0 2.0 3.0])
         weights (float-array [2.0 2.0 2.0])
-        epoch (dispatch/compiler-definition-revision)]
+        epoch (world/revision)]
     (rcore/do-bytecode-upgrade!
      impl (:name m) (:raster.core/deftm-params m) tags (:raster.core/return-tag m)
      (:raster.core/deftm-walked-body m) (:ns m) (str (:typed-iface before))
      :annotations (:raster.core/deftm-annotations m)
      :source-body (:raster.core/deftm-source-body m))
-    (is (= epoch (dispatch/compiler-definition-revision)))
+    (is (= epoch (world/revision)))
     (is (not (identical? (:typed-impl before) (:typed-impl (entry)))))
     (is (identical? @impl (:typed-impl (entry))))
     (is (identical? @source (:target-fn (entry))))

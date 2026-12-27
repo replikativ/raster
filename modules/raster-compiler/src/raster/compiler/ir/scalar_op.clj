@@ -7,7 +7,8 @@
   (:require [raster.compiler.backend.intrinsics :as intrinsics]
             [raster.compiler.core.method-entry :as me]
             [raster.compiler.core.op-descriptor :as descriptor]
-            [raster.compiler.core.types :as types]))
+            [raster.compiler.core.dispatch :as dispatch]
+            [raster.compiler.core.inference :as inf]))
 
 (def ^:private admitted-kinds #{:infix :fn})
 
@@ -31,8 +32,14 @@
   [op]
   (when (source-var op) (intrinsics/conversion op)))
 
-(defn accepts? [op dtype]
-  (boolean (and (operation op) (intrinsics/accepts-scalar-dtype? op dtype))))
+(defn accepts?
+  "Whether op takes operands of dtype and gives a value of it. An operation
+  whose descriptor declares another result, as `round` does, is none of a
+  region: its operands and its result have one carrier."
+  [op dtype]
+  (boolean (when-let [{:keys [key]} (operation op)]
+             (and (intrinsics/accepts-scalar-dtype? op dtype)
+                  (= dtype (get-in (intrinsics/descriptor key) [:source-signatures dtype] dtype))))))
 
 (defn law
   "Whether law k (:associative or :commutative) holds for op in exact
@@ -52,9 +59,8 @@
   confirmed by `method-entry/selected-definition`."
   [op tags ret]
   (when-let [v (source-var op)]
-    (when-let [entry (first (filter #(= tags (:tags %))
-                                     (get @(:raster.core/dispatch-table (meta v)) (count tags))))]
-      (let [impl (symbol (str (:mangled-ns entry)) (str (types/mangle (symbol (name op)) tags) "-impl"))
+    (when-let [entry (when (dispatch/live-table v) (inf/exact-method v tags))]
+      (let [impl (symbol (str (symbol (dispatch/backing-var v entry)) "-impl"))
             selected (me/selected-definition op impl (count tags))]
         (when (and selected (= ret (:return-tag selected)) (:typed-iface entry))
           (assoc selected :typed-iface (:typed-iface entry)))))))

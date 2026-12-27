@@ -11,7 +11,8 @@
 
    Then mixed arithmetic (+ 1 (my-type 2)) works automatically via
    the Number+Number fallback in raster.numeric."
-  (:require [raster.core :refer [deftm defval]]))
+  (:require [raster.compiler.core.world :as world]
+            [raster.core :refer [deftm defval]]))
 
 ;; ================================================================
 ;; Type tag singletons for convert dispatch
@@ -42,7 +43,9 @@
   "Register that mixing type-a with type-b produces result-type.
    Symmetry is automatic — only one direction needed."
   [type-a type-b result-type]
-  (swap! promote-rules assoc [type-a type-b] result-type))
+  (swap! promote-rules assoc [type-a type-b] result-type)
+  (world/advance!)
+  result-type)
 
 (defn register-type-tag!
   "Register a type-tag singleton for a class (used by convert dispatch)."

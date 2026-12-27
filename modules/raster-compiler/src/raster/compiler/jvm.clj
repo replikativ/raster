@@ -20,9 +20,12 @@
   (:require [clojure.pprint :as pp]
             [raster.compiler.backend.jvm.loader :as loader]
             [raster.compiler.core.closure :as closure]
+            [raster.compiler.core.live :as live]
             [raster.compiler.core.macroexpand :as mex]
             [raster.compiler.core.method-entry :as me]
+            [raster.compiler.core.world :as world]
             [raster.compiler.ir.invariants :as invariants]
+            [raster.compiler.ir.ordered :as ir]
             [raster.compiler.ir.par :as par]
             [raster.compiler.ir.scalar-dialects :as dialects]
             [raster.compiler.pass :as pass]
@@ -127,17 +130,9 @@
           (closure/hoist-and-compile form parameters parameters
                                      (into {} (filter (comp some? val)) options)))))))
 
-(defn compile-aot
-  "Compile a deftm var for the JVM. Returns the compiled function.
-
-   Options:
-     :dtype          numeric dtype (:double or :float), selects the overload
-     :inline?        inline deftm calls before the fixpoint (default true)
-     :reuse-buffers? keep intermediate and result buffers across calls. The
-                     function then serves one caller at a time with the shapes
-                     of its first call, and a returned array is overwritten by
-                     the next call. Off by default."
-  [f-var & {:keys [reuse-buffers?] :as options}]
+(defn- compile-method
+  "Compile the method for the current world."
+  [f-var {:keys [reuse-buffers?] :as options}]
   (me/call-with-definition-inputs
    (fn []
      (let [parent (loader/compilation-parent f-var)]
@@ -148,7 +143,34 @@
                                     {:dtype dtype :reuse-buffers? reuse-buffers? :param-env param-env
                                      :return-tag return-tag :source-ns source-ns})]
            (alter-meta! f-var assoc :raster.compiler/compiled-diagnostics (dissoc result :fn))
-           (:fn result)))))))
+           (me/ask-definitions @me/*emission-inputs*)
+           {:fn (:fn result)}))))))
+
+(defn compile-aot
+  "Compile a deftm var for the JVM. Returns the compiled function. It is live
+  (`raster.compiler.core.live`): when the method, a definition inlined in it or
+  the choice of a method in it changes, the next call compiles again. If the
+  method is gone by then, or no longer the one that `f-var` and the options
+  select, the call is one of `f-var` itself.
+
+   Options:
+     :dtype          numeric dtype (:double or :float), selects the overload
+     :inline?        inline deftm calls before the fixpoint (default true)
+     :reuse-buffers? keep intermediate and result buffers across calls. The
+                     function then serves one caller at a time with the shapes
+                     of its first call, and a returned array is overwritten by
+                     the next call. Off by default."
+  [f-var & {:as options}]
+  (let [method (volatile! nil)]
+    (:entry (live/start
+             (fn [last]
+               (let [now (spec/selected-method f-var (:dtype options))]
+                 (if (and last (not= now @method))
+                   ;; The method that was compiled is gone or no longer the
+                   ;; only one: the call goes to the Var, as any call.
+                   (do (world/unsettle!) {:fn f-var})
+                   (do (vreset! method now)
+                       (compile-method f-var options)))))))))
 
 (defn program-form
   "The :primitive-operations form of an ordered program and its signature,
@@ -161,16 +183,31 @@
       (do (check-dialect! :sequential form :loops)
           (assoc lowered :form (:form (pass/run sequential-route {:form form} {} nil)))))))
 
-(defn- compile-fused [program]
+(defn- declined-extent
+  "The decline of a program with a constant extent, or a number of elements of
+  one value, that is no index of a JVM array; else nil. Ask it of the program as
+  given: a rewrite can remove the equation and with it the failure."
+  [[_ {:keys [values]} body]]
+  (when-let [extent (->> (concat (map (fn [[_ _ _ [_ attrs]]] (:extent attrs)) body)
+                                 (map #(reduce *' (filter integer? (:shape %))) (vals values)))
+                         (some #(when (and (integer? %) (< Integer/MAX_VALUE %)) %)))]
+    {:declined :extent :extent extent}))
+
+(defn- compile-fused
+  "The function of a fused program, or the decline of `loops/lower`. The
+  definitions that its lowering read are questions of the basis."
+  [program]
   (me/call-with-definition-inputs
    (fn []
      (let [{:keys [form parameters param-env return-tag dtype declined] :as lowered}
            (program-form program)]
        (if declined
          lowered
-         (:fn (compile-form nil form parameters
-                            {:dtype dtype :param-env param-env :return-tag return-tag
-                             :source-ns (the-ns 'raster.compiler.jvm)})))))))
+         (let [{f :fn} (compile-form nil form parameters
+                                     {:dtype dtype :param-env param-env :return-tag return-tag
+                                      :source-ns (the-ns 'raster.compiler.jvm)})]
+           (me/ask-definitions @me/*emission-inputs*)
+           f))))))
 
 (defn compile-program
   "Compile a valid ordered program (V2) to a JVM function of its inputs, in
@@ -181,30 +218,63 @@
   One output is returned as itself (primitive scalar or array); several
   outputs are returned as a persistent vector, boxing scalars at that
   boundary only. Returns the function, or the decline map of
-  `raster.compiler.passes.loops/lower`."
+  `raster.compiler.passes.loops/lower`, or `:extent` for a constant extent that
+  no JVM array has. The program names its operations, so this compiles the
+  methods they have now."
   [program]
-  (compile-fused (fusion/fuse program)))
+  (or (declined-extent (ir/validate! program))
+      (compile-fused (fusion/fuse program))))
+
+(defn- declining
+  "The result of `(run)`, or the data of a decline."
+  [run]
+  (try (run)
+       (catch clojure.lang.ExceptionInfo e
+         (if (contains? (ex-data e) :declined) (ex-data e) (throw e)))))
+
+(defn- prepare-staged
+  "Stage and compile the method for the current world. A decline comes with the
+  method itself as its :fn: an array method runs without its compiled form too."
+  [f-var dtype]
+  (let [stage (requiring-resolve 'raster.compiler.passes.stage/stage)
+        method-var (requiring-resolve 'raster.compiler.passes.stage/method-var)
+        method (declining #(method-var f-var dtype))
+        compile! (fn []
+                   (let [{:keys [program guard! declined] :as staged} (stage method)]
+                     (if-let [refused (if declined staged (declined-extent program))]
+                       refused
+                       (let [{fused :program :as fusion} (fusion/inspect program)
+                             compiled (compile-fused fused)]
+                         (if (:declined compiled)
+                           compiled
+                           (do (world/ask method :guard #(guard!))
+                               {:fn compiled :program fused :fusion (select-keys fusion [:decisions :removed])}))))))
+        {:keys [declined] :as compiled} (if (:declined method) method (declining compile!))]
+    (if-not declined
+      compiled
+      ;; A decline does not say all that it depends on.
+      (do (world/unsettle!)
+          (assoc compiled :fn (if (var? method) method f-var))))))
 
 (defn compile-staged
-  "Stage the deftm Var `f-var` (`raster.compiler.passes.stage/stage`), run
-  its guard, fuse and compile the program. Returns {:fn :program :fusion}:
-  the fused program and the :decisions and :removed of `fusion/inspect`;
-  or the decline of staging, guard or lowering as data. The stager runs
-  the TypedClojure checker, an optional dependency resolved on first use,
-  so that requiring this namespace does not load the checker."
+  "Stage the deftm Var `f-var` (`raster.compiler.passes.stage/stage`), fuse and
+  compile the program. Returns {:fn :program :fusion :now}: the function, the
+  fused program and the :decisions and :removed of `fusion/inspect`; or the
+  decline of staging or lowering as data.
+
+  :fn is live (`raster.compiler.core.live`): after a change of a definition or a
+  method that the program was made from, the next call stages and compiles
+  again. If the new definition is outside the staged fragment, the call runs
+  the method as any caller does. `(:now result)` returns the map in use, with
+  :declined in that case.
+
+  The stager runs the TypedClojure checker, an optional dependency resolved on
+  first use, so that requiring this namespace does not load the checker."
   [f-var & {:keys [dtype]}]
-  (let [stage (requiring-resolve 'raster.compiler.passes.stage/stage)
-        {:keys [program guard! declined] :as staged} (stage f-var {:dtype dtype})]
-    (if declined
-      staged
-      (try (guard!)
-           (let [{fused :program :as fusion} (fusion/inspect program)
-                 compiled (compile-fused fused)]
-             (if (map? compiled)
-               compiled
-               {:fn compiled :program fused :fusion (select-keys fusion [:decisions :removed])}))
-           (catch clojure.lang.ExceptionInfo e
-             (if (contains? (ex-data e) :declined) (ex-data e) (throw e)))))))
+  (let [{:keys [entry now]} (live/start (fn [_] (prepare-staged f-var dtype)))
+        shown #(dissoc (now) :fn)
+        {:keys [declined] :as result} (shown)]
+    (if declined result (assoc result :fn entry :now shown))))
 
 (defn route-form
   "The form the route hands to hoisting, without compiling it."

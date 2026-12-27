@@ -338,13 +338,13 @@
         program (ir/validate! (list 'soac-program facts equations [result]))
         guard! (fn []
                  (decline! (me/source-entry-current? owner) :stale-source)
-                 (decline! (checked/current-lookups? source) :stale-lookup)
+                 (decline! (checked/lookups-in-place? source) :stale-lookup)
                  (doseq [check checks] (check)))]
     (guard!)
     (cond-> {:guard! guard! :regions regions :program program :selected selected}
       (= 1 (count regions)) (assoc :region (first regions)))))
 
-(defn- method-var
+(defn method-var
   "The backing method Var of a deftm Var, through the one canonical
   resolver. A parametric (All [T]) method resolves to its specialization
   for `dtype`. More than one candidate without a dtype is a decline."

@@ -117,22 +117,22 @@
         (finally (reset-meta! v original-meta))))))
 
 (deftest later-observations-cannot-replace-the-first
-  (let [bundle (#'owner/build) v #'n/* original @v original-meta (meta v)
+  (let [bundle (#'owner/build) v #'n/* original-meta (meta v)
         selected #'normalized/selected-call-contract! select @selected calls (atom 0)]
     (try
       (with-redefs-fn
         {selected (fn [& args]
                     (let [result (apply select args) call (swap! calls inc)]
                       (case call
-                        1 (alter-var-root v (constantly (fn [& _] 99.0)))
-                        2 (alter-var-root v (constantly original))
+                        1 (alter-meta! v assoc ::changed true)
+                        2 (reset-meta! v original-meta)
                         nil)
                       result))}
         #(is (= :ad-normalized-execution-callee
                 (reason (fn [] (normalized/validate! bundle))))))
       (is (< 2 @calls))
-      (is (identical? original @v) "final state alone cannot erase an observed disagreement")
-      (finally (alter-var-root v (constantly original)) (reset-meta! v original-meta)))))
+      (is (= original-meta (meta v)) "final state alone cannot erase an observed disagreement")
+      (finally (reset-meta! v original-meta)))))
 
 (deftest equal-receiver-value-does-not-bless-namespace-remapping
   (binding [owner/receiver (#'owner/selected)]

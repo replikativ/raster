@@ -20,7 +20,8 @@
   Maps use value equality across classloaders, eliminating ClassCastException
   when compiled (eval'd) code calls back into dispatch."
   (:require [raster.compiler.core.request :as request]
-            [raster.compiler.core.types :as types]))
+            [raster.compiler.core.types :as types]
+            [raster.compiler.core.world :as world]))
 
 (defn var-snapshot
   "Observe an existing Var's effective value and retained definition metadata.
@@ -127,6 +128,32 @@
       (throw (ex-info "compiler proof inputs changed before publication or execution"
                       {:reason :stale-definition-proof-input :source (:var snapshot)}))))
   true)
+
+(defn- same-definition?
+  "Whether the Var of a snapshot still has the definition it had. What a
+  compile adds to a method, its implementation and its walked body, is no
+  part of that. A generic is compared by its flags: its methods are questions
+  of their own (`dispatch`)."
+  [{:keys [metadata] v :var :as snapshot}]
+  (let [now (meta v)
+        same (fn [& ks] (= (select-keys metadata ks) (select-keys now ks)))
+        source #(or (:raster.core/deftm-source-body %) (:raster.core/deftm-raw-body %))]
+    (and (var-reference-current? snapshot)
+         (cond
+           (:raster.core/deftm metadata)
+           (and (identical? (source metadata) (source now))
+                (same :raster.core/deftm-params :raster.core/deftm-tags :raster.core/return-tag :no-inline))
+           (:raster.core/generic-function metadata) (same :raster.core/variadic :no-inline)
+           (:raster.core/lazy metadata)
+           (identical? (:raster.core/lazy metadata) (:raster.core/lazy now))
+           :else (var-value-current? snapshot)))))
+
+(defn ask-definitions
+  "Make the definitions that a compile read, of which it kept snapshots in
+  `inputs`, questions of the basis."
+  [inputs]
+  (doseq [[v snapshot] (:definition-proofs inputs)]
+    (world/ask v :definition #(same-definition? snapshot))))
 
 (defn call-with-optional-definition-inputs
   "Retain observations only when an optional proof returns a truthy result.

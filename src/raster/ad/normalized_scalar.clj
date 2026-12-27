@@ -13,6 +13,7 @@
             [raster.ad.reverse.normalize :as anf]
             [raster.compiler.core.dtype :as dtype]
             [raster.compiler.core.dispatch :as dispatch]
+            [raster.compiler.core.world :as world]
             [raster.compiler.core.inference :as inference]
             [raster.compiler.core.method-entry :as method-entry]
             [raster.compiler.core.numeric-constant :as constant]
@@ -145,6 +146,10 @@
         operation-snapshot (when (var? operation-var) (dependency-snapshot operation-var))]
     (when (and *proof-dependencies* operation-snapshot)
       (observe-dependency! *proof-dependencies* operation operation-snapshot))
+    ;; Under another root the Var is no generic, and its methods are not called.
+    (when (and (:raster.core/dispatch-table (:metadata operation-snapshot))
+               (not (dispatch/live-table operation-var)))
+      (fail! :ad-normalized-execution-callee {:callee operation}))
     (when (and (= :nonlinear-unary canonical)
                (not (or dispatch? (:raster.core/dispatch-table (:metadata operation-snapshot)))))
       ;; Java primitives need the existing reflected return signature, not merely
@@ -440,9 +445,10 @@
   ;; owners (AD among them) registered when they loaded; it loads no owner to find them. Establish
   ;; that context before any construction or execution authority snapshots epochs.
   ;; The realized delay is cheap on hot calls; later mutations must still fail the existing fences.
+  ;; Replaced roots of callees are checked by themselves (`execution-guard`).
   (effects/init-raster-context!)
   {:template-revision (templates/registry-revision)
-   :compiler-revision (dispatch/compiler-definition-revision)})
+   :compiler-revision (world/registrations)})
 
 (defn- validate-derivation!
   "Replay existing rules with exact recorded typed IDs. No recursive bundle validation,
@@ -1950,7 +1956,7 @@
                                     {:authority :normalized-scalar})]
     {:source-ns source-ns
      :template-revision (templates/registry-revision)
-     :compiler-revision (dispatch/compiler-definition-revision)
+     :compiler-revision (world/registrations)
      :map-programs (assoc phases :source source)}))
 
 (defn- reconstructed-map-proof-map
@@ -2888,14 +2894,14 @@
         node (dissoc built :result :active? :ports :stage)]
     {:source-ns source-ns
      :template-revision (templates/registry-revision)
-     :compiler-revision (dispatch/compiler-definition-revision)
+     :compiler-revision (world/registrations)
      :map-programs (assoc (:stage built)
                           :proof {:authority :normalized-scalar :nodes [node]})}))
 
 (defn- build-segmented-activation-programs [source source-ns options]
   {:source-ns source-ns
    :template-revision (templates/registry-revision)
-   :compiler-revision (dispatch/compiler-definition-revision)
+   :compiler-revision (world/registrations)
    :map-programs (segmented-activation-stage source source-ns options nil)})
 
 (defn- build-map-programs
@@ -2925,7 +2931,7 @@
             node (dissoc built :stage :ports :result :active?)]
         {:source-ns source-ns
          :template-revision (templates/registry-revision)
-         :compiler-revision (dispatch/compiler-definition-revision)
+         :compiler-revision (world/registrations)
          :map-programs (assoc stage :source source
                               :proof {:authority :normalized-scalar :nodes [node]})}))))
 

@@ -6,7 +6,7 @@
             [raster.compiler.backend.intrinsics :as intrinsic]
             [raster.compiler.backend.gpu.c-emit :as c]
             [raster.compiler.core.op-descriptor :as operation]
-            [raster.compiler.core.dispatch :as dispatch]
+            [raster.compiler.core.world :as world]
             [raster.gpu.core :as gpu]))
 
 (deftm sin [x :- Double] :- Double (clojure.core/+ x 100.0))
@@ -72,20 +72,19 @@
 
 (deftest explicit-intrinsic-contract-uses-existing-definition-revision
   (let [identity 'raster.compiler.scalar-intrinsic-identity-test/explicit-contract
-        before (dispatch/compiler-definition-revision)]
+        before (world/revision)]
     (operation/register-op-descriptor! identity {:intrinsic {:key :sin}})
-    (is (< before (dispatch/compiler-definition-revision)))
+    (is (< before (world/revision)))
     (is (= :sin (intrinsic/canonical identity)))
-    (let [registered (dispatch/compiler-definition-revision)]
+    (let [registered (world/revision)]
       (operation/register-op-descriptor! identity {:intrinsic {:key :sin}})
-      (is (= registered (dispatch/compiler-definition-revision)))
-      (binding [dispatch/*installing-derived-specialization* true]
-        (operation/register-op-descriptor! identity {:intrinsic {:key :sqrt}}))
-      (is (< registered (dispatch/compiler-definition-revision)))
+      (is (= registered (world/revision)))
+      (operation/register-op-descriptor! identity {:intrinsic {:key :sqrt}})
+      (is (< registered (world/revision)))
       (is (= :sqrt (intrinsic/canonical identity))))
-    (let [registered (dispatch/compiler-definition-revision)]
+    (let [registered (world/revision)]
       (operation/register-op-descriptor! identity {:intrinsic nil})
-      (is (< registered (dispatch/compiler-definition-revision)))
+      (is (< registered (world/revision)))
       (is (nil? (intrinsic/canonical identity))))))
 
 (deftest exact-concrete-intrinsic-contract-precedes-derived-base
@@ -103,9 +102,9 @@
         concrete (symbol (namespace base) (str (name base) "_m_double-impl"))]
     (operation/register-op-descriptor! base {:intrinsic {:key :sin}})
     (is (= :sin (intrinsic/canonical concrete)))
-    (let [before (dispatch/compiler-definition-revision)]
+    (let [before (world/revision)]
       (operation/register-op-descriptor! concrete {:intrinsic nil})
-      (is (< before (dispatch/compiler-definition-revision)))
+      (is (< before (world/revision)))
       (is (nil? (intrinsic/canonical concrete))))
     (operation/register-op-descriptor! base {:intrinsic nil})))
 
@@ -183,7 +182,7 @@
       {#'gpu/compile-deftm-internal!
        (fn [& _]
          (let [generation (swap! calls inc)]
-           (when (= 1 generation) (dispatch/bump-compiler-definition-revision!))
+           (when (= 1 generation) (world/advance!))
            {:kernels [{:generation generation}]}))}
       #(do
          (is (= [{:generation 1}] (gpu/compile! session :unstable #'sin-map!)))

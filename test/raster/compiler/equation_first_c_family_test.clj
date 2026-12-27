@@ -7,6 +7,7 @@
             [raster.compiler.backend.gpu.parallel-program-c-family :as program-c-family]
             [raster.compiler.core.hardware :as compiler-hardware]
             [raster.compiler.core.dispatch :as dispatch]
+            [raster.compiler.core.world :as world]
             [raster.compiler.equation-artifact :as equation-artifact]
             [raster.compiler.pipeline :as pipeline]
             [raster.compiler.specialization :as spec]
@@ -74,7 +75,7 @@
               [key entry] (first @(var-get #'compiled/compilation-template-cache))
               compilation @(:value entry)
               owner {:key key :entry entry}
-              epoch (dispatch/compiler-definition-revision)]
+              epoch (world/revision)]
           (is (= 1 cold-checks) "cold preparation derives the owner static program proof once")
           (is (= 0 warm-checks) "warm construction reuses only that exact static program proof")
           (is (emitted-program/retained-validation?
@@ -89,7 +90,7 @@
                                                       (get-in second-prepared [:in-tree 0 :node]) :source]))))
           (invocation-link/verify! (:lowering second-prepared))
           (is (= (+ cold-checks warm-checks 1) @checks) "public verification remains independent")
-          (with-redefs [dispatch/compiler-definition-revision (constantly (inc epoch))]
+          (with-redefs [world/revision (constantly (inc epoch))]
             (is (nil? (#'compiled/owned-emitted-validation owner compilation))))
           (with-redefs [equation-first/compile (fn [& _] nil)]
             (is (nil? (#'compiled/owned-emitted-validation owner compilation))))
@@ -206,7 +207,7 @@
           [key original-entry] (first @cache)
           compilation @(:value original-entry)
           validated @(:emitted-validation original-entry)
-          epoch (dispatch/compiler-definition-revision)
+          epoch (world/revision)
           pipeline-root @#'equation-first/compile
           validator-root @#'emitted-program/validate-with-physical-results!]
       (doseq [change [:epoch :pipeline :validator :owner]]
@@ -224,7 +225,7 @@
                                :owner (swap! cache assoc key (assoc original-entry :replacement true)))
                              validated))]
           (swap! cache assoc key entry)
-          (with-redefs [dispatch/compiler-definition-revision #(deref revision)
+          (with-redefs [world/revision #(deref revision)
                         equation-first/compile pipeline-root
                         emitted-program/validate-with-physical-results! validator-root]
             (is (nil? (#'compiled/owned-emitted-validation {:key key :entry entry} compilation))

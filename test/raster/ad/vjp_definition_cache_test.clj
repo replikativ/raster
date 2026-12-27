@@ -1,7 +1,7 @@
 (ns raster.ad.vjp-definition-cache-test
   (:require [clojure.test :refer [deftest is]]
             [raster.ad.reverse :as reverse]
-            [raster.compiler.core.dispatch :as dispatch]
+            [raster.compiler.core.world :as world]
             [raster.core :as core]))
 
 (defn- with-model [f]
@@ -25,11 +25,11 @@
       (let [[before old-pullback] (reverse/vjp parent 2.0)
             resolved (core/resolve-deftm-var parent)
             walked (core/ensure-walked-body! resolved)
-            revision (dispatch/compiler-definition-revision)]
+            revision (world/revision)]
         (is (= 5.0 before))
         (is (= [4.0] (old-pullback 1.0)))
         (replace-child!)
-        (is (< revision (dispatch/compiler-definition-revision)))
+        (is (< revision (world/revision)))
         (is (= walked (core/ensure-walked-body! resolved)))
         (let [[after new-pullback] (reverse/vjp parent 2.0)]
           (is (= 7.0 after))

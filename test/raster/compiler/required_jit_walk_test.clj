@@ -21,8 +21,7 @@
   (try (f) nil (catch Throwable e e)))
 
 (deftest required-walk-failures-never-compile-stale-body
-  (doseq [silent? [false true]
-          failure [(ex-info "fatal" {:reason :raster/fatal})
+  (doseq [failure [(ex-info "fatal" {:reason :raster/fatal})
                    (ex-info "bug" {:reason :raster/bug})
                    (NullPointerException. "walker defect")
                    (AssertionError. "walker invariant")]]
@@ -34,18 +33,17 @@
              (ns-resolve 'raster.core 'compile-typed-impl-fn)
              (delay (fn [& _] (swap! compiles inc) :new-implementation))}
             (fn []
-              (binding [core/*jit-silent-fallback?* silent?]
-                (is (identical? failure
-                                (thrown #(core/do-bytecode-upgrade!
-                                          v 'kernel '[x] '[double] 'double '[x] ns' nil
-                                          :annotations '[Double] :source-body '[(+ x 1.0)]))))
-                (is (identical? failure (thrown #(core/ensure-walked-body! v))))
-                (is (= 2 @walks) "one attempt per required boundary, no structural retry")
-                (is (zero? @compiles))
-                (is (= :old-implementation @v))
-                (is (nil? (:raster.core/deftm-walked-body (meta v))))))))))))
+              (is (identical? failure
+                              (thrown #(core/do-bytecode-upgrade!
+                                        v 'kernel '[x] '[double] 'double '[x] ns' nil
+                                        :annotations '[Double] :source-body '[(+ x 1.0)]))))
+              (is (identical? failure (thrown #(core/ensure-walked-body! v))))
+              (is (= 2 @walks) "one attempt per required boundary, no structural retry")
+              (is (zero? @compiles))
+              (is (= :old-implementation @v))
+              (is (nil? (:raster.core/deftm-walked-body (meta v)))))))))))
 
-(deftest optional-bytecode-fallback-is-not-required-walk-fallback
+(deftest a-failed-compile-names-its-cause-and-keeps-the-implementation
   (with-source-var
     (fn [v ns']
       (with-redefs-fn
@@ -53,12 +51,13 @@
          (ns-resolve 'raster.core 'compile-typed-impl-fn)
          (delay (fn [& _] (throw (ex-info "unsupported bytecode" {:reason :unsupported-test-body}))))}
         (fn []
-          (binding [core/*jit-silent-fallback?* true]
-            (is (nil? (core/do-bytecode-upgrade! v 'kernel '[x] '[double] 'double '[x] ns' nil
-                                               :annotations '[Double] :source-body '[x])))
-            (is (= :old-implementation @v))))))))
+          (is (= {:reason :unsupported-test-body}
+                 (ex-data (ex-cause (thrown #(core/do-bytecode-upgrade!
+                                              v 'kernel '[x] '[double] 'double '[x] ns' nil
+                                              :annotations '[Double] :source-body '[x]))))))
+          (is (= :old-implementation @v)))))))
 
-(deftest bytecode-invariants-are-not-optional-fallback
+(deftest bytecode-invariants-are-thrown-as-they-are
   (doseq [failure [(ex-info "fatal" {:reason :raster/fatal})
                    (ex-info "bug" {:reason :raster/bug})
                    (AssertionError. "bytecode invariant")]]
@@ -68,11 +67,10 @@
           {#'core/jit-walk-with-tc (fn [& _] '[x])
            (ns-resolve 'raster.core 'compile-typed-impl-fn) (delay (fn [& _] (throw failure)))}
           (fn []
-            (binding [core/*jit-silent-fallback?* true]
-              (is (identical? failure
-                              (thrown #(core/do-bytecode-upgrade!
-                                        v 'kernel '[x] '[double] 'double '[x] ns' nil))))
-              (is (= :old-implementation @v)))))))))
+            (is (identical? failure
+                            (thrown #(core/do-bytecode-upgrade!
+                                      v 'kernel '[x] '[double] 'double '[x] ns' nil))))
+            (is (= :old-implementation @v))))))))
 
 (deftest defining-namespace-is-required-and-success-is-published
   (with-source-var
@@ -105,10 +103,10 @@
                     (swap! seen conj method-entry/*compilation-classloader*)
                     (throw (ex-info "optional bytecode refusal" {}))))}
           (fn []
-            (binding [core/*jit-silent-fallback?* true
-                      method-entry/*compilation-classloader* caller-loader]
-              (core/do-bytecode-upgrade! v 'kernel '[x] '[double] 'double '[x] ns' nil
-                                        :annotations '[Double] :source-body '[x]))
+            (binding [method-entry/*compilation-classloader* caller-loader]
+              (is (some? (thrown #(core/do-bytecode-upgrade!
+                                   v 'kernel '[x] '[double] 'double '[x] ns' nil
+                                   :annotations '[Double] :source-body '[x])))))
             (is (= 2 (count @seen)))
             (is (some? (first @seen)))
             (is (identical? (first @seen) (second @seen)))

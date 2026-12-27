@@ -6,10 +6,12 @@
             [raster.ad.jvp :as jvp]
             [raster.ad.templates :as templates]
             [raster.compiler.core.dispatch :as dispatch]
+            [raster.compiler.core.world :as world]
             [raster.compiler.core.inference :as inference]
             [raster.compiler.ir.abstract-value :as av]
             [raster.compiler.ir.soac-dialect :as soac]
             [raster.compiler.passes.scalar.effects :as effects]
+            [raster.core :as core]
             [raster.numeric :as n]))
 
 (deftest revision-snapshots-follow-semantic-dependency-initialization
@@ -19,7 +21,7 @@
                   (fn [] (swap! calls conj :initialize) (reset! initialized? true))
                   templates/registry-revision
                   (fn [] (is @initialized?) (swap! calls conj :templates) 42)
-                  dispatch/compiler-definition-revision
+                  world/registrations
                   (fn [] (is @initialized?) (swap! calls conj :compiler) 73)]
       (is (= {:template-revision 42 :compiler-revision 73} (normalized/revisions)))
       (is (= [:initialize :templates :compiler] @calls)))))
@@ -88,6 +90,7 @@
         (is (= :ad-normalized-stale-rules (reason #(apply f arguments)))))
       (with-redefs [n/* (fn [& _] 777.0)]
         (is (= :ad-normalized-execution-callee (reason #(apply f arguments)))))))
+  (core/ensure-bytecode-implementation! #'n/_star__m_double_double-impl)
   (let [selected (:typed-impl (dispatch/selected-call-signature
                              'raster.numeric/* '[double double]
                              (inference/registered-call-selection 'raster.numeric/* '[double double])))]

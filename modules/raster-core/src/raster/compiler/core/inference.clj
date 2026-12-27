@@ -22,6 +22,7 @@
             [raster.compiler.core.types :as types]
             [raster.compiler.core.typed-macros :as macros]
             [raster.compiler.core.value-completion :as completion]
+            [raster.compiler.core.world :as world]
             [raster.compiler.ir.form :as form]))
 
 ;; ================================================================
@@ -237,8 +238,7 @@ stable physical-leaf order on every backend."}
 
 (defn- get-dispatch-table [sym]
   (when-let [v (resolve sym)]
-    (when-let [table-atom (:raster.core/dispatch-table (meta v))]
-      @table-atom)))
+    (when (var? v) (some-> (dispatch/live-table v) deref))))
 
 (defn- tag-matches?
   ([inferred-tag ^Class method-cls]
@@ -308,6 +308,38 @@ stable physical-leaf order on every backend."}
   (when-let [methods (get dispatch-table (count arg-tags))]
     (when-let [entry (resolve-method-entry-exact methods arg-tags)]
       {:entry entry})))
+
+(defn- choice
+  "What of a selected method a caller depends on."
+  [v entry]
+  (when entry
+    [(dispatch/method-identity entry) (:mangled-ns entry) (:typed-iface entry)
+     (:raster.core/return-tag (meta (dispatch/backing-var v entry)))]))
+
+(defn- select-method
+  "The registered method of the generic `fn-sym` that these tags select, as
+  `resolve-method-entry` gives it. A question of the basis."
+  [fn-sym arg-tags]
+  (let [v (resolve fn-sym)
+        arg-tags (vec arg-tags)]
+    (world/ask v [:method arg-tags]
+               #(some-> (:raster.core/dispatch-table (meta v)) deref (resolve-method-entry arg-tags))
+               #(choice v (:entry %)))))
+
+(defn exact-method
+  "The registered method of the generic in v at exactly these tags, or nil. A
+  question of the basis."
+  [v tags]
+  (world/ask v [:exact tags] #(dispatch/method-at v tags) #(choice v %)))
+
+(declare try-parametric-specialize!)
+
+(defn exact-or-specialized-method
+  "`exact-method`, made from a parametric template first where there is none."
+  [v tags]
+  (when-not (dispatch/method-at v tags)
+    (try-parametric-specialize! (symbol v) tags))
+  (exact-method v tags))
 
 (defn- parametric-template-registered?
   "True when a parametric (All [T]) template is registered for `fn-sym` (bare or
@@ -387,14 +419,7 @@ stable physical-leaf order on every backend."}
   [fn-sym result]
   (when result
     (let [entry (:entry result)
-          mangled-sym (symbol (str (types/mangle fn-sym (:tags entry))))
-          v (resolve fn-sym)
-          ns-str (str (:ns (meta v)))
-          fq-mangled (symbol ns-str (str mangled-sym))
-          resolved (or (resolve fq-mangled)
-                       (ns-resolve *ns* mangled-sym)
-                       (when-let [mns (:mangled-ns entry)]
-                         (ns-resolve (the-ns mns) mangled-sym)))
+          resolved (dispatch/backing-var (resolve fn-sym) entry)
           actual-sym (when resolved
                        (symbol (str (:ns (meta resolved)))
                                (str (:name (meta resolved)))))]
@@ -416,8 +441,8 @@ stable physical-leaf order on every backend."}
    Never invokes or specializes the method."
   [fn-sym arg-tags]
   (when (and (symbol? fn-sym) (every? some? arg-tags))
-    (when-let [table (get-dispatch-table fn-sym)]
-      (when-let [selected (resolve-method-entry table (vec arg-tags))]
+    (when (get-dispatch-table fn-sym)
+      (when-let [selected (select-method fn-sym arg-tags)]
         {:tags (get-in selected [:entry :tags])
          :signature (method-signature fn-sym selected)}))))
 
@@ -458,21 +483,13 @@ stable physical-leaf order on every backend."}
                                   (first form))
                                 extra))
                           arg-forms (or extra-tags (repeat nil)))
-           specialize! (fn []
-                         (when (try-parametric-specialize! fn-sym arg-tags)
-                           ;; Re-read table after specialization added the entry
-                           (resolve-method-entry (get-dispatch-table fn-sym) arg-tags)))
-           direct (resolve-method-entry table arg-tags)
-           result (cond
-                    ;; A generic parametric fallback matched concrete array args —
-                    ;; specialize to the concrete element type and prefer it.
-                    (and direct (parametric-fallback-entry? (:entry direct) arg-tags))
-                    (or (specialize!) direct)
-                    ;; Applicable match — use it directly.
-                    direct direct
-                    ;; No entry at all — try parametric specialization.
-                    :else (specialize!))]
-       (method-signature fn-sym result)))))
+           direct (:entry (resolve-method-entry table arg-tags))]
+       ;; Without an entry, or with a generic parametric fallback that matched
+       ;; concrete array args, specialize to the concrete element type.
+       (when (or (nil? direct) (parametric-fallback-entry? direct arg-tags))
+         (try-parametric-specialize! fn-sym arg-tags))
+       ;; Asked last: a specialization made above is part of the answer.
+       (method-signature fn-sym (select-method fn-sym arg-tags))))))
 
 ;; ================================================================
 ;; aget/rewritten-tag inference
@@ -770,14 +787,12 @@ stable physical-leaf order on every backend."}
 
            ;; Dispatched call (original form with known arg types)
           (and original-form type-env (seq? original-form) (symbol? (first original-form)))
-          (when-let [table (get-dispatch-table (first original-form))]
+          (when (get-dispatch-table (first original-form))
             (let [arg-tags (mapv (fn [a] (or (when (symbol? a) (type-env-tag type-env a))
                                              (literal-tag a)))
                                  (rest original-form))]
-              (when-let [result (resolve-method-entry table arg-tags)]
-                (let [entry (:entry result)
-                      mangled (types/mangle (first original-form) (:tags entry))
-                      v (resolve (symbol (str mangled)))]
+              (when-let [{:keys [entry]} (select-method (first original-form) arg-tags)]
+                (let [v (dispatch/backing-var (resolve (first original-form)) entry)]
                   (when v
                     (or (:raster.core/return-tag (meta v))
                         (:tag (meta v))))))))
@@ -1350,16 +1365,13 @@ stable physical-leaf order on every backend."}
             (try
               (when-let [v (resolve head)]
                 (or (:raster.core/return-tag (meta v))
-                    (when-let [dt-atom (:raster.core/dispatch-table (meta v))]
-                      (let [arg-tags (mapv #(infer-arg-tag % env) (rest expr))
-                            entries (get @dt-atom (count (rest expr)))]
-                        (when (and (every? some? arg-tags) (seq entries))
-                          (when-let [match (first (filter #(= (vec arg-tags) (vec (:tags %))) entries))]
-                            (let [mn (str (types/mangle (symbol (name head)) (:tags match)))
-                                  ms (symbol (str (:mangled-ns match)) mn)]
-                              (when-let [mv (resolve ms)]
-                                (or (:raster.core/return-tag (meta mv))
-                                    (:tag (meta mv)))))))))))
+                    (when (dispatch/live-table v)
+                      (let [arg-tags (mapv #(infer-arg-tag % env) (rest expr))]
+                        (when (every? some? arg-tags)
+                          (when-let [match (exact-method v arg-tags)]
+                            (when-let [mv (dispatch/backing-var v match)]
+                              (or (:raster.core/return-tag (meta mv))
+                                  (:tag (meta mv))))))))))
               (catch Exception _ nil))
             :else nil)))))
 

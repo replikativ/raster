@@ -20,6 +20,7 @@
             [clojure.string :as str]
             [raster.compiler.core.types :as types]
             [raster.compiler.core.inference :as inf]
+            [raster.compiler.core.world :as world]
             [raster.compiler.core.literal-rule :as rule]
             [raster.compiler.core.typed-macros :as macros]
             [raster.compiler.ir.form :as form]
@@ -1128,17 +1129,22 @@
     ;; and the dispatch function checks the value.
     (if-let [variadic (when (> (count original-args) 2)
                         (when-let [v (ns-resolve source-ns fn-sym)]
-                          (let [m (meta v)
-                                table (some-> (:raster.core/dispatch-table m) deref)]
-                            (when (and (get table 2) (not (get table (count original-args)))
-                                       (or (not= :chain (:raster.core/variadic m))
+                          (let [n (count original-args)
+                                nested (when (dispatch/live-table v)
+                                         (world/ask v [:nested n]
+                                                    #(let [{:raster.core/keys [dispatch-table variadic]} (meta v)]
+                                                       (when (and (get @dispatch-table 2) (not (get @dispatch-table n))
+                                                                  (empty? (dispatch/parametric-templates (symbol v) n)))
+                                                         variadic))))]
+                            (when (and nested
+                                       (or (not= :chain nested)
                                            (binding [*ns* source-ns]
                                              (every? (fn [[args tags]]
                                                        (= 'Boolean (:return-tag (inf/try-resolve-call
                                                                                  fn-sym args type-env tags))))
                                                      (map vector (partition 2 1 original-args)
                                                           (partition 2 1 extra-tags))))))
-                              (:raster.core/variadic m)))))]
+                              nested))))]
       (walk (case variadic
               :fold (reduce (fn [acc arg] (list fn-sym acc arg)) original-args)
               :chain (let [names (mapv #(if (number? %) % (gensym "link__")) original-args)

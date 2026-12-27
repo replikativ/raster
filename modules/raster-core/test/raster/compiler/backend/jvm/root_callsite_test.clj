@@ -160,11 +160,9 @@
             (alter-var-root leaf (constantly root))
             (is (= 10.0 (caller 5.0)))))))))
 
-(deftest a-more-specific-method-is-not-seen-by-a-compiled-caller
-  ;; KNOWN LIMITATION (research probe R2), not a property to preserve: the
-  ;; walker fixes the implementation Var when the caller is compiled, so a
-  ;; new, more specific method is not dispatched to by that caller. Direct
-  ;; dispatch sees it. Root call sites do not change this.
+(deftest a-more-specific-method-is-seen-by-a-compiled-caller
+  ;; Research probe R2. The compiled caller names one implementation Var. The
+  ;; new method makes that choice another one, so the caller is compiled again.
   (with-scope
     '[(raster.core/deftm g [x :- Number] :- Double 1.0)
       (raster.core/deftm gc [x :- Double] :- Double (raster.numeric/+ (g x) 0.0))]
@@ -173,8 +171,7 @@
         (is (= 1.0 (gc 5.0)))
         (binding [*ns* scope]
           (eval '(raster.core/deftm g [x :- Double] :- Double 2.0)))
-        (is (= 2.0 (g 5.0)))
-        (is (= 1.0 (gc 5.0)))))))
+        (is (= 2.0 (g 5.0) (gc 5.0)))))))
 
 (deftest root-sites-share-one-watch-and-are-held-weakly
   (let [scope (create-ns (gensym "raster.root-callsite."))

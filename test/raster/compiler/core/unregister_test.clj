@@ -2,6 +2,7 @@
   (:require [clojure.test :refer [deftest is]]
             [raster.core :as core]
             [raster.compiler.core.dispatch :as dispatch]
+            [raster.compiler.core.world :as world]
             [raster.compiler.core.inference :as inference]
             [raster.compiler.core.method-entry :as entry]))
 
@@ -31,7 +32,7 @@
             inputs (atom {:static [] :values []})
             cache (#'dispatch/get-specialization-cache operation)
             claim (Object.)
-            revision (dispatch/compiler-definition-revision)]
+            revision (world/revision)]
         (is (= 3 (v 3)))
         (is (some? signature))
         (binding [entry/*emission-inputs* inputs]
@@ -42,10 +43,10 @@
         (is (identical? table (:raster.core/dispatch-table (meta v))))
         (is (empty? @table))
         (is (nil? (:arglists (meta v))))
-        (is (< revision (dispatch/compiler-definition-revision)))
-        (is (empty? @cache))
+        (is (< revision (world/revision)))
+        ;; The new world has its own cache. A compile in flight completes in the old one.
         (#'dispatch/complete-specialization! cache String claim identity)
-        (is (empty? @cache) "a revoked in-flight claim cannot refill the cache")
+        (is (empty? @(#'dispatch/get-specialization-cache operation)))
         (is (= :stale-definition-proof-input
                (try (entry/assert-definition-inputs-current! @inputs) nil
                     (catch clojure.lang.ExceptionInfo e (:reason (ex-data e))))))

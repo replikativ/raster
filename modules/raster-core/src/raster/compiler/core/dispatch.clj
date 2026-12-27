@@ -17,8 +17,10 @@
             [raster.compiler.core.types :as types]
             [raster.compiler.core.method-entry]
             [raster.compiler.core.selection]
-            [raster.compiler.core.typed-dispatch :as typed-dispatch])
-  (:import [raster.compiler.core.selection Selection]))
+            [raster.compiler.core.typed-dispatch :as typed-dispatch]
+            [raster.compiler.core.world :as world])
+  (:import [java.util.concurrent.atomic AtomicReference]
+           [raster.compiler.core.selection Selection]))
 
 ;; ================================================================
 ;; Calls that are selected when they run
@@ -70,6 +72,9 @@
     :target-fn target-fn
     :specificity (reduce + (map tag-specificity tags))
     :typed-impl typed-impl
+    ;; What the function objects of the generic call: the implementation of the
+    ;; moment, shared by all of them.
+    :receiver (when typed-impl (AtomicReference. typed-impl))
     :typed-iface typed-iface
     :typed-target-fn typed-target-fn
     :warning-meta warning-meta
@@ -85,7 +90,10 @@
 (defn register-subtype!
   "Register an external class as a subtype of an abstract type."
   [child-class parent-abstract]
-  (swap! subtype-registry update child-class (fnil conj #{}) parent-abstract))
+  (when-not (contains? (get @subtype-registry child-class) parent-abstract)
+    (swap! subtype-registry update child-class (fnil conj #{}) parent-abstract)
+    (world/advance!))
+  @subtype-registry)
 
 (def numeric-widening
   "JVM numeric widening conversions. Canonical copy in types.clj."
@@ -181,9 +189,12 @@
 ;; Auto-specialization
 ;; ================================================================
 
-;; {generic name -> atom of {[method function, element class] -> state}}. The
-;; function identifies one definition of one signature.
-(defonce ^:private specialization-cache (atom {}))
+;; {:revision r, :caches {generic name -> atom of {[method function, element
+;; class] -> state}}}. The function identifies one definition of one signature.
+;; A specialization can contain the code of any generic it calls, so it holds in
+;; one world. A later world has new caches, and a compile in flight completes in
+;; a cache that nobody reads.
+(defonce ^:private specialization-cache (atom nil))
 
 (def ^:dynamic *auto-specialize*
   "When true (default), deftm dispatch auto-specializes methods with Object[]."
@@ -223,24 +234,22 @@
              entries))))
 
 (defn- get-specialization-cache [fn-key]
-  (or (get @specialization-cache fn-key)
-      (do (swap! specialization-cache
-                 (fn [m] (if (contains? m fn-key) m (assoc m fn-key (atom {})))))
-          (get @specialization-cache fn-key))))
+  (let [revision (world/revision)
+        known #(when (= revision (:revision %)) (get (:caches %) fn-key))]
+    (or (known @specialization-cache)
+        (get-in (swap! specialization-cache
+                       (fn [cache]
+                         ;; A later world has its caches already: this call goes without.
+                         (if (or (known cache) (< revision (long (:revision cache -1))))
+                           cache
+                           {:revision revision
+                            :caches (assoc (when (= revision (:revision cache)) (:caches cache))
+                                           fn-key (atom {}))})))
+                [:caches fn-key])
+        (atom {}))))
 
 (defn- specialization-key [entry elem-class]
   [(:target-fn entry) elem-class])
-
-(defonce ^{:doc "Counts the changes of any definition. A specialization holds for one count."}
-  definitions
-  (atom 0))
-
-(defn- drop-specializations!
-  "Forget every specialization and revoke the compiles in flight. One can
-  contain the code of any generic it calls, so each definition drops all."
-  []
-  (locking definitions (swap! definitions inc))
-  (run! #(reset! % {}) (vals @specialization-cache)))
 
 (defn- has-objects-tag? [entry]
   (some #{'objects} (:tags entry)))
@@ -419,37 +428,19 @@
 (defn publish-dispatch!
   "Publish an actually constructed dispatcher with its existing table owner.
    Queries must never bless an arbitrary current Var root after replacement.
-   This is sequential correspondence, not an atomic concurrent mutation fence."
-  [fn-var dispatcher table]
-  (alter-var-root fn-var (constantly dispatcher))
-  (alter-meta! fn-var assoc :raster.core/dispatch-table table
-               :raster.core/dispatch-owner {:var fn-var :root dispatcher :table table})
+   This is sequential correspondence, not an atomic concurrent mutation fence.
+   With derived?, another function in the Var, as under `with-redefs`, stays: the
+   function object of the generic reads the same table."
+  [fn-var dispatcher table derived?]
+  (locking fn-var
+    (let [{:keys [root]} (:raster.core/dispatch-owner (meta fn-var))]
+      (when (or (not derived?) (nil? root) (identical? root (.getRawRoot ^clojure.lang.Var fn-var)))
+        (if derived?
+          (world/put-derived! fn-var dispatcher)
+          (alter-var-root fn-var (constantly dispatcher)))
+        (alter-meta! fn-var assoc :raster.core/dispatch-table table
+                     :raster.core/dispatch-owner {:var fn-var :root dispatcher :table table}))))
   fn-var)
-
-;; Process-local compiler-visible definition epoch. Compilation-template caches capture this after
-;; specialization so a REPL redefinition of an inlined callee cannot reuse stale generated code.
-(defonce ^:private compiler-definition-revision* (atom 0))
-
-(def ^:dynamic *installing-derived-specialization*
-  "True only while the compiler materializes a concrete method from an already registered
-   parametric template.  Such a method is derived cache state: the template registration has
-   already versioned its semantics, and installing another concrete dtype must not invalidate
-   unrelated compiled artifacts.  The binding is thread-local, so a concurrent source reload
-   still advances the global definition revision."
-  false)
-
-(defn compiler-definition-revision [] @compiler-definition-revision*)
-
-(defn bump-compiler-definition-revision!
-  "Record a semantic change to source/type/dispatch state that can affect compiler inlining or
-   routing. Concrete methods materialized from an already-versioned parametric template are
-   deliberately excluded: they add a cached implementation without changing that template's
-   meaning."
-  []
-  (if *installing-derived-specialization*
-    @compiler-definition-revision*
-    (do (drop-specializations!)
-        (swap! compiler-definition-revision* inc))))
 
 (defn- gf-key [ns-sym fn-name]
   (symbol (str ns-sym) (str fn-name)))
@@ -459,6 +450,84 @@
       (do (swap! dispatch-tables
                  (fn [m] (if (contains? m k) m (assoc m k (atom {})))))
           (get @dispatch-tables k))))
+
+(defn live-table
+  "The method table atom of the generic in the Var v, nil for any other Var.
+  A question of the basis: while the root of v is not the function object of
+  that table, as under `with-redefs`, v holds an ordinary function."
+  [v]
+  ;; That there is no table is an answer too. The Vars of Clojure are fixed.
+  (when (or (:raster.core/dispatch-table (meta v))
+            (and (var? v) (not= 'clojure.core (some-> (:ns (meta v)) ns-name))))
+    (world/ask v :dispatcher
+               (fn []
+                 (let [{:raster.core/keys [dispatch-table dispatch-owner]} (meta v)]
+                   (when (or (nil? dispatch-owner)
+                             (and (identical? dispatch-table (:table dispatch-owner))
+                                  (identical? (:root dispatch-owner) (.getRawRoot ^clojure.lang.Var v))))
+                     dispatch-table))))))
+
+(defn method-arity?
+  "Whether the generic in v has a registered method with n parameters."
+  [v n]
+  (world/ask v [:arity n] #(boolean (seq (get @(:raster.core/dispatch-table (meta v)) n)))))
+
+(defn method-at
+  "The registered method of the generic in v with parameters of exactly `tags`."
+  [v tags]
+  (first (filter #(= tags (:tags %))
+                 (some-> (:raster.core/dispatch-table (meta v)) deref (get (count tags))))))
+
+(defn backing-var
+  "The Var of the mangled function of a method of the generic in v: in the
+  namespace that defined the method, which can be another one than that of v."
+  [v {:keys [tags mangled-ns]}]
+  (let [{scope :ns n :name} (meta v)]
+    (when-let [scope (if mangled-ns (find-ns mangled-ns) scope)]
+      (when-let [found (.findInternedVar ^clojure.lang.Namespace scope (symbol (str (types/mangle n tags))))]
+        ;; A namespace can define methods of two generics with the same name.
+        (when (contains? #{nil (symbol v)} (:raster.core/generic (meta found))) found)))))
+
+(defn owning-table
+  "The method table atom of the generic that the method in a backing Var belongs to."
+  [method-var]
+  (get @dispatch-tables (:raster.core/generic (meta method-var))))
+
+(defn owning-generic
+  "The Var of that generic: what follows from a method is told through it."
+  [method-var]
+  (when-let [generic (:raster.core/generic (meta method-var))]
+    (when-let [scope (find-ns (symbol (namespace generic)))]
+      (let [v (.findInternedVar ^clojure.lang.Namespace scope (symbol (name generic)))]
+        (when (:raster.core/dispatch-table (meta v)) v)))))
+
+(defn source-lookups
+  "The Vars the source names in `body` resolve to in `source-ns`: what these
+  names mean in this definition, whatever is referred or aliased there later.
+  Collect only resolved source names, without the parameters. This is
+  conservative for other lexical shadows, never dispatch."
+  [source-ns body params]
+  (into {} (keep (fn [x]
+                   (when (and (symbol? x) (not (some #{x} params)))
+                     (when-let [v (ns-resolve source-ns x)]
+                       (when (var? v) [x v])))))
+        (tree-seq coll? seq body)))
+
+(defn check-lookups!
+  "Refuse to compile the source of `definition` where one of its names means
+  another Var by now: the text no longer says what was defined."
+  [source-ns lookups definition]
+  (when-let [moved (seq (for [[sym target] lookups :when (not (identical? target (ns-resolve source-ns sym)))] sym))]
+    (throw (ex-info (str "`" (first moved) "` in `" definition "` of " (ns-name source-ns)
+                         " means another Var than when it was defined. Evaluate the definition again.")
+                    {:reason :moved-names :definition definition :ns (ns-name source-ns) :names (vec moved)}))))
+
+(defn method-identity
+  "What tells a method of a generic from its others: its tags, or for one made
+  from a template the template with its bindings. A method that is made from a
+  template is no other choice than the template."
+  [{:keys [tags warning-meta annotations]}]
+  (or annotations (::parametric-annotations warning-meta) tags))
 
 (defn- types-overlap? [^Class a ^Class b]
   (or (assignable-from? a b)
@@ -521,13 +590,30 @@
   ([fn-name table-atom tags target-fn typed-impl typed-iface typed-target-fn warning-meta]
    (add-method! fn-name table-atom tags target-fn typed-impl typed-iface typed-target-fn warning-meta nil))
   ([fn-name table-atom tags target-fn typed-impl typed-iface typed-target-fn warning-meta mangled-ns]
-   (let [entry (make-method-entry tags target-fn typed-impl typed-iface typed-target-fn warning-meta mangled-ns)
-         arity (count tags)]
-     (swap! table-atom update arity
-            (fn [methods]
-              (let [without (vec (remove #(= (:tags %) tags) (or methods [])))]
-                (check-ambiguities! fn-name without entry)
-                (arrange-methods (conj without entry))))))))
+   (let [arity (count tags)
+         entry (make-method-entry tags target-fn typed-impl typed-iface typed-target-fn warning-meta mangled-ns)
+         ;; A function object made before calls the new definition too, also
+         ;; when the method was removed in between.
+         place [::receivers [tags typed-iface]]
+         receiver (when typed-impl (get-in (meta @table-atom) place))
+         entry (cond-> entry receiver (assoc :receiver receiver))]
+     (swap! table-atom
+            (fn [table]
+              (cond-> (update table arity
+                              (fn [methods]
+                                (let [without (vec (remove #(= (:tags %) tags) (or methods [])))]
+                                  (check-ambiguities! fn-name without entry)
+                                  (arrange-methods (conj without entry)))))
+                (:receiver entry) (vary-meta assoc-in place (:receiver entry)))))
+     (when receiver (.set ^AtomicReference receiver typed-impl)))))
+
+(defn- release-receivers!
+  "Empty the receivers of removed methods: a typed call through a function
+  object made before goes to the generic (`typed-dispatch/make-typed-dispatch`)."
+  [table]
+  (let [present (into #{} (comp (mapcat val) (map (juxt :tags :typed-iface))) table)]
+    (doseq [[method ^AtomicReference receiver] (::receivers (meta table)) :when (not (present method))]
+      (.set receiver nil))))
 
 (defn- selected-target
   "The target every call with these argument classes reaches, or nil when the
@@ -777,12 +863,8 @@
             ret-tags (reduce
                       (fn [m [_arity methods]]
                         (reduce
-                         (fn [m {:keys [tags mangled-ns]}]
-                           (let [mangled-sym (types/mangle simple-name tags)
-                                 ;; Resolve in the defining namespace — mangled-ns is
-                                 ;; where the impl var was created by deftm
-                                 impl-ns (if mangled-ns (the-ns mangled-ns) target-ns-obj)
-                                 v (ns-resolve impl-ns mangled-sym)
+                         (fn [m {:keys [tags] :as method}]
+                           (let [v (backing-var (.findInternedVar ^clojure.lang.Namespace target-ns-obj simple-name) method)
                                  ret (when v (or (:raster.core/return-tag (meta v))
                                                  (:tag (meta v))))]
                              (if ret (assoc m tags (or (tag->tc-ann ret) ret)) m)))
@@ -852,13 +934,15 @@
 (defn publish-methods!
   "Publish what follows from the methods of a generic after they changed:
   its function object, arglists and flags, and the checker's signature.
-  Compiled specializations are dropped."
-  [fn-var table-atom]
+  Compiled specializations are dropped. With derived?, what changed is a method
+  made from a template that was counted. Call it under `world/definitions`."
+  [fn-var table-atom & [derived?]]
   (let [target-ns (:ns (meta fn-var))
         simple-name (symbol (name (:name (meta fn-var))))
         table @table-atom
         methods (mapcat val table)]
-    (publish-dispatch! fn-var (make-dispatcher simple-name table-atom target-ns) table-atom)
+    (release-receivers! table)
+    (publish-dispatch! fn-var (make-dispatcher simple-name table-atom target-ns) table-atom derived?)
     (alter-meta! fn-var assoc
                  :raster.core/generic-function true
                  :raster.core/variadic (variadic table)
@@ -878,8 +962,8 @@
                  :arglists (seq (map (fn [{:keys [tags]}]
                                        (mapv #(symbol (str "arg" %)) (range (count tags))))
                                      methods)))
-    (bump-compiler-definition-revision!)
     (when (find-ns 'clojure.core.typed) (emit-tc-ann! target-ns simple-name table-atom))
+    (if derived? (world/derived!) (world/advance! fn-var))
     fn-var))
 
 (defn register-method!
@@ -897,38 +981,60 @@
            [ns-obj fn-name])
          k (gf-key (ns-name target-ns-obj) simple-name)
          table-atom (get-or-create-table! k)]
-     (add-method! simple-name table-atom tags specialized-fn typed-impl typed-iface typed-target-fn warning-meta
-                  (ns-name ns-obj))
-     ;; Register tag→Class mappings globally
-     (doseq [tag tags]
-       (let [cls (binding [*ns* ns-obj] (types/tag->check-class tag))]
-         (when (and (symbol? tag) (not= cls Object))
-           (swap! types/tag-class-registry assoc tag cls))))
-     (publish-methods! (intern target-ns-obj simple-name) table-atom))))
+     (locking world/definitions
+       (add-method! simple-name table-atom tags specialized-fn typed-impl typed-iface typed-target-fn warning-meta
+                    (ns-name ns-obj))
+       ;; Register tag→Class mappings globally
+       (doseq [tag tags]
+         (let [cls (binding [*ns* ns-obj] (types/tag->check-class tag))]
+           (when (and (symbol? tag) (not= cls Object))
+             (swap! types/tag-class-registry assoc tag cls))))
+       (publish-methods! (intern target-ns-obj simple-name) table-atom
+                         (contains? warning-meta ::parametric-annotations))))))
+
+(defn change-methods!
+  "Give the generic in fn-var the method table `(f table)`."
+  [fn-var f]
+  (let [table-atom (:raster.core/dispatch-table (meta fn-var))]
+    (locking world/definitions
+      (swap! table-atom f)
+      (publish-methods! fn-var table-atom))))
+
+(defn check-method-name!
+  "Refuse a method whose mangled name, in the namespace that defines it, is
+  that of a method of another generic with the same simple name: the two would
+  share one implementation."
+  [scope mangled tags generic]
+  (when-let [other (some-> (.findInternedVar ^clojure.lang.Namespace scope mangled) meta :raster.core/generic)]
+    (when (and (not= other generic)
+               (some #(and (= tags (:tags %)) (= (ns-name scope) (:mangled-ns %)))
+                     (some-> (get @dispatch-tables other) deref (get (count tags)))))
+      (throw (ex-info (str "`" (ns-name scope) "` already defines the method of `" other "` for " tags
+                           ". Define that of `" generic "` in another namespace: both have the name `" mangled "`.")
+                      {:reason :shared-method-name :generics [other generic] :tags tags})))))
 
 (defn set-variadic!
   "Say what a call with more than two arguments means when no method has
   that arity: :fold applies the binary methods from the left, :chain
   requires them of each neighbouring pair."
   [fn-var variadic]
-  (let [table-atom (:raster.core/dispatch-table (meta fn-var))]
-    (swap! table-atom vary-meta assoc ::variadic variadic)
-    (publish-methods! fn-var table-atom)))
+  (change-methods! fn-var #(vary-meta % assoc ::variadic variadic)))
 
 (defn replace-implementation!
-  "Put a newly compiled receiver in place of old-impl, in the generic's
-  method at exactly `tags` and in its function object."
-  [fn-var tags old-impl new-impl]
-  (let [replace-in (fn [entry]
-                     (if (and (= tags (:tags entry)) (identical? old-impl (:typed-impl entry)))
-                       (assoc entry :typed-impl new-impl)
-                       entry))]
-    (swap! (:raster.core/dispatch-table (meta fn-var))
-           (fn [table]
-             (if-let [methods (get table (count tags))]
-               (assoc table (count tags) (with-meta (mapv replace-in methods) (meta methods)))
-               table)))
-    (typed-dispatch/update-dispatch-impl! (.getRawRoot ^clojure.lang.Var fn-var) old-impl new-impl)))
+  "Put new-impl in place of old-impl in the method at exactly `tags` of the
+  method table atom, and so in every function object of the generic. Takes no
+  monitor of a Var."
+  [table-atom tags old-impl new-impl]
+  (let [arity (count tags)
+        taken? (fn [entry] (and (= tags (:tags entry)) (identical? old-impl (:typed-impl entry))))]
+    (when-let [{:keys [receiver]} (first (filter taken? (get @table-atom arity)))]
+      (swap! table-atom
+             (fn [table]
+               (if-let [methods (get table arity)]
+                 (assoc table arity (with-meta (mapv #(cond-> % (taken? %) (assoc :typed-impl new-impl)) methods)
+                                      (meta methods)))
+                 table)))
+      (.compareAndSet ^AtomicReference receiver old-impl new-impl))))
 
 ;; ================================================================
 ;; Promotions
@@ -972,7 +1078,7 @@
       (let [table-atom (get-or-create-table! k)
             dfn (make-dispatch-fn simple-name table-atom target-ns)
             v (intern target-ns simple-name dfn)]
-        (publish-dispatch! v dfn table-atom)
+        (publish-dispatch! v dfn table-atom false)
         (alter-meta! v assoc
                      :raster.core/generic-function true
                      :raster.core/dispatch-table table-atom)
@@ -994,9 +1100,10 @@
   "Register a parametric value type's type variables for dispatch unification.
    Called by defvalue (All [T]) at macro expansion time."
   [base-name type-vars]
-  (let [registered (swap! parametric-value-type-vars assoc base-name (vec type-vars))]
-    (bump-compiler-definition-revision!)
-    registered))
+  (when-not (= (vec type-vars) (get @parametric-value-type-vars base-name))
+    (swap! parametric-value-type-vars assoc base-name (vec type-vars))
+    (world/advance!))
+  @parametric-value-type-vars)
 
 (def ^:private array-element-types
   "Map from JVM array class to element type tag."
@@ -1362,6 +1469,11 @@
 
 (declare parametric-register)
 
+(defn current-template?
+  "Whether `template` is still registered."
+  [template]
+  (boolean (some #(identical? template %) (mapcat val @parametric-registry))))
+
 (defn register-parametric!
   "Register a parametric method template.
    type-vars: [T] — the type variables
@@ -1378,31 +1490,35 @@
                    :ret-annotation ret-annotation
                    :params (vec params)
                    :body body
+                   :lookups (source-lookups source-ns body params)
                    :source-ns source-ns}
-        anns-key (vec annotations)
-        ;; Derived methods belong to a template signature, not merely to a dtype.
-        ;; Keep explicit overloads intact and rebuild only materialized bindings of
-        ;; the template being replaced. The existing registration callback updates
-        ;; the bytecode impl, current typed dispatch object and annotations.
-        materialized (distinct
-                      (keep (fn [method]
-                              (when (= anns-key (get-in method [:warning-meta
-                                                               ::parametric-annotations]))
-                                (get-in method [:warning-meta ::parametric-bindings])))
-                            (some->> (get @dispatch-tables fn-name) deref vals
-                                     (mapcat identity))))]
+        anns-key (vec annotations)]
     ;; Replace existing entry with matching annotations (REPL reload safety),
     ;; or append if no match exists.
-    (let [registered
-          (swap! parametric-registry update fn-name
-                 (fn [entries]
-                   (let [entries (or entries [])
-                         idx (some (fn [[i e]] (when (= (:annotations e) anns-key) i))
-                                   (map-indexed vector entries))]
-                     (if idx
-                       (assoc entries idx new-entry)
-                       (conj entries new-entry)))))]
-      (bump-compiler-definition-revision!)
+    (let [[registered materialized]
+          (locking world/definitions
+            (let [;; Derived methods belong to a template signature, not merely to a dtype.
+                  ;; Keep explicit overloads intact and rebuild only materialized bindings of
+                  ;; the template being replaced. The registration callback updates
+                  ;; the bytecode impl, current typed dispatch object and annotations.
+                  materialized (into [] (comp (mapcat identity)
+                                              (map :warning-meta)
+                                              (filter #(= anns-key (::parametric-annotations %)))
+                                              (map ::parametric-bindings)
+                                              (distinct))
+                                     (some->> (get @dispatch-tables fn-name) deref vals))
+                  registered
+                  (swap! parametric-registry update fn-name
+                         (fn [entries]
+                           (let [entries (or entries [])
+                                 idx (some (fn [[i e]] (when (= (:annotations e) anns-key) i))
+                                           (map-indexed vector entries))]
+                             (if idx
+                               (assoc entries idx new-entry)
+                               (conj entries new-entry)))))]
+              (world/advance! (when (and (qualified-symbol? fn-name) (find-ns (symbol (namespace fn-name))))
+                                (find-var fn-name)))
+              [registered materialized]))]
       (doseq [bindings materialized]
         (@parametric-register fn-name new-entry bindings []))
       registered)))
@@ -1494,10 +1610,11 @@
                       {:reason :invalid-generic-function :var fn-var})))
     ;; Remove templates as well as their concrete instances: otherwise the
     ;; no-method path could silently recreate a supposedly removed overload.
-    (swap! parametric-registry dissoc key)
-    ;; The new table has no variadic declaration: a replacement generic must
-    ;; not inherit the old one, as ordinary extension does.
-    (reset! table {})
-    (publish-methods! fn-var table)
-    (alter-meta! fn-var dissoc :raster.core/variadic)
+    (locking world/definitions
+      (swap! parametric-registry dissoc key)
+      ;; The new table has no variadic declaration: a replacement generic must
+      ;; not inherit the old one, as ordinary extension does.
+      (swap! table #(with-meta {} (select-keys (meta %) [::receivers])))
+      (publish-methods! fn-var table)
+      (alter-meta! fn-var dissoc :raster.core/variadic))
     fn-var))

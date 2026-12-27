@@ -13,7 +13,8 @@
             [raster.compiler.core.typed-calls :as calls]
             [raster.compiler.core.typed-nodes :as nodes]
             [raster.compiler.core.typed-program :as typed]
-            [raster.compiler.core.types :as types])
+            [raster.compiler.core.types :as types]
+            [raster.compiler.core.world :as world])
   (:import [java.lang.invoke MethodHandles]
            [java.lang.reflect Method Modifier]))
 
@@ -35,6 +36,18 @@
     (and (map? lookups)
          (every? (fn [[sym target]] (identical? target (ns-resolve (:ns m) sym))) lookups))))
 
+(defn lookups-in-place?
+  "Whether each Var that the method in Var v names is still the one of its
+  qualified name. An alias or a referral that changed since does not matter:
+  the names of a definition were resolved when it was made."
+  [v]
+  (every? (fn [target]
+            (or (not (var? target))
+                (let [{scope :ns n :name} (meta target)]
+                  (and (identical? scope (find-ns (ns-name scope)))
+                       (identical? target (.findInternedVar ^clojure.lang.Namespace scope n))))))
+          (vals (::core/deftm-lookups (meta v)))))
+
 (defn checked
   "The typed program of the method in Var v (`typed-program/check-program`),
   in which nothing failed and every literal value has its carrier."
@@ -42,6 +55,7 @@
   (let [{::core/keys [deftm deftm-params deftm-annotations deftm-tags return-tag deftm-source-body] :as m} (meta v)]
     (require! (and deftm (seq deftm-source-body) (some some? deftm-annotations)) :source nil)
     (require! (current-lookups? v) :stale-lookup nil)
+    (core/source-metadata v)
     (let [{[{:keys [failure cause] :as failed}] :failures [undecided] :undecided :as program}
           (typed/check-program {:params deftm-params :annotations deftm-annotations :tags deftm-tags
                                 :ret return-tag :body deftm-source-body :ns (ns-name (:ns m))})]
@@ -55,11 +69,6 @@
 
 (def ^:private boundary-classes
   (merge types/primitive-info types/primitive-array-info))
-
-(defn- entry-at
-  "The registered method of the generic in v with parameters of `tags`."
-  [v tags]
-  (first (filter #(= tags (:tags %)) (get @(::core/dispatch-table (meta v)) (count tags)))))
 
 (defn- conversion-site
   "The call that converts slot `arg` between two carriers. Only an exact method
@@ -76,7 +85,7 @@
   its specialization, where that is registered."
   [{f :fn ::calls/keys [call]} ids]
   (let [{:keys [definition tags]} call]
-    {:var (:var f) :entry (if (:tags definition) definition (entry-at (:var f) tags)) :arguments ids}))
+    {:var (:var f) :entry (if (:tags definition) definition (dispatch/method-at (:var f) tags)) :arguments ids}))
 
 (defn- host-site
   "The call of a static member whose parameters and result have exactly the
@@ -216,16 +225,14 @@
   "A generic site with what its guard needs: the live dispatch table, the owner
   of the generic and the carriers its method takes."
   [tags {:keys [var entry conversion arguments] :as site}]
-  (let [{::core/keys [dispatch-table dispatch-owner] :as m} (meta var)
-        {args :tags :keys [mangled-ns typed-impl]} entry
+  (let [table (dispatch/live-table var)
+        {args :tags :keys [typed-impl]} entry
         op {:op (symbol var) :operands (mapv tags arguments)}]
-    (require! (and dispatch-table (identical? var (:var dispatch-owner)) (identical? dispatch-table (:table dispatch-owner))
-                   (identical? @var (:root dispatch-owner))) :dispatcher nil op)
+    (require! table :dispatcher nil op)
     (require! (and typed-impl (or conversion (= args (:operands op)))) :selection nil op)
     (require! (or conversion (and (<= 1 (count args) 3) (every? rule/carrier? args) (not-any? #{'int} args))) :carriers nil op)
-    (assoc site :table dispatch-table :args args
-           :implementation (symbol (str (or mangled-ns (ns-name (:ns m)))) (str (types/mangle (:name m) args)))
-           :owner (me/var-snapshot var) :subtypes @dispatch/subtype-registry)))
+    (assoc site :table table :args args :implementation (symbol (dispatch/backing-var var entry))
+           :subtypes @dispatch/subtype-registry)))
 
 (defn- host-link [^Method m]
   (let [handle (.unreflect (MethodHandles/publicLookup) m)]
@@ -236,14 +243,14 @@
           (fn [{:keys [method] :as site}]
             (if method (assoc site :target (host-link method)) (select-site tags site)))))
 
-(defn selection-check [{:keys [args entry table owner subtypes guard]}]
+(defn selection-check [{:keys [var args entry table subtypes guard]}]
   ;; Check runtime selection once for the first real argument tuple.
   ;; Exact boxed scalar classes make membership independent of value.
   (let [classes (:check-classes entry)
         target (or (:typed-target-fn entry) (:target-fn entry))
         linked (volatile! nil)]
     (fn [values]
-      (require! (and (me/var-snapshot-current? owner)
+      (require! (and (identical? table (dispatch/live-table var))
                      (identical? subtypes @dispatch/subtype-registry)
                      (not dispatch/*trace-dispatch*)) :stale nil)
       (require! (= classes (mapv class values)) :argument-class nil)
@@ -253,10 +260,9 @@
       (let [live (get @table (count args))]
         (when-not (and @linked (identical? @linked live))
           (let [selected (dispatch/matching-entry live values)]
+            ;; The implementation may have been compiled since.
             (require! (and (= args (:tags selected))
-                           (or (not guard)
-                               (and (identical? (:target-fn entry) (:target-fn selected))
-                                    (identical? (:typed-impl entry) (:typed-impl selected))))
+                           (or (not guard) (identical? (:target-fn entry) (:target-fn selected)))
                            (identical? target (or (:typed-target-fn selected) (:target-fn selected))))
                       :runtime-selection nil)
             (vreset! linked live))))

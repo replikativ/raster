@@ -473,8 +473,7 @@
       (is (= 'double (:raster.type/tag (meta walked)))))))
 
 (deftest known-nested-double-return-executes-the-declared-arithmetic
-  (binding [core/*jit-simd?* false
-            core/*jit-silent-fallback?* false]
+  (binding [core/*jit-simd?* false]
     (doseq [a [(float-array 1) (double-array 1)]
             x [0.0819668173789978 0.08658681511878967 0.0]]
       (let [eps 1.0e-6 root (Math/sqrt (+ x eps)) expected (/ 1.0 root)
@@ -486,8 +485,7 @@
                (Double/doubleToRawLongBits (nested-return-double-left a x eps))))))))
 
 (deftest known-float-return-retains-contextual-literal-narrowing
-  (binding [core/*jit-simd?* false
-            core/*jit-silent-fallback?* false]
+  (binding [core/*jit-simd?* false]
     (let [x (float 3.0) root (float (Math/sqrt (double x)))
           expected (float (/ (double (float 1.0000000596046448)) (double root)))
           widened (float (/ 1.0000000596046448 (double root)))
@@ -503,15 +501,13 @@
              (Double/doubleToRawLongBits (nested-return-element-inverse (double-array 1) x)))))))
 
 (deftest reducible-call-retains-nested-double-return-before-literal-narrowing
-  (binding [core/*jit-simd?* false
-            core/*jit-silent-fallback?* false]
+  (binding [core/*jit-simd?* false]
     (doseq [a [(float-array 1) (double-array 1)] x [0.0819668173789978 3.0000000000000004]]
       (is (= (Double/doubleToRawLongBits (+ (+ 1.0 (Math/sqrt x)) 3.0))
              (Double/doubleToRawLongBits (nested-return-double-reducible a x)))))))
 
 (deftest nested-return-resolution-preserves-effect-order-and-single-evaluation
-  (binding [core/*jit-simd?* false
-            core/*jit-silent-fallback?* false]
+  (binding [core/*jit-simd?* false]
     (let [seen (atom []) x 3.0000000000000004 a (float-array 1)
           observe (ftm [v :- Double] :- Double (do (swap! seen conj v) v))]
       (is (= (Double/doubleToRawLongBits (/ 1.0 x))

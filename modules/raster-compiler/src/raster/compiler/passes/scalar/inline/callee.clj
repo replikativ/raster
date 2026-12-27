@@ -13,7 +13,8 @@
             [raster.compiler.core.util :as util]
             [raster.compiler.ir.form :as form]
             [raster.core :as rcore]
-            [raster.compiler.core.dispatch :as dispatch]))
+            [raster.compiler.core.dispatch :as dispatch]
+            [raster.compiler.core.world :as world]))
 
 (defn- value-ctor-call?
   "True if body is a bare (->Type ...) constructor for a registered value type.
@@ -217,16 +218,16 @@
          ;; var. Reading (meta v) before this returns stale meta with no params, so
          ;; a cold (never-JIT'd) callee like valley.core/chunk-block would fail the
          ;; guard below even though its body is perfectly inlinable.
-         _ (when (instance? clojure.lang.Var v)
-             (try (rcore/ensure-walked-body! v) (catch Exception _ nil)))
+         ensured (if (instance? clojure.lang.Var v)
+                   (try (rcore/ensure-walked-body! v) (catch Exception _ nil))
+                   (:raster.core/deftm-walked-body (meta v)))
          metadata (meta v)
          ;; Also check the fn object's metadata (for value+grad results)
          val-metadata (when (instance? clojure.lang.Var v)
                         (try (meta @v) (catch Exception _ nil)))
          _ (source-owner/assert-portable-source! metadata)
          _ (source-owner/assert-portable-source! val-metadata)
-         walked-body (or (:raster.core/deftm-walked-body metadata)
-                         (:raster.core/deftm-walked-body val-metadata))
+         walked-body (or ensured (:raster.core/deftm-walked-body val-metadata))
          params (or (:raster.core/deftm-params metadata)
                     (:raster.core/deftm-params val-metadata))
          tags (or (:raster.core/deftm-tags metadata)
@@ -340,34 +341,25 @@
                 ;; applied (e.g. `0.0` → `(float 0.0)` for T=float).
                 (when-not has-parametric?
                   (try-resolve-walked-body v admit?))
-                (when-let [dispatch-table (:raster.core/dispatch-table (meta v))]
-                  (let [all-methods (mapcat identity (vals @dispatch-table))
-                      ;; Type-safe overload selection with parametric specialization.
-                      ;; Single-method fallback only when function is NOT parametric
-                      ;; (i.e., the one method IS the only possible overload).
+                (when-let [dispatch-table (dispatch/live-table v)]
+                  (let [;; Type-safe overload selection with parametric specialization.
+                        ;; Single-method fallback only when function is NOT parametric
+                        ;; (i.e., the one method IS the only possible overload).
                         match (or (when (seq arg-tags)
-                                    (or (first (filter #(= (vec arg-tags) (vec (:tags %))) all-methods))
-                                      ;; No match — try parametric specialization
-                                        (when (inf/try-parametric-specialize!
-                                               parametric-sym arg-tags)
-                                          (let [new-methods (mapcat identity
-                                                                    (vals @(:raster.core/dispatch-table (meta v))))]
-                                            (first (filter #(= (vec arg-tags) (vec (:tags %))) new-methods))))))
+                                    (inf/exact-or-specialized-method v (vec arg-tags)))
                                 ;; Single method fallback: safe when no other overloads exist
                                 ;; AND function is not parametric. Parametric functions
                                 ;; may need a different specialization that hasn't been
                                 ;; generated yet — inlining the only existing overload
                                 ;; (e.g. doubles) into a float pipeline causes VerifyErrors.
-                                  (when (and (= 1 (count all-methods))
-                                             (not has-parametric?))
-                                    (first all-methods)))]
+                                  (when-not has-parametric?
+                                    (world/ask v :only-method
+                                               #(let [[method & more] (mapcat val @dispatch-table)]
+                                                  (when-not more method))
+                                               #(some-> % dispatch/method-identity))))]
                     (when match
-                      (let [backing-sym (symbol (namespace base-sym)
-                                                (str (types/mangle (name base-sym)
-                                                                   (:tags match))))
-                            backing-var (try (resolve backing-sym) (catch Exception _ nil))]
-                        (when backing-var
-                          (try-resolve-walked-body backing-var admit?)))))))))))))))
+                      (when-let [backing-var (dispatch/backing-var v match)]
+                        (try-resolve-walked-body backing-var admit?))))))))))))))
 
 (def ^:private devirt->dispatch
   {'clojure.core/aget 'raster.arrays/aget

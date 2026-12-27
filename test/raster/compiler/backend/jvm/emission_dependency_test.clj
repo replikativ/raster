@@ -422,10 +422,9 @@
           (is (= 6.0 (invoke cached)))
           (is (identical? renewed (method-entry/assert-static-emission-current! source renewed))))
         (.setDynamic ^clojure.lang.Var coefficient)
-        (is (= :thread-bound-emission-constant
-               (with-bindings {coefficient 5.0}
-                 (try (#'bytecode/compile-and-cache-deftm! source) nil
-                      (catch clojure.lang.ExceptionInfo e (:reason (ex-data e))))))))
+        (testing "the value of a dynamic Var belongs to the thread and is read by the code"
+          (let [reads (with-bindings {coefficient 5.0} (#'bytecode/compile-and-cache-deftm! source))]
+            (is (= [8.0 12.0] [(invoke reads) (with-bindings {coefficient 6.0} (invoke reads))])))))
       (finally (remove-ns (ns-name scope))))))
 
 (deftest static-helper-call-preserves-strict-arguments-on-first-and-cached-use

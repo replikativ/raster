@@ -14,7 +14,7 @@ Confirmed means reproduced by a second party on JDK 25.
 | 1 | Fusion changes which aliased calls are accepted, in both directions | **Closed** 2026-12-25 (step 2) |
 | 2 | An alias of a literal (`(let [a 0.1 h a] …)`) or a shared literal term computes in `double` where the literal itself computes in `float` | **Closed** 2026-12-26 (step 4d) |
 | 3 | A `float` use of a carry through a literal term leaves the carry `double` | **Closed** 2026-12-26 (step 4d) |
-| 4 | A compiled staged function keeps old code after redefinition, silently | Confirmed |
+| 4 | A compiled staged function keeps old code after redefinition, silently | Closed 2026-12-27, see [below](#beside-the-steps-code-that-follows-its-definitions) |
 | 5 | Dead-equation removal hides a failure the interpreter raises (`raster.math/round`, whose result carrier is `long`) | Confirmed |
 | 6 | A size named `i`, `s0`, `p0` or `d0` collides with generated names in fusion, JVP or VJP; inputs named `a.b` or `&` crash JVM compilation | Confirmed |
 | 7 | A constant extent of 2³¹ compiles and fails on call | Confirmed |
@@ -256,7 +256,53 @@ Open, found on the way:
 | A LeNet training step on the CPU takes 8.9 ms, on 0.2 4.7 ms (same machine and inputs; compile time 17 s against 200 s). Helpers that the old host route splits off take unboxed sizes as `Object`. | Step 6 measures it; C1 slice 4 replaces the route |
 | AD at run time types and evaluates the template of each operation again on every call. | C3 |
 | Convolution helpers keep `^:no-inline`: inlined, the step above takes 12.5 ms. The device then calls them instead of having one program. | D1 |
-| Registries of descriptors, typed macros and promotion rules keep what a source file no longer declares. | Step 5, with the entry checks of stages |
+| Registries of descriptors, typed macros and promotion rules keep what a source file no longer declares, and no basis asks them. | Step 5 |
+
+## Beside the steps: code that follows its definitions
+
+2026-12-27, finding 4 and what it led to. The rule is in the
+[numerical model](numerical-model.md#live-and-linked-code). Before, compiled
+code silently kept
+
+* a staged function's own source and that of everything inlined by
+  `compile-aot`,
+* the choice of a method, when a more specific one was added later,
+* the gradient of a function that was redefined, in a method that takes it,
+* the number in a plain `def`.
+
+Compiled methods also read a dynamic Var's root instead of its binding. All are
+closed and claimed in `live-test`, `staged-live-test`, `live-methods-test` and
+`live-gradient-test`. The check of a live entry costs about 5 ns
+per call and allocates nothing. Asking a basis again after an unrelated
+definition took 0.6 ms for a reduction (0.7 to 1.0 ms on a busy machine).
+
+A review found the first version unsound in 20 points. Most came from three
+causes: a question recorded something else than the value that was used, a change
+did work under the monitor of the changed Var, and a renewed method was another
+object than its callers held. Now `world/ask` returns the value it records, a
+change only puts stubs back, and the entry of a method keeps its identity
+(`:receiver`). `*jit-silent-fallback?*` is gone: there is no second
+implementation to fall back to.
+
+The second review left 8 of the 20 points closed and named how definitions and
+compilers of several threads still met half way. Now one lock
+(`world/definitions`) is held by whoever changes a method table and by whoever
+compiles from it, code is put in place only while the stub it was made for is
+still there, and the root of a Var changes last. Two more cases came up with the
+tests. A question that makes a method from a template moved the world while the
+other answers were being compared. And a method that was compiled while its
+definition was being replaced failed; it now runs once more from its own source.
+
+A third review found that a method registered while it was being called could keep
+old code for good, that a template replaced during its use left the old method,
+and four questions that were not recorded or not told apart. These are closed.
+Watches and validators on Raster's own Vars, and watches or macros that start
+another compile or load while a definition changes, can still block two threads
+or leave old code. The [numerical model](numerical-model.md#live-and-linked-code)
+excludes them. In Klara a world is a value, and none of this arises.
+
+The old compiler (`src/raster/compiler/pipeline.clj` and the device route) still
+returns functions that keep their definitions. They end with that route.
 
 ## Beside the steps: the operators
 

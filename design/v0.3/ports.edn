@@ -4,9 +4,10 @@
  :units
  [{:owner :b1/dispatch
    :sources [raster.compiler.core.applicability raster.compiler.core.dispatch
-             raster.compiler.core.dispatch-errors raster.compiler.core.method-entry
-             raster.compiler.core.request raster.compiler.core.selection raster.compiler.core.typed-dispatch raster.compiler.core.types]
-   :tests [raster.compiler.core.applicability-test raster.compiler.core.clojure-meaning-test raster.compiler.core.generic-function-test
+             raster.compiler.core.dispatch-errors raster.compiler.core.live raster.compiler.core.method-entry
+             raster.compiler.core.request raster.compiler.core.selection raster.compiler.core.typed-dispatch raster.compiler.core.types
+             raster.compiler.core.world]
+   :tests [raster.compiler.core.applicability-test raster.compiler.core.clojure-meaning-test raster.compiler.core.generic-function-test raster.compiler.core.live-test
            raster.compiler.core.numeric-dispatch-test raster.compiler.core.request-test raster.numeric-host-test]}
   {:owner :b1/source
    :sources [raster.core raster.compiler.core.frontend raster.compiler.core.inference
@@ -43,7 +44,7 @@
    :sources [raster.numeric raster.math raster.arrays raster.random raster.types.promote raster.types.traits]
    :tests [raster.compiler.core.numeric-dispatch-test raster.numeric-host-test raster.math-test raster.random-test raster.types.traits-test]}
   {:owner :b1/forward-ad
-   :sources [raster.ad.forward raster.ad.jet]
+   :sources [raster.ad.forward raster.ad.forward-math raster.ad.jet]
    :tests [raster.ad.core-test raster.ad.jet-test]}
   {:owner :b2/resolved
    :sources [raster.compiler.core.resolved]
@@ -158,4 +159,4 @@
            :tests [raster.compiler.backend.jvm.hoisted-test]}
           {:owner :c2/jvm-entry
            :sources [raster.compiler.jvm raster.compiler.specialization raster.compiler.backend.jvm.loader]
-           :tests [raster.compiler.jvm-test raster.compiler.dp5-fixture]}]}]
+           :tests [raster.compiler.jvm-test raster.compiler.staged-live-test raster.compiler.live-methods-test raster.compiler.dp5-fixture]}]}]

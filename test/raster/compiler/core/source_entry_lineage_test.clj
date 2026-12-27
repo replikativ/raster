@@ -123,27 +123,24 @@
         (is (nil? (projection selected)))
         (finally (reset-meta! source original))))))
 
-(deftest a-failed-jit-never-acquires-successful-source-lineage
-  (doseq [silent? [false true]]
-    (let [{:keys [receiver source]} (fresh-entry)
-          source-root @source receiver-root @receiver before @body-calls
-          walks (atom 0)
-          walker-var (ns-resolve 'raster.core 'jit-walk-with-tc)
-          original @walker-var]
-      (try
-        (binding [core/*jit-silent-fallback?* silent?]
-          (with-redefs-fn
-            {walker-var (fn [& args]
-                          (swap! walks inc)
-                          (alter-var-root source (constantly (fn [& _] nil)))
-                          (apply original args))}
-            #(try (core/ensure-bytecode-implementation! receiver)
-                  (catch clojure.lang.ExceptionInfo _ nil))))
-        (is (identical? receiver-root @receiver))
-        (is (= 1 @walks) "the mutation must reach the required walking boundary")
-        (is (nil? (:raster.core/bytecode-emission (meta receiver))))
-        (is (= before @body-calls))
-        (finally (alter-var-root source (constantly source-root)))))))
+(deftest code-compiled-while-its-source-var-changes-has-no-source-lineage
+  (let [{:keys [receiver source]} (fresh-entry)
+        source-root @source before @body-calls
+        walks (atom 0)
+        walker-var (ns-resolve 'raster.core 'jit-walk-with-tc)
+        original @walker-var]
+    (try
+      (with-redefs-fn
+        {walker-var (fn [& args]
+                      (swap! walks inc)
+                      (alter-var-root source (constantly (fn [& _] nil)))
+                      (apply original args))}
+        #(core/ensure-bytecode-implementation! receiver))
+      (is (pos? @walks) "the mutation must reach the required walking boundary")
+      (is (ifn? @receiver) "the method keeps the body that it was declared with")
+      (is (nil? (:source-entry (:raster.core/bytecode-emission (meta receiver)))))
+      (is (= before @body-calls))
+      (finally (alter-var-root source (constantly source-root))))))
 
 (deftest parametric-source-publication-retains-the-original-entry
   (binding [*ns* (the-ns 'raster.compiler.core.source-entry-lineage-test)]

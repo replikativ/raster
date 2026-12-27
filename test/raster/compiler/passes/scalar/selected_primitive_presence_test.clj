@@ -79,9 +79,9 @@
       (with-redefs-fn {source (fn [& _] nil)}
         (fn []
           (is (nil? (selected-result call)))
-          ;; The cold stub can in fact return nil through its delegated source
-          ;; Var: matching only the typed receiver would have been unsound.
-          (is (nil? (clojure.lang.Reflector/invokeInstanceMethod
+          ;; The stub compiles the method it was made for, whatever its source
+          ;; Var holds. The proof asks for both.
+          (is (= 6.0 (clojure.lang.Reflector/invokeInstanceMethod
                      @receiver "invk" (object-array [2.0 3.0]))))))
       (finally (reset-meta! generic original)))))
 

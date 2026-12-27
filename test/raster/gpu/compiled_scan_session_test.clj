@@ -5,6 +5,7 @@
             [raster.compiler.ir.kernel-dispatch :as kdispatch]
             [raster.compiler.ir.kernel-launch :as klaunch]
             [raster.compiler.core.dispatch :as dispatch]
+            [raster.compiler.core.world :as world]
             [raster.gpu.core :as gpu]
             [raster.gpu.ocl-runtime]
             [raster.gpu.ze-runtime]))
@@ -84,7 +85,7 @@
         calls (atom 0)
         unstable? (atom false)]
     (with-redefs-fn
-      {#'dispatch/compiler-definition-revision #(deref revision)
+      {#'world/revision #(deref revision)
        #'raster.gpu.core/compile-deftm-internal!
        (fn [_ _ _]
          (let [number (swap! calls inc)]

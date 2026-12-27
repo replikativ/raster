@@ -1,6 +1,6 @@
 (ns raster.gpu.compiled-composition-test
   (:require [clojure.test :refer [deftest is]]
-            [raster.compiler.core.dispatch :as dispatch]
+            [raster.compiler.core.world :as world]
             [raster.compiler.equation-first :as equation-first]
             [raster.compiler.equation-artifact-store :as artifact-store]
             [raster.compiler.ir.emitted-parallel-program :as emitted-program]
@@ -689,7 +689,7 @@
           emitted (program/make {:dialect :opencl-parallel})
           compilation (equation-first/map->EquationFirstCompilation {:emitted emitted})
           owner (atom nil)
-          key {:guards {:compiler-revision (dispatch/compiler-definition-revision)
+          key {:guards {:compiler-revision (world/revision)
                         :pipeline-identity (#'compiled/weak-identity @#'equation-first/compile)}}
           calls (atom 0)
           compile! (fn [] (swap! calls inc) compilation)]
@@ -746,7 +746,7 @@
           owner (atom nil)
           request {:scalar-math {:overrides {[:tanh :float] :f64-target-library-rte-f32}}}
           key {:persistent-cache-eligible? true :semantic-fingerprint "scope-test"
-               :guards {:compiler-revision (dispatch/compiler-definition-revision)
+               :guards {:compiler-revision (world/revision)
                         :pipeline-identity (#'compiled/weak-identity @#'equation-first/compile)}}
           validator @#'emitted-program/validate-with-physical-results!]
       (is (every? var? scope-vars))
@@ -808,7 +808,7 @@
           compile! (fn []
                      (swap! calls inc)
                      (when (compare-and-set! first? true false)
-                       (dispatch/bump-compiler-definition-revision!))
+                       (world/advance!))
                      :template)
           first-value
           (binding [compiled/*compilation-template-observer* #(reset! first-report %)]
@@ -843,7 +843,7 @@
                    :resident-descriptor
                    (fn []
                      (swap! calls inc)
-                     (dispatch/bump-compiler-definition-revision!)
+                     (world/advance!)
                      :never-stable))
                   (catch clojure.lang.ExceptionInfo error error))]
       (is (= :compilation-template-unstable (:reason (ex-data error))))
@@ -878,7 +878,7 @@
       (with-redefs [pipeline/compile-gpu-program
                     (fn [& _] (swap! compilations inc) (descriptor))]
         (compiled/lower #'component arguments {:target :ze:0})
-        (dispatch/bump-compiler-definition-revision!)
+        (world/advance!)
         (let [second (compiled/lower #'component arguments {:target :ze:0})]
           (is (= 2 @compilations)
               "a changed inlined callee cannot reuse a pre-redefinition template")

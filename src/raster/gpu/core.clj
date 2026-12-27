@@ -29,6 +29,7 @@
             [raster.compiler.backend.gpu.opencl-pass :as opencl-pass]
             [raster.compiler.core.dtype :as dtype]
             [raster.compiler.core.dispatch :as dispatch]
+            [raster.compiler.core.world :as world]
             [raster.compiler.core.inference :as inf]
             [raster.compiler.ir.buffer-view :as bview]
             [raster.compiler.ir.execution-plan :as execution]
@@ -553,14 +554,14 @@
                           (:preserve-declared-array-storage? opts)
                           (conj {:preserve-declared-array-storage? true}))
            cached (get-in @sess [:kernel-cache semantic-key])
-           revision (dispatch/compiler-definition-revision)
+           revision (world/revision)
            compiled (or (when (= (:revision cached) revision)
                           (:compiled cached))
                         (let [result (compile-deftm-internal! v device-id opts)]
                           ;; Never relabel an artifact across a semantic change during compilation.
                           ;; An unstable interval is returned uncached; the next acquisition retries.
                           ;; Bound phases remain snapshots and stale acquisition epochs do not grow.
-                          (when (= revision (dispatch/compiler-definition-revision))
+                          (when (= revision (world/revision))
                             (swap! sess assoc-in [:kernel-cache semantic-key]
                                    {:revision revision :compiled result}))
                           result))

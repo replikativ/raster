@@ -7,6 +7,7 @@
             [raster.compiler.core.dispatch :as dispatch]
             [raster.compiler.core.types :as types]
             [raster.compiler.core.util :as util]
+            [raster.compiler.core.world :as world]
             [raster.compiler.core.frontend :as frontend]))
 
 (def ^:dynamic *specializing*
@@ -57,7 +58,7 @@
   "The symbol of an up-to-date specialization of the generic, or nil."
   [fn-var key bindings]
   (let [version (get-in (meta fn-var) [:raster.core/specialized-versions key])]
-    (when (and (= @dispatch/definitions (:revision version)) (= bindings (:bindings version)))
+    (when (and (= (world/revision) (:revision version)) (= bindings (:bindings version)))
       (:symbol version))))
 
 (defn- call-static
@@ -66,13 +67,16 @@
   (try (.invoke method nil (object-array arguments))
        (catch java.lang.reflect.InvocationTargetException e (throw (.getCause e)))))
 
+(def ^:private publication (Object.))
+
 (declare specialize-fn!)
 
 (defn- compile-specialization
   "Compile one method for one element type. Returns the function and the
   metadata of its Var."
   [deftm-source specialized-sym element-type element-class target-ns fn-bindings param-hints]
-  (let [source-ns (:ns (meta (:mangled-var deftm-source)))
+  (let [{source-ns :ns lookups :raster.core/deftm-lookups} (meta (:mangled-var deftm-source))
+        _ (dispatch/check-lookups! source-ns lookups (:mangled-var deftm-source))
         source-params (:source-params deftm-source)
         ;; Apply bytecode-only param hints (e.g. {t double, dt double})
         source-params (if param-hints
@@ -265,15 +269,16 @@
         (when (and tags (not (contains? *specializing* in-progress)))
           (binding [*specializing* (conj *specializing* in-progress)]
             (loop [attempt 0]
-              (let [revision @dispatch/definitions]
+              (let [revision (world/revision)]
                 (when-let [source (deftm-resolve-source fn-var tags)]
                   (let [{:keys [function metadata]}
                         (compile-specialization source specialized-sym element-type element-class
                                                 target-ns fn-bindings param-hints)]
-                    (or (locking dispatch/definitions
-                          (when (= revision @dispatch/definitions)
-                            (alter-meta! (intern target-ns specialized-sym function) merge metadata)
-                            (alter-meta! fn-var assoc-in [:raster.core/specialized-versions key]
-                                         {:symbol specialized-sym :revision revision :bindings bindings})
-                            specialized-sym))
-                        (when (< attempt 2) (recur (inc attempt)))))))))))))
+                    (if (= revision (world/revision))
+                      (locking publication
+                        (alter-meta! (intern target-ns specialized-sym function) merge metadata)
+                        ;; A change since is a later revision, for which this is no version.
+                        (alter-meta! fn-var assoc-in [:raster.core/specialized-versions key]
+                                     {:symbol specialized-sym :revision revision :bindings bindings})
+                        specialized-sym)
+                      (when (< attempt 2) (recur (inc attempt)))))))))))))

@@ -82,7 +82,8 @@
                (try (entry/assert-definition-inputs-current! @owner)
                     (catch clojure.lang.ExceptionInfo error (:reason (ex-data error)))))))
       (remap-float! source-ns true)
-      (is (= (float 6.0) (run))))))
+      (is (= :moved-names (try (run) (catch clojure.lang.ExceptionInfo error (:reason (ex-data error)))))
+          "the method was defined with the other `float`"))))
 
 (deftest legacy-emissions-without-a-bare-lookup-edge-abstain
   (with-scalar true

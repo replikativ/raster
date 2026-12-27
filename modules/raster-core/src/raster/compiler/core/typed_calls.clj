@@ -22,7 +22,9 @@
             [raster.compiler.core.source-arithmetic :as arithmetic]
             [raster.compiler.core.typed-carries :as carries]
             [raster.compiler.core.typed-expansion :as expansion]
-            [raster.compiler.core.typed-nodes :as nodes :refer [at cached check kind note! type-of typed]])
+            [raster.compiler.core.typed-nodes :as nodes :refer [at cached check kind note! type-of typed]]
+            [raster.compiler.core.dispatch :as dispatch]
+            [raster.compiler.core.world :as world])
   (:import [clojure.lang Numbers Util]))
 
 ;; ================================================================
@@ -102,10 +104,17 @@
 ;; Generics
 ;; ================================================================
 
+(defn- comparable
+  "A decision without what a compile adds to the method it names."
+  [{:keys [definition] :as decision}]
+  (cond-> decision definition (assoc :definition (dispatch/method-identity definition))))
+
 (defn- generic-call [node args v opts]
-  (let [select (fn [kinds] (cached opts [:method v kinds] #(rule/selected-method v kinds)))
-        kinds (kinds-of args opts)]
-    (decided node args (cached opts [:generic v kinds] #(rule/generic-decision v kinds select)) (symbol v) opts)))
+  (let [kinds (kinds-of args opts)
+        decide #(world/ask v [:decision kinds]
+                           (fn [] (rule/generic-decision v kinds (partial rule/selected-method v)))
+                           comparable)]
+    (decided node args (cached opts [:generic v kinds] decide) (symbol v) opts)))
 
 (defn- chain
   "`(f a b c)` as `(if (f a b) (f b c) false)`, each operand evaluated first
@@ -147,9 +156,10 @@
   chained as the generic declares."
   [{:keys [form] :as node} args v opts]
   (let [n (count args)
-        variadic (when (> n 2) (:raster.core/variadic (meta v)))
+        [takes? variadic] (world/ask v [:operands n]
+                                     (fn [] [(rule/takes-operands? v n) (when (> n 2) (:raster.core/variadic (meta v)))]))
         binary (fn [a b] (generic-call (assoc node :form (list (first form) (:form a) (:form b))) [a b] v opts))]
-    (cond (rule/takes-operands? v n) (generic-call node args v opts)
+    (cond takes? (generic-call node args v opts)
           (= :fold variadic) (assoc (reduce binary args) :form form)
           (= :chain variadic) (chain node args (fn [link pair] (generic-call link pair v opts)) opts)
           :else (unknown-call node args :arity opts))))
@@ -279,16 +289,32 @@
       (when (and (nat-int? i) (every? #(and (r/HSequential? %) (< i (count (:types %)))) vectors))
         (nodes/held (c/Un (map #(nth (:types %) i) vectors) opts) opts)))))
 
+(defn- declaration
+  "The metadata of a Var that is called and is no generic, with what it
+  declares of its operands and its result as a question of the basis. The
+  functions of Clojure do not change."
+  [v]
+  (if (= "clojure.core" (namespace (symbol v)))
+    (meta v)
+    (world/ask (or (dispatch/owning-generic v) v) [:declared v] #(meta v)
+               (fn [{:keys [inline inline-arities arglists tag] :raster.core/keys [deftm-tags return-tag value-constructor]}]
+                 ;; Hints are metadata, which `=` ignores.
+                 [inline inline-arities tag (for [arglist arglists] [(meta arglist) (map (juxt identity (comp :tag meta)) arglist)])
+                  deftm-tags return-tag (:class value-constructor)]))))
+
 (defn- var-call [node args v opts]
-  (let [{:keys [ns inline inline-arities arglists tag]
-         :raster.core/keys [dispatch-table deftm-tags return-tag value-constructor]} (meta v)
+  (let [table (dispatch/live-table v)
+        {:keys [ns inline inline-arities arglists tag]
+         :raster.core/keys [dispatch-table deftm-tags return-tag value-constructor]} (when-not table (declaration v))
         op (symbol v)
         n (count args)]
     (cond
-      dispatch-table (call-of-generic node args v opts)
+      table (call-of-generic node args v opts)
       (and inline (or (nil? inline-arities) (inline-arities n))) (inline-call node args v opts)
       (and (arithmetic/chained-comparisons op) (< 1 n)) (chain node args (fn [link pair] (inline-call link pair v opts)) opts)
       value-constructor (signature-call node args (rule/constructor-signatures (:class value-constructor) n) op opts)
+      ;; The root of this generic is another function by now.
+      dispatch-table (unknown-call node args :undeclared opts)
       deftm-tags (function-call node args [{:tags deftm-tags :ret return-tag}] v op opts)
       (seq arglists)
       (let [arities (map #(rule/hinted-arity ns % tag) arglists)

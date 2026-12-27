@@ -1,7 +1,8 @@
 (ns raster.compiler.core.typed-macros
   "Typed source expansion and its extension registry. No checker dependency."
   (:require [raster.compiler.core.types :as types]
-            [raster.compiler.core.util :as util]))
+            [raster.compiler.core.util :as util]
+            [raster.compiler.core.world :as world]))
 
 (defn type-env-tag
   "Look up the dispatch tag for a symbol in the type-env."
@@ -157,6 +158,7 @@
   Use (type-env-tag type-env sym) to look up dispatch tags."
   [sym expand-fn]
   (swap! typed-macros assoc sym expand-fn)
+  (world/advance!)
   sym)
 
 (defn typed-macro? [sym]

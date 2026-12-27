@@ -2,7 +2,8 @@
   "Resolve one deftm specialization and walk its source for compilation.
    Every compiler entry starts here: the walked body, parameters, parameter
    tags and the defining namespace of the selected method."
-  (:require [raster.compiler.core.dtype :as dtype]
+  (:require [raster.compiler.core.dispatch :as dispatch]
+            [raster.compiler.core.dtype :as dtype]
             [raster.compiler.core.frontend :as frontend]
             [raster.compiler.core.inference :as inf]
             [raster.compiler.core.util :as util]
@@ -18,12 +19,21 @@
    (rcore/resolve-deftm-var f-var {:dtype dtype
                                    :ambiguity-hint "Specify :dtype to disambiguate."})))
 
+(defn selected-method
+  "The method that a compile of `f-var` takes now, or nil: `f-var` holds another
+  function, has no method or several, or its function has no source."
+  [f-var dtype]
+  (let [method (try (or (resolve-deftm-var f-var dtype) f-var)
+                    (catch clojure.lang.ExceptionInfo e
+                      (when-not (= :ambiguous-deftm-overload (:reason (ex-data e))) (throw e))))]
+    (when (and method (:raster.core/deftm (rcore/source-metadata method))) method)))
+
 (defn infer-dtype
   "Infer dtype from a resolved deftm var's parameter tags — delegates to the
    shared effective-dtype rule (dtype/infer-dtype-from-tags) so all
    monomorphized walk seams agree."
   [resolved-var]
-  (dtype/infer-dtype-from-tags (:raster.core/deftm-tags (meta resolved-var))))
+  (dtype/infer-dtype-from-tags (:raster.core/deftm-tags (rcore/source-metadata resolved-var))))
 
 (defn walk-body-with-tc
   "Check and walk the source of a method, with its parameters, their dispatch
@@ -37,7 +47,7 @@
 
 (defn get-walked-body [f-var & [dtype]]
   (let [resolved (or (resolve-deftm-var f-var dtype) f-var)
-        m (meta resolved)]
+        m (rcore/source-metadata resolved)]
     (or (when-let [raw-body (or (:raster.core/deftm-source-body m)
                                 (:raster.core/deftm-raw-body m))]
           (let [params (:raster.core/deftm-params m)
@@ -47,6 +57,8 @@
                                 (when tags (mapv (fn [t] (if (= t 'Object) nil t)) tags)))
                 src-ns-sym (:raster.core/deftm-source-ns m)
                 src-ns (when src-ns-sym (try (the-ns src-ns-sym) (catch Exception _ *ns*)))
+                _ (when src-ns
+                    (dispatch/check-lookups! src-ns (:raster.core/deftm-lookups m) (:name m)))
                 ;; Available source is authoritative. A failed fresh walk is a compiler failure,
                 ;; not permission to execute a stale definition-time body with older type facts.
                 walked (walk-body-with-tc (vec raw-body) params tags annotations src-ns
@@ -60,14 +72,13 @@
             (when walked
               (let [param-syms (map #(if (symbol? %) (symbol (name %)) %) params)]
                 (mapv #(util/uniquify-rebindings param-syms %) walked)))))
-        ;; Legacy source-less metadata: use a pre-walked body only when no source was available.
-        (:raster.core/deftm-walked-body m)
+        ;; Without a source this is the pre-walked body.
         (rcore/ensure-walked-body! resolved)
         (throw (ex-info "Var has no deftm walked body or raw body" {:var f-var})))))
 
 (defn get-params [f-var & [dtype]]
   (let [resolved (or (resolve-deftm-var f-var dtype) f-var)]
-    (or (:raster.core/deftm-params (meta resolved))
+    (or (:raster.core/deftm-params (rcore/source-metadata resolved))
         (throw (ex-info "Var has no deftm params" {:var f-var})))))
 
 (defn build-param-env
@@ -76,8 +87,8 @@
   Falls back to nil (unknown) for params without tags."
   [f-var & [dtype]]
   (let [resolved (or (resolve-deftm-var f-var dtype) f-var)
-        params (:raster.core/deftm-params (meta resolved))
-        tags   (:raster.core/deftm-tags (meta resolved))]
+        params (:raster.core/deftm-params (rcore/source-metadata resolved))
+        tags   (:raster.core/deftm-tags (rcore/source-metadata resolved))]
     (when (and params tags (= (count params) (count tags)))
       (into {}
             (map (fn [p t]
@@ -98,7 +109,7 @@
    Callers retain their own admission policy for a missing source namespace."
   [f-var requested-dtype]
   (let [resolved (or (resolve-deftm-var f-var requested-dtype) f-var)
-        metadata (meta resolved)
+        metadata (rcore/source-metadata resolved)
         params (get-params resolved requested-dtype)
         parameters (clean-params params)
         param-env (build-param-env resolved requested-dtype)
@@ -116,7 +127,7 @@
    reconstructs the SAME type-env as walk-1 (array :element, (Fn ...) :fn-info)
    instead of a tag-only env that under-devirtualizes."
   [resolved-var]
-  (let [m (meta resolved-var)
+  (let [m (rcore/source-metadata resolved-var)
         ps (:raster.core/deftm-params m)
         anns (or (:raster.core/deftm-annotations m)
                  (when-let [tags (:raster.core/deftm-tags m)]
