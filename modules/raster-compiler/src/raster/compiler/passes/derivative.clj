@@ -3,7 +3,10 @@
   A rule builds region code through a context
   {:bind (fn [op & args] -> local) :literal (fn [x] -> literal of the program dtype)}.
 
-  :jvp (fn [ctx args tangents result]) returns the tangent operand.
+  :jvp (fn [ctx args tangents result]) returns the tangent operand. The
+  tangent of an argument that depends on no input, such as a literal, is nil.
+  At least one is not. A rule leaves the term of an absent tangent out: a zero
+  in its place would give NaN beside an infinite factor.
   :vjp (fn [ctx args result dz]) returns one entry per argument: the
   cotangent contribution operand, or nil when the result does not depend
   on that argument. Returning dz itself passes it through unchanged. An
@@ -30,24 +33,33 @@
       (throw (ex-info "No derivative rule" {:declined :derivative :op op}))))
 
 (register! 'raster.numeric/+
-           {:jvp (fn [{:keys [bind]} _ [dx dy] _] (bind 'raster.numeric/+ dx dy))
+           {:jvp (fn [{:keys [bind]} _ [dx dy] _] (if (and dx dy) (bind 'raster.numeric/+ dx dy) (or dx dy)))
             :vjp (fn [_ _ _ dz] [dz dz])})
 
 (register! 'raster.numeric/*
            {:jvp (fn [{:keys [bind]} [x y] [dx dy] _]
-                   (bind 'raster.numeric/+ (bind 'raster.numeric/* dx y) (bind 'raster.numeric/* x dy)))
+                   (let [left (when dx (bind 'raster.numeric/* dx y))
+                         right (when dy (bind 'raster.numeric/* x dy))]
+                     (if (and left right) (bind 'raster.numeric/+ left right) (or left right))))
             :vjp (fn [{:keys [bind]} [x y] _ dz]
                    [(delay (bind 'raster.numeric/* dz y)) (delay (bind 'raster.numeric/* dz x))])})
 
 ;; Negation is multiplication by -1: exact and it keeps the sign of zero.
 (register! 'raster.numeric/-
-           {:jvp (fn [{:keys [bind]} _ [dx dy] _] (bind 'raster.numeric/- dx dy))
+           {:jvp (fn [{:keys [bind literal]} _ [dx dy] _]
+                   (cond (nil? dy) dx
+                         dx (bind 'raster.numeric/- dx dy)
+                         :else (bind 'raster.numeric/* (literal -1) dy)))
             :vjp (fn [{:keys [bind literal]} _ _ dz] [dz (bind 'raster.numeric/* (literal -1) dz)])})
 
 ;; d(x/y) = (dx - r*dy)/y with the primal result r.
 (register! 'raster.numeric//
-           {:jvp (fn [{:keys [bind]} [_ y] [dx dy] r]
-                   (bind 'raster.numeric// (bind 'raster.numeric/- dx (bind 'raster.numeric/* r dy)) y))
+           {:jvp (fn [{:keys [bind literal]} [_ y] [dx dy] r]
+                   (let [rdy (when dy (bind 'raster.numeric/* r dy))]
+                     (bind 'raster.numeric// (cond (nil? dy) dx
+                                                   dx (bind 'raster.numeric/- dx rdy)
+                                                   :else (bind 'raster.numeric/* (literal -1) rdy))
+                           y)))
             :vjp (fn [{:keys [bind literal]} [_ y] r dz]
                    [(bind 'raster.numeric// dz y)
                     (bind 'raster.numeric// (bind 'raster.numeric/* (literal -1) (bind 'raster.numeric/* dz r)) y)])})

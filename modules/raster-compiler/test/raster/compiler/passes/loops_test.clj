@@ -125,6 +125,42 @@
                (bits (outputs program (apply compiled (native program args)))))
             (pr-str label pass k adversarial?))))))
 
+(deftest any-simple-name-of-an-input
+  (doseq [input '[a.b & a-b n ->x if]]
+    (is (= [4.0] (vec ((jvm/compile-program (o/maps input 's '[y0] '(raster.numeric/+ a a))) (double-array [2.0]))))
+        (str input))))
+
+(defn- counted
+  "`y` is `start` after `n` steps that keep it."
+  [n]
+  (list 'soac-program
+        {:inputs '[start] :effects #{} :sizes [] :values (zipmap '[start y] (repeat (o/tensor [])))
+         :equations {'m {:effects #{} :aliases {}}}}
+        [(list '= 'm '[y]
+               (list 'reduce {:index 'k :extent n :order :left :accumulators '[a]
+                              :identities '[start] :dtypes [:double]}
+                     [] [] '(lambda [a] (region [] [a]))))]
+        '[y]))
+
+(defn- beside-dead-maps
+  "`counted` for one step, and two maps over `n` that fusion removes."
+  [n]
+  (let [[tag facts body outputs] (counted 1)
+        constant (fn [id row from]
+                   (list '= id [row] (list 'map {:index 'k :extent n} from []
+                                           (list 'lambda from '(region [] [1.0])))))]
+    (list tag (-> facts
+                  (update :values into (zipmap '[u v] (repeat (o/tensor [n]))))
+                  (update :equations into (zipmap '[d0 d1] (repeat {:effects #{} :aliases {}}))))
+          (into [(constant 'd0 'u []) (constant 'd1 'v '[u])] body)
+          outputs)))
+
+(deftest a-constant-extent-is-an-index-of-the-jvm
+  (doseq [program [counted beside-dead-maps]]
+    (is (fn? (jvm/compile-program (program 2147483647))))
+    (is (= {:declined :extent :extent 2147483648} (jvm/compile-program (program 2147483648)))
+        "also where fusion would remove the equation")))
+
 (deftest refusals
   (let [compiled (jvm/compile-program (symbolic #(o/quotients :double %)))]
     (is (= {:reason :size :size 'n :lengths [2 3] :inputs '[x y]}

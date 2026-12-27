@@ -1,5 +1,5 @@
 (ns raster.compiler.ir.sizes-test
-  (:require [clojure.test :refer [deftest is]]
+  (:require [clojure.test :refer [deftest is testing]]
             [raster.compiler.dataflow :as flow]
             [raster.compiler.ir.carriers-test :as c]
             [raster.compiler.ir.ordered :as ir]
@@ -62,10 +62,12 @@
                     [:duplicate (with-facts (assoc facts :sizes '[n n]))]
                     [:value-id (abstract (o/example n) n 'y)]
                     [:equation-id (abstract (o/example n) n 'a)]
-                    [:input (abstract (o/example n) n 't0)]
-                    [:parameter (abstract (o/example n) n 'x)]
-                    [:index (abstract (o/example n) n 's0)]]]
-      (is (= {:declined :size :at :program} (reason #(ir/validate! p))) (name at))))
+                    [:input (abstract (o/example n) n 't0)]]]
+      (is (= {:declined :size :at :program} (reason #(ir/validate! p))) (name at)))
+    (testing "a region reads no size, so its names are its own"
+      (doseq [size '[x s0] :let [p (abstract (o/example 3) 3 size)]]
+        (is (= p (ir/validate! p)))
+        (is (= (ir/interpret (o/example 3) [[1.0 2.0 3.0]]) (ir/interpret p [[1.0 2.0 3.0]]))))))
   ;; A size that no input fixes is free. The caller supplies it.
   (let [v (o/tensor '[m]) s (o/tensor [])
         p (list 'soac-program
@@ -196,3 +198,16 @@
                                                                  (storage/allocate intervals true))))))
     (is (= [[1 4 4] [3 5 4] [4 5 4]] intervals))
     (is (storage/verify! args roots bound material (storage/allocate intervals true)))))
+
+(deftest a-pass-may-generate-the-name-of-a-size
+  ;; The names that a pass gives to a region of its own.
+  (let [twice '(raster.numeric/+ a a) square '(raster.numeric/* a a)]
+    (doseq [[pass sizes expressions args result]
+            [[fusion/fuse '[n i s0] [twice twice] [[2.0]] [[8.0]]]
+             [f/jvp '[n s0] [twice twice] [[2.0] [1.0]] [[8.0] [4.0]]]
+             [r/vjp '[n i d0] [twice twice] [[2.0] [1.0]] [[8.0] [4.0]]]
+             ;; The derivative of a product reads the primal parameter p0.
+             [r/vjp '[n p0] [square] [[2.0] [1.0]] [[4.0] [4.0]]]]
+            size sizes
+            :let [row (symbol (str "y" (dec (count expressions))))]]
+      (is (= result (ir/interpret (pass (apply o/maps 'x size [row] expressions)) args)) (str size)))))

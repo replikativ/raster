@@ -15,14 +15,15 @@ Confirmed means reproduced by a second party on JDK 25.
 | 2 | An alias of a literal (`(let [a 0.1 h a] …)`) or a shared literal term computes in `double` where the literal itself computes in `float` | **Closed** 2026-12-26 (step 4d) |
 | 3 | A `float` use of a carry through a literal term leaves the carry `double` | **Closed** 2026-12-26 (step 4d) |
 | 4 | A compiled staged function keeps old code after redefinition, silently | Closed 2026-12-27, see [below](#beside-the-steps-code-that-follows-its-definitions) |
-| 5 | Dead-equation removal hides a failure the interpreter raises (`raster.math/round`, whose result carrier is `long`) | Confirmed |
-| 6 | A size named `i`, `s0`, `p0` or `d0` collides with generated names in fusion, JVP or VJP; inputs named `a.b` or `&` crash JVM compilation | Confirmed |
-| 7 | A constant extent of 2³¹ compiles and fails on call | Confirmed |
-| 8 | Forward AD of an operation with a literal gives NaN at infinity (`0 * ##Inf`) where reverse gives the derivative | Confirmed |
+| 5 | Dead-equation removal hides a failure the interpreter raises (`raster.math/round`, whose result carrier is `long`) | Closed: such an operation is refused (`carriers-test`) |
+| 6 | A size named `i`, `s0`, `p0` or `d0` collides with generated names in fusion, JVP or VJP; inputs named `a.b` or `&` crash JVM compilation | Closed (`sizes-test`, `loops-test`) |
+| 7 | A constant extent of 2³¹ compiles and fails on call | Closed: refused as `:extent` before a rewrite (`loops-test`) |
+| 8 | Forward AD of an operation with a literal gives NaN at infinity (`0 * ##Inf`) where reverse gives the derivative | Closed (`forward-test`); a fold is finding 13 |
 | 9 | Decimal literals over integer arrays give zeros, a second `reduce!` accumulator is dropped, and unequal lengths are truncated, in the lazy JIT and `compile-aot` | Closed (`raster.compiler.array-lengths-test`) |
 | 10 | A fold result captured by a later loop can reach a hoisted helper as an `Object` parameter (47 of 150 random programs). Results are right; the cost is not measured | Found by the generator |
 | 11 | A device index is computed without range checks: a checked `(int size)` above 2³¹ and a `long` overflow that depend on an input are no errors there. So on 0.2 | Confirmed by the second review of step 4d |
 | 12 | `compile-aot` removes an unused conversion or addition of an `Object` that would throw, and shares two of them: `(let [_ (double x)] 42)`. So on 0.2 | Closed for the unchecked operations. The typed program marks a call with an operand of unknown type, but a type may become known later, as that of a gradient does, and the mark stays. With the marks counted for every operation the joint LoRA step lost its device program |
+| 13 | The start of a fold that is a literal has no tangent, but forward AD starts the tangent's carry at 0.0. `(* 2.0 x)` computed by a fold has the derivative NaN at infinity | Found when finding 8 was closed. Reverse carries a presence flag; forward needs the same |
 
 Recorded for D3, in experiments no module uses yet (Codex): a failed page
 copy leaks its lease, a copy accepts a range outside its lease (current
@@ -40,7 +41,7 @@ Not a defect: the tangent of `1e308 / x` overflows in an intermediate at
 | 2 (done) | A destination shares storage with no other input | Finding 1 closed; generator clean |
 | 3 (done, reviewed) | Prototype: one forward literal pass before type checking, from parameter annotations and the dispatch tables, that writes explicit conversions | TypedClojure checks the result without the invoke override and the fold round trip; `nn/softmax` and `nn/cross-entropy` check at `float`; the walker can consume the same output |
 | 4 | The rule inside the checker: [the typed program](typed-program.md) | Findings 2, 3 and 9 closed; `stage`'s model of the walker deleted |
-| 5 | Validation before rewriting, reserved names, extent range, structural zeros in JVP, the redefinition contract | Findings 4 to 8 and 10 to 12 closed |
+| 5 | Validation before rewriting, reserved names, extent range, structural zeros in JVP, the redefinition contract | Findings 4 to 8 and 10 to 13 closed |
 | 6 | One softmax and cross-entropy training step at `float`: gradients and an in-place update through frontend, V2, AD, fusion and storage | Equal to an independent reference within a stated bound; time and bytes per call reported beside 0.2 |
 
 Steps 1 and 2, 2026-12-25: open findings are pinned in

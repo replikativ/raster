@@ -39,3 +39,21 @@
                 [_ primal _ _ tangent _] (ir/interpret d [x dx])]
             (is (= (product factors) primal))
             (is (= expected tangent))))))))
+
+(deftest a-literal-has-no-tangent
+  ;; Its term is left out: a zero in its place gives NaN beside an infinity.
+  (doseq [[expression x expected]
+          [['(raster.numeric/* a 2.0) ##Inf 2.0]
+           ['(raster.numeric/* 2.0 a) ##-Inf 2.0]
+           ['(raster.numeric/+ a 1.0) ##Inf 1.0]
+           ['(raster.numeric/- a 1.0) ##Inf 1.0]
+           ['(raster.numeric/- 1.0 a) ##Inf -1.0]
+           ['(raster.numeric// a 2.0) ##Inf 0.5]
+           ['(raster.numeric// 1.0 a) 2.0 -0.25]
+           ['(raster.numeric/* a (raster.numeric/+ 1.0 1.0)) ##Inf 2.0]
+           ['(raster.numeric/* a (select a 2.0 3.0)) ##Inf 2.0]
+           ['(select a 2.0 3.0) ##Inf 0.0]
+           ['(select a a 3.0) 2.0 1.0]
+           [1.0 ##Inf 0.0]]]
+    (is (= [[expected]] (rest (ir/interpret (forward/jvp (fixtures/maps 'x 1 '[y0] expression)) [[x] [1.0]])))
+        (pr-str expression x))))

@@ -250,14 +250,15 @@
 
 (defn- check-sizes!
   "Size parameters are fresh program-level names. One that no input shape
-  mentions is free: the caller supplies it (see `free-sizes`)."
+  mentions is free: the caller supplies it (see `free-sizes`). A region is a
+  scope of its own that reads no size, so its index, parameters and locals may
+  have the name of one."
   [{:keys [values equations inputs] :as facts} body]
   (let [sizes (get facts :sizes [])
         declared (if (coll? sizes) (set sizes) #{})
         dims (concat (mapcat #(when (sequential? (:shape %)) (:shape %)) (vals values))
                      (mapcat (fn [[_ _ _ [_ attrs]]] [(:extent attrs) (:groups attrs)]) body))
-        names (concat (keys values) (keys equations) inputs (map second body)
-                      (mapcat (fn [[_ _ _ [_ attrs _ _ lambda]]] (cons (:index attrs) (second lambda))) body))]
+        names (concat (keys values) (keys equations) inputs (map second body))]
     (require! (and (vector? sizes) (every? symbol? sizes) (unique? sizes)
                    (not-any? declared names)
                    (every? #(dimension? declared %) (filter symbol? dims))) :size :program)))

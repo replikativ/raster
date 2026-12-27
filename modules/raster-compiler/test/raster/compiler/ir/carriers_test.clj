@@ -197,6 +197,13 @@
                (region [(list 'let-value 'w :double (list 'select nanf 'a 'a))])]]
       (is (= :carrier (reason p)) (pr-str p)))))
 
+(deftest result-carrier-refusals
+  ;; `round` of a double is a long, which no double row holds. It is refused
+  ;; before a pass can remove the equation, also where nothing reads it.
+  (is (= {:declined :operation-dtype :at '[m0 raster.math/round]}
+         (try (ir/validate! (o/maps 'x 1 '[x] '(raster.math/round a) 'a))
+              (catch clojure.lang.ExceptionInfo e (ex-data e))))))
+
 (deftest name-refusals
   ;; Bound names are simple symbols; a qualified one names a Var.
   (let [symbolic (let [[tag facts body outs] (walk/postwalk-replace {2 'n} (fold 2))]

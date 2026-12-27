@@ -22,6 +22,23 @@
                      '(lambda [a b x] (region [] [(raster.numeric/+ a x) a]))))]
         '[y total prior]))
 
+(defn maps
+  "Maps in a chain over input `in` of extent `n`; each expression reads
+  the element a."
+  [in n outputs & expressions]
+  (let [rows (mapv #(symbol (str "y" %)) (range (count expressions)))
+        ids (mapv #(symbol (str "m" %)) (range (count expressions)))
+        t (tensor [n])]
+    (list 'soac-program
+          {:inputs [in] :effects #{} :sizes (if (symbol? n) [n] [])
+           :values (into {in t} (map #(vector % t)) rows)
+           :equations (zipmap ids (repeat {:effects #{} :aliases {}}))}
+          (mapv (fn [id row from e]
+                  (list '= id [row] (list 'map {:index 'k :extent n} [from] []
+                                          (list 'lambda '[a] (list 'region [] [e])))))
+                ids rows (cons in rows) expressions)
+          outputs)))
+
 (defn- reason [p]
   (try (ir/validate! p) nil (catch clojure.lang.ExceptionInfo e (:declined (ex-data e)))))
 

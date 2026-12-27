@@ -4,7 +4,7 @@
   (:require [raster.compiler.ir.ordered :as ir]
             [raster.compiler.passes.derivative :as derivative]))
 
-(defn- lift-region [types lambda carry-count array-count index]
+(defn- lift-region [types result-dtypes lambda carry-count array-count index]
   ;; Rebind the entire lexical scope. Never derive a name from a user name.
   (let [counter (volatile! -1)
         fresh (fn [] (loop [] (let [id (symbol (str "s" (vswap! counter inc)))]
@@ -15,23 +15,29 @@
                (let [name (fresh)]
                  (vswap! locals conj (list 'let-value name dtype (apply list op args)))
                  name))
+        zero #(ir/literal % 0)
+        ;; The tangent of a value that depends on no parameter is nil. It
+        ;; becomes a zero only where a port or an arm needs a value.
         algebra {:select (fn [[flag _] [a da] [b db] dtype]
-                           [(bind dtype 'select flag a b) (bind dtype 'select flag da db)])
+                           [(bind dtype 'select flag a b)
+                            (when (or da db) (bind dtype 'select flag (or da (zero dtype)) (or db (zero dtype))))])
                  :convert (fn [{:keys [to] :as attrs} [x dx]]
-                            [(bind to 'convert attrs x) (bind to 'convert attrs dx)])
-                 :constant (fn [x] [x (ir/literal (ir/literal-dtype x) 0)])
+                            [(bind to 'convert attrs x) (when dx (bind to 'convert attrs dx))])
+                 :constant (fn [x] [x nil])
                  :apply (fn [op pairs dtype]
                           (let [{:keys [jvp]} (derivative/rule! op)
                                 context {:bind (partial bind dtype) :literal (partial ir/literal dtype)}
                                 args (mapv first pairs)
+                                tangents (mapv second pairs)
                                 result (apply bind dtype op args)]
-                            [result (jvp context args (mapv second pairs) result)]))}
+                            [result (when (some some? tangents) (jvp context args tangents result))]))}
         pairs (mapv (fn [_] [(fresh) (fresh)]) (second lambda))
         flatten-ports (fn [xs] (into (mapv first xs) (map second xs)))
         carries (flatten-ports (take carry-count pairs))
         [elements captures] (split-at array-count (drop carry-count pairs))
         parameters (into (into carries (flatten-ports elements)) (flatten-ports captures))
-        values (ir/region lambda types pairs algebra)
+        values (mapv (fn [[x dx] dtype] [x (or dx (zero dtype))])
+                     (ir/region lambda types pairs algebra) result-dtypes)
         outputs (into (flatten-ports (take carry-count values))
                       (flatten-ports (drop carry-count values)))]
     [carries (list 'lambda parameters (list 'region @locals outputs))]))
@@ -50,7 +56,7 @@
         both (fn [ids] (into ids (map tangent ids)))
         lift-region-op (fn [[_ id results [kind attrs arrays captures lambda] :as eq]]
                (let [n (count (:accumulators attrs))
-                     [accs f] (lift-region (ir/parameter-dtypes values eq) lambda n (count arrays) (:index attrs))
+                     [accs f] (lift-region (ir/parameter-dtypes values eq) (mapv (comp :dtype values) results) lambda n (count arrays) (:index attrs))
                      zero #(if (symbol? %) (tangent %) (ir/literal (ir/literal-dtype %) 0))
                      attributes (cond-> attrs
                                   (pos? n) (assoc :accumulators accs)

@@ -12,7 +12,8 @@
   three operands before choosing, as `ir/select-value` does. Size
   parameters are read from the input lengths before any loop, and every
   recorded equality is checked there. A decline is data."
-  (:require [raster.compiler.core.util :as util]
+  (:require [clojure.string :as str]
+            [raster.compiler.core.util :as util]
             [raster.compiler.ir.ordered :as ir]
             [raster.compiler.ir.scalar-op :as scalar-op]))
 
@@ -32,6 +33,12 @@
   [sym tag]
   (cond-> (vary-meta sym assoc :raster.type/tag tag)
     (#{'doubles 'floats 'longs} tag) (vary-meta assoc :tag tag)))
+
+(defn- prefix
+  "Begins the generated name for the program's `id`, which may be any symbol,
+  as the JVM and the rest of the route accept it."
+  [id]
+  (str (str/replace (name id) #"[^A-Za-z0-9_]" "_") "_"))
 
 (defn- cast-to [dtype x] (list (symbol "clojure.core" (name dtype)) x))
 
@@ -72,7 +79,7 @@
                         (decline! m {:declined :method :op op :dtype d})
                         (call m (mapv #(term env % d) (cons a more))))))))]
     (let [env (reduce (fn [env [_ name d expr]]
-                        (assoc env name (bind! (str name "_") (scalar-tags d) (term env expr d))))
+                        (assoc env name (bind! (prefix name) (scalar-tags d) (term env expr d))))
                       (zipmap params args) locals)]
       (mapv (fn [x d] (bind! "r" (scalar-tags d) (term env x d))) results out-dtypes))))
 
@@ -89,7 +96,7 @@
         param-dtypes (ir/parameter-dtypes values eq)
         out-dtypes (mapv (comp :dtype values) results)
         bind! (fn [id form]
-                (let [s (stamp (gensym (str id "_")) (tag-of (values id)))]
+                (let [s (stamp (gensym (prefix id)) (tag-of (values id)))]
                   (vswap! out conj s form) s))]
     (if (= 'scalar kind)
       (into env (map vector results
@@ -159,10 +166,10 @@
   "Each size parameter is the length of the first input that has it, read
   where it is used, as the route's own loops read it. Every other input of
   that size, and each concrete extent, is checked before any loop."
-  [out values inputs]
+  [out values inputs env]
   (reduce (fn [{:keys [sizes first-input] :as acc} id]
             (let [[d] (:shape (values id))
-                  length (list 'clojure.core/long (list 'clojure.core/alength id))]
+                  length (list 'clojure.core/long (list 'clojure.core/alength (env id)))]
               (cond
                 (nil? d) acc
                 (and (symbol? d) (not (sizes d)))
@@ -179,14 +186,14 @@
   reads them or when, so a rewrite of the body cannot change which calls
   are accepted (numerical-model.md, section 3). Arrays of different
   dtypes are never the same object."
-  [out values destinations inputs]
+  [out values destinations inputs env]
   (doseq [d inputs
           :when (some #{d} (vals destinations))
           x inputs
           :when (and (not= x d) (seq (:shape (values x)))
                      (= (:dtype (values x)) (:dtype (values d))))]
     (vswap! out conj (gensym "_alias")
-            (list 'if (list 'clojure.core/identical? x d)
+            (list 'if (list 'clojure.core/identical? (env x) (env d))
                   (list 'throw
                         (list 'clojure.core/ex-info "A destination is the same array as another input"
                               (list 'clojure.core/hash-map :reason :alias
@@ -211,17 +218,19 @@
       (decline! (empty? (ir/free-sizes program))
                 {:declined :free-size :sizes (ir/free-sizes program)})
       (let [inputs (mapv #(with-meta % nil) inputs)
+            parameters (mapv (comp gensym prefix) inputs)
+            arguments (zipmap inputs parameters)
             out (volatile! [])
-            _ (alias-guards out values destinations inputs)
-            {:keys [sizes]} (bind-sizes out values inputs)
+            _ (alias-guards out values destinations inputs arguments)
+            {:keys [sizes]} (bind-sizes out values inputs arguments)
             env (reduce (partial equation {:values values :sizes sizes :destinations destinations} out)
-                        (zipmap inputs inputs) body)
+                        arguments body)
             result (if (= 1 (count outputs))
                      (env (first outputs))
                      (apply list 'clojure.core/vector (map env outputs)))]
         {:form (list 'let* @out result)
-         :parameters inputs
-         :param-env (into {} (map (fn [id] [id (tag-of (values id))])) inputs)
+         :parameters parameters
+         :param-env (into {} (map (fn [id] [(arguments id) (tag-of (values id))])) inputs)
          :return-tag (if (= 1 (count outputs)) (tag-of (values (first outputs))) 'Object)
          :dtype (or (ir/single-carrier program) :double)})
       (catch clojure.lang.ExceptionInfo e
