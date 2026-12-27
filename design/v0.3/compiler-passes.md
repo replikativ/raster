@@ -171,6 +171,10 @@ must already have resolved the numerical operations.
   During transposition of a gather, a second scatter counts present
   contributions. This distinguishes an unused group from a group that
   received an explicit zero, even before a nonfinite product.
+* The flag of a `select` is a number, where zero means the last operand, or a
+  comparison of two terms of one carrier: `(select (raster.numeric/< x y) a b)`.
+  A comparison is no value: no name, row or port holds one. Its operands can
+  have another carrier than the choice. No derivative passes through a flag.
 * A reduce with `:order :left` visits indices in increasing order. Each
   transition reads the same incoming tuple, then replaces all carries
   together. On an empty domain it returns its initial tuple unchanged.
@@ -221,7 +225,8 @@ results of a single equation. It does not minimize all carry storage.
    identify primal arrays and exact incoming carries needed at each step.
 3. Reuse a scan row that already emits the corresponding carry parameter.
    Otherwise append a row for that carry. No row is needed for an additive
-   accumulator whose pullback never reads its primal state.
+   accumulator whose pullback never reads its primal state. A row that costs a
+   call of a mathematical function is read again too, not computed again.
 4. Run the transposed region as an oppositely directed scan. Seed the
    final carry cotangents, read row seeds at the original indices, and
    propagate the resulting initial cotangents to dynamic initial values.
@@ -235,7 +240,9 @@ with fixed carry demand, the compiler can represent activity statically.
 Where demand varies, it threads explicit presence flags (currently encoded
 as FP64 zeros and ones) through the backward scan and preceding equations.
 The scalar `select` operation chooses a value by a nonzero flag. It is
-pure and eager, so discarded arithmetic may still execute. Its derivative
+pure, and every operation of a region is total. So a backend may compute both
+arms or one; the JVM lowering skips a mathematical function that only the other
+arm needs. Its derivative
 follows only the selected operand. Presence flags cost extra storage when
 needed. A supplied zero seed remains present, including for IEEE exceptional
 arithmetic. The cooperative planner declines conditional regions.

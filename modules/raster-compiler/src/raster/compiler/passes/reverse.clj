@@ -1,7 +1,8 @@
 (ns raster.compiler.passes.reverse
   "Seeded reverse AD. A step pullback is a scalar SSA region. A recurrent
   pullback is an ordinary scan in the opposite direction."
-  (:require [raster.compiler.ir.ordered :as ir]
+  (:require [clojure.walk :as walk]
+            [raster.compiler.ir.ordered :as ir]
             [raster.compiler.ir.scalar-op :as scalar-op]
             [raster.compiler.passes.derivative :as derivative]))
 
@@ -16,7 +17,7 @@
   [locals results]
   (reduce (fn [[needed kept] [_ id _ [_ & args] :as binding]]
             (if (needed id)
-              [(into needed args) (conj kept binding)]
+              [(into needed (tree-seq seq? seq args)) (conj kept binding)]
               [needed kept]))
           [(set results) ()] (rseq locals)))
 
@@ -43,15 +44,15 @@
   for an unconditional region. Otherwise carry explicit presence bits."
   [primal params results k live optional]
   (or (seq optional)
-      (some #(= 'select (first (last %))) primal)
+      (some (fn [[_ _ _ [op]]] (or (= 'select op) (derivative/choice op))) primal)
       (let [[needed] (slice primal (map results live))]
         (some #(not= (contains? live %) (contains? needed (params %))) (range k)))))
 
 (defn- transpose-binding [bind contribute env [_ id d [op & args]]]
   (if-let [[dz mask :as bar] (env id)]
-    (case op
+    (case (if (derivative/choice op) 'select op)
       select
-      (let [[x y z] args]
+      (let [[x y z] (if-let [compare (derivative/choice op)] (cons (cons compare args) args) args)]
         (-> env
             (contribute y [dz (bind d 'select x (or mask (one d)) (zero d))])
             (contribute z [dz (bind d 'select x (zero d) (or mask (one d)))])))
@@ -69,6 +70,16 @@
                 env (map vector args parts))))
     env))
 
+(defn- known-rows
+  "The locals that a pullback can read from the rows its equation emitted, {local
+  row}: each whose value costs a call of a mathematical function. A cheaper one is
+  computed again, which keeps no array for it."
+  [primal results k]
+  (into {} (for [[i x] (map-indexed vector results)
+                 :when (and (<= k i) (some #(= x (second %)) primal)
+                            (some (fn [[_ _ _ [op]]] (scalar-op/library-call? op)) (second (slice primal [x]))))]
+             [x i])))
+
 (defn- pull-region [types lambda k live optional elements captures]
   (let [params (names "p" (count (second lambda)))
         locals (volatile! [])
@@ -81,6 +92,7 @@
         results (ir/region lambda types params
                            {:apply (fn [op args dtype] (apply bind dtype op args))
                             :select (fn [flag yes no dtype] (bind dtype 'select flag yes no))
+                            :compare (fn [op args _] (apply list op args))
                             :convert (fn [attrs x] (bind (:to attrs) 'convert attrs x))})
         primal @locals
         active (active-results primal params results k live)
@@ -111,14 +123,19 @@
                        :else [v (one d)])))
         ports (vec (concat (range k) captures elements))
         outputs (into [] (mapcat emit) ports)
-        [needed kept] (slice @locals outputs)
+        ;; A row stands for its local under a name of its own, `q` and its index.
+        row-name #(symbol (str "q" %))
+        known (known-rows primal results k)
+        reread (partial walk/postwalk-replace (update-vals known row-name))
+        [needed kept] (slice (into [] (comp (remove #(known (second %))) (map reread)) @locals) (map reread outputs))
+        rows (filterv (comp needed row-name) (sort (vals known)))
         reads (vec (keep-indexed #(when (needed %2) %1) params))
         row-seeds (filterv active (range k (count seeds)))
         accs (vec (mapcat identity (concat (take k seeds) sums)))
-        arguments (into accs (mapcat seeds) row-seeds)]
-    {:ports ports :reads reads :accumulators accs :row-seeds row-seeds :guarded? guarded?
+        arguments (-> accs (into (mapcat seeds) row-seeds) (into (map row-name) rows))]
+    {:ports ports :reads reads :rows rows :accumulators accs :row-seeds row-seeds :guarded? guarded?
      :active-params (set (keep-indexed #(when (contains? adjoints %2) %1) params))
-     :lambda (list 'lambda (into arguments (map params reads)) (list 'region (vec kept) outputs))}))
+     :lambda (list 'lambda (into arguments (map params reads)) (list 'region (vec kept) (mapv reread outputs)))}))
 
 (defn- save-carries [[_ id results [_ attrs arrays captures [_ params [_ locals row]]] :as eq] ports ids]
   (if (empty? ports) eq
@@ -211,7 +228,7 @@
                       elements (requested k split)
                       scalars (requested split (count operands))
                       carriers (ir/parameter-dtypes values equation)
-                      {:keys [ports reads accumulators lambda row-seeds active-params guarded?]}
+                      {:keys [ports reads rows accumulators lambda row-seeds active-params guarded?]}
                       (pull-region carriers f k live optional elements scalars)
                       stride (if guarded? 2 1)
                       saved (vec (take-while #(< % k) reads))
@@ -227,9 +244,9 @@
                                     (mapcat #(repeat stride (zero (carriers %)))) scalars)
                       initial-dtypes (into (vec (mapcat #(repeat stride (dtype %)) (take k results)))
                                            (mapcat #(repeat stride (carriers %))) scalars)
-                      [rows constants] (split-with #(< % split) (drop (count saved) reads))
-                      sources (vec (concat (mapcat #(@bars (results %)) row-seeds)
-                                           tape (map operands rows)))
+                      [read constants] (split-with #(< % split) (drop (count saved) reads))
+                      sources (vec (concat (mapcat #(@bars (results %)) row-seeds) (map results rows)
+                                           tape (map operands read)))
                       op (if (seq initial) 'scan kind)
                       attrs (cond-> {:index 'i :extent extent}
                               (seq initial) (assoc :order (if (= order :left) :right :left)

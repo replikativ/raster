@@ -17,13 +17,42 @@
     (when-let [v (find-var op)]
       (when (and (bound? v) (:raster.core/generic-function (meta v))) v))))
 
+(defn- admitted [kinds op]
+  (when-let [key (and (qualified-symbol? op) (intrinsics/canonical op))]
+    (let [{:keys [kind arity]} (intrinsics/descriptor key)]
+      (when (and (kinds kind) (source-var op))
+        {:op op :key key :arity arity}))))
+
 (defn operation
   "{:op :key :arity} for an admitted operation, otherwise nil."
   [op]
-  (when-let [key (and (qualified-symbol? op) (intrinsics/canonical op))]
-    (let [{:keys [kind arity]} (intrinsics/descriptor key)]
-      (when (and (admitted-kinds kind) (source-var op))
-        {:op op :key key :arity arity}))))
+  (admitted admitted-kinds op))
+
+(defn comparison
+  "{:op :key :arity} for a comparison of two operands of one carrier, otherwise
+  nil. Its value is a boolean, which no region holds: it stands only as the
+  flag of a `select`."
+  [op]
+  (admitted #{:cmp} op))
+
+(defn library-call?
+  "Whether an operation costs a call of a mathematical function, and not an
+  instruction or a few."
+  [op]
+  (boolean (when-let [{:keys [key]} (operation op)]
+             (= :target-library (:kernel-body-math-realization (intrinsics/descriptor key))))))
+
+(defn described?
+  "Whether the registry says what op means. Then its body is not what it means."
+  [op]
+  (boolean (when (qualified-symbol? op)
+             (or (intrinsics/canonical op) (intrinsics/spelling op 1) (intrinsics/conversion op)))))
+
+(defn spelling
+  "The meaning of a call of op with n operands in region operations
+  (`intrinsics/spelling`), or nil."
+  [op n]
+  (when (source-var op) (intrinsics/spelling op n)))
 
 (defn conversion
   "The target dtype of a declared carrier conversion (intrinsics
@@ -73,6 +102,12 @@
   (when-let [{:keys [arity]} (and (accepts? op dtype) (operation op))]
     (let [tag (scalar-tag dtype)]
       (exact-method op (vec (repeat arity tag)) tag))))
+
+(defn comparison-method
+  "The method of a comparison at carrier `dtype`, as `method` returns it."
+  [op dtype]
+  (when (comparison op)
+    (let [tag (scalar-tag dtype)] (exact-method op [tag tag] 'boolean))))
 
 (defn converter
   "The generic function that spells a conversion to carrier `to`: the one

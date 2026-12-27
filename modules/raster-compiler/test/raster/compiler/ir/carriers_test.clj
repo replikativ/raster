@@ -215,3 +215,37 @@
 (deftest nullary-operation-refusal
   (with-redefs [scalar-op/operation (fn [op] (when (= op 'raster.numeric/+) {:op op :key :add :arity 0}))]
     (is (= :arity (reason (with-lambda (fold 2) '(lambda [a x] (region [] [(raster.numeric/+)]))))))))
+
+(defn- chosen
+  "z = x < y ? c : 2 over double x and y and a float c, with `flag` as the flag."
+  [n flag]
+  (list 'soac-program
+        {:inputs '[x y c] :effects #{}
+         :values {'x (value :double [n]) 'y (value :double [n]) 'c (value :float []) 'z (value :float [n])}
+         :equations {'e {:effects #{} :aliases {}}}}
+        [(list '= 'e '[z] (list 'map {:index 'i :extent n} '[x y] '[c]
+                                (list 'lambda '[x y c] (list 'region [] [(list 'select flag 'c (float 2.0))]))))]
+        '[z]))
+
+(deftest a-comparison-has-the-carrier-of-its-operands
+  (let [p (chosen 4 '(raster.numeric/< x y))
+        args [[1.0 2.0 ##NaN 1e300] [2.0 1.0 0.0 1e301] (float 0.5)]
+        z (mapv float [0.5 2.0 2.0 0.5])]
+    (is (= [z] (ir/interpret p args) (ir/interpret (fusion/fuse p) args)))
+    ;; No derivative passes through the flag.
+    (is (= [z [0.0 0.0 0.0 0.0] [0.0 0.0 0.0 0.0] (float 4.0)]
+           (ir/interpret (r/vjp p) (conj args (mapv float [1 1 1 3])))))
+    (is (= [z (mapv float [3 0 0 3])]
+           (ir/interpret (f/jvp p) (into args [[1.0 1.0 1.0 1.0] [1.0 1.0 1.0 1.0] (float 3.0)])))))
+  (is (= :carrier (reason (chosen 4 '(raster.numeric/< x c)))))
+  (is (= :carrier (reason (chosen 4 (list 'raster.numeric/< 'x (float 1.0))))))
+  (is (= :arity (reason (chosen 4 '(raster.numeric/< x)))))
+  (is (= :unbound (reason (chosen 4 '(raster.numeric/< x q)))))
+  ;; A comparison is a flag, not a value.
+  (is (= :operation (reason (chosen 4 '(raster.numeric/+ c (raster.numeric/< c c))))))
+  (let [[tag facts [[eq id results [kind attrs arrays captures]]] outs] (fold 4)
+        positive '(lambda [a x] (region [] [(raster.numeric/+ a (select (raster.numeric/< 0.0 x) x 0.0))]))
+        p (list tag (assoc-in facts [:values 'x :dtype] :double)
+                [(list eq id results (list kind attrs arrays captures positive))] outs)]
+    (is (= [4.0] (ir/interpret p [[1.0 -2.0 ##NaN 3.0]])))
+    (is (= :conditional (:reason (wg/plan p :reassociate 4))))))

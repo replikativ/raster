@@ -106,7 +106,9 @@
   [values [_ _ _ [_ attrs arrays captures]]]
   (into (vec (:dtypes attrs)) (map (comp :dtype values)) (concat arrays captures)))
 
-(defn- term-dtype [types x]
+(defn term-dtype
+  "The carrier of a region term, given those of the names in it."
+  [types x]
   (cond (symbol? x) (types x)
         (real-literal? x) (literal-dtype x)
         :else (let [[op a b] x]
@@ -115,7 +117,7 @@
 (defn- check-region!
   "Every operand of an operation, both arms of a select and every literal
   have the carrier of the value they produce. A flag is an atom of either
-  floating carrier."
+  floating carrier, or a comparison of two terms of one."
   [[_ params [_ locals results]] index in out id]
   (require! (and (= (count in) (count params)) (= (count out) (count results))
                  (unique? (conj params index))) :arity id)
@@ -130,6 +132,10 @@
                                (require! (= 3 (count args)) :arity [id op])
                                (cond (symbol? flag) (require! (contains? types flag) :unbound [id flag])
                                      (real-literal? flag) (require! (canonical? flag) :carrier id)
+                                     (scalar-op/comparison (first flag))
+                                     (let [[compare & xs] flag c (term-dtype types (first xs))]
+                                       (require! (and (= 2 (count xs)) (floating c)) :arity [id compare])
+                                       (doseq [x xs] (check! types x c)))
                                      :else (check! types flag d))
                                (doseq [a arms] (check! types a d)))
                       convert (let [[{:keys [from to] :as attrs} y] args]
@@ -319,10 +325,14 @@
 
 (defn select-value [flag yes no] (if (zero? flag) no yes))
 
+(defn- compare-values [op args dtype]
+  (literal dtype (if (apply (find-var op) args) 1 0)))
+
 (defn region
   "Evaluate a checked region with the supplied scalar algebra
   {:apply (fn [op args dtype]) :select (fn [flag yes no dtype])
-  :convert (fn [attrs x]) :constant}. `dtypes` are the parameter carriers
+  :convert (fn [attrs x]) :constant :compare (fn [op args dtype])}, which gives
+  the flag of a comparison at the carrier of its operands. `dtypes` are the parameter carriers
   (see `parameter-dtypes`); an operation or select receives the carrier of
   its result. Locals evaluate once in order. All results see the same
   incoming carry."
@@ -335,7 +345,11 @@
                     (let [[op a & xs] x]
                       (case op
                         convert ((get algebra :convert convert-value) a (term env (first xs)))
-                        select (let [[flag yes no] (mapv #(term env %) (cons a xs))]
+                        select (let [flag (if (and (seq? a) (scalar-op/comparison (first a)))
+                                            ((get algebra :compare compare-values) (first a) (mapv #(term env %) (rest a))
+                                                                                   (term-dtype types (second a)))
+                                            (term env a))
+                                     [yes no] (mapv #(term env %) xs)]
                                  ((get algebra :select (fn [f y n _] (select-value f y n)))
                                   flag yes no (term-dtype types x)))
                         (apply-op op (mapv #(term env %) (cons a xs)) (term-dtype types x))))))]

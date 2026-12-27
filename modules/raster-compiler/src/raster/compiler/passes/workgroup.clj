@@ -38,6 +38,7 @@
                            (vswap! locals conj (list 'let-value id dtype (apply list op args)))
                            id)))
           algebra {:select (fn [& _] (require! false :conditional))
+                   :compare (fn [& _] (require! false :conditional))
                    :convert (fn [& _] (require! false :mixed-carrier))
                    :apply call}
           env (reduce (fn [env [_ _ ids [_ _ args scalars f] :as eq]]

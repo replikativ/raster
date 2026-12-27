@@ -28,6 +28,8 @@
   (cond (chance r 0.08) (pick r [0.1 0.5 -1.25 2.0])
         (or (zero? depth) (chance r 0.2)) (pick r names)
         (chance r 0.1) (apply list 'select (repeatedly 3 #(term r names (dec depth))))
+        (chance r 0.1) (let [[a b yes no] (repeatedly 4 #(term r names (dec depth)))]
+                         (list 'select (list (pick r '[< >= ==]) a b) yes no))
         :else (apply list (pick r '[+ * - - /]) (repeatedly 2 #(term r names (dec depth))))))
 
 (defn- equation
@@ -108,7 +110,11 @@
   {'raster.numeric/+ (fn ^double [^double a ^double b] (+ a b))
    'raster.numeric/- (fn ^double [^double a ^double b] (- a b))
    'raster.numeric/* (fn ^double [^double a ^double b] (* a b))
-   'raster.numeric// (fn ^double [^double a ^double b] (/ a b))})
+   'raster.numeric// (fn ^double [^double a ^double b] (/ a b))
+   ;; A comparison gives a flag. Every one with NaN is false.
+   'raster.numeric/< (fn [^double a ^double b] (if (< a b) 1.0 0.0))
+   'raster.numeric/>= (fn [^double a ^double b] (if (>= a b) 1.0 0.0))
+   'raster.numeric/== (fn [^double a ^double b] (if (== a b) 1.0 0.0))})
 
 (defn- evaluate [carrier env x]
   (if-not (seq? x)
@@ -209,7 +215,8 @@
   "Compare every route on every call. Returns the refusals seen."
   [label [_ {:keys [inputs values destinations]} _ outputs :as p]]
   (let [fused (fusion/fuse p)
-        routes (binding [*err* (java.io.StringWriter.)]
+        warnings (java.io.StringWriter.)
+        routes (binding [*err* warnings]
                  {:unfused (#'jvm/compile-fused p) :fused (#'jvm/compile-fused fused)})
         refusals (volatile! {:size 0 :alias 0})
         destination? (set (vals destinations))
@@ -219,6 +226,8 @@
                    (when-let [reason (:reason (:refused want))] (vswap! refusals update reason inc))
                    (doseq [[route f] routes]
                      (is (= want (call f (natives))) (pr-str label route case))))]
+    ;; Every method that the route splits off takes numbers as primitives.
+    (is (= "" (str warnings)) (pr-str label))
     (doseq [k [0 1 5] :let [args (lt/arguments p k false)]]
       (doseq [adversarial? [false true]
               :let [args (lt/arguments p k adversarial?) env (evaluated p args) want (lt/bits (map env outputs))]]

@@ -39,8 +39,9 @@
 (r/deftm int-max-g (All [T] [xs :- (Array T)] :- T (n/max 3 (reduce! [a 0.0] [xs] (n/+ a xs)))))
 (r/deftm int-pow-g (All [T] [xs :- (Array T)] :- T (n/pow (reduce! [a 0.0] [xs] (n/+ a xs)) 2)))
 
-;; Outside the staged fragment for reasons other than literals.
 (r/deftm relu-map-g (All [T] [xs :- (Array T)] :- (Array T) (broadcast [xs] (if (n/> xs 0.0) xs 0.0))))
+
+;; Outside the staged fragment for reasons other than literals.
 (r/deftm const-map-g (All [T] [xs :- (Array T)] :- (Array T) (broadcast [xs] 1.0)))
 (r/deftm max-from-g (All [T] [a :- Double, xs :- (Array T)] :- Double (reduce! [m a] [xs] (n/max m xs))))
 (r/deftm alpha-fold-g (All [T] [alpha :- Double, xs :- (Array T)] :- Double
@@ -133,6 +134,10 @@
   (doseq [[v expected] by-rule, dtype [:float :double]]
     (agree v dtype #(vector (array dtype %)) (partial expected (rounding dtype)))))
 
+(deftest a-literal-arm-has-the-carrier-of-the-other
+  (doseq [dtype [:float :double] :let [T (rounding dtype)]]
+    (agree #'relu-map-g dtype #(vector (array dtype %)) (fn [xs] (map #(if (> % 0.0) % (T 0.0)) xs)))))
+
 (deftest concrete-methods-by-the-rule
   (doseq [[v g] at-float]
     (agree v nil #(vector (array :float %)) (partial (by-rule g) unchecked-float))))
@@ -168,10 +173,6 @@
 (deftest outside-the-fragment
   (let [declined (fn [v dtype] (dissoc (s/stage v {:dtype dtype}) :origin))
         array (fn [xs] [(array :float xs)])]
-    ;; Comparisons are not admitted as region operations yet.
-    (doseq [d '[float double]]
-      (is (= {:declined :operation :op `n/> :tags [d d] :return-tag 'boolean} (declined #'relu-map-g (keyword d)))))
-    (returns relu-map-g #'relu-map-g :float array (fn [xs] (map #(if (> % 0.0) % (float 0.0)) xs)))
     ;; A Double scalar times a float element is a mixed operation, in double.
     (doseq [[v d] [[#'alpha-d-fold nil] [#'alpha-fold-g :float]]]
       (is (= {:declined :operation :op `n/* :tags '[double float] :return-tag 'double} (declined v d)))

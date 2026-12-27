@@ -205,6 +205,8 @@
          lowered
          (let [{f :fn} (compile-form nil form parameters
                                      {:dtype dtype :param-env param-env :return-tag return-tag
+                                      ;; A program has numbers and arrays only.
+                                      :primitive-locals? true
                                       :source-ns (the-ns 'raster.compiler.jvm)})]
            (me/ask-definitions @me/*emission-inputs*)
            f))))))

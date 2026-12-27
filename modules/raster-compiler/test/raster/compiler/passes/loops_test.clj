@@ -222,6 +222,8 @@
     "resolve-deftm-var, the one resolver of a deftm Var to its method and specialization"
     [raster.compiler.passes.derivative raster.numeric]
     "the rules name raster.numeric operations, which the validator admits only once loaded"
+    [raster.compiler.passes.derivative raster.math]
+    "as raster.numeric, for exp and log"
     [raster.compiler.passes.fusion raster.compiler.pass]
     "the closed pipeline runner of the module root, a leaf over clojure.set"})
 

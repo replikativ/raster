@@ -53,3 +53,32 @@
     (is (nil? (derivative/rule 'raster.numeric/sqrt)))
     (is (= expected (declined #(f/jvp p))))
     (is (= expected (declined #(r/vjp p))))))
+
+(defn- pointwise
+  "z = term over the elements of x and y."
+  [n term]
+  (let [v (fixture/tensor [n])]
+    (list 'soac-program
+          {:inputs '[x y] :effects #{} :values {'x v 'y v 'z v} :equations {'a {:effects #{} :aliases {}}}}
+          [(list '= 'a '[z] (list 'map {:index 'i :extent n} '[x y] [] (list 'lambda '[x y] (list 'region [] [term]))))]
+          '[z])))
+
+(deftest exponential-and-logarithm
+  (let [[_ dx dy] (ir/interpret (r/vjp (pointwise 2 '(raster.numeric/+ (raster.math/exp x) (raster.math/log y))))
+                                [[0.5 -1.0] [2.0 0.25] [3.0 1.0]])]
+    (is (= [(* 3.0 (Math/exp 0.5)) (Math/exp -1.0)] dx))
+    (is (= [1.5 4.0] dy)))
+  (let [[_ dz] (ir/interpret (f/jvp (pointwise 1 '(raster.numeric/* (raster.math/exp x) (raster.math/log y))))
+                             [[0.5] [2.0] [1.0] [1.0]])]
+    (is (< (abs (- (first dz) (+ (* (Math/exp 0.5) (Math/log 2.0)) (/ (Math/exp 0.5) 2.0)))) 1e-15))))
+
+(deftest a-choice-has-the-derivative-of-its-operand
+  ;; At a tie the first operand. The other one has no cotangent, so an
+  ;; infinite one behind it gives no NaN.
+  (doseq [[op dx dy] [['raster.numeric/max [0.0 3.0 1.0] [2.0 0.0 0.0]]
+                      ['raster.numeric/min [2.0 0.0 1.0] [0.0 3.0 0.0]]]]
+    (let [p (pointwise 3 (list op 'x 'y)) args [[1.0 5.0 2.0] [4.0 -1.0 2.0]]]
+      (is (= [dx dy] (rest (ir/interpret (r/vjp p) (conj args [2.0 3.0 1.0])))))
+      (is (= [(mapv + dx dy)] (rest (ir/interpret (f/jvp p) (into args [[2.0 3.0 1.0] [2.0 3.0 1.0]])))))))
+  (let [p (pointwise 1 '(raster.numeric/max 1.0 (raster.math/log x)))]
+    (is (= [[1.0] [0.0] [0.0]] (ir/interpret (r/vjp p) [[0.0] [0.0] [1.0]])))))

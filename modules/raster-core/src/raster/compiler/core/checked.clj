@@ -80,9 +80,9 @@
     (require! (and token entry) :conversion node {:from from :to to})
     {:var #'promote/convert :conversion [from to] :token token :entry entry :arguments [arg]}))
 
-(defn- generic-site
-  "The call of a generic at the method its node names. A template stands for
-  its specialization, where that is registered."
+(defn generic-site
+  "The call of a generic at the method its node names, of the values `ids`. A
+  template stands for its specialization, where that is registered."
   [{f :fn ::calls/keys [call]} ids]
   (let [{:keys [definition tags]} call]
     {:var (:var f) :entry (if (:tags definition) definition (dispatch/method-at (:var f) tags)) :arguments ids}))
@@ -267,6 +267,15 @@
                       :runtime-selection nil)
             (vreset! linked live))))
       (when guard (require! (me/source-entry-current? guard) :stale-callee nil)))))
+
+(defn call-check
+  "A check that a call of any arguments still selects the method of a generic site."
+  [{:keys [var entry]}]
+  (let [table (dispatch/live-table var)]
+    (fn []
+      (require! (and table (identical? table (dispatch/live-table var))
+                     (identical? (:target-fn entry) (:target-fn (dispatch/method-at var (:tags entry)))))
+                :stale nil))))
 
 (defn lineage
   "The definition that the method in Var v was made from."

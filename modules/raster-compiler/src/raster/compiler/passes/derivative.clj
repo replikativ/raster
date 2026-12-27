@@ -11,10 +11,15 @@
   cotangent contribution operand, or nil when the result does not depend
   on that argument. Returning dz itself passes it through unchanged. An
   entry may be a delay: the reverse pass forces it when it accumulates that
-  argument, so a rule's code interleaves with the accumulation in argument order."
+  argument, so a rule's code interleaves with the accumulation in argument order.
+
+  An operation that gives one of its two operands has a choice instead: the
+  comparison that says when it is the first. Its derivative is that of
+  `(select (comparison x y) x y)`, so the other operand has no cotangent."
   ;; The rules below name these Vars, and the transforms emit + and * to
   ;; accumulate. The validator only admits operations of loaded namespaces.
-  (:require [raster.numeric]))
+  (:require [raster.math]
+            [raster.numeric]))
 
 (defonce ^:private registry (atom {}))
 
@@ -25,6 +30,16 @@
   op)
 
 (defn rule [op] (get @registry op))
+
+;; At a tie the first operand is taken, as by the rules of `raster.ad`.
+(def ^:private choices
+  '{raster.numeric/max raster.numeric/>=
+    raster.numeric/min raster.numeric/<=})
+
+(defn choice
+  "The comparison of an operation that gives one of its operands, or nil."
+  [op]
+  (choices op))
 
 (defn rule!
   "The rule of op, or a decline naming the operation."
@@ -63,3 +78,11 @@
             :vjp (fn [{:keys [bind literal]} [_ y] r dz]
                    [(bind 'raster.numeric// dz y)
                     (bind 'raster.numeric// (bind 'raster.numeric/* (literal -1) (bind 'raster.numeric/* dz r)) y)])})
+
+(register! 'raster.math/exp
+           {:jvp (fn [{:keys [bind]} _ [dx] r] (bind 'raster.numeric/* dx r))
+            :vjp (fn [{:keys [bind]} _ r dz] [(bind 'raster.numeric/* dz r)])})
+
+(register! 'raster.math/log
+           {:jvp (fn [{:keys [bind]} [x] [dx] _] (bind 'raster.numeric// dx x))
+            :vjp (fn [{:keys [bind]} [x] _ dz] [(bind 'raster.numeric// dz x)])})

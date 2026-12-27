@@ -2,6 +2,7 @@
   (:require [clojure.test :refer [are deftest is]]
             [raster.core :as r :refer [broadcast reduce!]]
             [raster.arrays :as arrays]
+            [raster.math :as m]
             [raster.numeric :as n]
             [raster.par :as par]
             [raster.compiler.core.op-descriptor :as descriptor]
@@ -198,11 +199,12 @@
   (is (= [:double :float nil] (mapv scalar-op/conversion '[raster.numeric/to-double raster.numeric/to-float
                                                            raster.numeric/+])))
   (is (nil? (scalar-op/operation 'raster.numeric/to-double)))
-  ;; float -> double and double -> float, from source.
+  ;; float -> double and double -> float, from source. The seed, a conversion
+  ;; of a number, is that number.
   (let [{:keys [program guard!]} (stage #'w/float-sum)]
     (guard!)
     (is (= program (ir/validate! program)))
-    (is (= '[:float :float :double] (mapv #(:dtype ((:values (second program)) (first (nth % 2)))) (nth program 2))))
+    (is (= '[:float :double] (mapv #(:dtype ((:values (second program)) (first (nth % 2)))) (nth program 2))))
     (is (contains? (heads program) 'convert))
     (doseq [k [0 1 17] :let [xs (mapv float (w/values k 0))]]
       (is (= (bits [(w/float-sum (float-array xs))]) (bits (ir/interpret program [xs]))) (str k))))
@@ -298,7 +300,7 @@
   ;; declares its target, the one the lowering calls.
   (let [registry @#'descriptor/descriptor-registry
         before @registry]
-    (is (= :operation (:declined (stage #'rounded-sum))))
+    (is (nil? (:declined (stage #'rounded-sum))))
     (try
       (descriptor/register-op-descriptor! `rounded {:conversion :float})
       (is (nil? (scalar-op/converter :float)))
@@ -308,3 +310,68 @@
       (finally (reset! registry before))))
   (is (= 'raster.numeric/to-float (scalar-op/converter :float)))
   (is (nil? (:declined (stage #'w/narrowed-sum)))))
+
+(r/deftm hinge (All [T] [x :- T] :- T (if (n/> x 1.0) (if (n/pos? (n/- x 2.0)) (n/- x) (n/* 2.0 x)) (m/exp x))))
+(r/deftm hinged (All [T] [xs :- (Array T) y :- T] :- (Array T)
+                  (let [z (if (n/zero? y) 1.0 (hinge y))]
+                    (broadcast [xs] (n/+ (hinge xs) z)))))
+(r/deftm small? [x :- Double] :- Boolean (n/< x 0.5))
+(r/deftm flagged [xs :- (Array double)] :- (Array double)
+  (broadcast [xs] (if (small? xs) (if (n/neg? xs) -1.0 0.0) xs)))
+(r/deftm centered (All [T] [xs :- (Array T) scale :- T] :- (Array T)
+                    (let [top (reduce! [m (n/neg-inf-val 0.0)] [xs] (n/max m xs))]
+                      (broadcast [xs] (n/* scale (n/- xs top))))))
+(r/deftm centered-twice (All [T] [xs :- (Array T)] :- T
+                          (let [once (centered xs 2.0)
+                                twice (centered once (reduce! [m 1.0] [xs] (n/min m xs)))]
+                            (reduce! [a 0.0] [twice] (n/+ a twice)))))
+
+(deftest conditionals-are-selects
+  (doseq [d [:float :double] y [0.0 -0.0 0.5 1.5 3.0 ##NaN]
+          :let [round (if (= :float d) unchecked-float double)
+                array (if (= :float d) float-array double-array)
+                xs (map round [0.25 -1.0 1.0 1.5 2.0 2.5 ##Inf ##-Inf ##NaN -0.0])
+                hinge (fn [x] (cond (not (> x 1.0)) (round (Math/exp x)) (> x 2.0) (- x) :else (* 2 x)))
+                z (if (== 0.0 y) (round 1.0) (hinge (round y)))]]
+    (agrees #'hinged d (array (map #(round (+ (hinge %) z)) xs)) (array xs) (round y)))
+  ;; A method that gives a comparison is a flag too.
+  (agrees #'flagged nil (double-array [-1.0 0.0 0.5 ##NaN]) (double-array [-3.0 0.25 0.5 ##NaN])))
+
+(deftest calls-of-methods
+  (doseq [d [:float :double]
+          :let [round (if (= :float d) unchecked-float double)
+                array (if (= :float d) float-array double-array)
+                xs (map round [0.5 -1.25 3.0 2.0])
+                center (fn [xs scale] (let [top (reduce max xs)] (map #(round (* scale (- % top))) xs)))
+                sum (reduce #(round (+ %1 %2)) (center (center xs 2.0) -1.25))]]
+    (agrees #'centered-twice d (round sum) (array xs)))
+  (let [{:keys [program]} (stage #'centered-twice {:dtype :float})]
+    ;; The infinity is the seed of the fold, no value of its own.
+    (is (= '[reduce map reduce reduce map reduce] (mapv #(first (nth % 3)) (nth program 2))))
+    (is (= [Float/NEGATIVE_INFINITY] (:identities (second (nth (first (nth program 2)) 3)))))))
+
+(r/deftm countdown [xs :- (Array double) x :- Double] :- Double
+  (if (n/> x 0.0) (countdown xs (n/- x 1.0)) x))
+(r/deftm down [x :- Double] :- Double (if (n/> x 0.0) (down (n/- x 1.0)) x))
+(r/deftm downs [xs :- (Array double)] :- (Array double) (broadcast [xs] (down xs)))
+(r/deftm ^:no-inline opaque [xs :- (Array double)] :- (Array double) (broadcast [xs] (n/* xs xs)))
+(r/deftm opaque-sum [xs :- (Array double)] :- Double
+  (let [ys (opaque xs)] (reduce! [a 0.0] [ys] (n/+ a ys))))
+(r/deftm outer-mod [xs :- (Array double)] :- (Array double) (modded xs))
+
+(deftest calls-that-decline
+  (is (= {:declined :recursion :op `down :tags '[double] :in [`down]} (stage #'downs)))
+  (is (= {:declined :no-inline :op `opaque :tags '[doubles]} (stage #'opaque-sum)))
+  (is (= {:declined :operation :op 'raster.numeric/mod :tags '[double double] :return-tag 'double :in [`modded]}
+         (stage #'outer-mod)))
+  ;; A call of an array method inside a conditional has no equation of its own.
+  (is (some? (:declined (stage #'countdown)))))
+
+(deftest a-spelling-is-the-operation
+  ;; `scalar-op/spelling` asserts what a call means. NaNs are one value.
+  (doseq [[op n] [['raster.numeric/- 1] ['raster.numeric/zero? 1] ['raster.numeric/pos? 1] ['raster.numeric/neg? 1]]
+          literal [double unchecked-float] x [0.0 -0.0 1.5 -1.5 ##NaN ##Inf ##-Inf 1e-45]
+          :let [x (literal x) [spelled & args] (scalar-op/spelling op n)
+                value (fn [y] (if (number? y) (Double/doubleToLongBits y) y))]]
+    (is (= (value ((find-var op) x)) (value (apply (find-var spelled) (map #(if (= 'x %) x (literal %)) args)))) (pr-str op x)))
+  (is (nil? (scalar-op/spelling 'raster.numeric/- 2))))

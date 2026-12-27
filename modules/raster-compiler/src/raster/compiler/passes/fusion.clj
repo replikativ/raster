@@ -71,6 +71,7 @@
                  (vswap! locals conj (list 'let-value x dtype (apply list op args)))
                  x))
         algebra {:select (fn [flag yes no dtype] (bind dtype 'select flag yes no))
+                 :compare (fn [op args _] (apply list op args))
                  :convert (fn [attrs x] (bind (:to attrs) 'convert attrs x))
                  :apply (fn [op args dtype] (apply bind dtype op args))}
         step (fn [state [_ _ ids [_ attrs inputs scalars lambda] :as member]]

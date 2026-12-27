@@ -61,6 +61,23 @@
         (is (= 12.0 (total xs) (v xs)))
         (is (not= program (:program (now))))))))
 
+(deftest a-method-that-the-program-calls-is-followed
+  (with-total '(do (deftm twice (All [T] [x :- T] :- T (n/* 2.0 x)))
+                   (deftm doubled (All [T] [xs :- (Array T)] :- (Array T) (broadcast [xs] (twice xs))))
+                   (deftm total (All [T] [xs :- (Array T)] :- T
+                                  (let [ys (doubled xs)] (reduce! [a 0.0] [ys] (n/+ a ys))))))
+    (fn [run v {total :fn :keys [now]}]
+      (is (= 6.0 (total xs) (v xs)))
+      (run '(deftm twice (All [T] [x :- T] :- T (n/* 4.0 x))))
+      (is (= 12.0 (total xs) (v xs)))
+      (run '(deftm doubled (All [T] [xs :- (Array T)] :- (Array T) (broadcast [xs] (n/- xs)))))
+      (is (= -3.0 (total xs) (v xs)))
+      (is (nil? (:declined (now))))
+      ;; A better method for the array that the program passes.
+      (run '(deftm doubled [xs :- (Array double)] :- (Array double) (broadcast [xs] xs)))
+      (is (= 3.0 (total xs) (v xs)))
+      (is (nil? (:declined (now)))))))
+
 (deftest a-more-specific-method-is-reached
   (with-total (template 3.0)
     (fn [run v {total :fn}]

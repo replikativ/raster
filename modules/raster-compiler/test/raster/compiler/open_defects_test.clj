@@ -16,9 +16,7 @@
             [raster.math]
             [raster.numeric]
             [raster.par]
-            [raster.compiler.core.closure :as closure]
             [raster.compiler.ir.ordered :as ir]
-            [raster.compiler.jvm :as jvm]
             [raster.compiler.passes.forward :as forward]
             [raster.compiler.passes.fusion-test :as ft]))
 
@@ -78,37 +76,6 @@
            (map observe [#(long-array [0 1]) #(float ##NaN) #(throw (ex-info "" {:reason :size}))
                          #(throw (RuntimeException. (ex-info "" {:declined :size}))) #(quot 1 0)])))))
 
-(defn- function
-  "The compiled function, or the decline thrown."
-  [result]
-  (let [f (if (map? result) (:fn result) result)]
-    (or f (throw (ex-info "Declined" result)))))
-
-;; 10. The parameters of the helpers that the JVM backend outlines.
-
-(defn- helper-tags
-  "The parameter tags of each hoisted helper of a program, and the result
-  of one call."
-  [program & args]
-  (let [seen (atom nil) hoist closure/hoist-and-compile
-        f (with-redefs [closure/hoist-and-compile (fn [& xs] (reset! seen (apply hoist xs)))]
-            (binding [*err* (java.io.StringWriter.)] (function (jvm/compile-program program))))]
-    {:result (show (apply f args))
-     :parameters (vec (sort-by pr-str (map #(mapv (comp :tag meta) (:params %)) (vals (:helper-map @seen)))))}))
-
-(def ^:private captures
-  (let [p (@#'ft/program
-           '[[e0 [a] reduce {:index i :extent n :order :left :accumulators [r] :dtypes [:double] :identities [0.0]}
-              [x] [] [r x] [(+ r x)]]
-             [e1 [b] map {:index i :extent n} [y] [a] [u v] [(+ u v)]]] '[b])
-        helpers #(helper-tags p (double-array [5]) (double-array [2]) (double-array 0) 0.0 (long-array 1))]
-    [{:finding 10 :claim "the parameter tags of a helper that captures a fold result"
-      :run helpers
-      :today {:value {:result '[doubles 7.0] :parameters '[[doubles doubles Object doubles] [doubles doubles] [doubles longs] [doubles]]}}
-      :required (fn [{{:keys [result parameters]} :value}]
-                  (let [tags (set (flatten parameters))]
-                    (and (= '[doubles 7.0] result) (tags 'double) (not (tags 'Object)) (not (tags nil)))))}]))
-
 ;; 13. The start of a fold that is a literal has no tangent, but the carry of
 ;; the tangent starts at a number.
 
@@ -122,4 +89,4 @@
       :required {:value [##Inf 2.0]}}]))
 
 (deftest open-claims
-  (run! check! (concat captures seeds)))
+  (run! check! seeds))

@@ -384,10 +384,10 @@
 (deftm derivative-value [x :- Number] :- Double 0.0)
 
 (deftm zero? "Return true if x is zero."
-  [x :- Long] (clojure.core/== x 0))
-(deftm zero? [x :- Double] (clojure.core/== x 0.0))
-(deftm zero? [x :- Float] (clojure.core/== x (float 0.0)))
-(deftm zero? [x :- Integer] (clojure.core/== x 0))
+  [x :- Long] :- Boolean (clojure.core/== x 0))
+(deftm zero? [x :- Double] :- Boolean (clojure.core/== x 0.0))
+(deftm zero? [x :- Float] :- Boolean (clojure.core/== x (float 0.0)))
+(deftm zero? [x :- Integer] :- Boolean (clojure.core/== x 0))
 (deftm zero? [x :- Number] :- Boolean (host clojure.core/zero? x))
 
 ;; ================================================================
@@ -442,11 +442,11 @@
 
 ;; Type-dispatched infinity values (for generic amax/amin accumulators)
 (deftm neg-inf-val "Return negative infinity for x's type. Used as initial accumulator for max reductions."
-  [x :- Double] :- Double Double/NEGATIVE_INFINITY)
-(deftm neg-inf-val [x :- Float] :- Float Float/NEGATIVE_INFINITY)
+  [x :- Double] :- Double ##-Inf)
+(deftm neg-inf-val [x :- Float] :- Float ##-Inf)
 (deftm pos-inf-val "Return positive infinity for x's type. Used as initial accumulator for min reductions."
-  [x :- Double] :- Double Double/POSITIVE_INFINITY)
-(deftm pos-inf-val [x :- Float] :- Float Float/POSITIVE_INFINITY)
+  [x :- Double] :- Double ##Inf)
+(deftm pos-inf-val [x :- Float] :- Float ##Inf)
 
 ;; ================================================================
 ;; Array element-wise arithmetic — parametric over element type.

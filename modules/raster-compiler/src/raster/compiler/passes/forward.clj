@@ -18,19 +18,23 @@
         zero #(ir/literal % 0)
         ;; The tangent of a value that depends on no parameter is nil. It
         ;; becomes a zero only where a port or an arm needs a value.
+        choose (fn [dtype flag da db]
+                 (when (or da db) (bind dtype 'select flag (or da (zero dtype)) (or db (zero dtype)))))
         algebra {:select (fn [[flag _] [a da] [b db] dtype]
-                           [(bind dtype 'select flag a b)
-                            (when (or da db) (bind dtype 'select flag (or da (zero dtype)) (or db (zero dtype))))])
+                           [(bind dtype 'select flag a b) (choose dtype flag da db)])
+                 :compare (fn [op pairs _] [(apply list op (map first pairs)) nil])
                  :convert (fn [{:keys [to] :as attrs} [x dx]]
                             [(bind to 'convert attrs x) (when dx (bind to 'convert attrs dx))])
                  :constant (fn [x] [x nil])
                  :apply (fn [op pairs dtype]
-                          (let [{:keys [jvp]} (derivative/rule! op)
-                                context {:bind (partial bind dtype) :literal (partial ir/literal dtype)}
+                          (let [context {:bind (partial bind dtype) :literal (partial ir/literal dtype)}
                                 args (mapv first pairs)
                                 tangents (mapv second pairs)
                                 result (apply bind dtype op args)]
-                            [result (when (some some? tangents) (jvp context args tangents result))]))}
+                            [result (if-let [compare (derivative/choice op)]
+                                      (choose dtype (cons compare args) (tangents 0) (tangents 1))
+                                      (let [{:keys [jvp]} (derivative/rule! op)]
+                                        (when (some some? tangents) (jvp context args tangents result))))]))}
         pairs (mapv (fn [_] [(fresh) (fresh)]) (second lambda))
         flatten-ports (fn [xs] (into (mapv first xs) (map second xs)))
         carries (flatten-ports (take carry-count pairs))

@@ -106,7 +106,9 @@
           :let [{:keys [selected declined]} (stage/stage v {:dtype :double})]]
     (is (and (nil? declined) (seq selected)) (str v))
     (doseq [{:keys [op dtype conversion typed-impl implementation] :as site} selected
-            :let [m (if conversion (scalar-op/conversion-method conversion) (scalar-op/method op dtype))]]
+            :let [m (cond conversion (scalar-op/conversion-method conversion)
+                          (scalar-op/comparison op) (scalar-op/comparison-method op dtype)
+                          :else (scalar-op/method op dtype))]]
       (is (some? typed-impl) (pr-str v site))
       (is (identical? typed-impl (get-in m [:entry :typed-impl])) (pr-str v site))
       (is (= (str implementation "-impl") (str (:implementation-op m))) (pr-str v site)))))

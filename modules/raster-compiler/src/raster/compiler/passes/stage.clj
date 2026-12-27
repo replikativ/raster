@@ -7,7 +7,9 @@
   (:require [typed.cljc.analyzer.ast :as ast]
             [raster.core :as core]
             [raster.compiler.core.checked :as checked]
+            [raster.compiler.core.dispatch :as dispatch]
             [raster.compiler.core.method-entry :as me]
+            [raster.compiler.core.typed-calls :as calls]
             [raster.compiler.core.typed-expansion :as expansion]
             [raster.compiler.core.typed-nodes :as nodes]
             [raster.compiler.ir.ordered :as ir]
@@ -26,84 +28,157 @@
 (def ^:private tags-of '{:float float :double double})
 
 ;; ================================================================
+;; The methods of a program
+;; ================================================================
+
+(defn- method
+  "The typed program of the method in the Var `source`, with its parameters,
+  its body and the check that it is still the one there."
+  [source]
+  (let [owner (checked/lineage source)
+        check (fn []
+                (decline! (me/source-entry-current? owner) :stale-source)
+                (decline! (checked/lookups-in-place? source) :stale-lookup))
+        _ (check)
+        {:keys [ast] :as program} (checked/checked source)
+        {:keys [params body]} (first (:methods ast))]
+    (assoc (select-keys owner [:tags :return-tag]) :program program :params params :body body :check check)))
+
+(defn- called
+  "Give `run` the `method` that a generic site calls, in place of the call. `path`
+  are the Vars of the methods around it, and `:path` of the method those with its
+  own. A decline inside says under :in through which calls it was reached."
+  [{:keys [var entry]} path run]
+  (let [source (dispatch/backing-var var entry)
+        evidence {:op (symbol var) :tags (:tags entry)}]
+    (decline! (some? (::core/deftm (meta source))) :callee evidence)
+    (decline! (not-any? #{source} path) :recursion evidence)
+    (decline! (not (dispatch/no-inline? source)) :no-inline evidence)
+    (try (run (assoc (method source) :path (conj path source)))
+         (catch clojure.lang.ExceptionInfo e
+           (throw (if (:declined (ex-data e))
+                    (ex-info (ex-message e) (update (ex-data e) :in (partial cons (symbol var))) e)
+                    e))))))
+
+;; ================================================================
 ;; Regions
 ;; ================================================================
 
-(defn- operation
-  "The region term of a call site, as a function of its operand terms.
-  A region operation is the generic function's qualified symbol, at the
-  carrier of its result. Admitted when scalar-op admits it there and the
-  selected method is homogeneous: its parameter tags (the entry's :tags)
-  and its return tag are one floating scalar tag. A conversion that the
-  checker made, or a call of the `scalar-op/converter` of its target, is
-  `convert` between two floating carriers, and the operand of such a call
-  when both are one."
-  [tags {:keys [var method conversion entry result]}]
+(defn- selected
+  "The checker's selection at an admitted site, keyed as the lowering looks the
+  method up: `scalar-op/method` or `scalar-op/comparison-method` of :op at
+  :dtype, or `scalar-op/conversion-method` of :conversion."
+  [{:keys [var entry implementation]}]
+  (let [op (symbol var)
+        to (scalar-op/conversion op)
+        from (carriers (first (:tags entry)))]
+    (cond-> {:op op :implementation implementation :typed-impl (:typed-impl entry)}
+      to (assoc :conversion {:from from :to to})
+      (not to) (assoc :dtype from))))
+
+(declare terms)
+
+(defn- call
+  "The term of a call site over the terms `args`: an atom, an operation or a
+  comparison. A region operation is the generic function's qualified symbol, at
+  the carrier of its operands. Admitted when scalar-op admits it there and the
+  selected method is homogeneous: its parameter tags (the entry's :tags) are one
+  floating scalar tag, and its return tag that or, of a comparison, boolean. A
+  conversion that the checker made, or a call of the `scalar-op/converter` of
+  its target, is `convert` between two floating carriers, and the operand of
+  such a call when both are one. A call with a `scalar-op/spelling` is that. The
+  body of any other method over floating scalars stands for its call. The step
+  `out` takes the guards, and the locals of such a body."
+  [out path tags {:keys [var method conversion entry result] :as site} args]
   (let [op (some-> var symbol)
         ret (tags result)
-        dtype (carriers ret)
-        convert (fn [from] #(list 'convert {:from from :to dtype} (first %)))
-        evidence {:op (or op (str method)) :tags (:tags entry) :return-tag ret}]
+        [from & more :as operands] (if conversion (butlast conversion) (:tags entry))
+        dtype (carriers from)
+        homogeneous? (and dtype (every? #{from} more))
+        evidence {:op (or op (str method)) :tags (some-> operands vec) :return-tag ret}
+        guard! (fn []
+                 (let [check (checked/selection-check site)
+                       zeros (mapv #(ir/literal (carriers %) 0) (:args site))]
+                   (vswap! out update :checks conj #(check zeros))))
+        admit! (fn [] (guard!) (vswap! out update :selected conj (selected site)))]
     (if-let [to (or conversion (scalar-op/conversion op))]
-      (let [[from & more] (if conversion (butlast conversion) (:tags entry))]
-        (decline! (and (carriers from) dtype (empty? more) (or conversion (and (= to dtype) (= op (scalar-op/converter to)))))
-                  :conversion (cond-> evidence conversion (assoc :tags [from])))
-        (if (= from ret) first (convert (carriers from))))
-      (do (decline! (and op dtype (scalar-op/operation op) (scalar-op/accepts? op dtype)
-                         (every? #{ret} (:tags entry)))
-                    :operation evidence)
-          #(apply list op %)))))
+      (do (decline! (and dtype (carriers ret) (empty? more)
+                         (or conversion (and (= to (carriers ret)) (= op (scalar-op/converter to)))))
+                    :conversion evidence)
+          ;; The lowering guards the methods of the conversions that the checker made.
+          (when-not conversion (admit!))
+          (if (= from ret) (first args) (list 'convert {:from dtype :to (carriers ret)} (first args))))
+      (let [spelling (when (and homogeneous? (contains? #{from 'boolean} ret)) (scalar-op/spelling op (count args)))]
+        (cond
+          spelling (do (guard!)
+                       (map #(cond (= 'x %) (first args) (int? %) (ir/literal dtype %) :else %) spelling))
+          (and homogeneous? (or (and (= ret from) (scalar-op/operation op) (scalar-op/accepts? op dtype))
+                                (and (= ret 'boolean) (scalar-op/comparison op))))
+          (do (admit!) (apply list op args))
+          :else
+          (do (decline! (and var (not (scalar-op/described? op)) (seq operands) (every? carriers operands))
+                        :operation evidence)
+              (guard!)
+              (called site path
+                      (fn [{:keys [program params body return-tag path check]}]
+                        (vswap! out update :checks conj check)
+                        (let [{:keys [tags] :as program}
+                              (checked/specialize (checked/import-open-body program params body {:ret return-tag}))
+                              base (:names @out)]
+                          (vswap! out update :names + (count tags))
+                          (terms out path program #(slot (+ base %)) args))))))))))
 
-(defn- transition [tags {:keys [params body]} ops scan?]
-  ;; A term that is a bare symbol (a conversion to its own carrier) names
-  ;; its operand instead of a new local.
-  (let [{:keys [bindings exit]} body
-        _ (decline! (= :return (first exit)) :control)
-        term (fn [names id] (get names id (slot id)))
-        [locals names]
-        (reduce (fn [[locals names] [id [op arg xs]]]
-                  (case op
-                    :call (let [x ((ops arg) (mapv (partial term names) xs))]
-                            (if (symbol? x)
-                              [locals (assoc names id x)]
-                              [(conj locals (list 'let-value (slot id) (carriers (tags id)) x)) names]))
-                    :const (do (decline! (ir/real-literal? arg) :constant)
-                               [(conj locals (list 'let-value (slot id) (ir/literal-dtype arg) arg)) names])
-                    (decline! false :control)))
-                [[] {}] bindings)
-        result (term names (second exit))]
-    (list 'lambda (mapv slot params)
-          (list 'region locals (if scan? [result result] [result])))))
-
-(defn- selected
-  "The checker's selection at an admitted site, keyed as the lowering
-  looks the method up: `scalar-op/method` of :op at :dtype, or
-  `scalar-op/conversion-method` of :conversion."
-  [tags {:keys [var entry result implementation]}]
-  (let [op (symbol var)
-        to (scalar-op/conversion op)]
-    (cond-> {:op op :implementation implementation :typed-impl (:typed-impl entry)}
-      to (assoc :conversion {:from (carriers (first (:tags entry))) :to to})
-      (not to) (assoc :dtype (carriers (tags result))))))
+(defn- terms
+  "Append the locals of an imported region over the terms `args` to the step
+  `out`, each under the name that `naming` gives its slot. Returns the term of
+  its result. A term that is an atom (a conversion to its own carrier) names its
+  operand instead of a new local, and so does a comparison, which is no value of
+  a region. An `if` is a `select`: every operation of a region is total, so both
+  arms are computed."
+  [out path {:keys [region tags sites]} naming args]
+  (letfn [(term [names id] (get names id (naming id)))
+          (result [names id]
+            (let [x (term names id)]
+              (decline! (or (symbol? x) (seq? x)) :constant)
+              x))
+          (local! [id dtype x]
+            (decline! dtype :control)
+            (vswap! out update :locals conj (list 'let-value (naming id) dtype x)))
+          (bind [names id x]
+            (if (or (not (seq? x)) (scalar-op/comparison (first x)))
+              (assoc names id x)
+              (do (local! id (carriers (tags id)) x) names)))
+          (step [names [id [op arg xs]]]
+            (case op
+              :call (bind names id (call out path tags (sites arg) (mapv (partial term names) xs)))
+              ;; Another constant can only be an operand of what declines.
+              :const (if (ir/real-literal? arg)
+                       (do (local! id (ir/literal-dtype arg) arg) names)
+                       (assoc names id arg))
+              :block (bind names id (block names arg))
+              (decline! false :control)))
+          (block [names {:keys [bindings exit]}]
+            (let [names (reduce step names bindings)
+                  [kind x yes no] exit]
+              (case kind
+                :return (result names x)
+                :if (list 'select (result names x) (block names yes) (block names no))
+                (decline! false :control))))]
+    (block (zipmap (:params region) args) (:body region))))
 
 (defn- compile-step
   "What an equation needs of an imported region: its :lambda, the :dtype of its
-  value, and the :selected methods with the :checks that guard them. The
-  lowering guards the methods of the conversions that the checker made."
-  [program scan?]
-  (let [{:keys [region sites tags]} (checked/specialize program)
-        ops (update-vals sites (partial operation tags))
-        generic (remove :conversion (vals sites))
-        result (tags (second (:exit (:body region))))
-        lambda (transition tags region ops scan?)]
-    (decline! (carriers result) :carrier {:tag result})
-    {:region region :lambda lambda :dtype (carriers result)
-     :selected (mapv (partial selected tags) generic)
-     :checks (mapv (fn [{:keys [args] :as site}]
-                     (let [check (checked/selection-check site)
-                           zeros (mapv #(ir/literal (carriers %) 0) args)]
-                       #(check zeros)))
-                   generic)}))
+  value, and the :selected methods with the :checks that guard them."
+  [program path scan?]
+  (let [{:keys [region tags] :as program} (checked/specialize program)
+        out (volatile! {:locals [] :checks [] :selected [] :names (count tags)})
+        params (mapv slot (:params region))
+        result (terms out path program slot params)
+        tag (loop [{[kind x yes] :exit} (:body region)] (if (= :if kind) (recur yes) (tags x)))
+        {:keys [locals checks selected]} @out]
+    (decline! (carriers tag) :carrier {:tag tag})
+    {:region region :dtype (carriers tag) :selected selected :checks checks
+     :lambda (list 'lambda params (list 'region locals (if scan? [result result] [result])))}))
 
 ;; ================================================================
 ;; Values
@@ -130,74 +205,115 @@
                      (update :equations conj equation)
                      (update :values into results))))
 
-;; The names in scope stand for a staged value, {:id}, for the size of a
-;; staged array, {:size}, or for the node of a constant, which each region has
-;; for itself.
+;; A scope is where an expression stands: the typed `:program` of its method, the
+;; `:path` of calls to it and its `:names`. A name stands for a staged value,
+;; {:id}, for the size of a staged array, {:size}, or for the node of a constant,
+;; which each region has for itself.
 
 (defn- constant
   "The node of the number that a node is or names, or nil."
-  [env {:keys [op name val] :as node}]
+  [{:keys [names]} {:keys [op name val] :as node}]
   (case op
     :const (when (number? val) node)
-    :local (let [bound (env name)] (when (= :const (:op bound)) bound))
+    :local (let [bound (names name)] (when (= :const (:op bound)) bound))
     nil))
 
 (defn- staged
   "The staged value that a name stands for."
-  [env name]
-  (let [id (:id (env name))]
+  [{:keys [names]} name]
+  (let [id (:id (names name))]
     (decline! id :unbound {:name name})
     id))
 
 (defn- size
   "The size that a node is, the length of a staged array or a name for one, or nil."
-  [state env {:keys [op name args] f :fn}]
+  [state {:keys [names]} {:keys [op name args] f :fn}]
   (case op
-    :local (:size (env name))
+    :local (:size (names name))
     :invoke (when (and (:var f) ('#{raster.arrays/alength clojure.core/alength} (symbol (:var f))))
-              (some-> (env (:name (first args))) :id ((:values @state)) :shape first))
+              (some-> (names (:name (first args))) :id ((:values @state)) :shape first))
     nil))
+
+(declare expression)
+
+(defn- bound
+  "What a name for the value of `node` stands for."
+  [state scope node]
+  (or (constant scope node)
+      (some->> (size state scope node) (hash-map :size))
+      {:id (expression state scope node)}))
 
 ;; ================================================================
 ;; Scalar equations
 ;; ================================================================
 
-(declare expression)
-
 (defn- append-scalar
-  "A call or a conversion outside the array operations, whose operands are
-  numbers or rank-zero staged values: one scalar equation, imported, selected
-  and guarded as a region is. Such a value is a name of its own, that of the
-  staged value. A conversion to its own carrier is its operand, with its guard
-  kept."
-  [state env node]
-  (let [operand (fn [part]
-                  (or (constant env part)
-                      (let [id (expression state env part)]
-                        (decline! (= [] (:shape ((:values @state) id))) :operands {:form (:form part)})
+  "A call, a conversion, a conditional or a constant outside the array
+  operations: one scalar equation, imported, selected and guarded as a region
+  is. The operands of a call or conversion are numbers or rank-zero staged
+  values, each a name of its own, that of the staged value; a conditional is
+  over the names in scope. A value that is an operand (of a conversion to its
+  own carrier) stays that, with its guard kept."
+  [state {:keys [program path names] :as scope} node]
+  (let [value? #(= [] (:shape ((:values @state) %)))
+        operand (fn [part]
+                  (or (constant scope part)
+                      (let [id (expression state scope part)]
+                        (decline! (value? id) :operands {:form (:form part)})
                         (assoc part :op :local :name id :children []))))
-        node (if (= ::nodes/convert (:op node)) (update node :expr operand) (update node :args (partial mapv operand)))
-        outer (into {} (map (fn [id] [id {:id id}])) (keys (:values @state)))
-        {:keys [captures] :as program} (checked/import-open-body (:program @state) [] node {:outer outer})
-        {:keys [lambda dtype] :as step} (compile-step program false)
-        [_ params [_ locals [result]]] lambda
+        [node value-of]
+        (case (:op node)
+          (:if :const) [node (partial staged scope)]
+          ::nodes/convert [(update node :expr operand) identity]
+          [(update node :args (partial mapv operand)) identity])
+        outer (if (= identity value-of) (into {} (map (fn [id] [id {:id id}])) (keys (:values @state))) names)
+        {:keys [captures] :as program} (checked/import-open-body program [] node {:outer outer})
+        ports (mapv value-of captures)
+        _ (decline! (every? value? ports) :operands {:form (:form node)})
+        {:keys [lambda dtype] :as step} (compile-step program path false)
+        [_ params [_ _ [result]]] lambda
         i (count (:equations @state))
-        out (symbol (str "val" i))]
-    (if (empty? locals)
+        out (symbol (str "val" i))
+        known (map (:literals @state) ports)]
+    (if-let [operand ((zipmap params ports) result)]
       (do (vswap! state #(-> % (update :checks into (:checks step)) (update :selected into (:selected step))))
-          ((zipmap params captures) result))
+          operand)
       (do (append state step {out (tensor dtype [])}
-                  (list '= (symbol (str "e" i)) [out] (list 'scalar {:index 'i :extent 1} captures [] lambda)))
+                  (list '= (symbol (str "e" i)) [out] (list 'scalar {:index 'i :extent 1} ports [] lambda)))
+          ;; Over numbers alone it is a number, that of the interpreter.
+          (when (every? some? known)
+            (vswap! state assoc-in [:literals out]
+                    (first (ir/region lambda (map ir/literal-dtype known) known
+                                      {:apply (fn [op args dtype] (scalar-op/apply-op op dtype args))}))))
           out))))
 
-(defn- returned
-  "The staged value of `node`, a number, at the carrier of the declared result."
-  [state node id tag]
+(defn- converted
+  "The staged value `id` of `node` at the carrier of `tag`, if it is a number."
+  [state scope node id tag]
   (let [{:keys [shape dtype]} ((:values @state) id)]
-    (if (or (seq shape) (= dtype (carriers tag)))
+    (if (or (seq shape) (nil? (carriers tag)) (= dtype (carriers tag)))
       id
-      (append-scalar state {id {:id id}} {:op ::nodes/convert :carrier tag :env (:env node) :form (:form node)
-                                          :expr (assoc node :op :local :name id :children [])}))))
+      (append-scalar state (assoc scope :names {id {:id id}})
+                     {:op ::nodes/convert :carrier tag :env (:env node) :form (:form node)
+                      :expr (assoc node :op :local :name id :children [])}))))
+
+(defn- array-call
+  "The generic site of a call that takes or gives an array, or nil."
+  [{f :fn ::calls/keys [call] :as node}]
+  (when (and (:definition call) (::core/dispatch-table (meta (:var f)))
+             (some array-carriers (conj (:tags call) (:return call))))
+    (checked/generic-site node nil)))
+
+(defn- append-call
+  "The equations of the method that `site` calls, over the staged arguments."
+  [state {:keys [path] :as scope} {:keys [args] ::nodes/keys [cast] :as node} site]
+  (let [arguments (mapv (partial bound state scope) args)]
+    (called site path
+            (fn [{:keys [program params body return-tag path check]}]
+              (vswap! state update :checks conj check (checked/call-check site))
+              (let [scope {:program program :path path :names (zipmap (map :name params) arguments)}
+                    id (converted state scope body (expression state scope body) return-tag)]
+                (converted state scope node id cast))))))
 
 ;; ================================================================
 ;; Array operations
@@ -249,24 +365,25 @@
 
 (defn- append-region
   "An equation of an array operation. Returns its value, of a scan the array."
-  [state env node]
+  [state {:keys [program path names] :as scope} node]
   (let [{:keys [kind elements arrays body carry seed bound]} (array-operation node)
         shape #(:shape ((:values @state) %))
-        ports (mapv (partial staged env) arrays)
-        init (when carry (or (:val (constant env seed)) (expression state env seed)))
+        ports (mapv (partial staged scope) arrays)
+        init (when carry (or (:val (constant scope seed))
+                             (let [id (expression state scope seed)] (get-in @state [:literals id] id))))
         {:keys [captures] :as program}
-        (checked/import-open-body (:program @state) (into (if carry [carry] []) elements) body {:outer env})
-        scalars (mapv (partial staged env) captures)
+        (checked/import-open-body program (into (if carry [carry] []) elements) body {:outer names})
+        scalars (mapv (partial staged scope) captures)
         _ (decline! (and (seq ports) (every? #(= 1 (count (shape %))) ports) (every? #(= [] (shape %)) scalars)
                          (or (not (symbol? init)) (= [] (shape init)))) :operands {:form (:form node)})
         sizes (map (comp first shape) ports)
         same (:same @state)
         _ (decline! (or (nil? bound)
-                        (when-let [n (size state env bound)] (apply = (root same n) (map (partial root same) sizes))))
+                        (when-let [n (size state scope bound)] (apply = (root same n) (map (partial root same) sizes))))
                     :extent {:form (:form bound)})
         same (unify same sizes)
         extent (root same (first sizes))
-        {:keys [lambda dtype] :as step} (compile-step program (= :scan kind))
+        {:keys [lambda dtype] :as step} (compile-step program path (= :scan kind))
         i (count (:equations @state))
         row (symbol (str "row" i))
         final (symbol (str "end" i))
@@ -282,21 +399,31 @@
 ;; A method
 ;; ================================================================
 
-(defn- expression [state env {:keys [op form] :as node}]
+(defn- expression
+  "Append the equations of a value. Returns its name."
+  [state scope {:keys [op form] :as node}]
   (case op
-    :local (staged env (:name node))
-    ::expansion/kept (append-region state env node)
-    (:invoke ::nodes/convert) (append-scalar state env node)
+    :local (staged scope (:name node))
+    ::expansion/kept (append-region state scope node)
+    :invoke (if-let [site (array-call node)] (append-call state scope node site) (append-scalar state scope node))
+    (::nodes/convert :if :const) (append-scalar state scope node)
     :do (do (decline! (empty? (:statements node)) :statements {:form form})
-            (expression state env (:ret node)))
+            (expression state scope (:ret node)))
     :let (expression state
-                     (reduce (fn [env {:keys [name init]}]
-                               (assoc env name (or (constant env init)
-                                                   (some->> (size state env init) (hash-map :size))
-                                                   {:id (expression state env init)})))
-                             env (:bindings node))
+                     (reduce (fn [scope {:keys [name init]}] (assoc-in scope [:names name] (bound state scope init)))
+                             scope (:bindings node))
                      (:body node))
     (decline! false :array-expression {:op op :form form})))
+
+(defn- without-unread
+  "The equations without those of a literal that no other one reads."
+  [literals result equations]
+  (second
+   (reduce (fn [[read kept] [_ _ [id] :as eq]]
+             (if (or (read id) (not (literals id)))
+               [(into read (ir/operands eq)) (cons eq kept)]
+               [read kept]))
+           [#{result} ()] (rseq equations))))
 
 (defn- symbolic
   "Replace every size by its representative. The program's sizes are the
@@ -311,35 +438,31 @@
                       equations)}))
 
 (defn- stage* [source]
-  (let [{:keys [tags return-tag] :as owner} (checked/lineage source)
-        _ (decline! (me/source-entry-current? owner) :stale-source)
+  (let [{:keys [tags return-tag program params body check]} (method source)
         _ (decline! (and (some array-carriers tags) (every? (some-fn array-carriers carriers) tags))
                     :array-signature {:tags tags})
-        {:keys [ast] :as program} (checked/checked source)
-        {:keys [params body]} (first (:methods ast))
         inputs (mapv #(symbol (str "a" %)) (range (count params)))
         ports (map-indexed (fn [i tag]
                              (if (carriers tag)
                                (tensor (carriers tag) [])
                                (tensor (array-carriers tag) [(symbol (str "n" i))])))
                            tags)
-        env (zipmap (map :name params) (map #(hash-map :id %) inputs))
-        state (volatile! {:program program :same {} :regions [] :equations [] :checks [] :selected []
+        scope {:program program :path [source] :names (zipmap (map :name params) (map #(hash-map :id %) inputs))}
+        state (volatile! {:same {} :regions [] :equations [] :checks [check] :selected [] :literals {}
                           :values (zipmap inputs ports)})
-        result (returned state body (expression state env body) return-tag)
-        {:keys [regions equations values checks same selected]} @state
+        result (converted state scope body (expression state scope body) return-tag)
+        {:keys [regions equations values checks same selected literals]} @state
+        equations (vec (without-unread literals result equations))
         {:keys [shape dtype]} (values result)
         _ (decline! (and (seq equations) (not (some #{result} inputs))
                          (= dtype (get (if (empty? shape) carriers array-carriers) return-tag)))
                     :array-result)
+        values (select-keys values (into inputs (mapcat #(nth % 2)) equations))
         {:keys [sizes values equations]} (symbolic same inputs values equations)
         facts {:inputs inputs :values values :effects #{} :sizes sizes
                :equations (zipmap (map second equations) (repeat {:effects #{} :aliases {}}))}
         program (ir/validate! (list 'soac-program facts equations [result]))
-        guard! (fn []
-                 (decline! (me/source-entry-current? owner) :stale-source)
-                 (decline! (checked/lookups-in-place? source) :stale-lookup)
-                 (doseq [check checks] (check)))]
+        guard! (fn [] (doseq [check checks] (check)))]
     (guard!)
     (cond-> {:guard! guard! :regions regions :program program :selected selected}
       (= 1 (count regions)) (assoc :region (first regions)))))
@@ -355,9 +478,10 @@
 
 (defn stage
   "Stage the array operations of the typed program of the deftm Var `source`,
-  its sequential bindings and the scalar calls over rank-zero values (one
-  `scalar` equation per call). Scalar arguments and fold results are rank-zero
-  ports. `broadcast`, `reduce!` and `scan` are staged, and `par/map` and
+  its sequential bindings and the scalar calls and conditionals over rank-zero
+  values (one `scalar` equation each). A call of another method is that
+  method's operations, unless it is ^:no-inline or calls itself. Scalar
+  arguments and fold results are rank-zero ports. `broadcast`, `reduce!` and `scan` are staged, and `par/map` and
   `par/reduce` over the whole length of the arrays they read at their index. A
   conversion between float and double is `convert`: a declared one
   (`raster.numeric/to-double`, `to-float`), one that the checker made, and that

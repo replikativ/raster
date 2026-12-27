@@ -20,7 +20,7 @@ Confirmed means reproduced by a second party on JDK 25.
 | 7 | A constant extent of 2³¹ compiles and fails on call | Closed: refused as `:extent` before a rewrite (`loops-test`) |
 | 8 | Forward AD of an operation with a literal gives NaN at infinity (`0 * ##Inf`) where reverse gives the derivative | Closed (`forward-test`); a fold is finding 13 |
 | 9 | Decimal literals over integer arrays give zeros, a second `reduce!` accumulator is dropped, and unequal lengths are truncated, in the lazy JIT and `compile-aot` | Closed (`raster.compiler.array-lengths-test`) |
-| 10 | A fold result captured by a later loop can reach a hoisted helper as an `Object` parameter (47 of 150 random programs). Results are right; the cost is not measured | Found by the generator |
+| 10 | A fold result captured by a later loop can reach a hoisted helper as an `Object` parameter (47 of 150 random programs). Results are right; the cost is not measured | Closed: an ordered program says that its numbers are primitives (`differential-test`) |
 | 11 | A device index is computed without range checks: a checked `(int size)` above 2³¹ and a `long` overflow that depend on an input are no errors there. So on 0.2 | Confirmed by the second review of step 4d |
 | 12 | `compile-aot` removes an unused conversion or addition of an `Object` that would throw, and shares two of them: `(let [_ (double x)] 42)`. So on 0.2 | Closed for the unchecked operations. The typed program marks a call with an operand of unknown type, but a type may become known later, as that of a gradient does, and the mark stays. With the marks counted for every operation the joint LoRA step lost its device program |
 | 13 | The start of a fold that is a literal has no tangent, but forward AD starts the tangent's carry at 0.0. `(* 2.0 x)` computed by a fold has the derivative NaN at infinity | Found when finding 8 was closed. Reverse carries a presence flag; forward needs the same |
@@ -42,7 +42,7 @@ Not a defect: the tangent of `1e308 / x` overflows in an intermediate at
 | 3 (done, reviewed) | Prototype: one forward literal pass before type checking, from parameter annotations and the dispatch tables, that writes explicit conversions | TypedClojure checks the result without the invoke override and the fold round trip; `nn/softmax` and `nn/cross-entropy` check at `float`; the walker can consume the same output |
 | 4 | The rule inside the checker: [the typed program](typed-program.md) | Findings 2, 3 and 9 closed; `stage`'s model of the walker deleted |
 | 5 | Validation before rewriting, reserved names, extent range, structural zeros in JVP, the redefinition contract | Findings 4 to 8 and 10 to 13 closed |
-| 6 | One softmax and cross-entropy training step at `float`: gradients and an in-place update through frontend, V2, AD, fusion and storage | Equal to an independent reference within a stated bound; time and bytes per call reported beside 0.2 |
+| 6 (done but for LeNet) | One softmax and cross-entropy training step at `float`: gradients and an in-place update through frontend, V2, AD, fusion and storage | Equal to an independent reference within a stated bound; time and bytes per call reported beside 0.2 |
 
 Steps 1 and 2, 2026-12-25: open findings are pinned in
 `raster.compiler.open-defects-test` and
@@ -230,6 +230,50 @@ the form it declines, and the other routes compile it.
 | `muladd` | C1 slice 4, as a scalar operation with one rounding |
 | `stencil!` | D1 |
 | `product-reduce!`, `segmented-fold-map!` | C3 |
+
+### Step 6: a training step
+
+2026-12-27. The step is `raster.nn/softmax` and `cross-entropy` from their own
+source, differentiated, followed by an update of the logits in place. A layer
+with weights is not in it: `nn/dense` is a fold inside a map, which waits for the
+contraction slice. `training-step-test` compares loss, gradient and update with
+the closed form in double, at `float` and `double`. The stated bound is
+`u (n + 2 r + 24) (sum |t| + |loss|)` for n classes and logits of range r. The
+largest error seen is 3% of it. `float` and `double` are one source.
+
+What the checked route takes since then:
+
+* **A conditional.** A value `if` is a `select`, and a comparison may be its flag
+  ([rules](compiler-passes.md#ordered-typedsoac-and-differentiation)).
+* **A call of a method.** Its body stands for the call, over numbers inside a
+  region and over arrays between equations. A `^:no-inline` method and one that
+  calls itself decline. A decline says under `:in` through which calls it was
+  reached. The guard of the program holds the selection and the source of each.
+* **A spelling.** `(- x)`, `zero?`, `pos?` and `neg?` have no operation in a
+  region. A descriptor facet, `:spelling`, says what they mean in others.
+* **A constant.** A scalar equation over numbers alone is computed by the
+  interpreter, so the seed of `softmax` is the literal `-Inf`.
+* **Derivatives** of `exp`, `log`, `max` and `min`. At a tie of `max` the first
+  operand has the derivative.
+* **`ir/compose`** puts programs together: `fix` an input to a number, `chain` one
+  program after another. The step is built with it, because a method that calls
+  `value+grad` is not staged yet (C3).
+
+Per call, best of 25 rounds after 3 s of warming, on a busy machine:
+
+| Logits | New, ns | New, bytes | 0.2 (`798bb890`), ns | 0.2, bytes |
+|---|---:|---:|---:|---:|
+| 10 `float` | 434 | 720 | 248 | 272 |
+| 10 `double` | 506 | 1,168 | 173 | 456 |
+| 1,000 `float` | 34,200 | 44,280 | 3,780 | 16,208 |
+| 1,000 `double` | 38,600 | 88,288 | 7,240 | 32,184 |
+
+Compiling takes 0.3 to 0.4 s in a warm process, on 0.2 3.6 to 8.7 s in a fresh
+one, so these two do not compare. The new code is slower, for two reasons. The
+exponentials take 11 of the 34 µs, one call each, where 0.2 uses vector
+instructions. The five backward loops take 18 µs: each carries presence flags,
+27 `select`s in all, although the flag of a fold's cotangent never changes. The
+first belongs to the SIMD slice of C1, the second to C3.
 
 ## Beside the steps: compile time and reloads
 

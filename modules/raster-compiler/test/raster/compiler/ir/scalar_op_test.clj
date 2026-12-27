@@ -31,6 +31,13 @@
     (is (nil? (op/operation x)))
     (is (nil? (find-ns (symbol (namespace x)))))))
 
+(deftest comparisons
+  (is (= {:op 'raster.numeric/< :key :lt :arity 2} (op/comparison 'raster.numeric/<)))
+  (doseq [x ['raster.numeric/+ 'raster.numeric/no-such-op 'clojure.core/< 'select '<]]
+    (is (nil? (op/comparison x)) (pr-str x)))
+  (doseq [dtype [:float :double]]
+    (is (= 'boolean (:return-tag (op/comparison-method 'raster.numeric/<= dtype))))))
+
 (deftest laws
   (doseq [o '[raster.numeric/+ raster.numeric/*] k [:associative :commutative]]
     (is (op/law o k)))

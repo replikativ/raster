@@ -323,6 +323,20 @@
 (doseq [[op to] '{raster.numeric/to-double :double raster.numeric/to-float :float}]
   (operation/register-op-descriptor! op {:conversion to}))
 
+;; What a call means in other operations, by its number of operands. A region has
+;; no unary minus and no test of one operand. These too are semantic assertions.
+(doseq [[op spelling] '{raster.numeric/- {1 (raster.numeric/* -1 x)}
+                        raster.numeric/zero? {1 (raster.numeric/== x 0)}
+                        raster.numeric/pos? {1 (raster.numeric/> x 0)}
+                        raster.numeric/neg? {1 (raster.numeric/< x 0)}}]
+  (operation/register-op-descriptor! op {:spelling spelling}))
+
+(defn spelling
+  "What a call of `op` with n operands means in other operations, a term over
+  the name x of its operand and whole numbers for literals of its carrier, or nil."
+  [op n]
+  (when (qualified-symbol? op) (get-in (operation/get-op-descriptor op) [:spelling n])))
+
 (defn conversion
   "The target dtype of a declared carrier conversion, for its qualified source symbol."
   [op]

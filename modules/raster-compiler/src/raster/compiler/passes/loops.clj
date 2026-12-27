@@ -8,8 +8,9 @@
 
   A region operation becomes the typed call of the method it denotes at
   its carrier (`scalar-op/method`), a `convert` the call of its declared
-  conversion (`scalar-op/conversion-method`), and `select` evaluates all
-  three operands before choosing, as `ir/select-value` does. Size
+  conversion (`scalar-op/conversion-method`), and `select` an `if`. Its arms
+  are computed before it, except a call of a mathematical function that only one
+  of them needs (`places`). Size
   parameters are read from the input lengths before any loop, and every
   recorded equality is checked there. A decline is data."
   (:require [clojure.string :as str]
@@ -49,39 +50,86 @@
   (util/make-invk (vary-meta implementation-op assoc :tag typed-iface) args
                   {:raster.op/original operation :raster.type/tag return-tag}))
 
+(defn- places
+  "Where each local of a region is computed: the path of arms, each [select
+  :yes] or [select :no], that holds all its uses, [] outside of any. An arm is
+  followed only for a call of a mathematical function; a cheaper operation is
+  computed ahead, so that the choice stays one of two numbers. Every operation
+  is total, so where it is computed is no question of its meaning."
+  [[_ _ [_ locals results]]]
+  (let [shared (fn [a b] (mapv first (take-while (fn [[x y]] (= x y)) (map vector a b))))
+        use! (fn [uses term path]
+               (reduce (fn [uses x] (if (symbol? x) (update uses x #(if % (shared % path) path)) uses))
+                       uses (tree-seq seq? seq term)))
+        uses (reduce (fn [uses [_ name _ expr]]
+                       (let [path (uses name [])]
+                         (if (and (seq? expr) (= 'select (first expr)))
+                           (let [[_ flag yes no] expr]
+                             (-> uses (use! flag path) (use! yes (conj path [name :yes])) (use! no (conj path [name :no]))))
+                           (use! uses expr path))))
+                     (reduce #(use! %1 %2 []) {} results) (rseq locals))
+        costly? (fn [[_ _ _ expr]] (some #(and (qualified-symbol? %) (scalar-op/library-call? %)) (tree-seq seq? seq expr)))
+        followed (into #{[]} (comp (filter costly?) (mapcat #(reductions conj [] (uses (second %) [])))) locals)]
+    (into {} (map (fn [[_ name]] [name (last (take-while followed (reductions conj [] (uses name []))))])) locals)))
+
 (defn- region
   "Append the bindings of a checked region to `out` (a volatile vector of
   let* pairs). `args` are the forms bound to its parameters, `dtypes` the
   carriers of its parameters and `out-dtypes` of its results. Returns the
   result forms, each an atom."
-  [out [_ params [_ locals results]] dtypes args out-dtypes]
-  (letfn [(bind! [base tag form]
-            (if (or (symbol? form) (number? form))
-              form
-              (let [s (stamp (gensym base) tag)] (vswap! out conj s form) s)))
-          (term [env x d]
-            (cond (symbol? x) (env x)
-                  (ir/real-literal? x) (literal d x)
-                  :else
-                  (let [[op a & more] x]
-                    (case op
-                      select (let [[yes no] more
-                                   flag (cond (symbol? a) (env a)
-                                              (ir/real-literal? a) (literal (ir/literal-dtype a) a)
-                                              :else (bind! "flag" (scalar-tags d) (term env a d)))
-                                   y (bind! "yes" (scalar-tags d) (term env yes d))
-                                   n (bind! "no" (scalar-tags d) (term env no d))]
-                               (list 'if (list 'clojure.core/zero? flag) n y))
-                      convert (let [m (scalar-op/conversion-method a)]
-                                (decline! m {:declined :method :op 'convert :dtype (:from a) :conversion a})
-                                (call m [(term env (first more) (:from a))]))
-                      (let [m (scalar-op/method op d)]
-                        (decline! m {:declined :method :op op :dtype d})
-                        (call m (mapv #(term env % d) (cons a more))))))))]
-    (let [env (reduce (fn [env [_ name d expr]]
-                        (assoc env name (bind! (prefix name) (scalar-tags d) (term env expr d))))
-                      (zipmap params args) locals)]
-      (mapv (fn [x d] (bind! "r" (scalar-tags d) (term env x d))) results out-dtypes))))
+  [out [_ params [_ locals results] :as lambda] dtypes args out-dtypes]
+  (let [types (into (zipmap params dtypes) (map (fn [[_ name d]] [name d])) locals)
+        at (group-by (comp (places lambda) second) locals)]
+    (letfn [(bind! [out base tag form]
+              (if (or (symbol? form) (number? form))
+                form
+                (let [s (stamp (gensym base) tag)] (vswap! out conj s form) s)))
+            (flag [out env a d]
+              ;; The form of the test, true for the arm `yes`.
+              (if-let [[compare x y] (when (and (seq? a) (scalar-op/comparison (first a))) a)]
+                (let [c (ir/term-dtype types x)
+                      m (scalar-op/comparison-method compare c)]
+                  (decline! m {:declined :method :op compare :dtype c})
+                  [(call m [(term out env x c) (term out env y c)]) true])
+                [(list 'clojure.core/zero?
+                       (cond (symbol? a) (env a)
+                             (ir/real-literal? a) (literal (ir/literal-dtype a) a)
+                             :else (bind! out "flag" (scalar-tags d) (term out env a d))))
+                 false]))
+            (choice [out env [_ a yes no] d arm]
+              (let [[test positive?] (flag out env a d)
+                    y (arm out env :yes yes)
+                    n (arm out env :no no)]
+                (if positive? (list 'if test y n) (list 'if test n y))))
+            (term [out env x d]
+              (cond (symbol? x) (env x)
+                    (ir/real-literal? x) (literal d x)
+                    :else
+                    (let [[op a & more] x]
+                      (case op
+                        select (choice out env x d (fn [out env side x]
+                                                     (bind! out (if (= :yes side) "yes" "no") (scalar-tags d) (term out env x d))))
+                        convert (let [m (scalar-op/conversion-method a)]
+                                  (decline! m {:declined :method :op 'convert :dtype (:from a) :conversion a})
+                                  (call m [(term out env (first more) (:from a))]))
+                        (let [m (scalar-op/method op d)]
+                          (decline! m {:declined :method :op op :dtype d})
+                          (call m (mapv #(term out env % d) (cons a more))))))))
+            (block [out env path]
+              (reduce (fn [env [_ name d expr]]
+                        (assoc env name (bind! out (prefix name) (scalar-tags d) (value out env path name d expr))))
+                      env (at path)))
+            (value [out env path name d expr]
+              (if (some #(at (conj path [name %])) [:yes :no])
+                (choice out env expr d
+                        (fn [_ env side x]
+                          (let [inner (volatile! [])
+                                env (block inner env (conj path [name side]))
+                                x (term inner env x d)]
+                            (if (seq @inner) (list 'let* @inner x) x))))
+                (term out env expr d)))]
+      (let [env (block out (zipmap params args) [])]
+        (mapv (fn [x d] (bind! out "r" (scalar-tags d) (term out env x d))) results out-dtypes)))))
 
 (defn- extent-form [sizes extent] (if (symbol? extent) (sizes extent) extent))
 

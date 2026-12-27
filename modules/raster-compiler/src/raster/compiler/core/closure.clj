@@ -104,6 +104,9 @@
    Each helper is small enough for C2 to optimize independently. Same-class
    invokestatic enables JIT inlining of helpers into the orchestrator.
 
+   With :primitive-locals? the caller states that each local of the form that
+   carries a primitive tag holds a primitive, never nil.
+
    Returns {:fn compiled-fn :hoisted-count N}."
   ([form all-params fn-params]
    (hoist-and-compile form all-params fn-params {}))
@@ -277,7 +280,10 @@
          helper-counter (atom 0)
          rewritten-pairs
          (vec (map (fn [[sym expr]]
-                    (let [result-fact (normal-return/result-fact expr @result-facts)]
+                    (let [result-fact (if (and (:primitive-locals? opts)
+                                                 (contains? primitive-tags (:raster.type/tag (meta sym))))
+                                        {:presence :present}
+                                        (normal-return/result-fact expr @result-facts))]
                      (if (extractable-binding? expr)
                        ;; Extract to a separate method
                        (let [method-name (symbol (str "helper_" (swap! helper-counter inc)))
