@@ -248,3 +248,14 @@
         (is (identical? implementation (.get field extended))))
       (finally (r/remove-method! #'extended '[double])
                (remove-ns (ns-name extension))))))
+
+;; --- reloading the dispatcher ---------------------------------------
+
+(deftest called-generics-survive-a-reload-of-dispatch
+  (let [warm same]
+    (is (= [1.0 4.0] [(warm 1.0) (plus-three 1.0)]))
+    (require 'raster.compiler.core.dispatch :reload)
+    (is (= [1.0 4.0] [(warm 1.0) (plus-three 1.0)]) "with what they remember")
+    (define! '(raster.core/deftm same [x :- Double] :- Double (raster.numeric/* x 2.0)))
+    (is (= 2.0 (same 1.0)))
+    (define! '(raster.core/deftm same [x :- Double] :- Double x))))

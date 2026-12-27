@@ -86,6 +86,7 @@
             [raster.analysis.memory :as mem]
             [clojure.set :as set]
             [raster.compiler.core.method-entry :as me]
+            [raster.compiler.core.request :as request]
             [raster.compiler.report :as report]
             [raster.core :as rcore]))
 
@@ -2243,7 +2244,7 @@
                source-ns (assoc :source-ns source-ns)
                parameter-types (assoc :scalar-types (:scalar-types parameter-types)
                                       :array-types (:array-types parameter-types)))
-        diagnostic (run-passes-diagnostic raw-form passes opts)]
+        diagnostic (request/start #(run-passes-diagnostic raw-form passes opts))]
     (diagnostic->pipeline-map raw-form (if simd? :simd :scalar) diagnostic)))
 
 (defn compile-report

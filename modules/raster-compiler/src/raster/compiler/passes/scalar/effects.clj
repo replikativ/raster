@@ -21,6 +21,7 @@
             [raster.compiler.core.dtype :as dtype]
             [raster.compiler.core.numeric-constant :as numeric-constant]
             [raster.compiler.core.op-descriptor :as descriptor]
+            [raster.compiler.core.request :as request]
             [raster.compiler.core.scalar-conversion :as scalar-conversion]
             [raster.compiler.core.types :as types]
             [raster.compiler.core.util :as util]
@@ -55,64 +56,55 @@
   (.clear ^java.util.Map descriptor-cache)
   nil)
 
-(defonce ^:private core-entries
-  (delay
-    (let [;; Register all raster.numeric and raster.math vars as :pure
-          pure-entries
-          (into {}
-                (mapcat (fn [ns-sym]
-                          (try
-                            (require ns-sym)
-                            (map (fn [[_ v]] [v :pure])
-                                 (ns-publics (the-ns ns-sym)))
-                            (catch Exception e
-                              (binding [*out* *err*]
-                                (println "WARNING: effects.clj failed to load" ns-sym "-" (.getMessage e)))
-                              nil)))
-                        '[raster.numeric raster.math]))
-          ;; Register raster.arrays: aget/alength → :pure, aset → :local
-          array-entries
-          (try
-            (require 'raster.arrays)
-            (let [publics (ns-publics (the-ns 'raster.arrays))
-                  mutating descriptor/array-mutating-base-names]
-              (into {} (map (fn [[sym v]]
-                              [v (if (contains? mutating sym) :local :pure)])
-                            publics)))
-            (catch Exception e
-              (binding [*out* *err*]
-                (println "WARNING: effects.clj failed to load raster.arrays -" (.getMessage e)))
-              {}))
-          ;; Beichte does not know Clojure's unchecked arithmetic and casts, which
-          ;; are inlined to these methods. The two divisions can fail and stay unknown.
-          ;; What an operand that is an object adds is a flag, see `object-operand?`.
-          unchecked-entries
-          (into {}
-                (for [^Class owner [clojure.lang.RT clojure.lang.Numbers]
-                      ^java.lang.reflect.Method method (.getMethods owner)
-                      :let [method (.getName method)]
-                      :when (and (str/starts-with? method "unchecked")
-                                 (not (re-find #"divide|remainder" method)))]
-                  [[(.getName owner) (symbol method)] :pure]))]
-      (merge pure-entries array-entries unchecked-entries {#'clojure.core/ex-info :pure}))))
+(def ^:private core-namespaces
+  "The namespaces whose public functions are declared here. All are pure, but
+  the ones of `raster.arrays` that write an array have a local effect."
+  '[raster.numeric raster.math raster.arrays])
 
-(defonce ^:private context-cache
-  ;; {:declared registered-effects value, :context Beichte context}
+(def ^:private host-entries
+  ;; Beichte does not know Clojure's unchecked arithmetic and casts, which
+  ;; are inlined to these methods. The two divisions can fail and stay unknown.
+  ;; What an operand that is an object adds is a flag, see `object-operand?`.
+  (into {#'clojure.core/ex-info :pure}
+        (for [^Class owner [clojure.lang.RT clojure.lang.Numbers]
+              ^java.lang.reflect.Method method (.getMethods owner)
+              :let [method (.getName method)]
+              :when (and (str/starts-with? method "unchecked")
+                         (not (re-find #"divide|remainder" method)))]
+          [[(.getName owner) (symbol method)] :pure])))
+
+(defn- core-entries []
+  (into host-entries
+        (for [n core-namespaces, [sym v] (ns-publics n)]
+          [v (if (and (= 'raster.arrays n) (contains? descriptor/array-mutating-base-names sym))
+               :local :pure)])))
+
+(def ^:private context-cache
+  ;; {:inputs what the context was made of, :context Beichte context}
   (atom nil))
+
+(defn- context-inputs
+  "The declarations and the names of the core namespaces. Both are immutable
+  values, so the same inputs mean the same context."
+  []
+  (into [@registered-effects]
+        (map (fn [n] (when-not (find-ns n) (require n))
+               (.getMappings ^clojure.lang.Namespace (the-ns n))))
+        core-namespaces))
 
 (defn get-raster-context
   "Return the declared Raster Beichte context. Its registry contains trusted
-   contracts: core numerics plus every owner's registered declarations. Mutable
-   helper analysis must use a fresh context."
+   contracts: core numerics plus every owner's registered declarations. A name
+   added to a core namespace is declared too. Mutable helper analysis must use
+   a fresh context."
   []
-  (let [core @core-entries
-        declared @registered-effects
+  (let [inputs (context-inputs)
         cached @context-cache]
-    (if (and cached (identical? declared (:declared cached)))
+    (if (and cached (every? true? (map identical? inputs (:inputs cached))))
       (:context cached)
-      (let [registry (b/extend-registry (b/default-registry) (merge core declared))
+      (let [registry (b/extend-registry (b/default-registry) (merge (core-entries) (first inputs)))
             context (b/make-context {:registry registry})]
-        (reset! context-cache {:declared declared :context context})
+        (reset! context-cache {:inputs inputs :context context})
         context))))
 
 (defn init-raster-context!
@@ -304,13 +296,23 @@
             result))
       (analyze-descriptor expr))))
 
+(defn- external-effect
+  "What Beichte finds for `semantic-expr`. Passes ask about the same expression
+  many times, so a compile request remembers it. Beichte resolves names in
+  `*ns*` and reads host types from tags; both are part of the key."
+  [semantic-expr]
+  (let [tags (mapv #(:tag (meta %)) (tree-seq coll? seq semantic-expr))]
+    (request/remember
+     [::external-effect *ns* semantic-expr tags]
+     #(b/analyze-full semantic-expr
+                      (b/make-context {:registry (:registry (get-raster-context))})
+                      (collect-locals semantic-expr)))))
+
 (defn- analyze-descriptor
   [expr]
   (try
     (let [semantic-expr (semantic-calls expr)
-          locals (collect-locals semantic-expr)
-          context (b/make-context {:registry (:registry (get-raster-context))})
-          result (b/analyze-full semantic-expr context locals)
+          result (external-effect semantic-expr)
           result (if (map? result)
                    (update result :flags #(or % #{}))
                    {:effect (or result :io) :flags #{}})]

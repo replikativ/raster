@@ -6,6 +6,7 @@
   explicit, but target spellings such as Intel DPAS, CUDA WMMA or AMD MFMA are not.  Backends lower
   these values to their own dialect; they must not recover a schedule by inspecting source text."
   (:require [clojure.set :as set]
+            [raster.compiler.core.request :as request]
             [raster.compiler.backend.intrinsics :as intrinsics]
             [raster.compiler.core.dtype :as dtype]
             [raster.compiler.core.layout :as layout]
@@ -2677,7 +2678,7 @@
   (when-not (kernel-body? body)
     (throw (ex-info "kernel body must be a KernelBody value"
                     {:body body :actual (type body)})))
-  (validate-contents! body))
+  (request/remember-of body ::validated #(validate-contents! body)))
 
 (defn- normalize-spec [spec]
   (merge {:parameters [] :views [] :stable-reads [] :allocations [] :indices [] :masks []

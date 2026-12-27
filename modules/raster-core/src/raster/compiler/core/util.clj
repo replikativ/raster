@@ -58,6 +58,41 @@
            (not (when-let [v (try (ns-resolve 'clojure.core e) (catch Exception _ nil))]
                   (var? v))))))
 
+(defn- into-free
+  "`found` with the free symbols of `e`, where `bound` are bound."
+  [found e bound]
+  (let [all (fn [found es bound] (reduce #(into-free %1 %2 bound) found es))]
+    (cond
+      (symbol? e) (if (and (not (contains? found e)) (free-leaf? e bound)) (conj found e) found)
+
+      (seq? e)
+      ;; quote is opaque — its contents are data, not code
+      (if (= 'quote (first e))
+        found
+        (if-let [{:keys [scopes outer sequential? rec?]} (form/scope-info e)]
+          (reduce (fn [found {:keys [binders inits body]}]
+                    (if sequential?
+                      ;; let*/loop*: init_k sees bound + prior binders
+                      (let [[bound found] (reduce (fn [[bound found] [sym init]]
+                                                    [(conj bound sym) (into-free found init bound)])
+                                                  [bound found] (map vector binders inits))]
+                        (all found body bound))
+                      ;; fn*/letfn*/par/catch/dotimes: inits see bound (or
+                      ;; bound+binders if :rec?), body sees bound+binders
+                      (let [inner (into bound (filter symbol?) binders)]
+                        (-> found
+                            (all inits (if rec? inner bound))
+                            (all body inner)))))
+                  (all found outer bound)
+                  scopes)
+          ;; non-binder seq: :call head is a value ref (local fn); else head is
+          ;; syntax (.invk/if/do/special/par-without-scope) — skip it
+          (all found (if (= :call (:kind (form/form-info e))) e (rest e)) bound)))
+
+      ;; vectors, sets, and maps by their entries
+      (coll? e) (all found e bound)
+      :else found)))
+
 (defn free-syms
   "Collect unqualified free symbols from a (possibly nested) S-expression,
    correctly respecting lexical scoping from EVERY closed-core binding form.
@@ -68,46 +103,14 @@
    try/catch, and all raster.par/* variants. `quote` is opaque (its body is
    code-as-data, never scanned)."
   ([e] (free-syms e #{}))
-  ([e bound]
-   (cond
-     (symbol? e) (if (free-leaf? e bound) #{e} #{})
+  ([e bound] (into-free #{} e bound)))
 
-     ;; quote is opaque — its contents are data, not code
-     (and (seq? e) (= 'quote (first e))) #{}
-
-     (seq? e)
-     (if-let [{:keys [scopes outer sequential? rec?]} (form/scope-info e)]
-       (let [outer-free (apply set/union #{} (map #(free-syms % bound) outer))
-             scope-free
-             (apply set/union #{}
-                    (for [{:keys [binders inits body]} scopes]
-                      (let [bset (set (filter symbol? binders))]
-                        (if sequential?
-                          ;; let*/loop*: init_k sees bound + prior binders
-                          (let [[bound' ifree]
-                                (reduce (fn [[b fr] [sym init]]
-                                          [(conj b sym) (set/union fr (free-syms init b))])
-                                        [bound #{}] (map vector binders inits))
-                                bfree (apply set/union #{} (map #(free-syms % bound') body))]
-                            (set/union ifree bfree))
-                          ;; fn*/letfn*/par/catch/dotimes: inits see bound (or
-                          ;; bound+binders if :rec?), body sees bound+binders
-                          (let [init-bound (if rec? (into bound bset) bound)
-                                ifree (apply set/union #{} (map #(free-syms % init-bound) inits))
-                                body-bound (into bound bset)
-                                bfree (apply set/union #{} (map #(free-syms % body-bound) body))]
-                            (set/union ifree bfree))))))]
-         (set/union outer-free scope-free))
-       ;; non-binder seq: :call head is a value ref (local fn); else head is
-       ;; syntax (.invk/if/do/special/par-without-scope) — skip it
-       (if (= :call (:kind (form/form-info e)))
-         (apply set/union #{} (map #(free-syms % bound) e))
-         (apply set/union #{} (map #(free-syms % bound) (rest e)))))
-
-     (vector? e) (apply set/union #{} (map #(free-syms % bound) e))
-     (map? e)    (apply set/union #{} (map #(free-syms % bound) (apply concat e)))
-     (set? e)    (apply set/union #{} (map #(free-syms % bound) e))
-     :else #{})))
+(defn free-syms-after
+  "For each of the ordered initializers, the free symbols of what is evaluated
+  after it: the later initializers and `body`."
+  [inits body]
+  (let [free #(into-free %1 %2 #{})]
+    (vec (reverse (reductions free (reduce free #{} body) (reverse (rest inits)))))))
 
 (defn free-syms-excluding
   "Collect unqualified free symbols, excluding a set of operator symbols.

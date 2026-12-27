@@ -2,7 +2,8 @@
   "Exact executable bindings for a bounded co-located temporal AMR cycle.
    Reuses schema-1 hierarchy-only workloads and the ordinary distributed compute authority.
    Mathematical stage meaning, synchronized input bytes and geometry remain producer evidence."
-  (:require [raster.compiler.ir.amr-plan :as amr]
+  (:require [raster.compiler.core.request :as request]
+            [raster.compiler.ir.amr-plan :as amr]
             [raster.compiler.ir.distributed-plan :as distributed]
             [raster.compiler.ir.link-composition :as composition]
             [raster.compiler.ir.link-plan :as link]
@@ -174,13 +175,15 @@
    Structural validation proves binding/coverage/order, not CFL, input bytes or conservation.
    No runtime resources are created and logical completion is not a completed-device receipt."
   [workload prepared attestation]
-  (->CertifiedCycleExecution workload prepared attestation (derive-evidence workload prepared attestation)))
+  (->CertifiedCycleExecution workload prepared attestation
+                             (request/within #(derive-evidence workload prepared attestation))))
 
 (defn verify! [execution]
   (require! (and (instance? CertifiedCycleExecution execution)
                  (= #{:workload :prepared :attestation :certificate} (set (keys execution))))
             :amr-cycle-execution-type "expected an exact CertifiedCycleExecution" {})
-  (let [expected (derive-evidence (:workload execution) (:prepared execution) (:attestation execution))]
+  (let [expected (request/within #(derive-evidence (:workload execution) (:prepared execution)
+                                                   (:attestation execution)))]
     (require! (fingerprint/equivalent? expected (:certificate execution))
               :amr-cycle-execution-certificate "cycle execution certificate differs from checked evidence" {}))
   execution)

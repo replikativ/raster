@@ -3,8 +3,7 @@
    parameter types and the inference environment; a statement binding carries the
    void contract of its initializer. Shared by the scalar route and the device
    pipeline."
-  (:require [clojure.set :as set]
-            [clojure.walk :as walk]
+  (:require [clojure.walk :as walk]
             [raster.compiler.core.inference :as inf]
             [raster.compiler.core.util :as util]
             [raster.compiler.ir.form :as form]))
@@ -69,17 +68,14 @@
              bindings
              (vec
               (mapcat
-               (fn [position [symbol initializer]]
-                 (let [later (concat (map second (subvec pairs (inc position))) body)
-                       unused? (not (contains? (apply set/union #{}
-                                                       (map util/free-syms later))
-                                                symbol))
+               (fn [later [symbol initializer]]
+                 (let [unused? (not (contains? later symbol))
                        statement? (or (util/void-form? initializer)
                                       (and unused? (util/effect-loop-statement? initializer)))]
                    [(cond-> symbol
                       statement? (vary-meta assoc :raster.effect/effectful true))
                     initializer]))
-               (range) pairs))]
+               (util/free-syms-after (map second pairs) body) pairs))]
          (with-meta (list* head bindings body) (meta expression)))))
    form))
 

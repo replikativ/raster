@@ -230,6 +230,34 @@ the form it declines, and the other routes compile it.
 | `stencil!` | D1 |
 | `product-reduce!`, `segmented-fold-map!` | C3 |
 
+## Beside the steps: compile time and reloads
+
+2026-12-27. The full root run took 80 minutes. Most of it was the compiler
+repeating itself, so the repairs are in the compiler:
+
+* The question whether a later form reads a binding scanned the rest of the
+  method for each binding. It is one pass now (`util/free-syms-after`). A
+  method of 800 bindings compiles in 3.2 s, before in 47.5 s.
+* The effect of an expression and the validity of an emitted equation were
+  derived again for each pass and each caller: 4,870 validations of 23 values
+  in one distributed plan. `raster.compiler.core.request` remembers them until
+  the request ends. Nothing outlives a request, so a redefinition or a reload
+  has nothing to invalidate.
+* `^:no-inline` was lost when a generic got another specialization. What a
+  compile inlined depended on what ran before.
+* The class that dispatchers remember is in a namespace of its own, and the
+  declared effects follow the live core namespaces. Reloading `dispatch` or
+  `effects` keeps a REPL usable.
+
+Open, found on the way:
+
+| Finding | Where it belongs |
+| --- | --- |
+| A LeNet training step on the CPU takes 8.9 ms, on 0.2 4.7 ms (same machine and inputs; compile time 17 s against 200 s). Helpers that the old host route splits off take unboxed sizes as `Object`. | Step 6 measures it; C1 slice 4 replaces the route |
+| AD at run time types and evaluates the template of each operation again on every call. | C3 |
+| Convolution helpers keep `^:no-inline`: inlined, the step above takes 12.5 ms. The device then calls them instead of having one program. | D1 |
+| Registries of descriptors, typed macros and promotion rules keep what a source file no longer declares. | Step 5, with the entry checks of stages |
+
 ## Beside the steps: the operators
 
 2026-12-25. `raster.numeric` now holds

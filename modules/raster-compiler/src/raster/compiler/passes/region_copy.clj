@@ -127,15 +127,14 @@
               (let [[head bindings & body] expression
                     pairs (vec (partition 2 bindings))
                     inits (mapv second pairs)
-                    ;; everything evaluated after binding k
-                    later (fn [k] (list* 'do (concat (drop (inc k) inits) body)))
+                    later (util/free-syms-after inits body)
                     [environment pairs]
                     (reduce (fn [[environment pairs] [k [symbol init]]]
                               (let [call (copy-call init environment)
                                     ;; a binder nothing reads (an effect binding) discards its
                                     ;; value: its init is a statement, conditionals included;
                                     ;; a copy that returns nothing is a statement anywhere
-                                    unused? (not (contains? (util/free-syms (later k)) symbol))
+                                    unused? (not (contains? (later k) symbol))
                                     init (if (or unused?
                                                  (and call (not (:returns-destination? call))))
                                            (statement init environment)

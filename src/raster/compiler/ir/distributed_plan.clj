@@ -10,6 +10,7 @@
 
    Native MPI/NCCL/RCCL/oneCCL/UCX resources are later realizations of this contract."
   (:require [clojure.set :as set]
+            [raster.compiler.core.request :as request]
             [raster.compiler.core.dtype :as dtype]
             [raster.compiler.ir.abstract-value :as abstract-value]
             [raster.compiler.ir.buffer-view :as buffer-view]
@@ -1246,10 +1247,11 @@
                      {:id id :ssa ssa :producer producer :writer (:id action)}))))))))
 
 (defn- validated-compute-facts [plan options]
-  (let [caller-options (caller-math-options options)
-        facts (compute/bindings (validate-structure! plan caller-options) caller-options)]
-    (validate-refinements! plan (:bindings facts) caller-options)
-    facts))
+  (request/within
+   #(let [caller-options (caller-math-options options)
+          facts (compute/bindings (validate-structure! plan caller-options) caller-options)]
+      (validate-refinements! plan (:bindings facts) caller-options)
+      facts)))
 
 (defn validate!
   "Validate distributed structure and local compute bindings without realizing resources."

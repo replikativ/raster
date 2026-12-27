@@ -5,9 +5,9 @@
  [{:owner :b1/dispatch
    :sources [raster.compiler.core.applicability raster.compiler.core.dispatch
              raster.compiler.core.dispatch-errors raster.compiler.core.method-entry
-             raster.compiler.core.selection raster.compiler.core.typed-dispatch raster.compiler.core.types]
+             raster.compiler.core.request raster.compiler.core.selection raster.compiler.core.typed-dispatch raster.compiler.core.types]
    :tests [raster.compiler.core.applicability-test raster.compiler.core.clojure-meaning-test raster.compiler.core.generic-function-test
-           raster.compiler.core.numeric-dispatch-test raster.numeric-host-test]}
+           raster.compiler.core.numeric-dispatch-test raster.compiler.core.request-test raster.numeric-host-test]}
   {:owner :b1/source
    :sources [raster.core raster.compiler.core.frontend raster.compiler.core.inference
              raster.compiler.core.walker raster.compiler.core.callee-identity

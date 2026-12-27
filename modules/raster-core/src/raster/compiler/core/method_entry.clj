@@ -19,7 +19,8 @@
   Previously a defrecord, now a plain map to avoid classloader conflicts.
   Maps use value equality across classloaders, eliminating ClassCastException
   when compiled (eval'd) code calls back into dispatch."
-  (:require [raster.compiler.core.types :as types]))
+  (:require [raster.compiler.core.request :as request]
+            [raster.compiler.core.types :as types]))
 
 (defn var-snapshot
   "Observe an existing Var's effective value and retained definition metadata.
@@ -231,7 +232,7 @@
       (loop [attempt 0]
         (let [outcome (try
                         {:result (binding [*emission-inputs* (atom {:static [] :values []})]
-                                   (attempt!))}
+                                   (request/start attempt!))}
                         (catch clojure.lang.ExceptionInfo failure {:failure failure}))]
           (if-let [failure (:failure outcome)]
             (if (and (< attempt 2)

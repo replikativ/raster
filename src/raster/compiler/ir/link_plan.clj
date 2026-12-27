@@ -6,6 +6,7 @@
    ordered read/write effects before a runtime session or driver object exists. Runtime allocation,
    executable selection and graph recording deliberately live in raster.gpu.link."
   (:require [clojure.set :as set]
+            [raster.compiler.core.request :as request]
             [raster.compiler.core.dtype :as dtype]
             [raster.compiler.ir.abstract-value :as av]
             [raster.compiler.ir.buffer-view :as bview]
@@ -1549,7 +1550,7 @@
   (numerics/validate-scalar-math-policy! (:scalar-math caller-options))
   (binding [*validated-program-instances* nil *retained-program-validations* nil
             *caller-options* caller-options]
-    (invoke)))
+    (request/within invoke)))
 
 (defn ^:no-doc validate-program-instance-storage!
   "Validate a ProgramLinkInstance against complete caller-supplied storage without treating any

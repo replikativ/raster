@@ -1,6 +1,7 @@
 (ns raster.compiler.ir.emitted-parallel-equation
   "Checked target emission of one scheduled TypedSOAC equation."
-  (:require [raster.compiler.ir.kernel-artifact :as artifact]
+  (:require [raster.compiler.core.request :as request]
+            [raster.compiler.ir.kernel-artifact :as artifact]
             [raster.compiler.ir.kernel-executable :as executable]
             [raster.compiler.ir.numerical-contract :as numerics]
             [raster.compiler.ir.kernel-graph :as graph]
@@ -67,9 +68,8 @@
     ;; Each independent emitted-equation validation still reconstructs its graph from scratch.
     (equation-graph/make algorithm body)))
 
-(defn- validation-report
-  "Check the complete boundary and retain its source graph only for synchronous projection.
-   Public validators still derive fresh reports; no graph or validation authority is cached."
+(defn- derive-validation-report
+  "Check the complete boundary and retain its source graph for synchronous projection."
   [emitted-equation caller-options]
   (when-not (emitted-equation? emitted-equation)
     (fail! :emitted-parallel-equation-type
@@ -159,6 +159,13 @@
                {:field field :value value})))
     {:boundary emitted-equation :source-graph expected :mixed-reconstruction mixed}))
 
+(defn- validation-report
+  "The report on this very equation under these options. A request derives it once; no graph or
+   validation authority outlives the request."
+  [emitted-equation caller-options]
+  (request/remember-of emitted-equation [::validation-report caller-options]
+                       #(derive-validation-report emitted-equation caller-options)))
+
 (defn validate!
   ([emitted-equation] (validate! emitted-equation {}))
   ([emitted-equation caller-options]
@@ -231,7 +238,7 @@
    (select-keys (validate-with-result-contracts emitted caller-options)
                 [:boundary :physical-results :complete-write-domains])))
 
-(defn- result-contract-report
+(defn- derive-result-contract-report
   [emitted caller-options]
   (let [{:keys [boundary source-graph mixed-reconstruction]} (validation-report emitted caller-options)
         algorithm (:algorithm boundary)]
@@ -243,9 +250,13 @@
        (complete-write-domains-for-validated-boundary boundary)
        (contraction-write-domains-for-validated-boundary boundary source-graph mixed-reconstruction caller-options))}))
 
+(defn- result-contract-report [emitted caller-options]
+  (request/remember-of emitted [::result-contract-report caller-options]
+                       #(derive-result-contract-report emitted caller-options)))
+
 (defn ^:no-doc validate-with-result-contracts
   "Independently check one candidate and derive storage, writes and any mixed operational model.
-   The returned data cannot authorize a later validation; no checked source graph is retained."
+   The returned data cannot authorize a validation in a later request."
   ([emitted] (result-contract-report emitted {}))
   ([emitted caller-options] (result-contract-report emitted caller-options)))
 
