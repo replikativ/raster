@@ -1,28 +1,45 @@
 #!/usr/bin/env bash
-# check-roots [namespace …]: every root test namespace, GPU ones included, or
-# the given ones. About an hour. Fails on a failure that is not listed in
-# design/v0.3/root_failures.edn.
+# check-roots [--quick | namespace …]: every root test namespace, GPU ones
+# included, those that are not slow, or the given ones. Fails on a failure that
+# is not listed in design/v0.3/root_failures.edn.
+# ROOT_TEST_WORKERS JVMs run side by side, 3 unless given. They divide the
+# namespaces by the durations in design/v0.3/root_seconds.edn.
 # CUDA_HOME, RASTER_BLAKE3, KVSNAP_DIR and LD_LIBRARY_PATH as for the GPU
 # suites. ROOT_TEST_OPTS holds further options of `clojure`, for example the
 # path of a BLAS. ROOT_TEST_RUN goes in front of each `clojure`.
 set -uo pipefail
 cd "$(dirname "$0")/.."
+known=design/v0.3/root_failures.edn seconds=design/v0.3/root_seconds.edn
 work=${ROOT_TEST_DIR:-$(mktemp -d)}
+workers=${ROOT_TEST_WORKERS:-3}
 mkdir -p "$work"
-out=$work/results.edn
-: > "$out"
-if [ $# -gt 0 ]; then printf '%s\n' "$@"; else
-  clojure -Srepro -M:check-roots list design/v0.3/root_failures.edn
-fi > "$work/todo"
-while [ -s "$work/todo" ]; do
-  head -30 "$work/todo" > "$work/part"
-  ${ROOT_TEST_RUN:-} timeout 1800 clojure ${ROOT_TEST_OPTS:-} -Srepro \
-    -M:test:check-roots run "$work/part" "$out" >> "$work/log" 2>&1
-  # A namespace that ended its JVM or hung counts as started.
-  grep -o '^{:start [^}]*' "$out" | cut -d' ' -f2 | sort -u > "$work/started"
-  grep -vxFf "$work/started" "$work/todo" > "$work/next"
-  if cmp -s "$work/next" "$work/todo"; then echo "no namespace started, see $work/log"; exit 2; fi
-  mv "$work/next" "$work/todo"
-done
-echo "results: $out"
-clojure -Srepro -M:check-roots compare design/v0.3/root_failures.edn "$out"
+tool() { clojure -Srepro -M:check-roots "$@"; }
+case "${1:-}" in
+  "") tool list $known ;;
+  --quick) tool quick $known $seconds ;;
+  *) printf '%s\n' "$@" ;;
+esac > "$work/list"
+[ -s "$work/list" ] || { echo "no namespaces"; exit 2; }
+tool plan "$work/list" $seconds "$workers" "$work/todo" || exit 2
+
+# The namespaces of $work/todo$1, at most 100 for each JVM.
+worker() {
+  local todo=$work/todo$1 out=$work/results$1 log=$work/log$1
+  : > "$out"; : > "$log"
+  while [ -s "$todo" ]; do
+    head -100 "$todo" > "$todo.part"
+    ${ROOT_TEST_RUN:-} timeout 1800 clojure ${ROOT_TEST_OPTS:-} -Srepro \
+      -M:test:check-roots run "$todo.part" "$out" >> "$log" 2>&1
+    # A namespace that ended its JVM or hung counts as started.
+    grep -o '^{:start [^}]*' "$out" | cut -d' ' -f2 | sort -u > "$todo.started"
+    grep -vxFf "$todo.started" "$todo" > "$todo.next"
+    if cmp -s "$todo.next" "$todo"; then echo "no namespace started, see $log"; return 2; fi
+    mv "$todo.next" "$todo"
+  done
+}
+pids=()
+for i in $(seq "$workers"); do worker "$i" & pids+=($!); done
+for p in "${pids[@]}"; do wait "$p" || exit 2; done
+for i in $(seq "$workers"); do cat "$work/results$i"; done > "$work/results.edn"
+echo "results: $work/results.edn"
+tool compare $known "$work/results.edn"

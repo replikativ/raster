@@ -24,13 +24,19 @@ Apply the same review to new code and changes inside an extracted namespace.
    and open gates in the review. Apply [§8a](spec_03.md#8a-process) and the
    package gates before declaring a package accepted.
 
-A change of the type checker, dispatch, the JIT, AD or a shared macro also
-runs `bin/check-roots` before its commit. It tests every root namespace, the
-GPU ones included, in about an hour, and compares with the known failures in
+A commit runs the module suites and `bin/check-roots --quick`, which leaves out
+the slow root namespaces listed in [root_seconds.edn](root_seconds.edn), and
+those slow namespaces that the change touches. The end of a step, and a change
+of the type checker, dispatch, the JIT, AD or a shared macro, runs all of
+`bin/check-roots`. Its target is ten minutes with three JVMs: a namespace over
+twenty seconds needs a reason. `clojure -M:check-roots seconds <results.edn>`
+renews the list of durations.
+
+`check-roots` compares with the known failures in
 [root_failures.edn](root_failures.edn). That list is part of the commit and
 gives a reason for each group. A test leaves it when it passes; it enters it
 only with a reason that is not this change. Between commits the touched
-namespaces are enough.
+namespaces, in a live REPL, are enough.
 
 ## What the inventory establishes
 

@@ -1,13 +1,19 @@
 ;; list <known>: the namespaces under test/ without those the known failures skip.
+;; quick <known> <seconds>: those of `list` that are not in the list of slow ones.
+;; plan <list> <seconds> <n> <prefix>: divides a list into <prefix>1 … <prefix>n of
+;; about equal duration, always in the same way.
+;; seconds <out>: the slow namespaces of a run, as `quick` and `plan` read them.
 ;; run <list> <out>: tests the namespaces of a list one after the other and
 ;; appends {:start ns} and the result of each to <out>. A failure that a test
 ;; provokes and counts in counters of its own is none.
 ;; compare <known> <out>: what differs from the known failures.
 (require '[clojure.edn :as edn] '[clojure.java.io :as io] '[clojure.string :as str]
-         '[clojure.test :as test])
+         '[clojure.pprint :as pprint] '[clojure.test :as test])
 
 (def failures "The failing assertions of each test Var: [count first-message]." (atom {}))
 (def current (atom nil))
+(def started "When the current test Var began." (atom 0))
+(def slow "The milliseconds of each test Var that took a second or more." (atom {}))
 (def counters "The counters of the namespace under test." (atom nil))
 
 (defn short-text [x] (let [s (str x)] (subs s 0 (min 260 (count s)))))
@@ -17,7 +23,14 @@
     (swap! failures update (name (or @current 'fixture))
            (fn [[n text]] [(inc (or n 0)) (or text (short-text message))]))))
 
-(defmethod test/report :begin-test-var [m] (reset! current (:name (meta (:var m)))))
+(defn elapsed-ms [since] (quot (- (System/nanoTime) since) 1000000))
+
+(defmethod test/report :begin-test-var [m]
+  (reset! current (:name (meta (:var m))))
+  (reset! started (System/nanoTime)))
+(defmethod test/report :end-test-var [m]
+  (let [ms (elapsed-ms @started)]
+    (when (<= 1000 ms) (swap! slow assoc (name (:name (meta (:var m)))) ms))))
 (defmethod test/report :fail [m]
   (test/inc-report-counter :fail) (note! (pr-str (:expected m))))
 (defmethod test/report :error [{:keys [actual]}]
@@ -28,24 +41,27 @@
 
 (defn test-namespace [n]
   (reset! failures {})
+  (reset! slow {})
   (reset! current nil)
   (try
-    (require n)
-    (let [selected? #(let [m (meta %)] (and (:test m) (not (:perf m)) (not (:statistical m))))]
+    (let [since (System/nanoTime)
+          _ (require n)
+          load-ms (elapsed-ms since)
+          selected? #(let [m (meta %)] (and (:test m) (not (:perf m)) (not (:statistical m))))]
       (binding [test/*report-counters* (ref test/*initial-report-counters*)]
         (reset! counters test/*report-counters*)
         (test/test-vars (filter selected? (vals (ns-interns n))))
         (assoc (select-keys @test/*report-counters* [:test :pass :fail :error])
-               :failures @failures)))
+               :load-ms load-ms :slow @slow :failures @failures)))
     (catch Throwable e
       {:failures {"load" [1 (short-text (str (ex-message e) " " (some-> e ex-cause ex-message)))]}})))
 
 (defn run [in out]
   (doseq [n (map symbol (str/split-lines (slurp in)))]
     (spit out (str (pr-str {:start n}) "\n") :append true)
-    (let [started (System/nanoTime)
+    (let [since (System/nanoTime)
           result (test-namespace n)]
-      (spit out (str (pr-str (assoc result :ns n :seconds (quot (- (System/nanoTime) started) 1000000000))) "\n")
+      (spit out (str (pr-str (assoc result :ns n :seconds (quot (elapsed-ms since) 1000))) "\n")
             :append true))))
 
 (defn root-namespaces [known]
@@ -56,6 +72,26 @@
          (map #(-> % (subs 5 (- (count %) 4)) (str/replace "/" ".") (str/replace "_" "-") symbol))
          (remove skipped)
          sort)))
+
+;; A namespace is slow from three seconds of its own, without what it loads.
+(defn slow-seconds [out]
+  (with-open [r (io/reader out)]
+    (into (sorted-map)
+          (for [{n :ns :keys [seconds load-ms]} (map edn/read-string (line-seq r))
+                :let [own (when n (- seconds (quot (or load-ms 0) 1000)))]
+                :when (and n (<= 3 own))]
+            [n own]))))
+
+(defn plan [in seconds n prefix]
+  (let [seconds (edn/read-string (slurp seconds))
+        cost #(get seconds % 1)
+        parts (reduce (fn [parts nspace]
+                        (let [i (apply min-key #(first (parts %)) (range (count parts)))]
+                          (update parts i (fn [[total ns]] [(+ total (cost nspace)) (conj ns nspace)]))))
+                      (vec (repeat n [0 []]))
+                      (sort-by (juxt (comp - cost) str) (map symbol (str/split-lines (slurp in)))))]
+    (dotimes [i n]
+      (spit (str prefix (inc i)) (str/join (map #(str % "\n") (sort (second (parts i)))))))))
 
 (defn compare-known [known out]
   (let [known (into {} (for [{:keys [tests]} (edn/read-string (slurp known)) [n vars] tests, v vars]
@@ -74,9 +110,13 @@
     (doseq [[n v] (sort-by str gone)] (println "PASSES, delete it from the list unless this host is the reason:" n v))
     (if (seq new) 1 0)))
 
-(let [[command a b] *command-line-args*
+(let [[command a b c d] *command-line-args*
       code (case command
              "list" (do (run! println (root-namespaces a)) 0)
+             "quick" (do (run! println (remove (edn/read-string (slurp b)) (root-namespaces a))) 0)
+             "plan" (do (plan a b (parse-long c) d) 0)
+             "seconds" (do (println ";; Seconds of the slow root test namespaces, from bin/check-roots.")
+                           (pprint/pprint (slow-seconds a)) 0)
              "run" (do (run a b) 0)
              "compare" (compare-known a b))]
   (shutdown-agents)
