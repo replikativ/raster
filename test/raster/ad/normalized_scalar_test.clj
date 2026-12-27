@@ -155,20 +155,25 @@
   (let [bundle (:raster.ad/normalized-bundle
                 (meta (reverse/value+grad #'public/square :representation :normalized-scalar)))
         linear (:linear bundle)
-        facts (soac/facts linear)
-        [eq & more] (soac/equations linear)
-        {:keys [lambda]} (soac/operation-parts eq)
-        [_ _ [_ _ [expression]]] lambda
-        changed (vary-meta expression assoc :raster.op/original 'user/unknown-op)
-        changed-eq (assoc (vec eq) 3
-                         (assoc (vec (nth eq 3)) 3
-                                (soac/lambda-form (:parameters (soac/lambda-parts lambda)) [changed])))
-        changed-linear (soac/make facts (into [(apply list changed-eq)] more) (soac/outputs linear))]
+        equations (vec (soac/equations linear))
+        ;; The program with equation n as the call of an operation nobody knows.
+        changed-linear
+        (fn [n]
+          (let [eq (nth equations n)
+                {:keys [lambda]} (soac/operation-parts eq)
+                [_ _ [_ _ [expression]]] lambda
+                changed (vary-meta expression assoc :raster.op/original 'user/unknown-op)
+                changed-eq (assoc (vec eq) 3
+                                  (assoc (vec (nth eq 3)) 3
+                                         (soac/lambda-form (:parameters (soac/lambda-parts lambda)) [changed])))]
+            (soac/make (soac/facts linear) (assoc equations n (apply list changed-eq)) (soac/outputs linear))))]
     (is (identical? bundle (normalized/validate! bundle)))
     (is (= :ad-normalized-linear-interface
            (reason #(normalized/jvp-body (assoc bundle :residuals [])))))
-    (is (= :ad-normalized-certificate
-           (reason #(normalized/jvp-body (assoc bundle :linear changed-linear)))))
+    ;; The first equation calls a method, whose operation is only in its metadata,
+    ;; and the third the sum of two contributions by its name.
+    (is (= [:ad-normalized-operation :ad-normalized-certificate]
+           (mapv (fn [n] (reason #(normalized/jvp-body (assoc bundle :linear (changed-linear n))))) [0 2])))
     (is (= :ad-normalized-stale-rules
            (reason #(normalized/value+grad-body (update bundle :template-revision dec)))))
     (is (= :ad-normalized-certificate

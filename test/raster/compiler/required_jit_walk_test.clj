@@ -78,7 +78,7 @@
   (with-source-var
     (fn [v ns']
       (let [seen (atom [])]
-        (with-redefs [core/jit-walk-with-tc (fn [_ _ _ _ defining-ns]
+        (with-redefs [core/jit-walk-with-tc (fn [_ _ _ _ defining-ns _]
                                              (swap! seen conj defining-ns) '[x])]
           (is (= '[x] (core/ensure-walked-body! v)))
           (is (= [ns'] @seen))

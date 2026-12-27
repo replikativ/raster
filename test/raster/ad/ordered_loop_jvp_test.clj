@@ -77,7 +77,7 @@
                               {:raster.type/tag 'double})
         loop-form (list 'loop* [idx 0 acc x]
                         (list 'if '(< i 2) (list 'recur '(inc i) expression) expression))
-        [dt bindings] (#'jvp/fold-double-ordered-loop {'x 'dx 'i 'di} result loop-form 'double)
+        [dt bindings] (#'jvp/fold-ordered-loop {'x 'dx 'i 'di} result loop-form 'double)
         run (eval (list 'fn '[x dx di] (list 'let* bindings [result dt])))]
     (is (= [13.0 2.0] (run 10.0 2.0 1000.0)))
     (is (= [13.0 2.0] (run 10.0 2.0 -500.0)))))

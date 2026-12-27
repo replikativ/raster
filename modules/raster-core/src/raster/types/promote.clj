@@ -75,7 +75,9 @@
 ;; Widening conversions
 (deftm convert [t :- TDouble, x :- Long] :- Double (double x))
 (deftm convert [t :- TDouble, x :- Float] :- Double (double x))
+(deftm convert [t :- TDouble, x :- Integer] :- Double (double x))
 (deftm convert [t :- TDouble, x :- Number] :- Double (.doubleValue ^Number x))
+(deftm convert [t :- TLong, x :- Integer] :- Long (long x))
 (deftm convert [t :- TLong, x :- Number] :- Long (.longValue ^Number x))
 
 ;; Float conversions

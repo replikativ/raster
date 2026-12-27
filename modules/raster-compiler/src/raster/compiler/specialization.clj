@@ -26,31 +26,18 @@
   (dtype/infer-dtype-from-tags (:raster.core/deftm-tags (meta resolved-var))))
 
 (defn walk-body-with-tc
-  "Walk a deftm body with TC type inference. Used at compilation time
-  (compile-aot, lazy JIT) when concrete types are known.
-  Uses build-param-type-env — single source of truth for type-env.
-
-  `element-dtype` (:float/:double, or nil) is the dtype this body is
-  monomorphized to — threaded to the walker so CONTEXTUAL literal typing
-  narrows untyped floating literals (e.g. a `0.0` loop-accumulator init in a
-  float body → float, not double). ALL monomorphized walk seams must thread
-  it: the definition-time specialization walk (core.clj parametric-specialize!)
-  and the post-AD pe-rewalk (rewalk.clj) already do; omitting it HERE walked
-  float bodies with double accumulator/loop tags that downstream passes then
-  stamped onto loop* forms — silent double/float divergence inside one compile
-  (the GPU emitters' `WARN loop-value-ctype` firings)."
-  [body params tags annotations source-ns element-dtype]
+  "Check and walk the source of a method, with its parameters, their dispatch
+  tags and annotations, and the tag of its declared result or nil. Used at
+  compilation time (compile-aot), when concrete types are known.
+  Uses build-param-type-env — single source of truth for type-env."
+  [body params tags annotations source-ns return-tag]
   (frontend/walk-source body params annotations
-                        {:label '<compile> :source-ns source-ns
-                         :type-env (inf/build-param-type-env params tags annotations)
-                         :element-dtype element-dtype}))
+                        {:source-ns source-ns :tags tags :ret return-tag
+                         :type-env (inf/build-param-type-env params tags annotations)}))
 
 (defn get-walked-body [f-var & [dtype]]
   (let [resolved (or (resolve-deftm-var f-var dtype) f-var)
         m (meta resolved)]
-    ;; Always re-walk with TC at compilation time for best type inference.
-    ;; The definition-time walked body (without TC) is used for interpreted
-    ;; dispatch; at compile-aot time we want TC binding tags.
     (or (when-let [raw-body (or (:raster.core/deftm-source-body m)
                                 (:raster.core/deftm-raw-body m))]
           (let [params (:raster.core/deftm-params m)
@@ -60,15 +47,10 @@
                                 (when tags (mapv (fn [t] (if (= t 'Object) nil t)) tags)))
                 src-ns-sym (:raster.core/deftm-source-ns m)
                 src-ns (when src-ns-sym (try (the-ns src-ns-sym) (catch Exception _ *ns*)))
-                ;; Element dtype of the body actually walked: the requested
-                ;; dtype, else the RESOLVED var's own FP tags (a float
-                ;; specialization resolved without an explicit :dtype is still
-                ;; a float body). Same effective-dtype rule the pass pipeline
-                ;; (pe-rewalk) applies to its re-walks of this body.
-                element-dtype (or dtype (infer-dtype resolved))
                 ;; Available source is authoritative. A failed fresh walk is a compiler failure,
                 ;; not permission to execute a stale definition-time body with older type facts.
-                walked (walk-body-with-tc (vec raw-body) params tags annotations src-ns element-dtype)]
+                walked (walk-body-with-tc (vec raw-body) params tags annotations src-ns
+                                          (:raster.core/return-tag m))]
             ;; SSA-normalize let* rebindings (seeded with the params) BEFORE the
             ;; pass pipeline: a rebinding like `x = (alloc-op x)` otherwise
             ;; conflates the op's input and freshly-allocated output buffer in
@@ -79,7 +61,6 @@
               (let [param-syms (map #(if (symbol? %) (symbol (name %)) %) params)]
                 (mapv #(util/uniquify-rebindings param-syms %) walked)))))
         ;; Legacy source-less metadata: use a pre-walked body only when no source was available.
-        (:raster.core/deftm-walked-body-typed m)
         (:raster.core/deftm-walked-body m)
         (rcore/ensure-walked-body! resolved)
         (throw (ex-info "Var has no deftm walked body or raw body" {:var f-var})))))

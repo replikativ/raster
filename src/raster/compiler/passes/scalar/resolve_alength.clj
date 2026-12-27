@@ -11,55 +11,34 @@
   If mem-merge later resizes the physical buffer, (alength result) would
   return the wrong value. This pass resolves such alength calls to the
   original size-expr, decoupling iteration counts from physical buffer
-  sizes.
+  sizes. A size that may give another number or have an effect when it is
+  evaluated again is not copied.
 
   This is semantics-preserving: (alength (double-array k)) == k by
   definition. We're just making this explicit via partial evaluation."
-  (:require [clojure.string]
-            [raster.compiler.core.op-descriptor :as descriptor]
+  (:require [raster.compiler.core.op-descriptor :as descriptor]
+            [raster.compiler.core.types :as types]
             [raster.compiler.core.util :as util]
-            [raster.compiler.ir.form :as form]))
+            [raster.compiler.ir.form :as form]
+            [raster.compiler.passes.scalar.effects :as effects]))
 
 ;; ================================================================
 ;; Allocation detection
 ;; ================================================================
 
-(defn- clone-op?
-  "True if sym is a clone-like allocation: (aclone source-array).
-  Clone ops take an array (not a size) as argument."
-  [sym]
-  (and (symbol? sym)
-       (let [base (let [n (name sym)
-                        idx (clojure.string/index-of n "_m_")]
-                    (if idx (subs n 0 (int idx)) n))]
-         (= base "aclone"))))
-
 (defn- alloc-size
-  "Extract the size expression from an array allocation.
-   (double-array size) → size
-   (zeros-like ref size) → size (last arg is the size)
-   (.invk zeros-like_m_...-impl ref size) → size (devirtualized form)
-   (aclone source) → (clojure.core/alength source) — clone takes array, not size
-   Returns nil for non-alloc expressions."
-  [expr]
-  (let [op-sym (form/effective-op expr)
-        args (form/effective-args expr)
-        argc (count args)]
-    (when (and (symbol? op-sym)
-               (descriptor/alloc-op? op-sym)
-               (pos? argc))
-      (cond
-        ;; Clone-like: (aclone source-array) — size is (alength source)
-        (and (= 1 argc) (clone-op? op-sym))
-        (list 'clojure.core/alength (first args))
-
-        ;; Standard 1-arg: (double-array size) → size
-        (= 1 argc)
-        (first args)
-
-        ;; Multi-arg: (zeros-like ref size) — size is the last arg
-        :else
-        (last args)))))
+  "The length of the array that an allocation bound to `sym` makes, as a `long`
+  that has the same number wherever it is written. The compiler makes a hoistable
+  buffer with its size. nil for any other expression, and for an allocation whose
+  size is not evaluated a second time: mem-merge does not resize that one."
+  [sym expr tags]
+  (let [size (effects/allocated-length expr tags)
+        [argument & more] (when (descriptor/alloc-op? (form/effective-op expr)) (form/effective-args expr))]
+    (cond (and size (= 'int (effects/integer-tag size tags))) (list 'clojure.core/long size)
+          size size
+          (and (:raster.buffer/hoistable (meta sym)) (nil? more) (symbol? argument)
+               (nil? (or (types/sym-type-tag argument) (get tags argument))))
+          argument)))
 
 ;; ================================================================
 ;; Alias tracking
@@ -131,6 +110,20 @@
 
     :else expr))
 
+(defn- returned-names
+  "The names whose values `expression` returns, [nil] for one that returns
+  anything else. A branch that jumps or throws returns none."
+  [expression]
+  (if-not (seq? expression)
+    [(when (symbol? expression) expression)]
+    (let [[head & arguments] expression]
+      (cond (or (form/binding-form? expression) (form/loop-head? head))
+            (let [bound (set (take-nth 2 (first arguments)))]
+              (map #(when-not (bound %) %) (returned-names (last arguments))))
+            (= 'if head) (if (= 3 (count arguments)) (mapcat returned-names (rest arguments)) [nil])
+            (contains? '#{recur throw} head) []
+            :else [nil]))))
+
 ;; ================================================================
 ;; Main pass
 ;; ================================================================
@@ -144,14 +137,18 @@
      record {result → size-expr} (result aliases buf via into-variant pattern)
   3. Replace all (alength sym) where sym is in the size-map with the size-expr
 
+  `tags` has the dispatch tags of the free names.
+
   Returns {:form new-form :stats {:resolved N}}"
-  [form]
+  ([form] (resolve-alength-pass form {}))
+  ([form tags]
   (if-not (and (seq? form) (form/binding-form? form))
     {:form form :stats {:resolved 0}}
     (let [[let-sym bindings-vec & body-exprs] form
           pairs (vec (partition 2 bindings-vec))
           ;; Forward pass: build size map and rewrite simultaneously
           size-map (atom {})
+          tags (into (or tags {}) (keep (fn [[sym]] (when-let [tag (types/sym-type-tag sym)] [sym tag]))) pairs)
           resolved-count (atom 0)
 
           new-pairs
@@ -167,7 +164,7 @@
                 ;; mem-merge can resize any buffer, so all alength calls on
                 ;; locally-allocated arrays must be resolved to the original
                 ;; size expression before mem-merge runs.
-               (when-let [size (alloc-size init')]
+               (when-let [size (alloc-size sym init' tags)]
                  (swap! size-map assoc sym size))
 
                 ;; Track aliases: sym = known-size-sym (direct alias).
@@ -212,27 +209,14 @@
 
                 ;; Track loop/let return aliases: sym = (let* [...] (loop* [...]
                 ;; (if ... (recur ...) buf))). When the expanded par/map! loop
-                ;; returns the output buffer, sym aliases that buffer.
+                ;; returns the output buffer, sym aliases that buffer. Buffers that
+                ;; different branches return have to have one size.
                 ;; Skip if sym already has a known size to avoid overwriting.
                (when (and (not (contains? @size-map sym))
                           (seq? init'))
-                 (letfn [(extract-return [e]
-                           (cond
-                             (symbol? e) e
-                             (not (seq? e)) nil
-                             ;; let*/let: return is the last body expr
-                             (form/binding-form? e) (extract-return (last e))
-                             ;; loop*: return is the last body expr (the if)
-                             (= 'loop* (first e)) (extract-return (last e))
-                             ;; if: the else branch is the non-recur return
-                             (= 'if (first e))
-                             (let [branches (rest (rest e)) ;; then, else
-                                   else-branch (second branches)]
-                               (extract-return else-branch))
-                             :else nil))]
-                   (when-let [return-sym (extract-return init')]
-                     (when (contains? @size-map return-sym)
-                       (swap! size-map assoc sym (get @size-map return-sym))))))
+                 (let [sizes (set (map @size-map (returned-names init')))]
+                   (when (and (= 1 (count sizes)) (first sizes))
+                     (swap! size-map assoc sym (first sizes)))))
 
                [sym init']))
            pairs)
@@ -244,4 +228,4 @@
 
           new-bindings (vec (mapcat identity new-pairs))]
       {:form (list* let-sym new-bindings new-body)
-       :stats {:resolved @resolved-count}})))
+       :stats {:resolved @resolved-count}}))))

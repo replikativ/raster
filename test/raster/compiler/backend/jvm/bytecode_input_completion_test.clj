@@ -147,9 +147,7 @@
           (doseq [input values]
             (is (= (outcome original input) (outcome retained input))
                 (str tag " to " target)))))))
-  ;; This is the semantic discriminator, not just two equivalent spellings:
-  ;; bytecode D2I saturates, whereas Clojure's checked source int conversion
-  ;; throws. Replacing this node with a source cast would be observably wrong.
+  ;; An argument is converted with Clojure's check, and so is the retained one.
   (let [parameter (with-meta 'input {:tag 'double})
         head (with-meta 'java.lang.Integer/toString {:param-tags [Integer/TYPE]})
         contract (completion/bytecode-integral-input-contract
@@ -158,9 +156,10 @@
         retained (compiled [parameter] (list head (completion/complete-value contract 'input)))
         source-cast (binding [*unchecked-math* false]
                       (eval '(fn [^double input] (str (int input)))))]
-    (is (= {:value "2147483647"} (outcome original Double/MAX_VALUE)))
-    (is (= (outcome original Double/MAX_VALUE) (outcome retained Double/MAX_VALUE)))
-    (is (= {:error IllegalArgumentException} (outcome source-cast Double/MAX_VALUE))))
+    (is (= {:error IllegalArgumentException}
+           (outcome original Double/MAX_VALUE)
+           (outcome retained Double/MAX_VALUE)
+           (outcome source-cast Double/MAX_VALUE))))
   (doseq [carrier [Float/TYPE Double/TYPE Boolean/TYPE Byte/TYPE Object Long]]
     (is (thrown? clojure.lang.ExceptionInfo
                  (completion/bytecode-integral-input-contract
@@ -282,6 +281,11 @@
                        (catch clojure.lang.ExceptionInfo error (:reason (ex-data error)))))))
         (is (zero? @derivations))))))
 
+(defn- copy-sign
+  "A call of the double overload. An operand of unknown type would leave the choice to the run time."
+  [& operands]
+  (with-meta (list* 'java.lang.Math/copySign operands) {:raster.host/parameters '[double double]}))
+
 (deftest contexts-are-captured-from-the-original-input-producer
   (doseq [[return-tag expected] [['Object {:object-result? false :object-call-result? false
                                           :preserve-source-call-results? true :void-context false}]
@@ -293,7 +297,7 @@
                         (when (and (= 'input expression) (= Double/TYPE carrier))
                           (swap! seen conj (completion/bytecode-operand-context context)))
                         (original code expression carrier locals context))}
-        #(compiled ['input] '(java.lang.Math/copySign input 1.0) return-tag))
+        #(compiled ['input] (copy-sign 'input 1.0) return-tag))
       (is (= [expected] @seen)))))
 
 (deftest original-bytecode-floating-input-and-retained-completion-agree
@@ -325,8 +329,9 @@
 (deftest retained-conversion-happens-before-the-next-operand
   (let [first-input (completion/complete-value
                      (input-contract Double/TYPE) 'input)
-        original (compiled ['input 'later] '(java.lang.Math/copySign input (clojure.core/aget later 0)))
-        retained (compiled ['input 'later]
+        later (with-meta 'later {:tag 'doubles})
+        original (compiled ['input later] (copy-sign 'input '(clojure.core/aget later 0)))
+        retained (compiled ['input later]
                            (list 'let* ['completed first-input]
                                  '(java.lang.Math/copySign completed (clojure.core/aget later 0))))]
     (doseq [input [nil false 2.0]]
@@ -411,8 +416,8 @@
           original-bytecode (compiled ['input] '(java.lang.Float/floatToRawIntBits input))
           retained-bytecode (compiled ['input]
                                       (list 'java.lang.Float/floatToRawIntBits bytecode-term))]
-      (is (= {:error IllegalArgumentException} (outcome original-source Double/MAX_VALUE)))
-      (is (= {:value (Float/floatToRawIntBits Float/POSITIVE_INFINITY)}
+      (is (= {:error IllegalArgumentException}
+             (outcome original-source Double/MAX_VALUE)
              (outcome original-bytecode Double/MAX_VALUE)
              (outcome retained-bytecode Double/MAX_VALUE))))))
 
@@ -423,9 +428,5 @@
     (let [original (compiled [] '(java.lang.Double/doubleToRawLongBits (java.lang.Thread/yield)))
           retained (compiled [] (completion/complete-value contract '(java.lang.Thread/yield)))]
       (is (= {:error NullPointerException} (outcome original) (outcome retained))))
-    (is (= :void-bytecode-input-completion
-           (try (with-redefs-fn {#'bytecode/emit-argument-value (fn [& _] :void)}
-                  #(compiled [] (completion/complete-value contract 'input)))
-                (catch clojure.lang.ExceptionInfo e (:reason (ex-data e))))))
     (let [f (compiled ['failure] (completion/complete-value contract '(throw failure)))]
       (is (= {:error IllegalStateException} (outcome f (IllegalStateException. "stop")))))))

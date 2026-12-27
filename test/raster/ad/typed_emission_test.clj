@@ -318,8 +318,11 @@
   (testing "dl/nn rms-norm: float primals ⇒ float-tagged dx/dw at mint"
     (let [[pairs grad-syms]
           (instantiate 'raster.dl.nn/rms-norm
+                       ;; A call has the type of the method its operands select,
+                       ;; so the scalars are typed as well.
                        [(tagged 'x0 'floats) (tagged 'w0 'floats)
-                        'rows0 'feat0 'eps0 'go0]
+                        (tagged 'rows0 'long) (tagged 'feat0 'long)
+                        (tagged 'eps0 'double) (tagged 'go0 'double)]
                        nil (tagged 'dy0 'floats))]
       (is (= '[floats floats nil nil nil nil] (mapv tag-of grad-syms)))
       (is (every? (fn [[s rhs]] (and (= 'floats (tag-of s))

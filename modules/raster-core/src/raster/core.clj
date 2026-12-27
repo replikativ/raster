@@ -47,9 +47,9 @@
   (:require [clojure.string :as str]
             [raster.compiler.core.types :as types]
             [raster.compiler.core.dispatch :as dispatch]
+            [raster.compiler.core.dispatch-errors :as errors]
             [raster.compiler.core.frontend :as frontend]
             [raster.compiler.core.inference :as inf]
-            [raster.compiler.core.dtype :as dtype]
             [raster.compiler.core.util :as util]
             [raster.compiler.core.specialize :as specialize]
             [raster.compiler.backend.jvm.valhalla :as valhalla]
@@ -184,12 +184,11 @@
        ~@all-refs)))
 
 (defn- build-walker-type-env
-  "Build a unified type-env from deftm/ftm parameter annotations.
-  Delegates to inference/build-param-type-env — single source of truth
-  for param→type-env construction."
-  [params annotations]
-  (let [tags (types/extract-tags params annotations)]
-    (inf/build-param-type-env params tags annotations)))
+  "The parameter environment of the walker. With `:signatures? false` the
+  signatures of function parameters are left out."
+  [params annotations & {:keys [signatures?] :or {signatures? true}}]
+  (let [env (inf/build-param-type-env params (types/extract-tags params annotations) annotations)]
+    (if signatures? env (update-vals env #(dissoc % :fn-info)))))
 
 (defn- validate-annotations!
   "Warn about type annotations that don't resolve to known types."
@@ -213,89 +212,38 @@
                       "' on param '" param "' cannot be resolved. "
                       "Will dispatch as Object."))))))
 
-(defn- prepare-typed-body
-  "Shared preparation for deftm/ftm/defn*: parse annotations, validate,
-   build type-env, walk body. Returns a map with all intermediate results.
-
-   opts:
-     :validate?     — warn on unresolvable annotations (default true)
-     :fn-label      — label for validation warnings (e.g. \"deftm foo\")
-     :defer-walk?   — skip walking for typed functions (Julia model)
-     :simplify?     — apply simplifier to walked body"
-  [param-vec ret-args opts]
-  (let [{:keys [validate? fn-label defer-walk? simplify?]
-         :or {validate? true defer-walk? false simplify? *simplify?*}} opts
-        ;; Parse return type and body from ret-args
-        ;; Return type: inline `:- Ret` after the arg vector, else metadata
-        ;; `^{:- Ret}` on the arg vector itself (mirrors Clojure's ^long [x]).
-        [ret-type body] (if (= :- (first ret-args))
+(defn- parse-method
+  "The signature and body of a method written as a parameter vector followed by
+  `ret-args`: an optional `:- Ret` and the body. Without `:- Ret` the result
+  type is that of the metadata `^{:- Ret}` on the vector. `:interface` is the
+  typed interface that the method implements."
+  [param-vec ret-args fn-label]
+  (let [[ret-type body] (if (= :- (first ret-args))
                           [(second ret-args) (nnext ret-args)]
                           [(types/meta-type-annotation param-vec) ret-args])
-        ;; Parse typed params
         {:keys [params annotations]} (types/parse-typed-params param-vec)
-        tags (types/extract-tags params annotations)
-        ret-tag (when ret-type (types/annotation->tag ret-type nil))
-        ;; Determine generate-typed? early (needed for defer-walk? decision)
-        generate-typed? (types/has-primitive-annotations? annotations ret-type)
-        ;; Julia model: skip walking for typed deftm — walk happens at JIT time
-        skip-walk? (and defer-walk? generate-typed?)
-        ;; The walker infers from the structure here. Compilation asks Typed
-        ;; Clojure later.
-        analyzed (when-not skip-walk?
-                   (frontend/analyze-source body params annotations {:check? false}))
-        ;; Validate
-        _ (when validate?
-            (validate-annotations! (or fn-label "deftm") params tags))
-        ;; Build hinted params (for IFn defn path)
-        hinted-params (types/build-hinted-params params annotations)
-        hinted-params (if-let [ret-hint (if (> (count params) 4)
-                                          (types/annotation->hint ret-type)
-                                          (types/annotation->return-hint ret-type))]
-                        (vary-meta hinted-params assoc :tag ret-hint)
-                        hinted-params)
-        ;; Build type-env
-        full-type-env (build-walker-type-env params annotations)
-        plain-type-env (reduce-kv (fn [m s rec] (assoc m s (dissoc rec :fn-info))) {} full-type-env)
-        walk (fn [type-env]
-               (cond->> (frontend/walk-analyzed analyzed type-env)
-                 simplify? (mapv simplify-form)))
-        ;; The IFn path
-        walked-body (when analyzed (walk plain-type-env))
-        ;; The typed .invk path, with the signatures of function parameters
-        has-fn-params? (some :fn-info (vals full-type-env))
-        walked-body-typed (when (and analyzed has-fn-params?) (walk full-type-env))
-        ;; Typed interface info
-        typed-iface-info (when generate-typed?
-                           (let [prim-tags (mapv #(types/annotation->tag %1 %2) annotations params)]
-                             (types/ensure-fn-interface! prim-tags)))
-        prim-hinted-params (when generate-typed?
-                             (types/build-prim-hinted-params params annotations))]
-    {:params params
-     :annotations annotations
-     :tags tags
-     :ret-type ret-type
-     :ret-tag ret-tag
-     :body body
-     :hinted-params hinted-params
-     :full-type-env full-type-env
-     :plain-type-env plain-type-env
-     :walked-body walked-body
-     :has-fn-params? has-fn-params?
-     :walked-body-typed walked-body-typed
-     :generate-typed? generate-typed?
-     :typed-iface-info typed-iface-info
-     :typed-iface-name (when typed-iface-info (:iface-name typed-iface-info))
-     :prim-hinted-params prim-hinted-params}))
+        tags (types/extract-tags params annotations)]
+    (validate-annotations! fn-label params tags)
+    {:params params :annotations annotations :tags tags :body body
+     :ret-tag (when ret-type (types/annotation->tag ret-type nil))
+     :interface (types/ensure-fn-interface! tags)}))
+
+(defn- walk-ftm
+  "The `:walked` body of a parsed `ftm` and the `:source` it was made from, with
+  its macros expanded. `locals` are the names around it, of which no type is
+  known. `source` is given where the body is part of a checked source."
+  [{:keys [params annotations tags ret-tag body]} locals source]
+  (let [locals (vec (remove (set params) locals))
+        analyzed (frontend/analyze-source body (into params locals) annotations
+                                          {:tags (into tags (map (constantly 'Object)) locals)
+                                           :ret ret-tag :check? (nil? source)})]
+    {:walked (cond->> (frontend/walk-analyzed analyzed (build-walker-type-env params annotations :signatures? false))
+               *simplify?* (mapv simplify-form))
+     :source (or source @(:expansion analyzed))}))
 
 ;; ================================================================
 ;; Bytecode-compiled typed impls (opt-in, lazy-loaded)
 ;; ================================================================
-
-(def ^:dynamic *compile-deftm-bytecode?*
-  "When true, deftm typed-impls are lazily compiled with Raster's bytecode
-  compiler on first invocation (Julia-style JIT). The compiled impl replaces
-  the Clojure deftype via var swap."
-  true)
 
 (def ^:dynamic *jit-silent-fallback?*
   "When false (default), bytecode compilation errors are thrown instead of
@@ -303,15 +251,14 @@
   false)
 
 (clojure.core/defn ^:no-doc jit-walk-with-tc
-  "Walk body with TC binding tags for JIT compilation.
+  "Check and walk the source of a method for JIT compilation.
   Julia model: type inference + devirtualization happens at first invocation,
-  not at definition time. This gives TC-quality code in the JIT path."
-  [source-body params tags annotations source-ns]
+  not at definition time."
+  [source-body params tags annotations source-ns return-tag]
   (binding [*ns* (or source-ns *ns*)]
     (frontend/walk-source source-body params annotations
-                          {:label '<jit> :source-ns *ns*
-                           :type-env (build-walker-type-env params annotations)
-                           :element-dtype (dtype/infer-dtype-from-tags tags)})))
+                          {:source-ns *ns* :tags tags :ret return-tag
+                           :type-env (build-walker-type-env params annotations)})))
 
 (def ^:dynamic *jit-simd?*
   "Opt-in: vectorize par/map and par/reduce in the lazy-JIT bytecode upgrade via
@@ -398,8 +345,7 @@
 
 (clojure.core/defn ^:no-doc do-bytecode-upgrade!
   "Compile a deftm body to bytecode and swap the -impl var.
-  Julia model: re-walks from source body with TC at JIT time for
-  TC-quality devirtualization. Required source walking must succeed before
+  Julia model: checks and walks the source body at JIT time. Required source walking must succeed before
   optional bytecode compilation; never uses a stale body after a failed walk."
   [impl-var mangled-sym params tags return-tag walked-body source-ns typed-iface-name
    & {:keys [annotations source-body]}]
@@ -416,7 +362,7 @@
                                       :source-body source-body :source-ns source-ns
                                       :typed-interface typed-iface-name :return-tag return-tag})
             fresh-body (if (and source-body annotations)
-                         (jit-walk-with-tc (vec source-body) params tags annotations source-ns)
+                         (jit-walk-with-tc (vec source-body) params tags annotations source-ns return-tag)
                          walked-body)]
         (try
         (let [;; Publish the genuine source-walk cache before emission captures
@@ -432,7 +378,6 @@
                                    metadata
                                    (assoc metadata ::deftm-walked-body (vec fresh-body)))))
                   (me/assert-source-entry-current! source-entry))
-              ;; Re-walk from source body with TC for better devirtualization
               effective-body fresh-body
               ;; Use the same retained AD program as AOT, without expanding ordinary
               ;; helper boundaries or rewalking its typed conversions. Lazy resolution
@@ -623,10 +568,10 @@
 (declare resolve-deftm-var)
 
 (clojure.core/defn ^:no-doc ensure-walked-body!
-  "Lazily walk a deftm var's source body with TC. Returns walked body.
+  "Lazily check and walk a deftm var's source body. Returns walked body.
   Julia model: walking is deferred to first use. If the var already has
   a walked body, returns it immediately. Otherwise walks from source body
-  with TC binding tags and caches the result on the var metadata.
+  and caches the result on the var metadata.
   Thread-safe via double-checked locking per var.
 
   Resolve-FIRST: the walked body lives on the backing (mangled) impl var, but
@@ -659,7 +604,8 @@
                                                (::deftm-params m)
                                                (::deftm-tags m)
                                                (::deftm-annotations m)
-                                               source-ns)]
+                                               source-ns
+                                               (::return-tag m))]
                   (alter-meta! v assoc ::deftm-walked-body (vec walked))
                   (vec walked))))))))
 
@@ -703,8 +649,12 @@
                 type-env (reduce-kv (fn [m s t] (assoc m s {:tag t})) {} flat-env)
                 ;; The body is closed to the core (let*/loop*/case*...) like every
                 ;; other walked body, as the readers of ::deftm-walked-body expect.
-                walked (try (frontend/walk-source (vec body) clean-params nil {:type-env type-env})
-                            (catch Exception _e nil))]
+                walked (try (frontend/walk-source (vec body) clean-params nil
+                                                  {:type-env type-env :tags tags
+                                                   :ret ('#{double long} (:tag (meta params)))})
+                            (catch Exception e
+                              ;; What the walker refuses has no body to inline.
+                              (util/rethrow-compiler-invariant! e)))]
             [params body tags clean-params walked]))]
     ;; Build the defn form + metadata attachment
     (let [defn-form (cond
@@ -901,66 +851,31 @@
       (let [param-vec (first rest-args)
             _ (assert (vector? param-vec)
                       (str "deftm requires a parameter vector, got: " (pr-str (first rest-args))))
-        ;; Shared preparation: parse, validate, walk (deferred for typed deftm)
-            prep (prepare-typed-body param-vec (rest rest-args)
-                                     {:fn-label (str "deftm " fn-name)
-                                      :defer-walk? true})
-            {:keys [params annotations tags ret-type ret-tag body
-                    hinted-params walked-body walked-body-typed has-fn-params?
-                    generate-typed? typed-iface-name prim-hinted-params]} prep
+            {:keys [params annotations tags ret-tag body interface]}
+            (parse-method param-vec (rest rest-args) (str "deftm " fn-name))
+            {:keys [iface-name param-tags]} interface
             simple-name (if (qualified-symbol? fn-name) (symbol (name fn-name)) fn-name)
             mangled (types/mangle simple-name tags)
+            impl (symbol (str mangled "-impl"))
+            impl-type (symbol (str mangled "_Impl"))
+            qualified-impl (symbol (str (ns-name *ns*)) (str impl))
             ;; A macro expansion may be evaluated after another expansion of the
             ;; same name. Both emitted code and producer evidence must retain
             ;; THIS declaration's bodies, not a name-keyed replacement.
             body-registry-key (str (ns-name *ns*) "/" (gensym (str mangled "__")))
-        ;; Add prim return hint to prim-hinted-params metadata
-            prim-hinted-params (when (and prim-hinted-params ret-tag)
-                                 (vary-meta prim-hinted-params assoc :tag
-                                            (types/annotation->prim-hint ret-type)))
-            prim-hinted-params (or prim-hinted-params
-                                   (when generate-typed?
-                                     (types/build-prim-hinted-params params annotations)))
-            mangled-impl-var (when generate-typed?
-                               (symbol (str mangled "-impl")))
-        ;; Collect (Fn ...) param indices and their expected interface names
-            fn-param-checks (when generate-typed?
-                              (keep-indexed
-                               (fn [i ann]
-                                 (when-let [info (when ann (types/annotation->fn-info ann))]
-                                   {:index i :iface-name (:iface-name info)}))
-                               annotations))]
-    ;; Store walked bodies in the registry at macro-expansion time.
-    ;; This avoids quoting large walked bodies into the compiled output,
-    ;; which would hit Clojure's 64KB method limit for functions with
-    ;; many expanded par forms (e.g. vern7-step! with 10 broadcast stages).
+            arguments (types/interface-params (repeatedly (count params) #(gensym "arg__")) param-tags)
+            fn-params? (some #(when % (types/annotation->fn-info %)) annotations)]
+        ;; The body goes into the registry when the macro expands. Quoted into
+        ;; the expansion, a large one would hit Clojure's 64KB method limit.
         (swap! walked-body-registry assoc body-registry-key
-               {:walked-body (when walked-body (vec walked-body))
-                :walked-body-typed (when walked-body-typed (vec walked-body-typed))
-                :lookups (source-lookups *ns* body)
+               {:lookups (source-lookups *ns* body)
                 :source-body (vec body)})
         `(do
-       ;; IFn backward-compat path (boxed). When the bytecode JIT is enabled,
-       ;; we only need a stub here — the real code is compiled by our bytecode
-       ;; backend (with method splitting) on first call. The walked body is
-       ;; stored in the registry for the JIT to retrieve.
-       ;; When JIT is disabled, we still need the Clojure-compiled defn as
-       ;; the actual implementation.
-           ~(if generate-typed?
-          ;; Typed path: stub defn triggers JIT on first boxed call, then
-          ;; delegates to the bytecode-compiled -impl. No walked body in
-          ;; Clojure compilation — avoids 64KB method limit entirely.
-              (let [args-sym (gensym "args__")
-                    impl-var-sym (symbol (str (ns-name *ns*)) (str mangled-impl-var))]
-                `(defn ~mangled ~@(when docstring [docstring])
-                   [~'& ~args-sym]
-                   (let [iv# (resolve '~impl-var-sym)]
-                     (apply (ready-implementation iv#) ~args-sym))))
-          ;; No typed interface (rare): must use Clojure-compiled defn
-              `(defn ~mangled ~@(when docstring [docstring]) ~hinted-params ~@walked-body))
-       ;; Populate metadata from walked-body-registry (stored at macro time).
-       ;; This avoids quoting large walked bodies as literals, which would
-       ;; hit Clojure's 64KB method limit for functions with many par forms.
+           ;; A plain call of the mangled name compiles the method on the first
+           ;; one and goes to its implementation.
+           (clojure.core/defn ~mangled ~@(when docstring [docstring])
+             [& args#]
+             (apply (ready-implementation (resolve '~qualified-impl)) args#))
            (let [reg# (walked-body-for ~body-registry-key)]
              (alter-meta! (var ~mangled) assoc
                           ::deftm true
@@ -971,8 +886,6 @@
                           ::deftm-source-ns '~(symbol (str *ns*))
                           ::deftm-source-body (:source-body reg#)
                           ::deftm-lookups (:lookups reg#)
-                          ::deftm-walked-body (:walked-body reg#)
-                          ::deftm-walked-body-typed (:walked-body-typed reg#)
                           :raster.compiler/host-only
                           ~(boolean (:raster.compiler/host-only (meta fn-name)))))
            ~(when ret-tag
@@ -980,76 +893,57 @@
                    (alter-meta! (var ~mangled) assoc ::return-tag '~ret-tag)))
            ;; Freeze source correspondence at definition, before any later
            ;; checker or JIT can observe a rebound root under the same name.
-           (let [reg# (walked-body-for ~body-registry-key)
-                 source# (var ~mangled)
+           (let [source# (var ~mangled)
                  lineage# (me/capture-source-entry
                            source# {:params '~params :tags '~tags
                                     :annotations '~annotations
                                     :return-tag '~(or ret-tag 'Object)
-                                    :source-body (:source-body reg#)
-                                    :source-ns *ns* :typed-interface '~typed-iface-name
-                                    :clojure-body (when-not ~generate-typed? (:walked-body reg#))})]
-             (alter-meta! source# assoc ~(if generate-typed? ::typed-source-entry ::clojure-source-entry)
-                          lineage#))
-           ~(when (seq fn-param-checks)
+                                    :source-body (:source-body (walked-body-for ~body-registry-key))
+                                    :source-ns *ns* :typed-interface '~iface-name})]
+             (alter-meta! source# assoc ::typed-source-entry lineage#))
+           ~(when fn-params?
               `(alter-meta! (var ~mangled) assoc ::has-fn-params true))
-           ~@(when generate-typed?
-           ;; Minimal deftype stub: implements the typed interface for .invk
-           ;; and IFn for boxed calls. On first call, triggers lazy JIT which
-           ;; replaces this with an optimized bytecode-compiled class.
-           ;; The .invk method delegates to the boxed defn (walked body) — only
-           ;; runs until JIT kicks in, typically on the very first call.
-               (let [this-sym (gensym "this__")
-                     invk-sym 'invk  ;; returns Object (interface contract)
-                     mangled-impl-type (symbol (str mangled "_Impl"))
-                     impl-var-sym (symbol (str (ns-name *ns*)) (str mangled-impl-var))
-                 ;; JIT trigger: check ::jit-spec, compile, swap
-                     jit-trigger `(when-let [iv# (resolve '~impl-var-sym)]
-                                    (ensure-bytecode-implementation! iv#))]
-                 [`(import ~typed-iface-name)
-              ;; Minimal deftype: .invk triggers JIT then delegates to boxed defn.
-              ;; The defn stub also triggers JIT, so double-trigger is safe (locking).
-                  `(deftype ~mangled-impl-type []
-                     ~typed-iface-name
-                     (~invk-sym [~this-sym ~@prim-hinted-params]
-                       ~jit-trigger
-                       (~mangled ~@prim-hinted-params)))
-                  `(def ~(vary-meta mangled-impl-var assoc :tag typed-iface-name)
-                     (new ~mangled-impl-type))
-              ;; Mark for JIT compilation — walked body retrieved from registry
-                  `(let [reg# (walked-body-for ~body-registry-key)]
-                     (when *compile-deftm-bytecode?*
-                       (alter-meta! (var ~mangled-impl-var) assoc
-                                    ::jit-spec {:mangled-sym '~mangled
-                                                :params '~params
-                                                :tags '~tags
-                                                :annotations '~annotations
-                                                :return-tag '~(or ret-tag 'Object)
-                                                :source-body (:source-body reg#)
-                                                :walked-body (or (:walked-body-typed reg#) (:walked-body reg#))
-                                                :source-ns-name '~(ns-name *ns*)
-                                                :typed-iface-name '~typed-iface-name})))]))
-       ;; Register: typed-target-fn compiles on the first call and routes
-       ;; through the -impl. Julia model: first dispatch call triggers
-       ;; compilation.
-           (dispatch/register-method! ~mangled '~fn-name '~tags *ns*
-                                      ~(if generate-typed? mangled-impl-var nil)
-                                      ~(if generate-typed? `'~typed-iface-name nil)
-                                      ~(if generate-typed?
-                                         (let [args (if (<= (count params) 20)
-                                                      (vec (repeatedly (count params) gensym))
-                                                      '[& args])
-                                               ready `(ready-implementation (var ~mangled-impl-var))]
-                                           `(fn ~args
-                                              ~(if (= '& (first args))
-                                                 `(apply ~ready ~'args)
-                                                 `(~ready ~@args))))
-                                         nil)
+           ;; The implementation before the first call. Calling it compiles the
+           ;; method, which replaces it by the compiled class.
+           (import ~iface-name)
+           (deftype ~impl-type []
+             ~iface-name
+             (~'invk [this# ~@arguments] (~mangled ~@arguments)))
+           (def ~(vary-meta impl assoc :tag iface-name) (new ~impl-type))
+           (alter-meta! (var ~impl) assoc
+                        ::jit-spec {:mangled-sym '~mangled
+                                    :params '~params
+                                    :tags '~tags
+                                    :annotations '~annotations
+                                    :return-tag '~(or ret-tag 'Object)
+                                    :source-body (:source-body (walked-body-for ~body-registry-key))
+                                    :source-ns-name '~(ns-name *ns*)
+                                    :typed-iface-name '~iface-name})
+           (dispatch/register-method! ~mangled '~fn-name '~tags *ns* ~impl '~iface-name
+                                      ~(let [ready `(ready-implementation (var ~impl))]
+                                         (if (<= (count params) 20)
+                                           (let [args (vec (repeatedly (count params) gensym))]
+                                             `(fn ~args (~ready ~@args)))
+                                           `(fn [& args#] (apply ~ready args#))))
                                       ~(meta fn-name)))))))
 
 ;; ================================================================
 ;; Public API: ftm macro (typed anonymous function)
 ;; ================================================================
+
+(defn- typed-argument
+  "How the plain call of an `ftm` gives the argument `arg` to a parameter with
+  dispatch tag `tag`: the `:test` that the parameter takes it, or nil, the
+  `:value` it takes, and the `:refused` test where `nil` is no value of it. A
+  floating parameter takes every primitive number."
+  [tag arg]
+  (let [c (types/tag->check-class tag false)]
+    {:test (cond ('#{double float} tag) `(or (float? ~arg) (int? ~arg))
+                 ('#{long int short byte} tag) `(int? ~arg)
+                 (types/primitive-info tag) `(instance? ~c ~arg)
+                 (not= Object c) `(or (nil? ~arg) (instance? ~c ~arg)))
+     :value (if (types/primitive-info tag) (list (symbol "clojure.core" (name tag)) arg) arg)
+     :refused (when (types/primitive-info tag) `(nil? ~arg))}))
 
 (defmacro ftm
   "Typed anonymous function via reify on a shared interface.
@@ -1062,8 +956,11 @@
     ;; Call via typed interface (primitive fast-path):
     (.invk f du u t)
 
-    ;; Call via IFn (backward compat):
+    ;; Call via IFn, the same body for the arguments it is typed for:
     (f du u t)
+
+  Other arguments of a plain call, such as dual numbers, go to the source of
+  the body, which dispatches on them. A primitive parameter refuses nil.
 
   Supports optional return type:
     (ftm [x :- Double, y :- Double] :- Double (+ x y))"
@@ -1085,38 +982,29 @@
                (list* :- (second body-args) (nnext rest-args))
                (nnext rest-args))]
             [nil body-args]))
-        ;; Shared preparation: parse, validate, walk
-        prep (prepare-typed-body param-vec body-args
-                                 {:fn-label "ftm"})
-        {:keys [params annotations tags ret-type ret-tag body
-                walked-body prim-hinted-params typed-iface-name]} prep
-        ;; ftm-specific: interface types for reify (primitives stay, others → Object)
-        iface-param-tags (mapv types/tag->iface-type tags)
-        iface-info (types/ensure-fn-interface! iface-param-tags)
-        iface-name (:iface-name iface-info)
-        prim-hinted-params (or prim-hinted-params
-                               (types/build-prim-hinted-params params annotations))
-        ;; Build IFn invoke arity — uses un-walked body for dispatch compatibility
+        {:keys [params tags] {:keys [iface-name param-tags]} :interface :as method}
+        (parse-method param-vec body-args "ftm")
+        {:keys [walked source]} (walk-ftm method (keys &env) walker-source-body)
         invoke-params (mapv (fn [p] (gensym (str p "__"))) params)
         invoke-let-bindings (vec (interleave params invoke-params))
-        this-sym (gensym "this__")
-        invk-sym 'invk]  ;; returns Object (interface contract)
+        arguments (map typed-argument tags invoke-params)
+        this-sym (gensym "this__")]
     `(do
        (import ~iface-name)
        (vary-meta
         (reify
           ~iface-name  ;; extends raster.compiler.core.types.TypedFn (marker for function algebra dispatch)
-          (~invk-sym [~this-sym ~@prim-hinted-params] ~@walked-body)
+          (~'invk [~this-sym ~@(types/interface-params params param-tags)] ~@(frontend/clojure-body walked))
           clojure.lang.IFn
           (~'invoke [~this-sym ~@invoke-params]
-            (let ~invoke-let-bindings
-              ~@(or walker-source-body body))))
+            (if (and ~@(keep :test arguments))
+              (.invk ~(with-meta this-sym {:tag iface-name}) ~@(map :value arguments))
+              (do (when (or ~@(keep :refused arguments)) (errors/throw-no-method '~'ftm ~invoke-params nil nil))
+                  (let ~invoke-let-bindings ~@source)))))
         merge {::deftm true
-               ::deftm-walked-body '~(vec walked-body)
-                ;; Source body for AD: walker's pre-walk source (uses raster.numeric
-                ;; dispatch which handles Dual) when ftm is inside a walked deftm body.
-                ;; Falls back to the raw body when ftm is used standalone.
-               ::deftm-source-body '~(vec (or walker-source-body body))
+               ::deftm-walked-body '~walked
+               ;; The source for AD, whose calls dispatch on dual numbers.
+               ::deftm-source-body '~(vec source)
                ::deftm-params '~(vec params)
                ::deftm-tags '~tags}))))
 
@@ -1167,7 +1055,7 @@
 ;; avoiding classloader mismatches from separate eval calls.
 (defonce parametric-class-cache (atom {}))
 
-(defn get-or-create-parametric-class!
+(clojure.core/defn get-or-create-parametric-class!
   "Get or create a parametric value type class. Returns the Class.
    `fqn` is the fully-qualified class name (e.g. \"raster.ad.forward.Dual__Sym\").
    `create-fn` is called with no args to create the class (via eval) if it doesn't exist.
@@ -1489,7 +1377,7 @@
 ;; Public API: Introspection
 ;; ================================================================
 
-(defn methods-of
+(clojure.core/defn methods-of
   "Returns the dispatch table for a generic function."
   [fn-name-or-var]
   (let [k (cond
@@ -1506,7 +1394,7 @@
     (when-let [table-atom (get @dispatch/dispatch-tables k)]
       @table-atom)))
 
-(defn ambiguities
+(clojure.core/defn ambiguities
   "Returns a seq of ambiguous method pairs for a generic function.
   Each pair is [{:tags [...] :specificity n} {:tags [...] :specificity n}].
   Empty seq means no ambiguities."
@@ -1520,7 +1408,7 @@
         [(select-keys a [:tags :specificity])
          (select-keys b [:tags :specificity])]))))
 
-(defn print-methods
+(clojure.core/defn print-methods
   "Print all methods of a generic function in a readable format."
   [fn-name-or-var]
   (let [table (methods-of fn-name-or-var)
@@ -1539,7 +1427,7 @@
 ;; Public API: Method disambiguation
 ;; ================================================================
 
-(defn invoke
+(clojure.core/defn invoke
   "Call a specific method by explicit type tags, bypassing dispatch.
   Useful when two methods are ambiguous and you want to select one explicitly.
 
@@ -1564,7 +1452,7 @@
                       {:name (:name m) :tags tags
                        :available (mapv :tags methods)})))))
 
-(defn prefer-method!
+(clojure.core/defn prefer-method!
   "Declare that method with `preferred-tags` should be preferred over
   `other-tags` when both match. Resolves ambiguity without defining
   a new method.
@@ -1592,7 +1480,7 @@
                  table))))
     (dispatch/publish-methods! fn-var table-atom)))
 
-(defn remove-method!
+(clojure.core/defn remove-method!
   "Remove a method with the given tags from a generic function.
 
   Usage:
@@ -1612,7 +1500,7 @@
                  (dissoc table arity)))))
     (dispatch/publish-methods! fn-var table-atom)))
 
-(defn unregister!
+(clojure.core/defn unregister!
   "Remove every overload, parametric template and variadic declaration
    of a deftm generic function.
    Keeps its Var available for redefinition, including a changed signature:
@@ -1627,7 +1515,7 @@
   [fn-var]
   (dispatch/unregister! fn-var))
 
-(defn ^:no-doc specialize-fn!
+(clojure.core/defn ^:no-doc specialize-fn!
   "Specialize a deftm function for a given element type.
   Delegates to raster.compiler.core.specialize."
   [fn-var opts]
@@ -1752,15 +1640,7 @@
         concrete-ret (clojure.walk/postwalk
                       #(if (symbol? %) (subst %) %)
                       (dispatch/substitute-type-var ret-annotation bindings))
-        ;; Element dtype this body is monomorphized to (from the T binding).
-        ;; Given to the walker as :element-dtype so
-        ;; CONTEXTUAL literal typing narrows untyped floating literals by their
-        ;; use-site — binding-init → element dtype, call-arg → resolved param
-        ;; dtype — instead of a blind pre-pass that narrowed EVERY double literal
-        ;; and corrupted literals bound to a callee's concrete non-T param
-        ;; (e.g. skip-layer-norm's `eps :- Double`).
-        elem-prim (get bindings (first (:type-vars template)))
-        ;; Substitute type vars in the body — NO literal narrowing here.
+        ;; Substitute type vars in the body. The checker converts its literals.
         body-with-types (clojure.walk/postwalk
                          (fn [x] (if (symbol? x) (subst x) x))
                          body)
@@ -1776,13 +1656,10 @@
         ;; Typed interface for zero-boxing invocation
         iface-info (types/ensure-fn-interface! tags)
         typed-iface-name (symbol (.getName ^Class (:iface-class iface-info)))
-        type-env (build-walker-type-env params concrete-anns)
-        plain-type-env (reduce-kv (fn [m s rec] (assoc m s (dissoc rec :fn-info))) {} type-env)
         analyzed (frontend/analyze-source
                   body-forms params concrete-anns
-                  {:label fn-name :source-ns source-ns
-                   :element-dtype (when elem-prim (keyword (str elem-prim)))})
-        walked-body (frontend/walk-analyzed analyzed plain-type-env)
+                  {:source-ns source-ns :tags tags :ret ret-tag})
+        walked-body (frontend/walk-analyzed analyzed (build-walker-type-env params concrete-anns :signatures? false))
         ;; Declaration substitution does not prove that the concrete body returns
         ;; the substituted carrier. Reject established boxing incompatibilities
         ;; before creating placeholder Vars or emitting/verifying bytecode. Keep
@@ -1796,7 +1673,7 @@
                             {:reason :specialization-return-incompatible
                              :operation fn-name :argument-tags tags
                              :declared-return ret-tag :actual-return actual
-                             :result-tags result-tags :tc-return (:ret-tag analyzed)})))
+                             :result-tags result-tags :checked-return (:result analyzed)})))
         ;; Collect defvalue forms for parametric value types
         body-str (str body)
         ann-str (str annotations)
@@ -1977,7 +1854,7 @@
      body)
     @vars))
 
-(defn ensure-dtype-specialization!
+(clojure.core/defn ensure-dtype-specialization!
   "Compile-time analogue of runtime parametric dispatch: ensure a concrete
   specialization of parametric deftm var `f-var` exists for element `dtype`
   (:float | :double | :int | :long), binding every type variable of the
@@ -2040,7 +1917,7 @@
 (dispatch/set-parametric-specializer! parametric-specialize!)
 (dispatch/set-parametric-register! register-parametric-specialization!)
 
-(defn resolve-deftm-var
+(clojure.core/defn resolve-deftm-var
   "Canonical `dispatch var → backing mangled impl var` resolution — the single
   source of truth. The impl var is the one that carries ::deftm metadata (params,
   tags, source/walked body); a dispatch (generic) var only carries a

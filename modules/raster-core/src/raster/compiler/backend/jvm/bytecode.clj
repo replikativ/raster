@@ -14,6 +14,7 @@
             [raster.compiler.core.value-completion :as completion]
             [raster.compiler.core.source-arithmetic :as source-arithmetic]
             [raster.compiler.core.inference :as inf]
+            [raster.compiler.core.literal-rule :as rule]
             [raster.compiler.core.types :as types]
             [raster.compiler.core.macroexpand :as mex]
             [raster.compiler.core.util :as util]
@@ -39,6 +40,18 @@
   (or me/*compilation-classloader*
       (clojure.lang.DynamicClassLoader.
        (.getContextClassLoader (Thread/currentThread)))))
+
+(defn- resolved-class
+  "The class that a tag or a class name of the source names, nil for none."
+  ^Class [tag ctx]
+  (when (and tag (pos? (count (str tag))))
+    (let [ns (or (:source-ns ctx) *ns*)]
+      (or (try (Class/forName (str tag) false (.getClassLoader (class resolved-class)))
+               (catch Exception _ nil))
+          (try (let [r (types/resolve-type-reference-symbol ns (symbol (str tag)) false)]
+                 (when (class? r) r))
+               (catch Exception _ nil))
+          (binding [*ns* ns] (rule/tag-class (symbol (str tag))))))))
 
 (defn- clojure-classfile
   "Create a ClassFile builder that can resolve Clojure DynamicClassLoader classes.
@@ -84,10 +97,14 @@
 (def ^:private long-box-cd (ClassDesc/ofDescriptor "Ljava/lang/Long;"))
 (def ^:private dbl-box-cd  (ClassDesc/ofDescriptor "Ljava/lang/Double;"))
 (def ^:private bool-box-cd (ClassDesc/ofDescriptor "Ljava/lang/Boolean;"))
+(def ^:private char-box-cd (ClassDesc/ofDescriptor "Ljava/lang/Character;"))
+(def ^:private byte-box-cd (ClassDesc/ofDescriptor "Ljava/lang/Byte;"))
+(def ^:private short-box-cd (ClassDesc/ofDescriptor "Ljava/lang/Short;"))
 (def ^:private ifn-cd (ClassDesc/ofDescriptor "Lclojure/lang/IFn;"))
 (def ^:private iseq-cd (ClassDesc/ofDescriptor "Lclojure/lang/ISeq;"))
 (def ^:private var-cd (ClassDesc/ofDescriptor "Lclojure/lang/Var;"))
 (def ^:private rt-cd  (ClassDesc/ofDescriptor "Lclojure/lang/RT;"))
+(def ^:private numbers-cd (ClassDesc/ofDescriptor "Lclojure/lang/Numbers;"))
 
 ;; ================================================================
 ;; Stack type predicates — centralized instead of inline #{} literals
@@ -116,6 +133,7 @@
     carrier))
 
 ;; ================================================================
+(def ^:private class-cd (ClassDesc/of "java.lang" "Class"))
 (def ^:private string-cd (ClassDesc/ofDescriptor "Ljava/lang/String;"))
 
 ;; A Var as a dynamic constant: resolved once per call site by RT.var(ns, name)
@@ -145,6 +163,8 @@
   (.invokedynamic code (DynamicCallSiteDesc/of (callsites/root-bootstrap-handle) "root"
                                                (MethodTypeDesc/of obj-cd no-cd)
                                                (into-array ConstantDesc [ns-name sym-name]))))
+
+(def ^:private tag-stack-types '{double :double float :float long :long int :int boolean :bool byte :int short :int})
 
 (declare infer-arg-stack-type-structural)
 
@@ -177,8 +197,7 @@
          ;; guessing. Kills the conservative :double guess on opaque-but-tagged
          ;; calls (e.g. int8->long chains in integer reductions).
          (when-let [tag (:raster.type/tag (meta form))]
-           (get {'double :double 'long :long 'int :int 'float :float
-                 'boolean :bool 'byte :int 'short :int} tag))
+           (tag-stack-types tag))
          (infer-arg-stack-type-structural form h locals))))
     :else nil))
 
@@ -188,8 +207,7 @@
   (reduce (fn [ls [sym init]]
             (let [tag (or (:tag (meta sym)) (:raster.type/tag (meta sym))
                           (when (symbol? init) (:hint (get ls init))))
-                  t (or (get {'double :double 'long :long 'int :int 'float :float
-                              'boolean :bool 'byte :int 'short :int} tag)
+                  t (or (tag-stack-types tag)
                         (infer-arg-stack-type init ls))]
               (assoc ls sym (cond-> {:type (or t :ref)} tag (assoc :hint tag)))))
           locals (partition 2 bindings)))
@@ -225,9 +243,11 @@
         (and (seq ts) (every? #(contains? #{:int :long} %) ts))
         (if (some #(= :long %) ts) :long :int)
         :else :double))
-        ;; Core bitwise operations return long, including int/Object inputs.
-        ;; Width is an operation contract, not the first operand's stack slot.
-    (contains? '#{clojure.core/bit-and clojure.core/bit-or clojure.core/bit-xor
+        ;; Core bitwise operations return long, including int/Object inputs, and
+        ;; so do sizes. Width is an operation contract, not the first operand's
+        ;; stack slot.
+    (contains? '#{clojure.core/alength clojure.core/count
+                  clojure.core/bit-and clojure.core/bit-or clojure.core/bit-xor
                   clojure.core/bit-not clojure.core/bit-shift-left
                   clojure.core/bit-shift-right clojure.core/unsigned-bit-shift-right} h)
     :long
@@ -271,9 +291,9 @@
             (recur? then) (infer-arg-stack-type els locals')
             (recur? els)  (infer-arg-stack-type then locals')
             :else nil))))
-        ;; inc/dec → preserves input type
+        ;; inc/dec → input type, a long for an int
     (contains? #{"inc" "dec" "unchecked-inc" "unchecked-dec"} (name h))
-    (or (infer-arg-stack-type (second form) locals) :long)
+    (let [t (infer-arg-stack-type (second form) locals)] (if (contains? #{nil :int} t) :long t))
         ;; min/max → preserves first arg type
     (contains? #{"min" "max"} (name h))
     (or (infer-arg-stack-type (second form) locals) :double)
@@ -362,6 +382,19 @@
     :ref     :ref
     :void    :void
     :diverge :diverge))
+
+(def ^:private box-descs
+  {"D" dbl-box-cd "F" flt-box-cd "J" long-box-cd "I" int-box-cd "Z" bool-box-cd
+   "B" byte-box-cd "S" short-box-cd "C" char-box-cd})
+
+(defn- emit-exact-box
+  "The object of the JVM type `desc` on the stack: a narrow one in its own class,
+  a `void` as nil and a reference as it is."
+  [code ^ClassDesc desc]
+  (let [d (.descriptorString desc), box (box-descs d)]
+    (cond (= "V" d) (.aconst_null code)
+          box (.invokestatic code box "valueOf" (MethodTypeDesc/of box (into-array ClassDesc [desc]))))
+    :ref))
 
 (defn- emit-coerce
   "Emit type coercion bytecode. Returns the target type."
@@ -887,7 +920,7 @@
   (:form (materialize/materialize-pass form nil)))
 
 ;; Forward declarations for mutual recursion
-(declare emit-form emit-input emit-object-value emit-boxed-ifn-call)
+(declare emit-form emit-input emit-object-value emit-boxed emit-boxed-ifn-call narrow-class)
 
 (defn- emit-result-form [code expression locals ctx]
   (if (:object-result? ctx)
@@ -895,6 +928,14 @@
     (emit-form code expression locals ctx)))
 (declare compile-and-cache-deftm!)
 (declare no-inline-deftm?)
+
+(defn- emit-operand
+  "Emit an operand of arithmetic. A form that leaves its number boxed, such as a
+  `try`, gives it at the carrier of its type."
+  [code form locals ctx]
+  (let [t (emit-form code form locals ctx)
+        carrier (when (= :ref t) (#{:int :long :float :double} (keyword (:raster.type/tag (meta form)))))]
+    (if carrier (do (emit-coerce code t carrier) carrier) t)))
 
 (defn- emit-body
   "Emit a sequence of body forms, popping intermediate results.
@@ -1025,11 +1066,51 @@
     :double D-cd :long J-cd :int I-cd :float F-cd :bool Z-cd
     obj-cd))
 
+(defn- closed-tries
+  "`form` with every `try` below which operands wait on the stack as the call of a
+  closure: a handler starts with an empty stack."
+  [form empty-stack?]
+  (letfn [(all [forms] (mapv #(closed-tries % empty-stack?) forms))
+          (bindings [bs] (into [] (mapcat (fn [[b init]] [b (closed-tries init empty-stack?)])) (partition 2 bs)))
+          (clause [[head c e & body :as form]]
+            (apply list (if (= 'catch head) (list* head c e (map #(closed-tries % true) body))
+                            (cons head (map #(closed-tries % true) (rest form))))))]
+    (cond (map? form) (into (empty form) (map (fn [[k v]] [(closed-tries k false) (closed-tries v false)])) form)
+          (coll? form)
+          (if-not (seq? form)
+            (with-meta (into (empty form) (map #(closed-tries % false)) form) (meta form))
+            (let [[head & args] form]
+              (with-meta
+                (case head
+                  (quote clojure.core/quote fn* reify* letfn*) form
+                  try (let [body (map #(if (and (seq? %) (#{'catch 'finally} (first %))) (clause %) (closed-tries % true)) args)
+                            form (with-meta (apply list head body) (meta form))]
+                        (if empty-stack? form (list (list 'fn* [] form))))
+                  (let let* loop loop*) (list* head (bindings (first args)) (all (rest args)))
+                  (do if throw) (apply list head (all args))
+                  case* (let [[ge shift mask default clauses & more] args]
+                          (list* head (closed-tries ge empty-stack?) shift mask (closed-tries default empty-stack?)
+                                 (into (empty clauses) (map (fn [[k [c then]]] [k [c (closed-tries then empty-stack?)]])) clauses) more))
+                  (apply list (closed-tries head false) (map #(closed-tries % false) args)))
+                (meta form))))
+          :else form)))
+
+(defn- placed-tries [forms]
+  (let [code? #(and (coll? %) (not (and (seq? %) (contains? '#{quote clojure.core/quote} (first %)))))]
+    (if (some #(= 'try %) (tree-seq code? seq forms)) (mapv #(closed-tries % true) forms) forms)))
+
+(defn- expanded
+  "The forms of a function body as the emitter takes them."
+  [body]
+  (placed-tries (map macroexpand-all-preserving body)))
+
 (defn- emit-anon-fn-class
   "Generate an anonymous IFn class with captured fields and invoke methods.
+  A body calls the function itself by the name self, if it has one. The
+  fields of the captured names `late` are set after the construction.
   Returns {:class-desc ClassDesc, :class Class, :field-names [str...],
            :field-types [ClassDesc...]}"
-  [free-vars arities ctx]
+  [self free-vars late arities ctx]
   (let [class-num  (swap! anon-counter inc)
         class-name (str "raster.compiler.backend.jvm.bytecode.AnonFn__" class-num)
         dot-idx    (.lastIndexOf ^String class-name (int \.))
@@ -1048,8 +1129,8 @@
                     ;; Implement AFn (which implements IFn)
                           (.withSuperclass cb (ClassDesc/ofDescriptor "Lclojure/lang/AFn;"))
                     ;; Fields for captured vars
-                          (doseq [[fname ftype] (map vector field-names field-types)]
-                            (.withField cb fname ftype (int 0x0012))) ;; PRIVATE FINAL
+                          (doseq [[[sym _] fname ftype] (map vector free-vars field-names field-types)]
+                            (.withField cb fname ftype (int (if (contains? late sym) 0x0001 0x0012)))) ;; PUBLIC, PRIVATE FINAL
                     ;; Constructor: (captured1, captured2, ...)
                           (let [ctor-mt (MethodTypeDesc/of V-cd (into-array ClassDesc field-types))]
                             (.withMethodBody cb "<init>" ctor-mt
@@ -1137,7 +1218,7 @@
                                                                 (.astore code slot))
                                                               (assoc locs sym {:slot slot :type st
                                                                                :hint (:hint info)})))
-                                                          {} free-vars)
+                                                          (if self {self {:slot 0 :type :ref}} {}) free-vars)
                                                    ;; Params → Object refs at slots 1..n
                                                          param-locals
                                                          (reduce
@@ -1157,7 +1238,7 @@
                                                                     :element-type          (:element-type ctx)
                                                                     :sibling-methods       (:sibling-methods ctx)
                                                                     :typed-sibling-methods (:typed-sibling-methods ctx)}
-                                                         expanded-body (map macroexpand-all-preserving body)
+                                                         expanded-body (expanded body)
                                                          ret-type (emit-body code expanded-body param-locals inner-ctx)]
                                                ;; Box and return
                                                      (case ret-type
@@ -1417,7 +1498,7 @@
                                                                     :float  (.fstore code slot)
                                                                     (.astore code slot))
                                                                   (assoc locs sym {:slot slot :type st :hint (:hint info)})))
-                                                              {} free-vars)
+                                                              {this-sym {:slot 0 :type :ref}} free-vars)
                                                        ;; Params: all Object for IFn.invoke
                                                              param-locals
                                                              (reduce
@@ -1430,7 +1511,7 @@
                                                                         :object-result? true
                                                                         :next-slot  next-slot
                                                                         :source-ns  source-ns}
-                                                             expanded-body (map macroexpand-all-preserving body)
+                                                             expanded-body (expanded body)
                                                              ret-type (emit-body code expanded-body param-locals inner-ctx)]
                                                    ;; Box and return Object
                                                          (case ret-type
@@ -1504,7 +1585,7 @@
                                                                     :float  (.fstore code slot)
                                                                     (.astore code slot))
                                                                   (assoc locs sym {:slot slot :type st :hint (:hint info)})))
-                                                              {} free-vars)
+                                                              {this-sym {:slot 0 :type :ref}} free-vars)
                                                        ;; Build param locals with correct types from interface
                                                              param-locals
                                                              (reduce
@@ -1518,7 +1599,7 @@
                                                                         :object-result? (= :ref ret-st)
                                                                         :next-slot  next-slot
                                                                         :source-ns  source-ns}
-                                                             expanded-body (map macroexpand-all-preserving body)
+                                                             expanded-body (expanded body)
                                                              body-type (emit-body code expanded-body param-locals inner-ctx)]
                                                    ;; Coerce body result to method return type
                                                          (when (and (not= body-type ret-st)
@@ -1577,6 +1658,18 @@
     (:int :float) (.pop code)
     (:long :double) (.pop2 code)))
 
+(defn- emit-narrow-cast
+  "Clojure's checked cast to a byte, a short or a char, an `int` slot."
+  [code carrier arg locals ctx]
+  (let [t (emit-form code arg locals ctx)
+        operand ({:double D-cd :float F-cd :long J-cd :int I-cd} t obj-cd)
+        result (class-desc-of ({"byte" Byte/TYPE "short" Short/TYPE "char" Character/TYPE} carrier))]
+    (if (= :diverge t)
+      t
+      (do (case t :bool (emit-box-to-ref code t) :void (.aconst_null code) nil)
+          (.invokestatic code rt-cd (str carrier "Cast") (MethodTypeDesc/of result (into-array ClassDesc [operand])))
+          :int))))
+
 (defn- emit-predicate-intrinsic
   "Emit bytecode for type predicates, boolean logic, coercions, and
    sign/parity predicates."
@@ -1584,20 +1677,18 @@
   (case head-name
     ;; ---- Type predicates ----
     "nil?"
-    (let [t (emit-form code (first args) locals ctx)
-          null-label (.newLabel code)
+    (let [null-label (.newLabel code)
           end-label  (.newLabel code)]
-      (when (primitive? t) (emit-box-to-ref code t))
+      (emit-boxed code (first args) locals ctx)
       (.ifnull code null-label)
       (.ldc code (int 0)) (.goto_ code end-label)
       (.labelBinding code null-label) (.ldc code (int 1))
       (.labelBinding code end-label) :bool)
 
     "some?"
-    (let [t (emit-form code (first args) locals ctx)
-          null-label (.newLabel code)
+    (let [null-label (.newLabel code)
           end-label  (.newLabel code)]
-      (when (primitive? t) (emit-box-to-ref code t))
+      (emit-boxed code (first args) locals ctx)
       (.ifnull code null-label)
       (.ldc code (int 1)) (.goto_ code end-label)
       (.labelBinding code null-label) (.ldc code (int 0))
@@ -1615,31 +1706,32 @@
         (.labelBinding code end-label) :bool))
 
     "instance?"
-    (let [[cls-form val-form] args
-          src-ns (or (:source-ns ctx) *ns*)
-          cls (or (try (Class/forName (str cls-form)) (catch Exception _ nil))
-                  (when-let [r (ns-resolve src-ns (symbol (str cls-form)))]
-                    (when (class? r) r)))
-          t (emit-object-value code val-form locals ctx)]
-      (when (primitive? t) (emit-box-to-ref code t))
-      (.instanceOf code (class-desc-of cls))
+    (let [[tested value] args
+          c (if (symbol? tested) (when-not (contains? locals tested) (resolved-class tested ctx)) (when (class? tested) tested))]
+      (if c
+        (do (emit-object-value code value locals ctx)
+            (.instanceOf code (class-desc-of c)))
+        (do (emit-object-value code tested locals ctx)
+            (.checkcast code class-cd)
+            (emit-object-value code value locals ctx)
+            (.invokevirtual code class-cd "isInstance" (MethodTypeDesc/of Z-cd (into-array ClassDesc [obj-cd])))))
       :bool)
 
     "boolean?"
-    (let [t (emit-form code (first args) locals ctx)]
-      (when (primitive? t) (emit-box-to-ref code t))
+    (do
+      (emit-boxed code (first args) locals ctx)
       (.instanceOf code (ClassDesc/ofDescriptor "Ljava/lang/Boolean;"))
       :bool)
 
     "number?"
-    (let [t (emit-form code (first args) locals ctx)]
-      (when (primitive? t) (emit-box-to-ref code t))
+    (do
+      (emit-boxed code (first args) locals ctx)
       (.instanceOf code number-cd)
       :bool)
 
     "string?"
-    (let [t (emit-form code (first args) locals ctx)]
-      (when (primitive? t) (emit-box-to-ref code t))
+    (do
+      (emit-boxed code (first args) locals ctx)
       (.instanceOf code (ClassDesc/ofDescriptor "Ljava/lang/String;"))
       :bool)
 
@@ -1657,15 +1749,7 @@
       :bool)
 
     ;; ---- Numeric coercions ----
-    "byte"  (let [t (emit-form code (first args) locals ctx)]
-              (when (not= t :int) (emit-coerce code t :int))
-              (.i2b code) :int)
-    "short" (let [t (emit-form code (first args) locals ctx)]
-              (when (not= t :int) (emit-coerce code t :int))
-              (.i2s code) :int)
-    "char"  (let [t (emit-form code (first args) locals ctx)]
-              (when (not= t :int) (emit-coerce code t :int))
-              (.i2c code) :int)
+    ("byte" "short" "char") (emit-narrow-cast code head-name (first args) locals ctx)
     "boolean" (let [t (emit-form code (first args) locals ctx)
                     true-label (.newLabel code)
                     end-label  (.newLabel code)]
@@ -1706,66 +1790,6 @@
                 :bool)
 
     ;; ---- Array constructors ----
-    "long-array"    (cond
-                      (and (= 1 (count args)) (vector? (first args)))
-                      (let [elts (first args) n (count elts)]
-                        (.ldc code (int n))
-                        (.newarray code java.lang.classfile.TypeKind/LONG)
-                        (dotimes [i n]
-                          (.dup code) (.ldc code (int i))
-                          (.ldc code (long (nth elts i))) (.lastore code))
-                        :ref)
-                      (= 2 (count args))
-                      (do (let [t (emit-form code (first args) locals ctx)]
-                            (when (not= t :int) (emit-coerce code t :int)))
-                          (.newarray code java.lang.classfile.TypeKind/LONG)
-                          (.dup code)
-                          (let [t (emit-form code (second args) locals ctx)]
-                            (when (not= t :long) (emit-coerce code t :long)))
-                          (.invokestatic code
-                                         (ClassDesc/of "java.util.Arrays") "fill"
-                                         (MethodTypeDesc/of V-cd (into-array ClassDesc [lngarr-cd J-cd])))
-                          :ref)
-                      :else
-                      (do (let [t (emit-form code (first args) locals ctx)]
-                            (when (not= t :int) (emit-coerce code t :int)))
-                          (.newarray code java.lang.classfile.TypeKind/LONG) :ref))
-    "int-array"     (cond
-                      (and (= 1 (count args)) (vector? (first args)))
-                      (let [elts (first args) n (count elts)]
-                        (.ldc code (int n))
-                        (.newarray code java.lang.classfile.TypeKind/INT)
-                        (dotimes [i n]
-                          (.dup code) (.ldc code (int i))
-                          (.ldc code (int (nth elts i))) (.iastore code))
-                        :ref)
-                      (= 2 (count args))
-                      (do (let [t (emit-form code (first args) locals ctx)]
-                            (when (not= t :int) (emit-coerce code t :int)))
-                          (.newarray code java.lang.classfile.TypeKind/INT)
-                          (.dup code)
-                          (let [t (emit-form code (second args) locals ctx)]
-                            (when (not= t :int) (emit-coerce code t :int)))
-                          (.invokestatic code
-                                         (ClassDesc/of "java.util.Arrays") "fill"
-                                         (MethodTypeDesc/of V-cd (into-array ClassDesc [intarr-cd I-cd])))
-                          :ref)
-                      :else
-                      (do (let [t (emit-form code (first args) locals ctx)]
-                            (when (not= t :int) (emit-coerce code t :int)))
-                          (.newarray code java.lang.classfile.TypeKind/INT) :ref))
-    "byte-array"    (do (let [t (emit-form code (first args) locals ctx)]
-                          (when (not= t :int) (emit-coerce code t :int)))
-                        (.newarray code java.lang.classfile.TypeKind/BYTE) :ref)
-    "short-array"   (do (let [t (emit-form code (first args) locals ctx)]
-                          (when (not= t :int) (emit-coerce code t :int)))
-                        (.newarray code java.lang.classfile.TypeKind/SHORT) :ref)
-    "boolean-array" (do (let [t (emit-form code (first args) locals ctx)]
-                          (when (not= t :int) (emit-coerce code t :int)))
-                        (.newarray code java.lang.classfile.TypeKind/BOOLEAN) :ref)
-    "char-array"    (do (let [t (emit-form code (first args) locals ctx)]
-                          (when (not= t :int) (emit-coerce code t :int)))
-                        (.newarray code java.lang.classfile.TypeKind/CHAR) :ref)
     "make-array"    (let [src-ns (or (:source-ns ctx) *ns*)
                           cls (or (try (Class/forName (str (first args))) (catch Exception _ nil))
                                   (when-let [r (ns-resolve src-ns (symbol (str (first args))))]
@@ -1776,7 +1800,7 @@
                       (.anewarray code (class-desc-of cls)) :ref)
 
     ;; ---- abs (polymorphic) ----
-    "abs" (let [t (emit-form code (first args) locals ctx)]
+    "abs" (let [t (emit-operand code (first args) locals ctx)]
             (case t
               :double (do (.invokestatic code math-cd "abs"
                                          (MethodTypeDesc/of D-cd (into-array ClassDesc [D-cd])))
@@ -1958,7 +1982,7 @@
 
     ;; Unary negation is itself a source inline operation.
     (and (= op "-") (= 1 (count args)))
-    (let [t (emit-form code (first args) locals ctx)]
+    (let [t (emit-operand code (first args) locals ctx)]
       (case t
         :diverge :diverge
         :void (throw (ex-info "Arithmetic operand has no retained value"
@@ -1974,7 +1998,7 @@
                  :ref)))
 
     :else
-    (let [t1 (emit-form code (first args) locals ctx)]
+    (let [t1 (emit-operand code (first args) locals ctx)]
       (loop [remaining (rest args) cur t1]
         (cond
           (diverge? cur) :diverge
@@ -1984,7 +2008,7 @@
           cur
 
           :else
-          (let [t2 (emit-form code (first remaining) locals ctx)
+          (let [t2 (emit-operand code (first remaining) locals ctx)
                 plan (when-not (contains? #{:diverge :void} t2)
                        (source-arithmetic/binary-plan op cur t2))]
             (cond
@@ -2080,8 +2104,8 @@
     (throw (ex-info (str op " requires exactly 2 args, got " (count args))
                     {:op op :arg-count (count args)})))
   (let [ctx (dissoc ctx :void-context :object-result?)
-        left (emit-form code (first args) locals ctx)
-        right (if (diverge? left) left (emit-form code (second args) locals ctx))
+        left (emit-operand code (first args) locals ctx)
+        right (if (diverge? left) left (emit-operand code (second args) locals ctx))
         carrier (if (diverge? right) right (source-arithmetic/comparison-carrier left right))
         ;; Clojure computes the floating forms in double.
         input (if (= carrier :float) :double carrier)
@@ -2127,7 +2151,7 @@
    Selects Math.min/max overload based on first arg's actual emitted type:
    int → int, long → long, float → float, else → double."
   [code op args locals ctx]
-  (let [t1 (emit-form code (first args) locals ctx)
+  (let [t1 (emit-operand code (first args) locals ctx)
         target (case t1 (:int :bool) :int :long :long :float :float :double)
         ret-cd (case target (:int :bool) I-cd :long (ClassDesc/ofDescriptor "J")
                      :float (ClassDesc/ofDescriptor "F") D-cd)
@@ -2209,7 +2233,7 @@
         :count-routes (:routes proof)
         :count (assoc (physical-operand-input count-source locals ctx)
                       :input-type count-type :completed-type :int
-                      :completion :raw-jvm-int)} nil)))
+                      :completion :checked-int)} nil)))
 
 (defn ^:no-doc retained-zero-array-allocation
   "Actual fresh, zero-filled newarray operation, with its original count input.
@@ -2417,6 +2441,55 @@
             (retain-primitive-index-route! ctx :integer-cast result))
           result)))))
 
+(def ^:private array-constructors
+  "The element class of each, and the function of Clojure's runtime behind it."
+  {"object-array" [Object rt-cd "object_array"]
+   "double-array" [Double/TYPE numbers-cd "double_array"] "float-array" [Float/TYPE numbers-cd "float_array"]
+   "long-array" [Long/TYPE numbers-cd "long_array"] "int-array" [Integer/TYPE numbers-cd "int_array"]
+   "byte-array" [Byte/TYPE numbers-cd "byte_array"] "short-array" [Short/TYPE numbers-cd "short_array"]
+   "char-array" [Character/TYPE numbers-cd "char_array"] "boolean-array" [Boolean/TYPE numbers-cd "boolean_array"]})
+
+(defn- emit-array-constructor
+  "`(double-array n)`, `(double-array [x y])`, `(double-array xs)` or
+  `(double-array n init)`. An object may be a size or a sequence. A `long` size
+  is converted with a check, so the length is the number that is given."
+  [code head-name [arg init :as args] locals ctx]
+  (let [[^Class element owner method] (array-constructors head-name)
+        array-cd (.arrayType (class-desc-of element))
+        carrier (class-type->stack element)
+        new-array (fn []
+                    (if (.isPrimitive element)
+                      (.newarray code (java.lang.classfile.TypeKind/from (class-desc-of element)))
+                      (.anewarray code (class-desc-of element))))
+        as-size (fn [t] (emit-checked-integral code t :int))
+        runtime-call (fn [& operands]
+                       (.invokestatic code owner method (MethodTypeDesc/of array-cd (into-array ClassDesc operands))))]
+    (cond (next args)
+          (do (as-size (emit-form code arg locals ctx))
+              (emit-object-value code init locals ctx)
+              (runtime-call I-cd obj-cd))
+          (and (vector? arg) (contains? #{Object Double/TYPE Float/TYPE Long/TYPE Integer/TYPE} element))
+          (do (.ldc code (int (count arg)))
+              (new-array)
+              (doseq [[i x] (map-indexed vector arg)]
+                (.dup code)
+                (.ldc code (int i))
+                (case carrier
+                  :ref (do (emit-object-value code x locals ctx) (.aastore code))
+                  (let [t (emit-input code x locals ctx element)]
+                    (when (not= t carrier) (emit-coerce code t carrier))
+                    (case carrier :double (.dastore code) :float (.fastore code) :long (.lastore code) :int (.iastore code))))))
+          :else
+          (let [proof (atom {:open {} :routes []})
+                t (emit-form code arg locals (assoc ctx ::index-proof proof))]
+            (if (= :ref t)
+              (runtime-call obj-cd)
+              (do (as-size t)
+                  (when (contains? #{Double/TYPE Float/TYPE} element)
+                    (retain-zero-array-allocation! ctx (class (make-array element 0)) arg t locals @proof))
+                  (new-array)))))
+    :ref))
+
 (defn- emit-core-intrinsic
   "Emit bytecode for clojure.core intrinsic functions."
   [code head-name args locals ctx]
@@ -2424,7 +2497,7 @@
     ;; Array ops
     "aget"    (emit-aget-intrinsic code args locals ctx)
     "aset"    (emit-aset-intrinsic code args locals ctx)
-    "alength" (emit-alength-intrinsic code args locals ctx)
+    "alength" (emit-coerce code (emit-alength-intrinsic code args locals ctx) :long)
     ;; nth — RT.nth(coll, idx) for vector/seq access
     "nth"          (let [[coll idx] args
                          t-coll (emit-form code coll locals ctx)]
@@ -2437,20 +2510,15 @@
     ;; get — RT.get(map, key) or RT.get(map, key, default)
     "get"          (if (= 3 (count args))
                      (let [[map-form key-form default-form] args]
-                       (let [t (emit-form code map-form locals ctx)]
-                         (when (primitive? t) (emit-box-to-ref code t)))
-                       (let [t (emit-form code key-form locals ctx)]
-                         (when (primitive? t) (emit-box-to-ref code t)))
-                       (let [t (emit-form code default-form locals ctx)]
-                         (when (primitive? t) (emit-box-to-ref code t)))
+                       (emit-boxed code map-form locals ctx)
+                       (emit-boxed code key-form locals ctx)
+                       (emit-boxed code default-form locals ctx)
                        (.invokestatic code rt-cd "get"
                                       (MethodTypeDesc/of obj-cd (into-array ClassDesc [obj-cd obj-cd obj-cd])))
                        :ref)
                      (let [[map-form key-form] args]
-                       (let [t (emit-form code map-form locals ctx)]
-                         (when (primitive? t) (emit-box-to-ref code t)))
-                       (let [t (emit-form code key-form locals ctx)]
-                         (when (primitive? t) (emit-box-to-ref code t)))
+                       (emit-boxed code map-form locals ctx)
+                       (emit-boxed code key-form locals ctx)
                        (.invokestatic code rt-cd "get"
                                       (MethodTypeDesc/of obj-cd (into-array ClassDesc [obj-cd obj-cd])))
                        :ref))
@@ -2472,105 +2540,9 @@
                              :ref)
                          (do (.invokevirtual code obj-cd "clone" (MethodTypeDesc/of obj-cd no-cd))
                              :ref))))
-    "object-array" (let [arg (first args)]
-                     (if (vector? arg)
-                       ;; (object-array [a b c]) — create and populate from elements
-                       (let [n (count arg)]
-                         (.ldc code (int n))
-                         (.anewarray code obj-cd)
-                         (doseq [[i elem] (map-indexed vector arg)]
-                           (.dup code)
-                           (.ldc code (int i))
-                           (emit-object-value code elem locals ctx)
-                           (.aastore code))
-                         :ref)
-                       ;; (object-array n) — create empty array of size n
-                       (do (let [t (emit-form code arg locals ctx)]
-                             (when (not= t :int) (emit-coerce code t :int)))
-                           (.anewarray code obj-cd) :ref)))
-    "double-array" (let [arg (first args)]
-                     (cond
-                       ;; (double-array [1.0 2.0 3.0]) — literal vector
-                       (and (= 1 (count args)) (vector? arg))
-                       (let [elts arg
-                             n (count elts)]
-                         (.ldc code (int n))
-                         (.newarray code java.lang.classfile.TypeKind/DOUBLE)
-                         (if (every? number? elts)
-                           (dotimes [i n]
-                             (.dup code)
-                             (.ldc code (int i))
-                             (.ldc code (double (nth elts i)))
-                             (.dastore code))
-                           (dotimes [i n]
-                             (.dup code)
-                             (.ldc code (int i))
-                             (let [t (emit-form code (nth elts i) locals ctx)]
-                               (when (not= t :double) (emit-coerce code t :double)))
-                             (.dastore code)))
-                         :ref)
-                       ;; (double-array n init) — size + fill value
-                       (= 2 (count args))
-                       (do (let [t (emit-form code arg locals ctx)]
-                             (when (not= t :int) (emit-coerce code t :int)))
-                           (.newarray code java.lang.classfile.TypeKind/DOUBLE)
-                           ;; Stack: array. Dup, emit fill value, call Arrays/fill
-                           (.dup code)
-                           (let [t (emit-form code (second args) locals ctx)]
-                             (when (not= t :double) (emit-coerce code t :double)))
-                           (.invokestatic code
-                                          (ClassDesc/of "java.util.Arrays") "fill"
-                                          (MethodTypeDesc/of V-cd (into-array ClassDesc [dblarr-cd D-cd])))
-                           :ref)
-                       ;; (double-array n) — size-only, zero-filled
-                       :else
-                       (do (let [proof (atom {:open {} :routes []})
-                                 t (emit-form code arg locals (assoc ctx ::index-proof proof))]
-                             (when (not= t :int) (emit-coerce code t :int))
-                             (when (= 1 (count args))
-                               (retain-zero-array-allocation! ctx (class (double-array 0)) arg t locals @proof)))
-                           (.newarray code java.lang.classfile.TypeKind/DOUBLE) :ref)))
-    "float-array"  (let [arg (first args)]
-                     (cond
-                       ;; (float-array [1.0 2.0 3.0]) — literal vector
-                       (and (= 1 (count args)) (vector? arg))
-                       (let [elts arg
-                             n (count elts)]
-                         (.ldc code (int n))
-                         (.newarray code java.lang.classfile.TypeKind/FLOAT)
-                         (if (every? number? elts)
-                           (dotimes [i n]
-                             (.dup code)
-                             (.ldc code (int i))
-                             (.ldc code (float (nth elts i)))
-                             (.fastore code))
-                           (dotimes [i n]
-                             (.dup code)
-                             (.ldc code (int i))
-                             (let [t (emit-form code (nth elts i) locals ctx)]
-                               (when (not= t :float) (emit-coerce code t :float)))
-                             (.fastore code)))
-                         :ref)
-                       ;; (float-array n init) — size + fill value
-                       (= 2 (count args))
-                       (do (let [t (emit-form code arg locals ctx)]
-                             (when (not= t :int) (emit-coerce code t :int)))
-                           (.newarray code java.lang.classfile.TypeKind/FLOAT)
-                           (.dup code)
-                           (let [t (emit-form code (second args) locals ctx)]
-                             (when (not= t :float) (emit-coerce code t :float)))
-                           (.invokestatic code
-                                          (ClassDesc/of "java.util.Arrays") "fill"
-                                          (MethodTypeDesc/of V-cd (into-array ClassDesc [fltarr-cd F-cd])))
-                           :ref)
-                       ;; (float-array n) — size-only, zero-filled
-                       :else
-                       (do (let [proof (atom {:open {} :routes []})
-                                 t (emit-form code arg locals (assoc ctx ::index-proof proof))]
-                             (when (not= t :int) (emit-coerce code t :int))
-                             (when (= 1 (count args))
-                               (retain-zero-array-allocation! ctx (class (float-array 0)) arg t locals @proof)))
-                           (.newarray code java.lang.classfile.TypeKind/FLOAT) :ref)))
+    ("object-array" "double-array" "float-array" "long-array" "int-array"
+     "byte-array" "short-array" "char-array" "boolean-array")
+    (emit-array-constructor code head-name args locals ctx)
     ;; Casts
     "double" (let [t (emit-form code (first args) locals ctx)]
                (retain-floating-conversion! ctx (first args) t Double/TYPE locals)
@@ -2588,7 +2560,7 @@
     ;; IINC modifies i in-place before other args are emitted.
     ;; IINC should only be used in the recur handler for single-arg cases.
     ("inc" "dec" "unchecked-inc" "unchecked-dec" "unchecked-inc-int" "unchecked-dec-int")
-    (let [t    (emit-form code (first args) locals ctx)
+    (let [t    (emit-operand code (first args) locals ctx)
           inc? (contains? #{"inc" "unchecked-inc" "unchecked-inc-int"} head-name)
           long-step! (fn []
                        (.ldc code (long 1))
@@ -2597,7 +2569,9 @@
                          (if inc? (.ladd code) (.lsub code)))
                        :long)]
       (case t
-        (:int :bool) (do (.ldc code (int 1))  (if inc? (.iadd code) (.isub code)) :int)
+        (:int :bool) (if (contains? #{"unchecked-inc-int" "unchecked-dec-int"} head-name)
+                       (do (.ldc code (int 1)) (if inc? (.iadd code) (.isub code)) :int)
+                       (do (.i2l code) (long-step!)))
         :long   (long-step!)
         :double (do (.ldc code 1.0)      (if inc? (.dadd code) (.dsub code)) :double)
         :float  (do (.ldc code (float 1.0)) (if inc? (.fadd code) (.fsub code)) :float)
@@ -2613,8 +2587,14 @@
             (.dup code)
             (.invokespecial code sb-cd "<init>" (MethodTypeDesc/of V-cd no-cd))
             (doseq [a args]
-              (let [t (emit-form code a locals ctx)]
-                (when (primitive? t) (emit-box-to-ref code t)))
+              (emit-boxed code a locals ctx)
+              ;; The string of nil is empty.
+              (let [present (.newLabel code)]
+                (.dup code)
+                (.ifnonnull code present)
+                (.pop code)
+                (.ldc code "")
+                (.labelBinding code present))
               (.invokevirtual code sb-cd "append"
                               (MethodTypeDesc/of sb-cd (into-array ClassDesc [obj-cd]))))
             (.invokevirtual code sb-cd "toString" (MethodTypeDesc/of str-cd no-cd))
@@ -2631,12 +2611,12 @@
                 (do (.checkcast code (ClassDesc/ofDescriptor "Ljava/lang/String;"))
                     (.invokevirtual code (ClassDesc/ofDescriptor "Ljava/lang/String;")
                                     "length" (MethodTypeDesc/of I-cd no-cd))
-                    :int)
+                    (emit-coerce code :int :long))
                 ;; Generic → RT.count
                 (do (when (primitive? t) (emit-box-to-ref code t))
                     (.invokestatic code rt-cd "count"
                                    (MethodTypeDesc/of I-cd (into-array ClassDesc [obj-cd])))
-                    :int)))
+                    (emit-coerce code :int :long))))
     ;; ---- Unchecked integer ops ----
     ("unchecked-add-int" "unchecked-subtract-int" "unchecked-multiply-int"
                          "unchecked-divide-int" "unchecked-negate-int")
@@ -2748,33 +2728,6 @@
   (.invokestatic code owner method-name method-type)
   return-stack-type)
 
-;; Numeric widening ranks for overload selection (int < long < float < double).
-;; A boxed/unknown numeric arg (:ref/nil) ranks as double so we never pick a
-;; narrowing primitive overload for it.
-(def ^:private stack-numeric-rank {:int 1 :bool 1 :long 2 :float 3 :double 4 :ref 4 nil 4})
-
-(defn- class-numeric-rank [^Class c]
-  (condp identical? c
-    Integer/TYPE 1 Long/TYPE 2 Float/TYPE 3 Double/TYPE 4 nil))
-
-(defn- pick-widening-numeric-method
-  "From candidate overloads whose params are ALL numeric primitives, pick the
-  one that accepts every arg by widening (param rank >= arg rank) with the
-  tightest total fit. Prevents choosing a NARROWING overload (e.g.
-  Math.min(int,int) for [:double :ref] args) that would truncate the doubles to
-  0 — the static-call selector must never truncate an argument. Returns nil when
-  no candidate is all-numeric (caller falls back to ref/hint matching)."
-  [candidates arg-types]
-  (let [ranked (keep (fn [^java.lang.reflect.Method m]
-                       (let [pranks (mapv class-numeric-rank (.getParameterTypes m))]
-                         (when (and (every? some? pranks)
-                                    (every? true?
-                                            (map (fn [pr at] (>= (long pr) (long (get stack-numeric-rank at 4))))
-                                                 pranks arg-types)))
-                           [(reduce + pranks) m])))
-                     candidates)]
-    (when (seq ranked) (second (apply min-key first ranked)))))
-
 (defn- emit-argument-value
   "Honor the resolved JVM input carrier, not a logical scalar result hint."
   [code expression ^Class carrier locals ctx]
@@ -2782,107 +2735,178 @@
     (emit-object-value code expression locals ctx)
     (emit-input code expression locals ctx carrier)))
 
+;; ================================================================
+;; Host members
+;; ================================================================
+
+(defn- slot-class
+  "The class of the primitive in a slot of `stack-type` that `expression` leaves."
+  ^Class [stack-type expression locals]
+  (case stack-type
+    :double Double/TYPE :float Float/TYPE :long Long/TYPE :bool Boolean/TYPE
+    :int (narrow-class expression locals)
+    nil))
+
+(defn- emit-boxed
+  "The value of a form as an object of its own class."
+  [code form locals ctx]
+  (let [t (emit-form code form locals ctx)]
+    (if (primitive? t) (emit-exact-box code (class-desc-of (slot-class t form locals))) t)))
+
+(defn- operand-kind
+  "What is known of an operand or a receiver: a kind of `literal-rule`."
+  [form locals ctx]
+  (let [{:keys [type hint reference-class]} (when (symbol? form) (get locals form))
+        tag (when (or (symbol? form) (seq? form))
+              (or (:raster.type/tag (meta form)) (:tag (meta form)) hint))
+        carrier (slot-class (or type (when (seq? form) (infer-arg-stack-type form locals))) form locals)]
+    (cond (rule/collection-kind form) (rule/collection-kind form)
+          (or (number? form) (string? form) (boolean? form) (char? form) (keyword? form)) (rule/value-kind form)
+          carrier (rule/instance-kind carrier)
+          tag (or (some-> (resolved-class tag ctx) rule/class-kind) (rule/tag-kind tag))
+          reference-class (rule/class-kind reference-class)
+          (and (symbol? form) (namespace form) (not type))
+          (let [r (try (ns-resolve (or (:source-ns ctx) *ns*) form) (catch Exception _ nil))]
+            (or (when (var? r) (some-> (:tag (meta r)) (resolved-class ctx) rule/class-kind))
+                (some-> (resolved-class (namespace form) ctx) (rule/class-field (name form)))
+                {:unknown :undeclared}))
+          :else {:unknown :undeclared})))
+
+(defn- adapted?
+  "Whether a parameter of class c may get an object of the interface c for a
+  function, which `Reflector` makes, from an operand of `kind`, a delay."
+  [^Class c kind]
+  (and (.isInterface c) (.isAnnotationPresent c java.lang.FunctionalInterface)
+       (not (.isAssignableFrom c clojure.lang.AFunction))
+       (not (some->> @kind :tag rule/tag-class (.isAssignableFrom c)))))
+
+(defn- selected-executable
+  "The one of `signatures` that the call selects (`rule/signature-decision`),
+  nil where the JVM has to select it when the call runs. The checker has marked
+  its calls with it; one that a pass has made is decided here."
+  ^java.lang.reflect.Executable [signatures args locals ctx]
+  (let [marked (:raster.host/parameters (meta (::call-expression ctx)))
+        classes #(.getParameterTypes ^java.lang.reflect.Executable (:definition %))
+        kinds (delay (mapv #(operand-kind % locals ctx) args))
+        selected (cond (not (next signatures)) (first signatures)
+                       marked (first (filter (fn [s] (= marked (mapv #(symbol (.getName ^Class %)) (classes s)))) signatures))
+                       :else (rule/signature-decision signatures @kinds))]
+    (when (and (:definition selected) (not (some true? (map-indexed (fn [i c] (adapted? c (delay (nth @kinds i)))) (classes selected)))))
+      (:definition selected))))
+
+(defn- emit-primitive-operand
+  "The value on the stack, a primitive of class `from` or an object where that
+  is nil, as a primitive parameter of class c takes it from Clojure's compiler.
+  A conversion that would lose the number throws."
+  [code ^Class from ^Class c]
+  (let [stack #(class-type->stack %)
+        integer? #{Byte/TYPE Short/TYPE Integer/TYPE Long/TYPE}
+        unboxed (fn [box method] (.checkcast code box)
+                  (.invokevirtual code box method (MethodTypeDesc/of (class-desc-of c) no-cd)))]
+    (cond (= from c) nil
+          (= [from c] [Long/TYPE Integer/TYPE]) (emit-checked-integral code :long :int)
+          (or (and (integer? from) (= Long/TYPE c))
+              (and (#{Byte/TYPE Short/TYPE} from) (= Integer/TYPE c))
+              (and (or (integer? from) (= Float/TYPE from)) (= Double/TYPE c))
+              (= [from c] [Double/TYPE Float/TYPE]))
+          (when (not= (stack from) (stack c)) (emit-coerce code (stack from) (stack c)))
+          :else
+          (do (when from (emit-exact-box code (class-desc-of from)))
+              (cond (= Boolean/TYPE c) (unboxed (ClassDesc/of "java.lang.Boolean") "booleanValue")
+                    (= Character/TYPE c) (unboxed char-box-cd "charValue")
+                    :else (do (.checkcast code number-cd)
+                              (.invokestatic code rt-cd (str (.getName c) "Cast")
+                                             (MethodTypeDesc/of (class-desc-of c) (into-array ClassDesc [obj-cd])))))))))
+
+(defn- emit-primitive-input
+  "An expression as the operand of a primitive parameter of class c."
+  [code expression ^Class c locals ctx]
+  (let [t (emit-argument-value code expression c locals ctx)
+        t (if (= :void t) (do (.aconst_null code) :ref) t)]
+    (if (diverge? t)
+      t
+      (do (emit-primitive-operand code (slot-class t expression locals) c)
+          (class-type->stack c)))))
+
+(defn- emit-operands
+  "The operands of a member with parameters of `classes`, as those take them."
+  [code args classes locals ctx]
+  (doseq [[arg ^Class c] (map vector args classes)]
+    (if (.isPrimitive c)
+      (emit-primitive-input code arg c locals ctx)
+      (when-not (or (diverge? (emit-object-value code arg locals ctx)) (= c Object))
+        (.checkcast code (class-desc-of c))))))
+
+(defn- emit-operand-array
+  "The operands as an `Object[]`, each evaluated once and in order."
+  [code args locals ctx]
+  (.ldc code (int (count args)))
+  (.anewarray code obj-cd)
+  (doseq [[index arg] (map-indexed vector args)]
+    (.dup code)
+    (.ldc code (int index))
+    (emit-object-value code arg locals ctx)
+    (.aastore code)))
+
+(defn- emit-member-value
+  "The value of a member of class c on the stack. A narrow one is an `int` slot
+  where a number is computed, and its own object everywhere else."
+  [code ^Class c object? ^Class consumer]
+  (if (or (and consumer (.isPrimitive consumer))
+          (not (or (= c Character/TYPE) (and object? (contains? #{Byte/TYPE Short/TYPE} c)))))
+    (class-type->stack c)
+    (emit-exact-box code (class-desc-of c))))
+
+(def ^:private reflector-cd (ClassDesc/of "clojure.lang" "Reflector"))
+
+(defn- warn-reflective [member ctx]
+  (dispatch/warn-boxed-call member (::call-expression ctx) "a host member that is selected when it runs"))
+
+(defn- emit-reflective-call
+  "A call that the JVM selects when it runs, as Clojure does it. `parameters` are
+  the classes in front of the array of the operands, which are on the stack."
+  [code method parameters args member locals ctx]
+  (warn-reflective member ctx)
+  (emit-operand-array code args locals ctx)
+  (.invokestatic code reflector-cd method
+                 (MethodTypeDesc/of obj-cd (into-array ClassDesc (conj parameters (ClassDesc/ofDescriptor "[Ljava/lang/Object;")))))
+  :ref)
+
 (defn- emit-java-static-call
-  "Emit bytecode for Java static method calls (e.g. Math/sin, System/arraycopy).
-  Resolves the class and method via reflection, disambiguates overloads by
-  matching inferred arg stack types and :hint metadata, and emits invokestatic."
-  [code head head-name args locals ctx]
-  (let [s         (str head)
-        slash-idx (.indexOf s "/")
-        cls-short (subs s 0 slash-idx)
-        meth-name (subs s (inc slash-idx))
-        src-ns    (or (:source-ns ctx) *ns*)
-        cls       (or (try (Class/forName cls-short) (catch Exception _ nil))
-                      (when-let [resolved (ns-resolve src-ns (symbol cls-short))]
-                        (when (class? resolved) resolved))
-                      ;; Not a class. If the "class" part is actually a Clojure
-                      ;; namespace, the head is a qualified var reference that didn't
-                      ;; resolve (a typo, a missing require, or a name that doesn't
-                      ;; exist) — it reached here only because the dispatcher treats
-                      ;; any unresolved ns/name as a static call. Fail with an
-                      ;; actionable operator-level message, not "Cannot resolve class".
-                      (throw (ex-info
-                              (if (find-ns (symbol cls-short))
-                                (str "Unresolved operator `" head "`: namespace `" cls-short
-                                     "` has no var `" meth-name "`. It is not a deftm, "
-                                     "intrinsic, or Java static method — check the name "
-                                     "(e.g. `raster.arrays/aset`, not `aset!`) or add a require.")
-                                (str "Cannot resolve operator `" head "`: `" cls-short
-                                     "` is neither a class nor a loaded namespace."))
-                              {:symbol head :class cls-short :method meth-name})))
-        candidates (filterv #(and (= (.getName ^java.lang.reflect.Method %) meth-name)
-                                  (= (.getParameterCount ^java.lang.reflect.Method %) (count args)))
-                            (.getMethods cls))
-          ;; When multiple overloads match, select the one whose param types
-          ;; best match the inferred arg types (prevents Math.min(II) vs (DD)).
-          ;; Two-phase: 1) stack-type match, 2) hint-based match for ref types
-          ;; (e.g. MemorySegment.ofArray has byte[], double[], etc. overloads).
-        arg-types (mapv #(infer-arg-stack-type % locals) args)
-        stack-matched (filterv (fn [^java.lang.reflect.Method m]
-                                 (every? true?
-                                         (map (fn [^Class pt at]
-                                                (or (nil? at) (= at (class-type->stack pt))))
-                                              (.getParameterTypes m) arg-types)))
-                               candidates)
-        ;; Numeric widening: never pick a NARROWING primitive overload (it
-        ;; truncates an arg — e.g. Math.min(int,int) on doubles → 0). nil when
-        ;; the candidates aren't all-numeric (falls through to :hint matching).
-        widened (pick-widening-numeric-method candidates arg-types)
-        method    (cond
-                    (<= (count candidates) 1) (first candidates)
-                    (= 1 (count stack-matched)) (first stack-matched)
-                    widened widened
-                    ;; Ambiguous ref types — use :hint from locals for precise matching
-                    :else
-                    (let [hint-resolve
-                          (fn [arg]
-                            (when (symbol? arg)
-                              (when-let [h (:hint (get locals arg))]
-                                (case h
-                                  doubles (Class/forName "[D")
-                                  floats  (Class/forName "[F")
-                                  longs   (Class/forName "[J")
-                                  ints    (Class/forName "[I")
-                                  objects (Class/forName "[Ljava.lang.Object;")
-                                  (try (Class/forName (str h)) (catch Exception _ nil))))))
-                          arg-classes (mapv hint-resolve args)]
-                      (or (first (filter (fn [^java.lang.reflect.Method m]
-                                           (every? true?
-                                                   (map (fn [^Class pt ac]
-                                                          (or (nil? ac) (.isAssignableFrom pt ac)))
-                                                        (.getParameterTypes m) arg-classes)))
-                                         (if (seq stack-matched) stack-matched candidates)))
-                          (first stack-matched)
-                          (first candidates))))]
-    (if (and (nil? method) (zero? (count args)))
-      ;; No method with 0 args: try static field access
-      (let [field (try (.getField cls meth-name) (catch Exception _ nil))]
-        (if field
-          (let [^Class ftype (.getType field)]
-            (.getstatic code (class-desc-of cls) meth-name (class-desc-of ftype))
-            (class-type->stack ftype))
-          (throw (ex-info (str "Cannot resolve static method or field: " head)
-                          {:class (.getName cls) :method meth-name :arity 0}))))
-      (do
-        (when-not method
-          (throw (ex-info (str "Cannot resolve static method: " head)
-                          {:class (.getName cls) :method meth-name :arity (count args)})))
-        (let [param-types (.getParameterTypes method)]
-          (doseq [[arg ^Class pt] (map vector args param-types)]
-            (let [t      (emit-argument-value code arg pt locals ctx)
-                  target (class-type->stack pt)]
-              (if (and (= t :ref) (= target :ref) (not (.equals pt Object)))
-                (.checkcast code (class-desc-of pt))
-                (when (not= t target) (emit-coerce code t target))))))
-        (let [^Class ret-class (.getReturnType method)
-              mt (carrier/method-desc method)]
-          ;; Interface static methods require the isInterface flag
-          (if (.isInterface cls)
-            (.invokestatic code (class-desc-of cls) meth-name mt true)
-            (.invokestatic code (class-desc-of cls) meth-name mt))
-          ;; Void methods → push nil (matches Clojure semantics)
-          (let [st (class-type->stack ret-class)]
-            (if (= st :void) (do (.aconst_null code) :ref) st)))))))
+  "A static method `Class/method`, or the static field of that name where there
+  are no operands and no such method."
+  [code head args locals ctx consumer]
+  (let [owner (namespace head)
+        member (name head)
+        ^Class c (or (resolved-class owner ctx)
+                     ;; Any name that is no Var comes here, a misspelled one too.
+                     (throw (ex-info
+                             (if (find-ns (symbol owner))
+                               (str "Unresolved operator `" head "`: namespace `" owner
+                                    "` has no var `" member "`. It is not a deftm, "
+                                    "intrinsic, or Java static method — check the name "
+                                    "(e.g. `raster.arrays/aset`, not `aset!`) or add a require.")
+                               (str "Cannot resolve operator `" head "`: `" owner
+                                    "` is neither a class nor a loaded namespace."))
+                             {:symbol head :class owner :method member})))
+        signatures (rule/method-signatures c (munge member) true (count args))
+        ^java.lang.reflect.Method m (selected-executable signatures args locals ctx)
+        ^java.lang.reflect.Field field (when (and (empty? args) (empty? signatures))
+                                         (try (.getField c (munge member)) (catch NoSuchFieldException _ nil)))
+        object? (:object-call-result? ctx)
+        ctx (dissoc ctx :object-call-result?)]
+    (cond m (do (emit-operands code args (.getParameterTypes m) locals ctx)
+                (.invokestatic code (class-desc-of c) (.getName m) (carrier/method-desc m) (.isInterface c))
+                (let [t (emit-member-value code (.getReturnType m) object? consumer)]
+                  (if (= :void t) (do (.aconst_null code) :ref) t)))
+          field (do (.getstatic code (class-desc-of c) (.getName field) (class-desc-of (.getType field)))
+                    (emit-member-value code (.getType field) object? consumer))
+          (seq signatures) (do (.ldc code (class-desc-of c))
+                               (.ldc code (munge member))
+                               (emit-reflective-call code "invokeStaticMethod" [class-cd string-cd]
+                                                     args head locals ctx))
+          :else (throw (ex-info (str "Cannot resolve static method or field: " head)
+                                {:class (.getName c) :method member :arity (count args)})))))
 
 (defn- consumed-static-input!
   [source artifact]
@@ -2926,13 +2950,7 @@
                         (MethodTypeDesc/of obj-cd
                                            (into-array ClassDesc (repeat (count args) obj-cd)))))
     (do
-      (.ldc code (int (count args)))
-      (.anewarray code obj-cd)
-      (doseq [[index arg] (map-indexed vector args)]
-        (.dup code)
-        (.ldc code (int index))
-        (emit-object-value code arg locals ctx)
-        (.aastore code))
+      (emit-operand-array code args locals ctx)
       (.invokestatic code rt-cd "seq"
                      (MethodTypeDesc/of iseq-cd (into-array ClassDesc [obj-cd])))
       (.invokeinterface code ifn-cd "applyTo"
@@ -2978,7 +2996,7 @@
 
 (defn- emit-fn-call
   "Emit bytecode for function calls (Java static, deftm, sibling, var, local IFn)."
-  [code head head-name args locals ctx]
+  [code head head-name args locals ctx consumer]
   (let [object-call-result? (or (:object-call-result? ctx) (:preserve-source-call-results? ctx))
         ctx (dissoc ctx :object-call-result?)
         source-call (when object-call-result? (owned-source-call head args locals ctx))
@@ -3052,8 +3070,8 @@
         (and (symbol? head) (.startsWith (str head) ".") (not= (str head) "."))
         (let [meth-sym (symbol (subs (str head) 1))
               [obj & margs] args]
-          (emit-form code (apply list '. obj meth-sym margs) locals
-                     (cond-> ctx object-call-result? (assoc :object-call-result? true))))
+          (emit-input code (with-meta (list* '. obj meth-sym margs) (meta (::call-expression ctx))) locals
+                      (cond-> ctx object-call-result? (assoc :object-call-result? true)) consumer))
 
     ;; ---- Java static method: ClassName/method ----
     ;; Skip if it resolves to a Clojure var (e.g. raster.nn/dense_m_doubles_doubles_doubles)
@@ -3066,7 +3084,7 @@
                                             (when-let [ns-obj (find-ns (symbol ns-sym))]
                                               (ns-resolve ns-obj (symbol (name head))))))]
                            (var? v))))))
-        (emit-java-static-call code head head-name args locals ctx)
+        (emit-java-static-call code head args locals (cond-> ctx object-call-result? (assoc :object-call-result? true)) consumer)
 
     ;; ---- Typed deftm sibling method (same-class, JIT-friendly) ----
         sibling
@@ -3206,6 +3224,12 @@
           :long (.lstore code slot) (:int :bool) (.istore code slot)
           :ref (.astore code slot))
         {:slot slot :type t}))))
+
+(defn- emit-store! [code type slot]
+  (case type
+    :double (.dstore code slot) :float (.fstore code slot)
+    :long (.lstore code slot) (:int :bool) (.istore code slot)
+    (.astore code slot)))
 
 (defn- reload-completed-value! [code {:keys [slot type]}]
   (case type
@@ -3551,24 +3575,55 @@
                     (.labelBinding code end-label)
                     :ref)))))))))
 
-(def ^:private primitive-tags
-  '#{double float long int short byte char boolean})
+(defn- emit-field-read
+  "The value of a field of the object on the stack. A field of a value type has
+  the type its declaration names."
+  [code ^Class c ^java.lang.reflect.Field field object? consumer]
+  (.getfield code (class-desc-of c) (.getName field) (class-desc-of (.getType field)))
+  (let [declared (when (= Object (.getType field))
+                   (get-in @inf/field-type-registry [(symbol (.getSimpleName c)) (.getName field)]))
+        ^Class declared (some-> declared rule/tag-class)]
+    (cond (nil? declared) (emit-member-value code (.getType field) object? consumer)
+          (.isPrimitive declared) (let [t (class-type->stack declared)] (emit-unbox-to-prim code t) t)
+          :else (do (.checkcast code (class-desc-of declared)) :ref))))
 
-(defn- known-primitive-arg?
-  "Ground-truth check (NO expression inference): is this interop argument
-   definitely a JVM primitive? Only a numeric/boolean/char literal or a symbol
-   carrying a primitive :tag / primitive local stack-type qualifies. Used by the
-   overload-selection safety net to distinguish a legitimate primitive argument
-   from a reference one — without re-deriving types by walking the expression."
-  [arg locals]
-  (boolean
-   (or (and (number? arg) (carrier/numeric-literal-stack-type arg))
-       (char? arg)
-       (instance? Boolean arg)
-       (and (symbol? arg)
-            (or (contains? primitive-tags (:tag (meta arg)))
-                (contains? #{:double :float :long :int :bool}
-                           (:type (get locals arg))))))))
+(defn- emit-instance-member
+  "`(. object member args…)`: the method or field that the class of the object and
+  the operands select, else the one that Clojure's reflector finds when it runs.
+  `-name` is always a field."
+  [code object member args locals ctx consumer]
+  (let [object? (:object-call-result? ctx)
+        ctx (dissoc ctx :object-call-result?)
+        field-only? (.startsWith (name member) "-")
+        member (munge (cond-> (name member) field-only? (subs 1)))
+        {:keys [tag]} (operand-kind object locals ctx)
+        declared (resolved-class tag ctx)
+        found (when (and declared (not field-only?)) (rule/method-signatures declared member false (count args)))
+        ;; An interface has the methods of `Object` too, but does not list them.
+        c (if (and declared (empty? found) (.isInterface declared)) Object declared)
+        signatures (if (and (= Object c) (not field-only?)) (rule/method-signatures c member false (count args)) found)
+        ^java.lang.reflect.Method m (selected-executable signatures args locals ctx)
+        field (when (and c (empty? args) (empty? signatures))
+                (try (.getField ^Class c member) (catch NoSuchFieldException _ nil)))
+        t (emit-form code object locals ctx)
+        proven (when (symbol? object) (let [{:keys [verified reference-class]} (get locals object)] (when verified reference-class)))]
+    (when (primitive? t) (emit-exact-box code (class-desc-of (slot-class t object locals))))
+    (when (and (or m field) (not (and proven (.isAssignableFrom ^Class c proven))))
+      (.checkcast code (class-desc-of c)))
+    (cond m (do (emit-operands code args (.getParameterTypes m) locals ctx)
+                (if (.isInterface ^Class c)
+                  (.invokeinterface code (class-desc-of c) (.getName m) (carrier/method-desc m))
+                  (.invokevirtual code (class-desc-of c) (.getName m) (carrier/method-desc m)))
+                (emit-member-value code (.getReturnType m) object? consumer))
+          field (emit-field-read code c field object? consumer)
+          (seq args) (do (.ldc code member)
+                         (emit-reflective-call code "invokeInstanceMethod" [obj-cd string-cd] args member locals ctx))
+          :else (do (warn-reflective member ctx)
+                    (.ldc code member)
+                    (if field-only? (.iconst_1 code) (.iconst_0 code))
+                    (.invokestatic code reflector-cd "invokeNoArgInstanceMember"
+                                   (MethodTypeDesc/of obj-cd (into-array ClassDesc [obj-cd string-cd Z-cd])))
+                    :ref))))
 
 (def ^{:private true :arglists '([code args locals ctx consumer])
        :doc "Emit bytecode for (. obj method args...) — instance method or field access.
@@ -3579,6 +3634,7 @@
   (fn emit-dot-handler
   [code args locals ctx consumer]
   (let [[obj member & margs] args
+        whole-ctx ctx
         object-call-result? (or (:object-call-result? ctx) (:preserve-source-call-results? ctx))
         ctx (dissoc ctx :object-call-result?)
         [meth-name method-args] (if (seq? member)
@@ -3610,277 +3666,15 @@
             (emit-root-read! code (namespace obj) (name obj))
             (emit-form code obj locals ctx))
          (fn [i ^Class pt]
-           (let [t (emit-argument-value code (operands i) pt locals ctx)
-                 target (class-type->stack pt)]
-             (if (not= t target)
-               (emit-coerce code t target)
-               (when (and (= t :ref) (not= pt Object))
-                 (.checkcast code (class-desc-of pt))))))
+           (if (.isPrimitive pt)
+             (emit-primitive-input code (operands i) pt locals ctx)
+             (let [t (emit-argument-value code (operands i) pt locals ctx)]
+               (if (not= :ref t)
+                 (emit-coerce code t :ref)
+                 (when (not= pt Object) (.checkcast code (class-desc-of pt)))))))
          #(emit-boxed-ifn-call code operands locals ctx)
          #(emit-unbox-to-prim code %)))
-      ;; Regular . path — var deref + invokeinterface/invokevirtual
-      (let [obj-type (emit-form code obj locals ctx)
-            obj-meta-tag (or (:raster.type/tag (meta obj)) (:tag (meta obj)))
-            obj-hint (when (and (symbol? obj) (get locals obj))
-                       (:hint (get locals obj)))
-            obj-tag  (or obj-meta-tag
-                         obj-hint
-                       ;; Infer class from literal types
-                         (cond
-                           (float? obj)   'java.lang.Number
-                           (integer? obj) 'java.lang.Number
-                           (string? obj)  'java.lang.String
-                           :else nil)
-                       ;; Infer tag from resolved var metadata (covers cases where
-                       ;; macroexpand strips :tag from the symbol, e.g. ftm→reify bodies)
-                         (when (and (symbol? obj) (namespace obj)
-                                    (not (get locals obj)))
-                           (try
-                             (let [resolved (ns-resolve (or (:source-ns ctx) *ns*) obj)]
-                               (when (var? resolved)
-                                 (let [tag (:tag (meta resolved))]
-                                 ;; tag may be a Class or a symbol; normalize to symbol
-                                   (cond
-                                     (class? tag) (symbol (.getName ^Class tag))
-                                     (symbol? tag) tag
-                                     (string? tag) (symbol tag)
-                                     :else nil))))
-                             (catch Exception _ nil)))
-                       ;; Infer return type from static method call:
-                       ;; (Foo/bar args...) → reflect on Foo.bar return type
-                         (when (and (seq? obj) (symbol? (first obj))
-                                    (let [ns-part (namespace (first obj))]
-                                      (and ns-part (pos? (count ns-part)))))
-                           (try
-                             (let [s (first obj)
-                                   cls-name (namespace s)
-                                   meth-name (name s)
-                                   src-ns (or (:source-ns ctx) *ns*)
-                                   cls (or (try (Class/forName cls-name false member-loader) (catch Exception _ nil))
-                                           (when-let [r (types/resolve-type-reference-symbol src-ns (symbol cls-name) false)]
-                                             (when (class? r) r)))]
-                               (when cls
-                                 (when-let [m (first (filter #(= (.getName ^java.lang.reflect.Method %)
-                                                                 meth-name)
-                                                             (.getMethods cls)))]
-                                   (symbol (.getName (.getReturnType ^java.lang.reflect.Method m))))))
-                             (catch Exception _ nil))))
-            src-ns (or (:source-ns ctx) *ns*)
-            cls (when (and obj-tag (pos? (count (str obj-tag))))
-                  (or (try (Class/forName (str obj-tag) false member-loader) (catch Exception _ nil))
-                      (when-let [r (types/resolve-type-reference-symbol src-ns (symbol (str obj-tag)) false)]
-                        (when (class? r) r))
-                      ;; Inlined helpers retain their declared type tag even when
-                      ;; the caller's namespace does not import that class.
-                      ;; Reuse the compiler's class authority, not a name search.
-                      (let [resolved (binding [*ns* src-ns]
-                                       (types/tag->check-class (symbol (str obj-tag)) false))]
-                        (when-not (= Object resolved) resolved))))
-            ;; Skip the cast only when the local's own cast (or a typed
-            ;; parameter) proved a class assignable to the one accessed here.
-            type-verified? (and (nil? obj-meta-tag) (some? obj-hint) cls
-                                (:verified (get locals obj))
-                                (when-let [^Class proven (:reference-class (get locals obj))]
-                                  (.isAssignableFrom ^Class cls proven)))]
-        (if-not cls
-          (throw (ex-info (str "Cannot resolve class for: (. " obj " " meth-str ")")
-                          {:obj obj :method meth-str}))
-          (let [cls-cd (class-desc-of cls)
-                candidates (filter #(and (= (.getName ^java.lang.reflect.Method %) meth-str)
-                                         (= (.getParameterCount ^java.lang.reflect.Method %) (count method-args)))
-                                   (.getMethods cls))
-              ;; Select best method: prefer assignable arg types over coercion.
-              ;; When multiple overloads match, use arg :tag metadata and
-              ;; local :hint to pick the right one (e.g. max(Vector) vs max(double)).
-                non-bridge (vec (remove #(.isBridge ^java.lang.reflect.Method %) candidates))
-                ;; Arg-tag-guided selection: when overloads are ambiguous, use the
-                ;; carried :tag metadata / local :hint to pick the right one
-                ;; (e.g. DoubleVector.add(Vector) vs add(double)).
-                arg-guided
-                (when (> (count non-bridge) 1)
-                  (let [arg-tags (mapv (fn [arg]
-                                         (cond
-                                           (symbol? arg)
-                                           (or (:tag (meta arg))
-                                               (:hint (get locals arg)))
-                                           (seq? arg) (:tag (meta arg))
-                                           :else nil))
-                                       method-args)
-                       ;; Resolve arg classes from tags
-                        arg-classes (mapv (fn [tag]
-                                            (when (and tag (pos? (count (str tag))))
-                                              (try (Class/forName (str tag) false member-loader)
-                                                   (catch Exception _
-                                                     (try (when-let [r (types/resolve-type-reference-symbol src-ns (symbol (str tag)) false)]
-                                                            (when (class? r) r))
-                                                          (catch Exception _ nil))))))
-                                          arg-tags)]
-                    (when (some some? arg-classes)
-                      (first (filter (fn [^java.lang.reflect.Method m]
-                                       (let [pts (.getParameterTypes m)]
-                                         (every? true?
-                                                 (map (fn [^Class pt ^Class ac]
-                                                        (or (nil? ac) (.isAssignableFrom pt ac)))
-                                                      pts arg-classes))))
-                                     non-bridge)))))
-                method (or arg-guided
-                           (first non-bridge)
-                           (first candidates))
-                ;; Safety net (no inference): when arg-tag metadata could NOT
-                ;; disambiguate and the fallback `(first non-bridge)` lands on a
-                ;; PRIMITIVE-param overload while another overload takes a REFERENCE
-                ;; at that position, picking it would coerce the argument to a
-                ;; primitive via Number — a silent miscompile if the argument is
-                ;; actually a reference (the DoubleVector.add(double) CCE class).
-                ;; Refuse to guess: fail loudly unless the argument is provably a
-                ;; primitive from ground truth (a numeric literal or a primitively
-                ;; tagged/hinted symbol). getMethods order is unspecified, so the
-                ;; fallback must never be trusted for this ambiguity.
-                _ (when (and method (not arg-guided) (> (count non-bridge) 1))
-                    (let [pts (.getParameterTypes ^java.lang.reflect.Method method)
-                          margs (vec method-args)]
-                      (dotimes [i (count pts)]
-                        (let [^Class pt (nth pts i)
-                              arg (nth margs i)]
-                          (when (and (.isPrimitive pt)
-                                     (not (known-primitive-arg? arg locals))
-                                     (some (fn [^java.lang.reflect.Method m]
-                                             (not (.isPrimitive ^Class (aget (.getParameterTypes m) i))))
-                                           non-bridge))
-                            (throw (ex-info
-                                    (str "Ambiguous interop overload for " (.getName cls) "." meth-str
-                                         ": fallback would coerce a non-primitive argument (position " i
-                                         ") to primitive `" (.getSimpleName pt) "`, but another overload"
-                                         " takes a reference there. Carry a :tag on this argument so"
-                                         " overload selection is unambiguous. Candidates: "
-                                         (mapv (fn [^java.lang.reflect.Method m]
-                                                 (mapv (fn [^Class c] (.getSimpleName c))
-                                                       (.getParameterTypes m)))
-                                               non-bridge))
-                                    {:class (.getName cls) :method meth-str :arg-index i
-                                     :arg arg})))))))]
-            (if method
-            ;; Method call — invokeinterface/invokevirtual.
-            ;; For IFn__ .invk on LOCAL vars (Fn-typed params like `f`),
-            ;; emit instanceof guard: typed path (.invk, primitive) +
-            ;; boxed fallback (IFn.invoke). This handles both typed ftm
-            ;; and plain defn callers correctly.
-              (let [param-types (.getParameterTypes method)
-                    ^Class ret-class (.getReturnType method)
-                    ret-st (class-type->stack ret-class)
-                    needs-guard? (and (= meth-str "invk")
-                                      (.isInterface cls)
-                                      (typed-interface? (.getName cls))
-                                      (symbol? obj)
-                                      (get locals obj)
-                                      (not (:verified (get locals obj))))
-                    obj-type (if (primitive? obj-type)
-                               (do (emit-box-to-ref code obj-type) :ref)
-                               obj-type)]
-                (if needs-guard?
-                ;; instanceof guard: typed .invk when available, boxed IFn.invoke fallback
-                  (let [boxed-label (.newLabel code)
-                        end-label (.newLabel code)
-                        obj-slot (:slot (get locals obj))]
-                  ;; obj is already on stack from emit-form above
-                  ;; instanceof check (uses stack value, doesn't consume it)
-                    (.dup code)
-                    (.instanceOf code cls-cd)
-                    (.ifeq code boxed-label)
-                  ;; === Typed path ===
-                    (.checkcast code cls-cd)
-                    (doseq [[arg ^Class pt] (map vector method-args param-types)]
-                      (let [t (emit-argument-value code arg pt locals ctx)
-                            target (class-type->stack pt)]
-                        (when (not= t target) (emit-coerce code t target))))
-                    (let [mt (MethodTypeDesc/of (class-desc-of ret-class)
-                                                (into-array ClassDesc (mapv class-desc-of param-types)))]
-                      (.invokeinterface code cls-cd meth-str mt))
-                  ;; Normalize stack for merge: void → null, primitive → box
-                    (case ret-st
-                      :void (.aconst_null code)
-                      (:double :float :int :long) (emit-box-to-ref code ret-st)
-                      nil)
-                    (.goto_ code end-label)
-                  ;; === Boxed fallback ===
-                    (.labelBinding code boxed-label)
-                  ;; obj ref is still on stack
-                    (.checkcast code ifn-cd)
-                    (doseq [a method-args]
-                      (emit-object-value code a locals ctx))
-                    (let [n (count method-args)
-                          invoke-mt (MethodTypeDesc/of obj-cd
-                                                       (into-array ClassDesc (repeat n obj-cd)))]
-                      (.invokeinterface code ifn-cd "invoke" invoke-mt))
-                  ;; === Merge point ===
-                    (.labelBinding code end-label)
-                  ;; Both paths leave Object on stack. Unbox if typed path returns primitive.
-                    (case ret-st
-                      :void (do (.pop code) :void)
-                      (:double :float :int :long) (do (emit-unbox-to-prim code ret-st) ret-st)
-                      :ref))
-                ;; Regular method call (no guard needed)
-                  (do
-                    (when (and (= obj-type :ref) (not type-verified?))
-                      (.checkcast code cls-cd))
-                    (doseq [[arg ^Class pt] (map vector method-args param-types)]
-                      (let [t      (emit-argument-value code arg pt locals ctx)
-                            target (class-type->stack pt)]
-                        (when (not= t target) (emit-coerce code t target))))
-                    (let [mt (MethodTypeDesc/of (class-desc-of ret-class)
-                                                (into-array ClassDesc (mapv class-desc-of param-types)))]
-                      (if (.isInterface cls)
-                        (.invokeinterface code cls-cd meth-str mt)
-                        (.invokevirtual code cls-cd meth-str mt)))
-                    (class-type->stack ret-class))))
-            ;; Field access (strip leading - from Clojure's .-field syntax,
-            ;; replace hyphens with underscores for JVM field names)
-              (let [field-name (cond-> (if (.startsWith meth-str "-")
-                                         (subs meth-str 1)
-                                         meth-str)
-                                 true (.replace "-" "_"))
-                    field (or (try (.getField cls field-name) (catch NoSuchFieldException _ nil))
-                           ;; Try without underscore munging (Java classes)
-                              (try (.getField cls (if (.startsWith meth-str "-")
-                                                    (subs meth-str 1)
-                                                    meth-str))
-                                   (catch NoSuchFieldException _ nil)))
-                    ^Class ft (when field (.getType field))]
-                (when-not field
-                  (throw (ex-info (str "Cannot resolve method or field: " meth-str " on " (.getName cls))
-                                  {:class (.getName cls) :member meth-str :field-name field-name
-                                   :available-fields (mapv #(.getName %) (.getFields cls))})))
-                (when (and (= obj-type :ref) (not type-verified?))
-                  (.checkcast code cls-cd))
-                (.getfield code cls-cd field-name (class-desc-of ft))
-              ;; When field is Object but the field-type-registry knows a
-              ;; more specific type (from defvalue annotations), add CHECKCAST.
-              ;; This is zero-cost in C2 and enables correct downstream dispatch.
-                (let [jvm-type (class-type->stack ft)
-                      registry-tag (when (and (= jvm-type :ref) (= ft Object))
-                                     (let [cls-sym (symbol (.getSimpleName cls))]
-                                       (when-let [fields (get @inf/field-type-registry cls-sym)]
-                                         (get fields field-name))))]
-                  (if registry-tag
-                  ;; Registry knows the specific type — CHECKCAST for refs,
-                  ;; unbox for primitives (field returns Object, we need double/long)
-                    (case registry-tag
-                      doubles (do (.checkcast code dblarr-cd) :ref)
-                      floats  (do (.checkcast code fltarr-cd) :ref)
-                      longs   (do (.checkcast code lngarr-cd) :ref)
-                      ints    (do (.checkcast code intarr-cd) :ref)
-                      objects (do (.checkcast code objarr-cd) :ref)
-                      double  (do (emit-unbox-to-prim code :double) :double)
-                      float   (do (emit-unbox-to-prim code :float) :float)
-                      long    (do (emit-unbox-to-prim code :long) :long)
-                      int     (do (emit-unbox-to-prim code :int) :int)
-                    ;; Default: try as class, CHECKCAST if ref
-                      (if-let [cls (try (Class/forName (str registry-tag) false member-loader)
-                                        (catch Exception _ nil))]
-                        (do (.checkcast code (class-desc-of cls))
-                            (class-type->stack cls))
-                        jvm-type))
-                    jvm-type)))))))))))
+      (emit-instance-member code obj meth-name method-args locals whole-ctx consumer)))))
 
 ;; ================================================================
 ;; emit-form handlers — extracted from the main dispatch for clarity
@@ -3971,7 +3765,8 @@
                     (or (try (Class/forName (str obj-hint) false member-loader) (catch Exception _ nil))
                         (when-let [r (types/resolve-type-reference-symbol src-ns (symbol (str obj-hint)) false)]
                           (when (class? r) r))))
-        field (when field-cls
+        ;; A read with a default gives it where the receiver is nil.
+        field (when (and field-cls (= 1 (count args)) (nil? (namespace head)))
                 (try (.getField ^Class field-cls jvm-field-name) (catch Exception _ nil)))]
     (if field
       (let [obj-type (emit-form code obj-form locals ctx)
@@ -3991,11 +3786,10 @@
           (.aconst_null code))
         (.ldc code (name head))
         (.invokestatic code kw-cd "intern" kw-intern-mt)
-        (let [t (emit-form code (first args) locals ctx)]
-          (when (primitive? t) (emit-box-to-ref code t)))
+        (emit-boxed code (first args) locals ctx)
         (if (second args)
-          (let [t (emit-form code (second args) locals ctx)]
-            (when (primitive? t) (emit-box-to-ref code t))
+          (do
+            (emit-boxed code (second args) locals ctx)
             (.invokeinterface code ifn-cd "invoke"
                               (MethodTypeDesc/of obj-cd (into-array ClassDesc [obj-cd obj-cd])))
             :ref)
@@ -4095,22 +3889,11 @@
                        (let [initializer-ctx (assoc (dissoc ctx :void-context :object-result?)
                                                     :preserve-source-call-results? true)
                              t (emit-form code init locs initializer-ctx)
-                             emitted-type t
-                             plan (source-arithmetic/loop-initializer-plan sym init t rt)
-                             ;; The walker contextually types a bare floating
-                             ;; seed as Float. A Double LDC must realize that
-                             ;; retained type before the slot LUB, including
-                             ;; helper chunks whose typed calls became arithmetic.
-                             ;; Never narrow explicit casts/nonliteral values or
-                             ;; a genuinely wider recurrence from a stamp alone.
-                             t (if (:contextual-float-literal? plan)
-                                 (do (emit-coerce code :double :float) :float)
-                                 t)
                              ;; A scalar declaration does not prove a boxed
                              ;; source initializer has primitive slot semantics.
                              ;; Preserve its reference; conversions remain at
                              ;; actual consumers and explicit source casts.
-                             slot-t (:slot-carrier plan)]
+                             slot-t (source-arithmetic/loop-carrier-join t rt)]
                          ;; A2 differential: the walker stamps loop-var types
                          ;; (TC-fed); this backend still derives its own via
                          ;; LUB(init, recur). A PRIMITIVE mismatch between the
@@ -4137,17 +3920,12 @@
                                                " recur-types=" (pr-str rt)))))))
                          (when (not= t slot-t) (emit-coerce code t slot-t))
                          (let [slot (alloc-slot! ctx slot-t)]
-                           (case slot-t
-                             :double (.dstore code slot)
-                             :long   (.lstore code slot)
-                             (:int :bool) (.istore code slot)
-                             :float  (.fstore code slot)
-                             (.astore code slot))
+                           (emit-store! code slot-t slot)
                            (let [facts {:slot slot :type slot-t}]
                              (when initializers
                                (swap! initializers conj {:binder sym :initializer init :before locs
                                                          :context (completion/bytecode-operand-context initializer-ctx)
-                                                         :input-type emitted-type :completed-type t :after facts}))
+                                                         :input-type t :after facts}))
                              (assoc locs sym facts)))))
                      locals (map vector pairs recur-types))
         loop-var-syms (mapv first pairs)]
@@ -4206,95 +3984,78 @@
                                           :targets loop-vars :values vals}))
         (doseq [[_ {:keys [slot type]}]
                 (reverse (map vector vals loop-vars))]
-          (case type
-            :double (.dstore code slot)
-            :long   (.lstore code slot)
-            (:int :bool) (.istore code slot)
-            :float  (.fstore code slot)
-            (.astore code slot)))
+          (emit-store! code type slot))
         (.goto_ code loop-label)
         :diverge))))
 
 (defn- emit-new
-  "Emit bytecode for (new ClassName args...)."
-  [code args locals ctx]
-  (let [[cls-sym & ctor-args] args
-        src-ns (or (:source-ns ctx) *ns*)
-        cls    (or (try (Class/forName (str cls-sym)) (catch Exception _ nil))
-                   (when-let [r (ns-resolve src-ns (symbol (str cls-sym)))]
-                     (when (class? r) r))
-                   (throw (ex-info (str "Cannot resolve class for new: " cls-sym) {:form (list* 'new args)})))
-        cls-cd (class-desc-of cls)]
-    (.new_ code cls-cd)
-    (.dup code)
-    (let [ctor (first (filter #(= (.getParameterCount %) (count ctor-args))
-                              (.getConstructors cls)))
-          param-types (.getParameterTypes ctor)]
-      (doseq [[arg ^Class pt] (map vector ctor-args param-types)]
-        (let [t      (emit-argument-value code arg pt locals ctx)
-              target (class-type->stack pt)]
-          (if (not= t target)
-            (emit-coerce code t target)
-            (when (and (= t :ref) (not (.equals pt Object)))
-              (.checkcast code (class-desc-of pt))))))
-      (.invokespecial code cls-cd "<init>"
-                      (MethodTypeDesc/of V-cd (into-array ClassDesc (mapv class-desc-of param-types)))))
-    :ref))
+  "`(new Class args…)`."
+  [code [class-name & args :as form] locals ctx]
+  (let [^Class c (or (resolved-class class-name ctx)
+                     (throw (ex-info (str "Cannot resolve class for new: " class-name) {:form (list* 'new form)})))
+        signatures (rule/constructor-signatures c (count args))
+        ^java.lang.reflect.Constructor m (selected-executable signatures args locals ctx)]
+    (cond m (let [classes (.getParameterTypes m)]
+              (.new_ code (class-desc-of c))
+              (.dup code)
+              (emit-operands code args classes locals ctx)
+              (.invokespecial code (class-desc-of c) "<init>" (MethodTypeDesc/of V-cd (into-array ClassDesc (map class-desc-of classes))))
+              :ref)
+          (seq signatures) (do (.ldc code (class-desc-of c))
+                               (emit-reflective-call code "invokeConstructor" [class-cd] args class-name locals ctx))
+          :else (throw (ex-info (str "No constructor of " (.getName c) " takes " (count args) " operands")
+                                {:class (.getName c) :arity (count args)})))))
 
 (defn- emit-try
-  "Emit bytecode for (try body... (catch ExType e handler...) (finally fin...))."
+  "`(try body… (catch Class e handler…)… (finally …))`. The value waits in a slot
+  of its own carrier while `finally` runs, which also ends a failing handler."
   [code args locals ctx]
-  (let [catch-or-finally? #(and (seq? %) (#{'catch 'finally} (first %)))
-        [body-forms cfs] (split-with #(not (catch-or-finally? %)) args)
-        catches (filter #(= 'catch (first %)) cfs)
-        finally-forms (when-let [fin (first (filter #(= 'finally (first %)) cfs))]
-                        (rest fin))
-        try-start  (.newLabel code)
-        try-end    (.newLabel code)
-        after-try  (.newLabel code)]
-    (.labelBinding code try-start)
-    (let [body-type (emit-body code body-forms locals ctx)]
-      (when (primitive? body-type) (emit-box-to-ref code body-type)))
-    (.labelBinding code try-end)
-    (when finally-forms
-      (doseq [f finally-forms]
-        (let [t (emit-form code f locals (dissoc ctx :object-result?))]
-          (when-not (#{:void :diverge} t) (if (two-slot? t) (.pop2 code) (.pop code))))))
-    (.goto_ code after-try)
-    (doseq [[_ ex-class ex-sym & catch-body] catches]
-      (let [handler-label (.newLabel code)
-            src-ns (or (:source-ns ctx) *ns*)
-            ex-cls (or (try (Class/forName (str ex-class)) (catch Exception _ nil))
-                       (when-let [r (ns-resolve src-ns (symbol (str ex-class)))]
-                         (when (class? r) r))
-                       Exception)
-            ex-cd (class-desc-of ex-cls)]
-        (.exceptionCatch code try-start try-end handler-label ex-cd)
-        (.labelBinding code handler-label)
-        (let [slot (let [s @(:next-slot ctx)] (swap! (:next-slot ctx) inc) s)
-              catch-locals (assoc locals ex-sym {:slot slot :type :ref
-                                                 :hint (symbol (.getName ex-cls))})]
-          (.astore code slot)
-          (let [ct (emit-body code catch-body catch-locals ctx)]
-            (when (primitive? ct) (emit-box-to-ref code ct))))
-        (when finally-forms
-          (doseq [f finally-forms]
-            (let [t (emit-form code f locals (dissoc ctx :object-result?))]
-              (when-not (#{:void :diverge} t) (if (two-slot? t) (.pop2 code) (.pop code))))))
-        (.goto_ code after-try)))
-    (when finally-forms
-      (let [fin-handler (.newLabel code)]
-        (.exceptionCatch code try-start try-end fin-handler (ClassDesc/ofDescriptor "Ljava/lang/Throwable;"))
-        (.labelBinding code fin-handler)
-        (let [ex-slot (let [s @(:next-slot ctx)] (swap! (:next-slot ctx) inc) s)]
-          (.astore code ex-slot)
-          (doseq [f finally-forms]
-            (let [t (emit-form code f locals (dissoc ctx :object-result?))]
-              (when-not (#{:void :diverge} t) (if (two-slot? t) (.pop2 code) (.pop code)))))
-          (.aload code ex-slot)
-          (.athrow code))))
-    (.labelBinding code after-try)
-    :ref))
+  (let [clause? (fn [head form] (and (seq? form) (= head (first form))))
+        [body clauses] (split-with #(not (or (clause? 'catch %) (clause? 'finally %))) args)
+        catches (filter #(clause? 'catch %) clauses)
+        cleanup (rest (first (filter #(clause? 'finally %) clauses)))
+        result (or (when-not (:object-result? ctx) (tag-stack-types (:raster.type/tag (meta (::call-expression ctx))))) :ref)
+        slot (alloc-slot! ctx result)
+        after (.newLabel code)
+        clean! (fn []
+                 (doseq [form cleanup :let [t (emit-form code form locals (dissoc ctx :object-result?))]]
+                   (when-not (#{:void :diverge} t) (if (two-slot? t) (.pop2 code) (.pop code)))))
+        ;; Emits a protected region, which gives the value, and `finally` behind it.
+        region! (fn [forms locals]
+                  (let [start (.newLabel code) end (.newLabel code)]
+                    (.labelBinding code start)
+                    (let [t (emit-body code (or (seq forms) [nil]) locals ctx)
+                          ends? (not= :diverge t)]
+                      (when ends?
+                        (when (= :void t) (.aconst_null code))
+                        (let [t (if (= :void t) :ref t)] (when (not= t result) (emit-coerce code t result)))
+                        (emit-store! code result slot))
+                      (.labelBinding code end)
+                      (when ends? (clean!) (.goto_ code after))
+                      {:start start :end end :ends? ends?})))
+        {:keys [start end] :as tried} (region! body locals)
+        handlers (doall (for [[_ class-name binder & handler] catches]
+                          (let [label (.newLabel code)
+                                ^Class c (or (resolved-class class-name ctx)
+                                             (throw (ex-info (str "Cannot resolve class for catch: " class-name) {:class class-name})))
+                                caught (alloc-slot! ctx :ref)]
+                            (.exceptionCatch code start end label (class-desc-of c))
+                            (.labelBinding code label)
+                            (.astore code caught)
+                            (region! handler (assoc locals binder {:slot caught :type :ref :hint (symbol (.getName c))
+                                                                   :reference-class c :verified true})))))]
+    (when (seq cleanup)
+      (let [label (.newLabel code) caught (alloc-slot! ctx :ref)]
+        (doseq [{:keys [start end]} (cons tried handlers)] (.exceptionCatchAll code start end label))
+        (.labelBinding code label)
+        (.astore code caught)
+        (clean!)
+        (.aload code caught)
+        (.athrow code)))
+    (if-not (some :ends? (cons tried handlers))
+      :diverge
+      (do (.labelBinding code after)
+          (reload-completed-value! code {:slot slot :type result})))))
 
 (defn- statically-diverges?
   "True if a branch expression provably does not fall through to the merge —
@@ -4424,14 +4185,16 @@
                                                                             [(ClassDesc/ofDescriptor "Ljava/lang/String;")])))
                        :ref))))
 
-(defn- emit-fn*
-  "Emit bytecode for (fn* arities...) — anonymous function/closure."
-  [code args locals ctx]
-  (let [arities (if (vector? (first args))
+(defn- emit-closure
+  "Emit bytecode that constructs the function (fn* name? arities...). Returns
+  its class desc and the locals it captures, see `emit-anon-fn-class`."
+  [code args late locals ctx]
+  (let [[self args] (if (symbol? (first args)) [(first args) (rest args)] [nil args])
+        arities (if (vector? (first args))
                   [(cons (first args) (rest args))]
                   args)
-        free-vars (collect-free-vars arities locals)
-        anon-info (emit-anon-fn-class free-vars arities ctx)]
+        free-vars (collect-free-vars arities (dissoc locals self))
+        anon-info (emit-anon-fn-class self free-vars late arities ctx)]
     (.new_ code (:class-desc anon-info))
     (.dup code)
     (doseq [[sym info] free-vars]
@@ -4444,10 +4207,17 @@
           (.aload code slot))))
     (.invokespecial code (:class-desc anon-info) "<init>"
                     (MethodTypeDesc/of V-cd (into-array ClassDesc (:field-types anon-info))))
-    :ref))
+    {:class-desc (:class-desc anon-info) :captured (mapv first free-vars)}))
+
+(defn- emit-fn*
+  "Emit bytecode for (fn* name? arities...) — function/closure."
+  [code args locals ctx]
+  (emit-closure code args #{} locals ctx)
+  :ref)
 
 (defn- emit-letfn*
-  "Emit bytecode for (letfn* [bindings] body...) — mutually recursive local fns."
+  "Emit bytecode for (letfn* [bindings] body...) — mutually recursive local fns.
+  Each function is constructed, and then given the other ones it calls."
   [code args locals ctx]
   (let [[bindings & body] args
         pairs (partition 2 bindings)
@@ -4458,13 +4228,19 @@
                        (.aconst_null code)
                        (.astore code slot)
                        (assoc locs sym {:slot slot :type :ref})))
-                   locals pairs)]
-    (doseq [[sym fn-form] pairs]
-      (let [expanded (macroexpand-all-preserving fn-form)
-            t (emit-form code expanded fn-locals ctx)
-            {:keys [slot]} (get fn-locals sym)]
-        (when (primitive? t) (emit-box-to-ref code t))
-        (.astore code slot)))
+                   locals pairs)
+        slot-of (comp :slot fn-locals)
+        late (set (map first pairs))
+        closures (mapv (fn [[sym fn-form]]
+                         (let [closure (emit-closure code (rest (macroexpand-all-preserving fn-form)) late fn-locals ctx)]
+                           (.astore code (slot-of sym))
+                           (assoc closure :sym sym)))
+                       pairs)]
+    (doseq [{:keys [sym class-desc captured]} closures, other captured :when (contains? late other)]
+      (.aload code (slot-of sym))
+      (.checkcast code class-desc)
+      (.aload code (slot-of other))
+      (.putfield code class-desc (str other) obj-cd))
     (emit-body code body fn-locals ctx)))
 
 (defn- emit-set!
@@ -4651,15 +4427,23 @@
    Never reinterpret a Clojure source-policy contract as this context."
   [code {:keys [contract operand]} locals ctx]
   (let [carrier (:target-carrier contract)
-        target (class-type->stack carrier)
         original-context (merge (apply dissoc ctx completion/bytecode-operand-context-keys)
-                                (:operand-context contract))
-        actual (emit-argument-value code operand carrier locals original-context)]
-    (when (= :void actual)
-      (throw (ex-info "A void operand cannot complete a bytecode primitive input"
-                      {:reason :void-bytecode-input-completion :contract contract})))
-    (if (= :diverge actual) actual
-      (do (when-not (= actual target) (emit-coerce code actual target)) target))))
+                                (:operand-context contract))]
+    (emit-primitive-input code operand carrier locals original-context)))
+
+(defn- narrow-class
+  "The class of the value in an `int` slot that `expression` leaves."
+  ^Class [expression locals]
+  (let [cast? '#{byte short char clojure.core/byte clojure.core/short clojure.core/char}
+        head (when (seq? expression) (cast? (first expression)))]
+    (get {'byte Byte/TYPE 'short Short/TYPE 'char Character/TYPE}
+         (cond
+           (char? expression) 'char
+           (and head (not (contains? locals head)))
+           (symbol (name head))
+           :else
+           (or (:raster.type/tag (meta expression)) (:tag (meta expression)) (:hint (get locals expression))))
+         Integer/TYPE)))
 
 (defn- emit-object-value
   "Consume the ORIGINAL operand in Object context. Result-position regions
@@ -4696,6 +4480,7 @@
     (cond
       (= :diverge t) :diverge
       (= :void t) (do (.aconst_null code) :ref)
+      (= :int t) (emit-exact-box code (class-desc-of (narrow-class expression locals)))
       (primitive? t) (do (emit-box-to-ref code t) :ref)
       :else t)))
 
@@ -4736,7 +4521,9 @@
       (true? form)    (do (.ldc code (int 1)) :bool)
       (false? form)   (do (.ldc code (int 0)) :bool)
       (number? form)  (retain-primitive-index-route! ctx :literal (emit-numeric-literal code form))
-      (char? form)    (do (.ldc code (int form)) :int) ;; JVM chars are ints
+      (char? form)    (if (and consumer (.isPrimitive ^Class consumer))
+                        (do (.ldc code (int form)) :int)
+                        (emit-literal-reference code form ctx))
       (string? form)  (do (.ldc code form) :ref)
       (keyword? form) (let [kw-cd (ClassDesc/of "clojure.lang" "Keyword")
                             str-cd (ClassDesc/ofDescriptor "Ljava/lang/String;")]
@@ -4814,8 +4601,8 @@
 
           ;; throw — unconditional transfer, returns :diverge (not :void)
               throw
-              (let [t (emit-form code (first args) locals ctx)]
-                (when (primitive? t) (emit-box-to-ref code t))
+              (do
+                (emit-boxed code (first args) locals ctx)
                 (.checkcast code (ClassDesc/of "java.lang" "Throwable"))
                 (.athrow code)
                 :diverge)
@@ -4867,7 +4654,7 @@
                                   {:symbol sym}))))
 
           ;; Default: function call dispatch
-              (emit-fn-call code head head-name args locals ctx))
+              (emit-fn-call code head head-name args locals ctx consumer))
         ;; close the (if (.startsWith ...) and (if (keyword? head) ...) from above
             )))
 
@@ -4983,8 +4770,7 @@
         (recur (next pending) (update-in observations [v :lookups] conj lookup))
         (let [snapshot (assoc (me/emission-definition-snapshot v) :lookups #{lookup})
               metadata (:metadata snapshot)
-              body (or (:raster.core/deftm-walked-body-typed metadata)
-                       (:raster.core/deftm-walked-body metadata))
+              body (:raster.core/deftm-walked-body metadata)
               nested (when body (scan-deftm-inputs body (or (:ns metadata) source-ns)))]
           (recur (concat (next pending) nested) (assoc observations v snapshot))))
       (mapv observations (sort-by str (keys observations))))))
@@ -5174,7 +4960,7 @@
                                                                              (.astore code slot)
                                                                              cls)))]
                                                                        (assoc locs p {:slot slot :type stack-type
-                                                                                      :hint (when (= stack-type :ref) tag)
+                                                                                      :hint (when (#{:ref :int} stack-type) tag)
                                                                                       :reference-class (or checked-reference (nth param-reference-classes idx))
                                                                                       ;; Verified only for non-Object, non-IFn__ ref types
                                                                                       ;; (Object needs checkcast to array type for aget)
@@ -5234,7 +5020,7 @@
                                                             :source-ns        source-ns}
                                                        ctx (merge ctx body-input-context)
                                                        expanded-body (binding [*ns* source-ns]
-                                                                       (mapv (comp pre-expand-par-forms materialize-form macroexpand-all-preserving desugar-invk pre-expand-par-forms) walked-body))
+                                                                       (placed-tries (mapv (comp pre-expand-par-forms materialize-form macroexpand-all-preserving desugar-invk pre-expand-par-forms) walked-body)))
                                                        _ (when-let [token (::body-occurrence (meta walked-body))]
                                                            (when me/*emission-inputs*
                                                              (swap! me/*emission-inputs* update :body-contexts
@@ -5270,7 +5056,7 @@
                                                        :long   (do (when (not= ret-type :long)
                                                                      (emit-coerce code ret-type :long))
                                                                    (.lreturn code))
-                                                       (:int :bool) (do (if (= :checked-int int-completion)
+                                                       (:int :bool) (do (if int-completion
                                                                           (emit-checked-integral code ret-type :int)
                                                                           (when (not= ret-type return-stack-type)
                                                                             (emit-coerce code ret-type return-stack-type)))
@@ -5334,7 +5120,7 @@
                                                                          (.checkcast code (class-desc-of cls))
                                                                          (.astore code slot))))
                                                                    (assoc locs p {:slot slot :type st
-                                                                                  :hint (when (= st :ref) tag)
+                                                                                  :hint (when (#{:ref :int} st) tag)
                                                                                   :reference-class (when (= st :ref) (:class info))
                                                                                   :verified (boolean (and (= st :ref) tag
                                                                                                           (not= tag 'Object)
@@ -5347,7 +5133,7 @@
                                                             :source-ns  source-ns
                                                             :typed-sibling-methods typed-sibling-methods}
                                                        expanded-body (binding [*ns* source-ns]
-                                                                       (mapv (comp pre-expand-par-forms materialize-form macroexpand-all-preserving desugar-invk pre-expand-par-forms) walked-body))
+                                                                       (placed-tries (mapv (comp pre-expand-par-forms materialize-form macroexpand-all-preserving desugar-invk pre-expand-par-forms) walked-body)))
                                                        ret-type (emit-body code expanded-body locals ctx)
                                                        target-st (:stack-type return-info)
                                                        ret-cd (:class-desc return-info)]
@@ -5573,7 +5359,7 @@
       (compile-int-input-region emission input (:type input) (:element-type record) guard))))
 
 (defn ^:no-doc compile-array-count-region
-  "Outline the actual count input and raw Int completion of an owned newarray.
+  "Outline the actual count input and checked Int completion of an owned newarray.
    The allocation remains outside this region. There is no count purity, replay,
    movement, activity or successful-allocation permission in this projection."
   [emission original]
@@ -5904,15 +5690,7 @@
                                               ;; exact wrapper (Byte/valueOf, not Integer)
                                               ;; so downstream type dispatch stays correct
                                               (when-not (#{"I" "Z" "B" "S" "C"} (.descriptorString ^ClassDesc (nth compute-param-cds i)))
-                                                (let [[cls prim] (case iface-pd
-                                                                   "B" ["java.lang.Byte" "B"]
-                                                                   "S" ["java.lang.Short" "S"]
-                                                                   "C" ["java.lang.Character" "C"]
-                                                                   "Z" ["java.lang.Boolean" "Z"]
-                                                                   ["java.lang.Integer" "I"])
-                                                      box-cd (ClassDesc/of cls)]
-                                                  (.invokestatic code box-cd "valueOf"
-                                                                 (MethodTypeDesc/of box-cd (into-array ClassDesc [(ClassDesc/ofDescriptor prim)])))))
+                                                (emit-exact-box code (nth param-cds i)))
                                               (recur (+ slot 1) (inc i)))
                                           :else (do (.aload code slot)
                                                     (when (not= iface-pd compute-pd)
@@ -5939,18 +5717,8 @@
                                                              (reset! return-bridge
                                                                      {:kind :reference-static-return
                                                                       :body-return-carrier carrier :result-carrier Object}))))
-                                                       (let [crd (.descriptorString ^ClassDesc compute-ret-cd)]
-                                                         (cond
-                                                           (= crd "D") (emit-box-to-ref code :double)
-                                                           (= crd "J") (emit-box-to-ref code :long)
-                                                           (= crd "F") (emit-box-to-ref code :float)
-                                                           (= crd "Z") (let [bool-cd (ClassDesc/of "java.lang" "Boolean")]
-                                                                         (.invokestatic code bool-cd "valueOf"
-                                                                                        (MethodTypeDesc/of bool-cd (into-array ClassDesc [(ClassDesc/ofDescriptor "Z")]))))
-                                                           (#{"I" "B" "S" "C"} crd) (emit-box-to-ref code :int)
-                                                           (= crd "V") (.aconst_null code)
-                                                           :else nil)
-                                                         (.areturn code)))
+                                                       (do (emit-exact-box code compute-ret-cd)
+                                                           (.areturn code)))
                               ;; Has IFn__ params — instanceof guard at boundary
                                                    (let [boxed-label (.newLabel code)]
                                                      (doseq [gi guarded-indices]
@@ -5958,18 +5726,8 @@
                                                        (.instanceOf code (nth compute-param-cds gi))
                                                        (.ifeq code boxed-label))
                                                      (emit-load-and-cast code)
-                                                     (let [crd (.descriptorString ^ClassDesc compute-ret-cd)]
-                                                       (cond
-                                                         (= crd "D") (emit-box-to-ref code :double)
-                                                         (= crd "J") (emit-box-to-ref code :long)
-                                                         (= crd "F") (emit-box-to-ref code :float)
-                                                         (= crd "Z") (let [bool-cd (ClassDesc/of "java.lang" "Boolean")]
-                                                                       (.invokestatic code bool-cd "valueOf"
-                                                                                      (MethodTypeDesc/of bool-cd (into-array ClassDesc [(ClassDesc/ofDescriptor "Z")]))))
-                                                         (#{"I" "B" "S" "C"} crd) (emit-box-to-ref code :int)
-                                                         (= crd "V") (.aconst_null code)
-                                                         :else nil)
-                                                       (.areturn code))
+                                                     (do (emit-exact-box code compute-ret-cd)
+                                                         (.areturn code))
                                 ;; Boxed fallback
                                                      (.labelBinding code boxed-label)
                                                      (emit-var-constant! code (or fallback-ns (str (ns-name source-ns))) (or fallback-name (str class-name)))
@@ -5979,16 +5737,12 @@
                                                      (doseq [i (range (count param-cds))]
                                                        (let [pd (.descriptorString ^ClassDesc (nth param-cds i))
                                                              slot (nth param-slots i)]
-                                                         (cond
-                                                           (= pd "D") (do (.dload code slot) (emit-box-to-ref code :double))
-                                                           (= pd "J") (do (.lload code slot) (emit-box-to-ref code :long))
-                                                           (= pd "F") (do (.fload code slot) (emit-box-to-ref code :float))
-                                                           (= pd "Z") (do (.iload code slot)
-                                                                          (let [bool-cd (ClassDesc/of "java.lang" "Boolean")]
-                                                                            (.invokestatic code bool-cd "valueOf"
-                                                                                           (MethodTypeDesc/of bool-cd (into-array ClassDesc [(ClassDesc/ofDescriptor "Z")])))))
-                                                           (#{"I" "B" "S" "C"} pd) (do (.iload code slot) (emit-box-to-ref code :int))
-                                                           :else (.aload code slot))))
+                                                         (cond (= pd "D") (.dload code slot)
+                                                               (= pd "J") (.lload code slot)
+                                                               (= pd "F") (.fload code slot)
+                                                               (#{"I" "Z" "B" "S" "C"} pd) (.iload code slot)
+                                                               :else (.aload code slot))
+                                                         (emit-exact-box code (nth param-cds i))))
                                                      (.invokeinterface code ifn-cd "invoke"
                                                                        (MethodTypeDesc/of obj-cd (into-array ClassDesc (repeat (count param-cds) obj-cd))))
                                                      (.areturn code))))))
@@ -6039,7 +5793,11 @@
                                                              (.checkcast code bool-cd)
                                                              (.invokevirtual code bool-cd "booleanValue"
                                                                              (MethodTypeDesc/of (ClassDesc/ofDescriptor "Z") no-cd)))
-                                                           (#{"I" "B" "S" "C"} cpd)
+                                                           (= cpd "C")
+                                                           (do (.checkcast code char-box-cd)
+                                                               (.invokevirtual code char-box-cd "charValue"
+                                                                               (MethodTypeDesc/of (nth compute-param-cds i) no-cd)))
+                                                           (#{"I" "B" "S"} cpd)
                                                            (do (.checkcast code number-cd)
                                                                (.invokevirtual code number-cd "intValue"
                                                                                (MethodTypeDesc/of I-cd no-cd)))
@@ -6050,24 +5808,7 @@
                               ;; Call compute_static (invokestatic — cheapest call)
                                                    (.invokestatic code statics-cd "compute_static" compute-mt)
                               ;; Box primitive return to Object
-                                                   (let [crd (.descriptorString ^ClassDesc compute-ret-cd)]
-                                                     (cond
-                                                       (= crd "D") (.invokestatic code dbl-box-cd "valueOf"
-                                                                                  (MethodTypeDesc/of dbl-box-cd (into-array ClassDesc [D-cd])))
-                                                       (= crd "J") (.invokestatic code long-box-cd "valueOf"
-                                                                                  (MethodTypeDesc/of long-box-cd (into-array ClassDesc [J-cd])))
-                                                       (= crd "F") (.invokestatic code flt-box-cd "valueOf"
-                                                                                  (MethodTypeDesc/of flt-box-cd (into-array ClassDesc [F-cd])))
-                                                       (= crd "Z")
-                                                       (let [bool-box-cd (ClassDesc/of "java.lang" "Boolean")
-                                                             bool-cd (ClassDesc/ofDescriptor "Z")]
-                                                         (.invokestatic code bool-box-cd "valueOf"
-                                                                        (MethodTypeDesc/of bool-box-cd (into-array ClassDesc [bool-cd]))))
-                                                       (#{"I" "B" "S" "C"} crd)
-                                                       (.invokestatic code int-box-cd "valueOf"
-                                                                      (MethodTypeDesc/of int-box-cd (into-array ClassDesc [I-cd])))
-                                                       (= crd "V") (.aconst_null code)
-                                                       :else nil))
+                                                   (emit-exact-box code compute-ret-cd)
                                                    (.areturn code))))))
                       ;; applyTo for varargs.
                       ;; For ≤20 params: AFn.applyToHelper unpacks the seq and
@@ -6080,7 +5821,7 @@
                                 reflector-cd (ClassDesc/of "clojure.lang" "Reflector")
                                 obj-arr-cd (ClassDesc/ofDescriptor "[Ljava/lang/Object;")
                                 apply-mt (MethodTypeDesc/of obj-cd (into-array ClassDesc [ifn-cd iseq-cd]))
-                                reflect-mt (MethodTypeDesc/of obj-cd (into-array ClassDesc [(ClassDesc/of "java.lang.Class") string-cd obj-arr-cd]))
+                                reflect-mt (MethodTypeDesc/of obj-cd (into-array ClassDesc [class-cd string-cd obj-arr-cd]))
                                 small? (<= (count param-cds) 20)
                                 load-int (fn [code n]
                                            (cond (<= -128 n 127) (.bipush code (int n))

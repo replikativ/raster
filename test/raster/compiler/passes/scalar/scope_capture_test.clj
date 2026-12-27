@@ -52,7 +52,8 @@
     (let [out (:form (ra/resolve-alength-pass
                       '(let* [buf (clojure.core/double-array n)
                               r (dense-into buf)]
-                             (clojure.core/alength buf))))]
+                             (clojure.core/alength buf))
+                      '{n long}))]
       (is (= 'n (last out)) "top-level (alength buf) resolves to its alloc size n"))))
 
 ;; ================================================================

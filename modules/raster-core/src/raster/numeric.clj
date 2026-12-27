@@ -218,15 +218,19 @@
 ;; the common domain once from the built-in rules. Both call paths then
 ;; see the same conversions and invoke the same homogeneous method. Each
 ;; method records that it is a promotion of that method
-;; (dispatch/record-promotion!).
-(defmacro ^:private def-mixed-arithmetic [domains & ops]
+;; (dispatch/record-promotion!). A `narrow` operand is one of a storage type,
+;; as read from a byte array. It has a method beside each carrier that it
+;; promotes to; the pairs without a rule keep the Number method.
+(defmacro ^:private def-mixed-arithmetic [domains narrow & ops]
   (let [tags (into {} (map (fn [[tag cls]] [cls tag]) types/primitive-info))
         annotation (fn [tag] (symbol (.getSimpleName ^Class (types/primitive-info tag))))]
     (cons 'do
-          (for [a domains b domains :when (not= a b)
+          (for [a (concat domains narrow) b (concat domains narrow)
+                :when (and (not= a b) (some (set domains) [a b]))
                 :let [cast (tags (promote/promote-type (types/primitive-info a)
-                                                       (types/primitive-info b)))
-                      arg (fn [tag x] (if (= tag cast) x (list cast x)))]
+                                                       (types/primitive-info b)))]
+                :when (or cast (not-any? (set narrow) [a b]))
+                :let [arg (fn [tag x] (if (= tag cast) x (list cast x)))]
                 op ops
                 :let [sig (when cast (inference/registered-call-signature op [cast cast]))
                       result (:return-tag sig)]]
@@ -240,7 +244,7 @@
                     (list `dispatch/record-promotion! (list 'var op)
                           (list 'quote [a b]) (list 'quote [cast cast]))))))))
 
-(def-mixed-arithmetic [int long float double] + - * /)
+(def-mixed-arithmetic [int long float double] [byte short] + - * /)
 
 ;; The calls with no and with one argument.
 (deftm + [] :- Long 0)

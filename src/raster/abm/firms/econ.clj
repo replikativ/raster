@@ -78,12 +78,12 @@
     ;; return is represented by an inert carry for the remaining iterations, which has identical
     ;; numerical semantics and lets TypedSOAC retain the whole loop as one ordered product Fold.
     (loop [guess  (* theta endowment)  ;; initial guess: θ*ω
-           iter   (int 0)
+           iter   0
            done   (int 0)
            result (* theta endowment)]
       (if (< iter 10)
         (if (== done 1)
-          (recur guess (unchecked-add-int iter 1) done result)
+          (recur guess (inc iter) done result)
           (let [e     (Math/max e-min (Math/min e-max guess))
                 E     (+ e others-effort)
                 ;; Single pow call: E^(β-2), derive E^(β-1) and E^β via multiply
@@ -105,15 +105,15 @@
             (if (or (< (Math/abs fe) 1e-6)
                     (== fpe 0.0))
               ;; converged or stuck
-              (recur guess (unchecked-add-int iter 1) (int 1) e)
+              (recur guess (inc iter) (int 1) e)
               (let [step     (/ fe fpe)
                     ;; damped step to avoid overshooting
                     step     (Math/max (- (/ e-max 2.0)) (Math/min (/ e-max 2.0) step))
                     new-e    (- e step)]
                 (if (< (Math/abs step) 0.001)
-                  (recur guess (unchecked-add-int iter 1) (int 1)
+                  (recur guess (inc iter) (int 1)
                          (Math/max e-min (Math/min e-max new-e)))
-                  (recur new-e (unchecked-add-int iter 1) (int 0) result))))))
+                  (recur new-e (inc iter) (int 0) result))))))
         ;; max iters — clamp and return (C11 uses 10 iters, tol 0.001)
         (if (== done 1)
           result

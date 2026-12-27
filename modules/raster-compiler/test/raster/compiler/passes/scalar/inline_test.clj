@@ -250,6 +250,14 @@
                       (tree-seq coll? seq inlined)))
         (is (= 3 (eval inlined)))))))
 
+(deftest inlining-visits-the-operands-of-an-atomic-store
+  (with-redefs-fn {#'callee/try-resolve-deftm
+                  (fn [_] {:params ['x] :tags ['long] :walked-body ['x]})}
+    (fn []
+      (is (= '(raster.par/atomic-add! counts slot (int 1))
+             (#'invk/inline-invk
+              '(raster.par/atomic-add! counts (.invk example/identity slot) (int 1))))))))
+
 (deftest inlining-visits-loop-initializers-without-changing-binders
   (with-redefs-fn {#'callee/try-resolve-deftm
                   (fn [_] {:params ['x] :tags ['long] :walked-body ['x]})}

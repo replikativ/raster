@@ -272,10 +272,15 @@
     (is (= [:double :double :long]
            (#'bytecode/loop-recur-types-in-scope pairs body {'step {:type :double}}))
         "an ordinary source Long zero does not become an int slot")
-    (is (= [:double :double :int]
+    (is (= [:double :double :long]
            (#'bytecode/loop-recur-types-in-scope
             (assoc pairs 2 ['i '(clojure.core/int 0)]) body {'step {:type :double}}))
-        "an explicit int seed retains the narrower counter carrier")))
+        "`inc` of an int seed is a long")
+    (is (= [:double :double :int]
+           (#'bytecode/loop-recur-types-in-scope
+            (assoc pairs 2 ['i '(clojure.core/int 0)])
+            '((if (< i 2) (recur (+ a step) (+ b a) (unchecked-inc-int i)) b)) {'step {:type :double}}))
+        "an int seed with an int step stays one")))
 
 (deftest coupled-carries-preserve-the-wider-value
   (doseq [[entry compile-aot] aot-entries]

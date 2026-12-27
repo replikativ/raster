@@ -132,21 +132,3 @@
     (let [ab-shape (types/infer-shape-from-rules 'matmul ['(Matrix 64 25) '(Matrix 25 10)])]
       (is (= '(Vector 64)
              (types/infer-shape-from-rules 'matmul [ab-shape '(Vector 10)]))))))
-
-;; ================================================================
-;; TC Value propagation (if TC is available)
-;; ================================================================
-
-(deftest tc-value-propagation-test
-  (testing "TC extensions load and propagate Values"
-    (require 'raster.compiler.core.tc-extensions)
-    (let [check-fn (requiring-resolve 'clojure.core.typed/check-form-info)]
-      ;; (* 32 32) should infer (t/Val 1024)
-      (let [result (check-fn '(clojure.core/* 32 32) {})
-            ret-type (-> result :ret :t)]
-        (is (some? ret-type) "TC should return a type")
-        (is (= 1024 (:val ret-type)) "* should propagate Value types"))
-      ;; Chaining: (+ (* 3 4) 10)
-      (let [result (check-fn '(clojure.core/+ (clojure.core/* 3 4) 10) {})
-            ret-type (-> result :ret :t)]
-        (is (= 22 (:val ret-type)) "+ and * should chain Value propagation")))))

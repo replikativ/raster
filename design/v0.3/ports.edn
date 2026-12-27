@@ -13,7 +13,7 @@
              raster.compiler.core.walker raster.compiler.core.callee-identity
              raster.compiler.core.tc-extensions raster.compiler.core.macroexpand
              raster.compiler.core.typed-macros raster.compiler.core.specialize]
-   :tests [raster.compiler.core.host-call-test raster.compiler.core.resolved-dispatch-test]}
+   :tests [raster.compiler.core.host-call-test raster.compiler.core.resolved-dispatch-test raster.compiler.core.specialize-test]}
   {:owner :b1/values
    :sources [raster.compiler.core.model raster.compiler.core.params
              raster.compiler.core.params-flatten raster.compiler.core.value-completion]
@@ -31,7 +31,9 @@
    :tests [raster.compiler.core.outline-test raster.compiler.core.resolved-dispatch-test raster.compiler.core.index-test
            raster.compiler.backend.jvm.float-test raster.compiler.backend.jvm.carrier-test
            raster.compiler.backend.jvm.comparison-test raster.compiler.backend.jvm.reference-local-test
-           raster.compiler.backend.jvm.reference-owner-fixture raster.compiler.backend.jvm.root-callsite-test]}
+           raster.compiler.backend.jvm.reference-owner-fixture raster.compiler.backend.jvm.root-callsite-test
+           raster.compiler.backend.jvm.host-member-test
+           raster.compiler.backend.jvm.host-call-table-test]}
   {:owner :b1/parallel
    :sources [raster.par raster.par.runtime raster.compiler.ir.par raster.compiler.ir.contract
              raster.compiler.ir.contract-stages raster.compiler.passes.parallel.descriptors
@@ -47,12 +49,13 @@
    :sources [raster.compiler.core.resolved]
    :tests [raster.compiler.core.resolved-test raster.compiler.core.resolved-dispatch-test]}
   {:owner :c1a/typed-program
-   :sources [raster.compiler.core.typed-program raster.compiler.core.literal-rule raster.compiler.core.typed-annotations
+   :sources [raster.compiler.core.typed-program raster.compiler.core.literal-rule
              raster.compiler.core.typed-calls raster.compiler.core.typed-carries raster.compiler.core.typed-expansion
              raster.compiler.core.typed-forms raster.compiler.core.typed-nodes raster.compiler.core.typed-source]
    :tests [raster.compiler.core.typed-program-test raster.compiler.core.typed-expansion-test raster.compiler.core.typed-values
            raster.compiler.core.literals-test raster.compiler.core.literals-generator-test
-           raster.compiler.core.typed-carries-test]}
+           raster.compiler.core.typed-carries-test raster.compiler.core.frontend-test
+           raster.compiler.core.ftm-test]}
   {:owner :b2/checked-importer
    :sources [raster.compiler.core.checked]
    :tests [raster.compiler.core.checked-test raster.compiler.core.checked-jvm raster.compiler.core.checked-jvm-test
@@ -60,7 +63,6 @@
  :pending-splits
  {raster.core "Separate declarations, generated entry points and execution."
   raster.compiler.core.dispatch "Separate parametric signatures and method selection from the dispatch tables."
-  raster.compiler.core.inference "Separate checker evidence, call selection and legacy inference."
   raster.compiler.core.walker "Retire source reconstruction as V1 takes over."
   raster.compiler.backend.jvm.bytecode "Separate JVM representation, instruction selection and class emission."}}
 
@@ -118,6 +120,9 @@
           {:owner :c2/scalar-cleanup
            :sources [raster.compiler.passes.scalar.cse raster.compiler.passes.scalar.dce]
            :tests [raster.compiler.passes.scalar.cse-test raster.compiler.passes.scalar.dce-test]}
+          {:owner :c2/length-checks
+           :sources [raster.compiler.passes.scalar.length-checks]
+           :tests [raster.compiler.passes.scalar.length-checks-test]}
           {:owner :c2/region-copy
            :sources [raster.compiler.passes.region-copy]
            :tests [raster.compiler.passes.region-copy-test]}

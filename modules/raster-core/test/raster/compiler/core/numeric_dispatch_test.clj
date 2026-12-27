@@ -5,7 +5,9 @@
             [raster.par]
             [raster.types.promote :as promote]
             [raster.compiler.core.dispatch :as dispatch]
-            [raster.compiler.core.inference :as inf]))
+            [raster.compiler.core.inference :as inf]
+            [raster.compiler.core.types :as types]
+            [raster.compiler.core.typed-program :as typed-program]))
 
 (deftm combine [x :- Long y :- Long] :- Double (double x))
 (deftm combine [x :- Double y :- Long] :- Double (+ x (double y)))
@@ -19,10 +21,10 @@
                               [Integer (n/- x x x) int]
                               [Long (combine x x x x x) double]]]
     (testing (str ann " " body)
-      (let [r (inf/check-method-form 'probe '[x] [ann] [body] (the-ns 'raster.compiler.core.numeric-dispatch-test))]
-        (is (nil? (:ex r)))
-        (is (empty? (:type-errors r)))
-        (is (= result (inf/checked-node-tag (get-in r [:checked-ast :methods 0 :body :ret])))))))
+      (is (= {:result {:tag result} :undecided [] :failures []}
+             (select-keys (typed-program/check-program {:params '[x] :annotations [ann] :body [body]
+                                                        :ns 'raster.compiler.core.numeric-dispatch-test})
+                          [:result :undecided :failures])))))
   (is (= 8.0 (combine 2 2 2 2 2))))
 
 (deftest integer-arithmetic
@@ -56,14 +58,17 @@
 (deftest mixed-arithmetic-agrees-with-promotion
   (doseq [[op f] [['raster.numeric/+ n/+] ['raster.numeric/- n/-]
                   ['raster.numeric/* n/*] ['raster.numeric// n//]]
-          :let [values {'int (int 16777217) 'long 16777219 'double 3.125 'float (float 1.5)}]
-          [left x] values [right y] values :when (not= left right)
-          :let [tags [left right]]]
+          :let [values {'int (int 16777217) 'long 16777219 'double 3.125 'float (float 1.5)
+                        'byte (byte -7) 'short (short 300)}
+                narrow '#{byte short}]
+          [left x] values [right y] values
+          :let [tags [left right]]
+          :when (and (not= left right) (or (not-any? narrow tags) (some '#{int long} tags)))]
     (let [sig (inf/registered-call-signature op tags)
           [a b] (promote/promote x y)
           result (f x y)]
       (is (= tags (:tags sig)))
-      (is (= (class (f a b)) (class result)))
+      (is (= (class (f a b)) (class result) (types/tag->check-class (:return-tag sig))))
       (is (= (f a b) result)))))
 
 (deftm only-double [x :- Double y :- Double] :- Double (+ x y))

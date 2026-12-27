@@ -10,6 +10,8 @@
             [raster.compiler.ir.soac-dialect :as dialect]
             [raster.compiler.passes.parallel.segop-lower-pass :as segop-lower]
             [raster.compiler.passes.parallel.soac-lower :as soac-lower]
+            [raster.compiler.passes.scalar.inline.callee :as callee]
+            [raster.compiler.passes.scalar.inline.invk :as inline-invk]
             [raster.compiler.passes.parallel.typed-soac-frontend :as frontend]
             [raster.compiler.passes.parallel.typed-soac-route :as route]
             [raster.compiler.passes.parallel.city-workload-fixture :as city]
@@ -885,11 +887,30 @@
            (try (dialect/validate! rebound) nil
                 (catch clojure.lang.ExceptionInfo e (:reason (ex-data e))))))))
 
+(raster.core/deftm int-loop-to-a-literal!
+  [counts :- (Array int), n :- Long] :- Void
+  (raster.par/map-void! i n
+    (loop [e (int 0)]
+      (when (< e 3)
+        (let [slot (int (+ e 1))]
+          (raster.par/atomic-add! counts (unchecked-add-int 2 slot) (int 1)))
+        (recur (int (unchecked-add-int e 1)))))))
+
+(deftest a-literal-of-the-int-range-bounds-an-unchecked-int-loop
+  (let [descriptor (pipeline/compile-gpu-program #'int-loop-to-a-literal! :ze:0 :dtype :double)
+        counts (int-array 7)]
+    (is (= [:kernel-body] (mapv #(get-in % [:artifact :attributes :emission-route])
+                                (:steps descriptor))))
+    (int-loop-to-a-literal! counts 2)
+    (is (= [0 0 0 2 2 2 0] (vec counts)))))
+
 (deftest unchecked-int-effect-loop-step-needs-a-proved-int-bound
   (let [source (-> #'city/episode-splitmix-histogram!
                    (raster.core/resolve-deftm-var :double)
                    raster.core/ensure-walked-body!
                    first (nth 3) last)
+        source (binding [callee/*inline-scalar-bodies?* true]
+                 (inline-invk/inline-invk source))
         error (try (#'frontend/counted-store-loop source 'i) nil
                    (catch clojure.lang.ExceptionInfo e e))]
     (is (= :unchecked-int-induction-unbounded (:reason (ex-data error))))

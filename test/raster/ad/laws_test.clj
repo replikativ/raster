@@ -1619,11 +1619,11 @@
       (is (close? value (reduce + xs) tol-double))
       (is (close? tangent (reduce + dx) tol-double)
           "literal double init also has a forward rule"))
-    (is (= :jvp-reduce-carry-precision
-           (:reason (ex-data
-                     (try (jvp/jvp #'laws-reduce-float-carry)
-                          (catch clojure.lang.ExceptionInfo e e)))))
-        "a narrowing float carry declines until its tangent precision is modeled")))
+    (let [[value tangent] ((jvp/jvp #'laws-reduce-float-carry)
+                           (float 0.5) (float-array xs) 4 (float 2.0) (float-array [1.0 2.0 4.0 8.0]))]
+      (is (= [Float Float] (map class [value tangent])) "a float carry has a float tangent")
+      (is (= (laws-reduce-float-carry (float 0.5) (float-array xs) 4) value))
+      (is (= (float 17.0) tangent)))))
 
 (deftm laws-o10-square [x :- Double] :- Double (n/* x x))
 

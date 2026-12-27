@@ -1,6 +1,7 @@
 (ns raster.compiler.core.typed-macros
   "Typed source expansion and its extension registry. No checker dependency."
-  (:require [raster.compiler.core.types :as types]))
+  (:require [raster.compiler.core.types :as types]
+            [raster.compiler.core.util :as util]))
 
 (defn type-env-tag
   "Look up the dispatch tag for a symbol in the type-env."
@@ -11,39 +12,27 @@
 ;; muladd transform
 ;; ================================================================
 
-(defn muladd-transform [form]
-  (cond
-    (not (seq? form)) form
-
-    (and (= '+ (first form)) (= 3 (count form)))
-    (let [[_ x y] form
-          x (muladd-transform x)
-          y (muladd-transform y)]
-      (cond
-        (and (seq? y) (= '* (first y)) (= 3 (count y)))
-        (let [[_ b c] y] (list 'Math/fma b c x))
-        (and (seq? x) (= '* (first x)) (= 3 (count x)))
-        (let [[_ b c] x] (list 'Math/fma b c y))
-        :else (list '+ x y)))
-
-    (and (= '+ (first form)) (> (count form) 3))
-    (let [args (map muladd-transform (rest form))]
-      (reduce (fn [acc arg]
-                (if (and (seq? arg) (= '* (first arg)) (= 3 (count arg)))
-                  (let [[_ b c] arg] (list 'Math/fma b c acc))
-                  (list '+ acc arg)))
-              (first args) (rest args)))
-
-    (and (= '- (first form)) (= 3 (count form)))
-    (let [[_ x y] form
-          x (muladd-transform x)
-          y (muladd-transform y)]
-      (if (and (seq? y) (= '* (first y)) (= 3 (count y)))
-        (let [[_ b c] y] (list 'Math/fma (list '- b) c x))
-        (list '- x y)))
-
-    :else
-    (apply list (first form) (map muladd-transform (rest form)))))
+(defn- fused
+  "`form` with each sum of a product as one `Math/fma`. In checked source an
+  operation has the carrier of the sum; one over integers stays as it is."
+  [form]
+  (if-not (seq? form)
+    form
+    (let [[head & args] form
+          [a b :as args] (map fused args)
+          tag (:raster.type/tag (meta form))
+          operation (fn [& parts] (cond-> (apply list parts) tag (vary-meta assoc :raster.type/tag tag)))
+          fma (fn [x y z] (cond-> (operation 'Math/fma x y z)
+                            tag (vary-meta assoc :raster.host/parameters [tag tag tag])))
+          product (fn [x] (when (and (seq? x) (= '* (first x)) (= 3 (count x))) (rest x)))
+          add (fn [a b] (if-let [[x y] (product b)] (fma x y a) (operation '+ a b)))
+          out (cond (not (contains? '#{nil float double} tag)) (apply list head args)
+                    (and (= '+ head) (= 2 (count args)) (product a) (not (product b))) (add b a)
+                    (and (= '+ head) (< 1 (count args))) (reduce add args)
+                    (and (= '- head) (= 2 (count args)) (product b))
+                    (let [[x y] (product b)] (fma (operation '- x) y a))
+                    :else (apply list head args))]
+      (with-meta out (merge (meta form) (meta out))))))
 
 ;; ================================================================
 ;; broadcast/reduce/scan/stencil expansion
@@ -56,163 +45,92 @@
              (nnext remaining))
       [opts (vec remaining)])))
 
-(def ^:private array-tag->alloc-fn
-  "Array type tag → constructor symbol for sized allocation."
-  {'doubles 'clojure.core/double-array
-   'floats  'clojure.core/float-array
-   'longs   'clojure.core/long-array
-   'ints    'clojure.core/int-array})
+(defn- element-reads
+  "`body` with each name of `arrays` as its element at `index`. A computing
+  form reads a narrow element as a `long`."
+  [arrays index body type-env compute?]
+  (util/subst-syms
+   (into {} (map (fn [array]
+                   (let [read (list 'aget array index)
+                         tag (type-env-tag type-env array)
+                         compute (when compute? (types/array-tag->compute-cast tag))]
+                     [array (if (and compute (not= compute (types/array-tag->cast tag))) (list compute read) read)])))
+         arrays)
+   body))
 
-(defn infer-body-element-type
-  "Scan body expression for array-typed symbols in type-env.
-  Returns the first array tag found, or nil. This lets par/map infer
-  the output type from the body context -- like Futhark's type inference."
-  [body type-env]
-  (cond
-    (symbol? body)
-    (let [tag (type-env-tag type-env body)]
-      (when (and tag (types/array-tag? tag)) tag))
+(defn map-element
+  "The carrier of the elements that a map makes, which the checker writes on its
+  form."
+  [form]
+  (let [element (:raster.type/element (meta form))]
+    (or (when (types/array-elem->tag element) element)
+        (throw (ex-info (str "The elements of this map have no known number type. Convert the result of its body, with "
+                             "`raster.numeric/oftype` or a cast: " (binding [*print-level* 5 *print-length* 8] (pr-str form)))
+                        {:reason :raster/unknown-element :form form})))))
 
-    (sequential? body)
-    (some #(infer-body-element-type % type-env) (rest body))
+(defn- new-array
+  "The call that makes the array of `size` elements for a map."
+  [form size]
+  (list (symbol "clojure.core" (str (map-element form) "-array")) size))
 
-    :else nil))
+(def length-check-mark
+  "The key that marks the check of `with-equal-lengths` in its metadata."
+  :raster.check/lengths)
 
-(defn expand-par-map
-  "Expand (raster.par/map [i n] body) into allocation + par/map!.
-  Functional: returns a NEW array. Output allocation is handled by the compiler.
+(defn- with-equal-lengths
+  "`form` behind an error for `arrays` of unequal length. One with a :length says
+  itself how much it reads."
+  [arrays {:keys [length]} form]
+  (let [[one & others :as arrays] (distinct arrays)
+        same (map #(list 'clojure.core/== (list 'alength one) (list 'alength %)) others)]
+    (if (or length (empty? others))
+      form
+      (list 'let* [(gensym "equal__")
+                   (with-meta
+                     (list 'if (reduce #(list 'if %2 %1 false) (reverse same))
+                           (list 'alength one)
+                           (list 'throw (list 'clojure.core/ex-info (str "The arrays " (vec arrays) " have different lengths")
+                                              {:reason :size :arrays (str (vec arrays)) :lengths (mapv #(list 'alength %) arrays)})))
+                     {length-check-mark true})]
+            form))))
 
-  (par/map [i n] body) → allocate out[n], par/map! out i n cast body
+(defn- expand-broadcast
+  "`broadcast` as a `par/map`. With an :offset only that part of the result is
+  written."
+  [form [first-array :as arrays] body type-env {:keys [offset length]}]
+  (let [i (gensym "i__")
+        size (or length (list 'alength first-array))]
+    (if offset
+      (let [out (gensym "out__") off (gensym "off__") n (gensym "n__")
+            index (list 'unchecked-add-int off i)]
+        (list 'let* [out (new-array form (list 'alength first-array)) off (list 'int offset) n (list 'int size)]
+              (list 'dotimes [i n] (list 'aset out index (element-reads arrays index body type-env true)))
+              out))
+      (with-meta (list 'raster.par/map [i size] (element-reads arrays i body type-env true)) (meta form)))))
 
-  The output element type is inferred from array-typed symbols in the body
-  (like Futhark's type inference). Falls back to double[]."
-  [binding body type-env {:keys [like]}]
-  (let [[i-sym bound-expr] binding
-        like-tag (when like (type-env-tag type-env like))
-        inferred-tag (infer-body-element-type body type-env)
-        out-tag (or like-tag inferred-tag)
-        _ (when-not out-tag
-            (throw (ex-info (str "par/map: cannot infer output element type. "
-                                 "Use :like or ensure array-typed symbols appear in body.")
-                            {:body body})))
-        alloc-fn (or (get array-tag->alloc-fn out-tag)
-                     (throw (ex-info (str "par/map: no alloc-fn for array tag `" out-tag "`")
-                                     {:out-tag out-tag})))
-        store-cast (types/array-tag->cast out-tag)
-        n-sym (gensym "n__")
-        out-sym (gensym "out__")]
-    (list 'let* [n-sym bound-expr
-                 out-sym (list alloc-fn n-sym)]
-          (list 'raster.par/map! out-sym i-sym n-sym store-cast body))))
+(defn- expand-reduce
+  "`reduce!` as a `par/reduce`, or as a loop where it has an :offset."
+  [[carry init] [first-array :as arrays] body type-env {:keys [offset length]}]
+  (let [i (gensym "i__")
+        size (or length (list 'alength first-array))]
+    (if offset
+      (let [off (gensym "off__") n (gensym "n__")]
+        (list 'let* [off (list 'int offset) n (list 'int size)]
+              (list 'loop [i 0 carry init]
+                    (list 'if (list '< i n)
+                          (list 'recur (list 'inc i)
+                                (element-reads arrays (list 'unchecked-add-int off i) body type-env true))
+                          carry))))
+      (list 'raster.par/reduce carry init i size (element-reads arrays i body type-env true)))))
 
-(defn expand-broadcast
-  "Expand broadcast into a pure par/map form. Functional: all listed symbols
-  are INPUT arrays. The output array is generated by the materialize pass.
-  Returns a form that produces a new array.
-
-  (broadcast [x y] (+ x y))  → (raster.par/map i (alength x) cast (+ (aget x i) (aget y i)))
-
-  The type-env is used for determining the output array's cast type
-  (double vs float) from the first input array's type."
-  [syms expr type-env {:keys [offset length]}]
-  (let [array-sym-set (set syms)
-        ;; Functional: output is a fresh array, same type as first input
-        first-input (first syms)
-        out-tag (or (type-env-tag type-env first-input) 'doubles)
-        store-cast (types/array-tag->cast out-tag)
-        compute-cast (types/array-tag->compute-cast out-tag)
-        i-sym (gensym "i__")
-        off-sym (when offset (gensym "off__"))
-        rewrite (fn rewrite [form]
-                  (cond
-                    (and (symbol? form) (contains? array-sym-set form))
-                    (let [aget-expr (list 'aget form (if off-sym
-                                                       (list 'unchecked-add-int off-sym i-sym)
-                                                       i-sym))]
-                      (if (and compute-cast (not= compute-cast store-cast))
-                        (list compute-cast aget-expr)
-                        aget-expr))
-                    (and (number? form) compute-cast (not= compute-cast 'double))
-                    (list compute-cast form)
-                    (seq? form) (apply list (map rewrite form))
-                    (vector? form) (mapv rewrite form)
-                    :else form))
-        rewritten-expr (rewrite expr)
-        len-expr (or length (list 'alength first-input))]
-    (if off-sym
-      ;; Offset broadcast: still needs explicit allocation + dotimes (imperative pattern)
-      (let [out-sym (gensym "out__")
-            n-sym (gensym "n__")
-            idx-expr (list 'unchecked-add-int off-sym i-sym)
-            aset-expr (if store-cast (list store-cast rewritten-expr) rewritten-expr)]
-        (list 'let* [out-sym (list 'raster.numeric/similar first-input)
-                     off-sym (list 'int offset) n-sym (list 'int len-expr)]
-              (list 'dotimes [i-sym n-sym]
-                    (list 'aset out-sym idx-expr aset-expr))
-              out-sym))
-      ;; Non-offset: emit pure par/map form.
-      ;; The materialize pass will allocate the output buffer later.
-      (list 'raster.par/map [i-sym len-expr] rewritten-expr))))
-
-(defn expand-reduce
-  "Expand reduce! into a par/reduce loop. ALL listed symbols are treated
-  as arrays. Scalars should not be listed — use them directly in the body."
-  [acc-binding syms body type-env {:keys [offset length]}]
-  (let [[acc-sym init-expr] acc-binding
-        array-sym-set (set syms)
-        first-arr (first syms)
-        first-tag (or (type-env-tag type-env first-arr) 'doubles)
-        compute-type (types/array-tag->compute-cast first-tag)
-        i-sym (gensym "i__")
-        n-sym (gensym "n__")
-        off-sym (when offset (gensym "off__"))
-        rewrite (fn rewrite [form]
-                  (cond
-                    (and (symbol? form) (contains? array-sym-set form))
-                    (let [idx (if off-sym (list 'unchecked-add-int off-sym i-sym) i-sym)
-                          aget-expr (list 'aget form idx)]
-                      (if (and compute-type (not= compute-type 'double))
-                        (list compute-type aget-expr)
-                        aget-expr))
-                    (and (number? form) compute-type (not= compute-type 'double))
-                    (list compute-type form)
-                    (seq? form) (apply list (map rewrite form))
-                    (vector? form) (mapv rewrite form)
-                    :else form))
-        rewritten-body (rewrite body)
-        rewritten-init (rewrite init-expr)
-        len-expr (or length (list 'alength first-arr))]
-    (if off-sym
-      (list 'let* [off-sym (list 'int offset) n-sym (list 'int len-expr)]
-            (list 'loop [i-sym 0 acc-sym rewritten-init]
-                  (list 'if (list '< i-sym n-sym)
-                        (list 'recur (list 'inc i-sym) rewritten-body)
-                        acc-sym)))
-      (list 'raster.par/reduce acc-sym rewritten-init i-sym len-expr rewritten-body))))
-
-(defn expand-scan
-  "Expand scan into a par/scan loop. Functional: all listed symbols are
-  INPUT arrays. Output array is generated internally by the compiler.
-  Returns a form that produces a new array."
-  [acc-binding syms body type-env {:keys [offset length]}]
-  (let [[acc-sym init-expr] acc-binding
-        array-sym-set (set syms)
-        first-arr (first syms)
-        out-sym (gensym "scan_out__")
-        out-tag (or (type-env-tag type-env first-arr) 'doubles)
-        cast-fn (types/array-tag->cast out-tag)
-        i-sym (gensym "i__")
-        rewrite (fn rewrite [form]
-                  (cond
-                    (and (symbol? form) (contains? array-sym-set form))
-                    (list 'aget form i-sym)
-                    (seq? form) (apply list (map rewrite form))
-                    (vector? form) (mapv rewrite form)
-                    :else form))
-        rewritten-body (rewrite body)
-        len-expr (or length (list 'alength first-arr))]
-    (list 'let* [out-sym (list 'raster.numeric/similar first-arr)]
-          (list 'raster.par/scan out-sym acc-sym init-expr i-sym len-expr cast-fn rewritten-body))))
+(defn- expand-scan
+  "`scan` as a `par/scan` into a new array."
+  [form [carry init] [first-array :as arrays] body type-env {:keys [length]}]
+  (let [out (gensym "scan_out__") i (gensym "i__")]
+    (list 'let* [out (new-array form (list 'alength first-array))]
+          (list 'raster.par/scan out carry init i (or length (list 'alength first-array))
+                (map-element form)
+                (element-reads arrays i body type-env false)))))
 
 (defn expand-stencil
   "Expand stencil! into a par/stencil! form. ALL listed symbols are arrays.
@@ -248,27 +166,23 @@
   (get @typed-macros sym))
 
 ;; Register built-in typed macros
-;; Expand-fns receive (form, type-env) where type-env is {sym → {:tag, :fn-info, :element}}
-;; par/map is now a first-class walker form (:par-map-pure), not a typed macro.
-;; expand-par-map is still used by the materialize pass.
-
 (register-typed-macro! 'broadcast
                        (fn [form type-env]
-                         (let [[_ syms & rest-args] form
-                               [opts [expr]] (parse-keyword-opts rest-args)]
-                           (expand-broadcast syms expr type-env opts))))
+                         (let [[_ arrays & more] form
+                               [opts [body]] (parse-keyword-opts more)]
+                           (with-equal-lengths arrays opts (expand-broadcast form arrays body type-env opts)))))
 
 (register-typed-macro! 'reduce!
                        (fn [form type-env]
-                         (let [[_ acc-binding syms & rest-args] form
-                               [opts [body]] (parse-keyword-opts rest-args)]
-                           (expand-reduce acc-binding syms body type-env opts))))
+                         (let [[_ carry arrays & more] form
+                               [opts [body]] (parse-keyword-opts more)]
+                           (with-equal-lengths arrays opts (expand-reduce carry arrays body type-env opts)))))
 
 (register-typed-macro! 'scan
                        (fn [form type-env]
-                         (let [[_ out-acc-binding syms & rest-args] form
-                               [opts [body]] (parse-keyword-opts rest-args)]
-                           (expand-scan out-acc-binding syms body type-env opts))))
+                         (let [[_ carry arrays & more] form
+                               [opts [body]] (parse-keyword-opts more)]
+                           (with-equal-lengths arrays opts (expand-scan form carry arrays body type-env opts)))))
 
 (register-typed-macro! 'stencil!
                        (fn [form type-env]
@@ -279,7 +193,7 @@
 (register-typed-macro! 'muladd
                        (fn [form _type-env]
                          (let [body (rest form)
-                               transformed (map muladd-transform body)]
+                               transformed (map fused body)]
                            (if (= 1 (count transformed))
                              (first transformed)
                              (list* 'do transformed)))))

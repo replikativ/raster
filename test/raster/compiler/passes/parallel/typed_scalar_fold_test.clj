@@ -44,6 +44,16 @@
   (is (nil? (patterns/match-ordered-while-loop
              '(loop* [q 0] (recur (inc q))))) "no exit is not an ordered while fold"))
 
+(deftest a-projection-has-the-type-of-its-own-value
+  (let [source (list 'loop* '[lo 0 hi n]
+                     (with-meta '(if (>= lo hi) lo
+                                   (if (odd? lo) (recur (inc lo) hi) (recur lo (dec hi))))
+                       {:raster.type/tag 'int}))
+        {:keys [continue-expr update-exprs exit-expr]} (patterns/match-ordered-while-loop source)]
+    (is (= 'boolean (:raster.type/tag (meta continue-expr))))
+    (is (= [nil nil] (mapv (comp :raster.type/tag meta) update-exprs)))
+    (is (= 'lo exit-expr))))
+
 (deftest multiple-exit-projection-does-not-admit-hidden-effects
   (doseq [source
           ['(loop* [^long q 0]

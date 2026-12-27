@@ -108,19 +108,17 @@
         (is (= actual (vec (apply aot args))))
         (is (every? true? (map #(< (Math/abs (double (- %1 %2))) 1e-8) actual expected)))))))
 
-(deftest contradictory-logical-and-physical-carry-declarations-still-refuse
-  ;; The current frontend stamps this Float-array reduction Float despite its
-  ;; actual Double carry. This extension must not guess a tangent declaration
-  ;; from the physical slot and silently admit that separate frontend gap.
+(deftest a-double-carry-over-a-float-array-is-double-in-type-and-slot
   (let [source (raster.core/resolve-deftm-var #'packed-float-prior)
         receiver (ns-resolve (.ns source) (symbol (str (:name (meta source)) "-impl")))]
     (raster.core/ensure-current-owned-bytecode! receiver)
     (let [emission (:raster.core/bytecode-emission (meta receiver))
           original (first (vals (:reduction-catalog emission)))
           observed (bytecode/retained-reduction-emission emission original)]
-      (is (= 'float (:raster.type/tag (meta original))))
+      (is (= 'double (:raster.type/tag (meta original))))
       (is (= :double (get-in observed [:loop :locals (second (get-in observed [:loop :variables])) :type])))
-      (is (= :ad-unclosed-bytecode-reduction-entry
+      ;; The conversion of the element is outside the admitted step bodies.
+      (is (= :ad-unclosed-bytecode-body-region
              (try (reverse/prepare-owned-bytecode-value+grad #'packed-float-prior [0])
                   (catch clojure.lang.ExceptionInfo failure (:reason (ex-data failure)))))))))
 
@@ -173,7 +171,7 @@
           spec {:acc-sym acc :init-expr 0.0 :idx-sym 'i :bound-expr 'size
                 :body-expr '(throw (ex-info "unowned source used" {}))
                 :agets [] :scalar-bindings [] :body-result nil :free-syms #{theta}
-                :typed-double? false :replay-values #{} :step-program program}
+                :replayed-carrier nil :replay-values #{} :step-program program}
           record (#'reverse/assemble-ordered-reduce spec [theta])
           bindings (vec (concat (:forward-bindings record)
                                 [(:d-acc-sym record) 1.0]
@@ -186,7 +184,7 @@
       (is (= [0.25 [1.0]]
              (let [[v g] (invoke (double-array [0.5]) 1)] [v (vec g)])))
       (doseq [invalid [(dissoc spec :step-program)
-                       (assoc spec :typed-double? true)
+                       (assoc spec :replayed-carrier 'double)
                        (assoc-in spec [:step-program :writes] #{theta})
                        (assoc-in spec [:step-program :active-inputs] [acc])]]
         (is (thrown? clojure.lang.ExceptionInfo (#'reverse/assemble-ordered-reduce invalid [theta])))))))

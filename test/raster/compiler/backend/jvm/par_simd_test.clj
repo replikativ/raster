@@ -1,7 +1,7 @@
 (ns raster.compiler.backend.jvm.par-simd-test
   (:require [clojure.test :refer [deftest testing is]]
             [clojure.string]
-            [raster.core :refer [deftm]]
+            [raster.core :as raster :refer [deftm]]
             [raster.arrays :as arrays]
             [raster.numeric :as numeric]
             [raster.compiler.pipeline :as pipeline]
@@ -449,7 +449,7 @@
           mangled (symbol (str "simd-test-fn_m_"
                                (clojure.string/join "_" (:tags method))))
           backing-var (ns-resolve 'raster.compiler.backend.jvm.par-simd-test mangled)
-          walked (first (:raster.core/deftm-walked-body (meta backing-var)))
+          walked (first (raster/ensure-walked-body! backing-var))
           ;; Materialize pure par/pmap → alloc + par/map! before SIMD pass
           {:keys [form]} (materialize/materialize-pass walked {})
           {:keys [stats]} (par-simd/simd-pass form)]

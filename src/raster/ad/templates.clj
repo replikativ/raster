@@ -21,6 +21,7 @@
      :grads-fn (optional)  ;; (fn [ctx params result-sym adjoint-sym gensym-fn]
                            ;;   -> [updated-ctx [grad-sym ...]]) for flat bindings}"
   (:require [raster.compiler.support.mangled :as mangled]
+            [raster.compiler.core.frontend :as frontend]
             [raster.compiler.core.inference :as inference]
             [raster.compiler.core.util :as util]
             [raster.compiler.ad.bind-ctx :as bind-ctx]
@@ -210,13 +211,24 @@
               e))]
     (walk expr)))
 
+(defn- with-literal-carriers
+  "`expr`, each number in it converted to the carrier of the values it meets.
+  `env` has the tags of the names bound before it."
+  [expr env]
+  (if (some number? (tree-seq coll? seq expr))
+    (let [names (util/free-syms expr)]
+      (frontend/analyze-expression
+       expr (zipmap names (map #(or (get env %) (inference/hint-tag %)) names)) 'raster.ad.templates))
+    expr))
+
 (defn- stamp-emitted-bindings
   "Post-process the bindings a grads-fn just emitted (plan 1c):
    1. LHS: the gradient binding for parameter i gets Π(tag of actual arg i)
       when the grads-fn didn't already mint it tagged (positional net for
       sites not yet using the tagged gensym arity). Only stamps when the
       primal tag is PRESENT — absent tags leave the emission untouched.
-   2. RHS: resolve fully-tagged backward calls at emission
+   2. RHS: give its literals the carriers of what they meet
+      (with-literal-carriers) and resolve fully-tagged backward calls
       (resolve-emitted-expr), threading earlier tagged LHS syms as env.
    3. An RHS call is projected to the binding's tag: a rule computes at the
       promoted type of the cotangent and the primals, and the tag alone is
@@ -244,7 +256,7 @@
                    (fn [[acc env] [s e]]
                      (let [s (stamp-sym s)
                            t (when (symbol? s) (:raster.type/tag (meta s)))
-                           e (resolve-emitted-expr e env)
+                           e (resolve-emitted-expr (with-literal-carriers e env) env)
                            own (when (seq? e)
                                  (or (:raster.type/tag (meta e))
                                      (inference/infer-arg-tag e env)))

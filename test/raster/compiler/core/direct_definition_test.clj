@@ -22,12 +22,12 @@
                   :implementation implementation :query query})))
       (finally (remove-ns (ns-name scope))))))
 
-(deftest plain-array-methods-have-correspondence-without-a-typed-receiver
+(deftest a-plain-call-of-an-array-method-corresponds-to-its-implementation
   (with-definition
     (fn [{:keys [implementation query]}]
       (let [definition (query)]
         (is (map? definition))
-        (is (nil? (get-in definition [:entry :typed-impl])))
+        (is (identical? (get-in definition [:entry :typed-impl]) @(:receiver-var definition)))
         (is (= '[floats] (:tags definition)))
         (is (= {:presence :present :array-tag 'floats}
                (binding [entry/*emission-inputs* (atom {:static [] :values []})]

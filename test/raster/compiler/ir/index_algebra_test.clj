@@ -1,6 +1,6 @@
 (ns raster.compiler.ir.index-algebra-test
   "Injectivity facts over mixed-radix index forms: what the frontend may certify as `:unique`."
-  (:require [clojure.test :refer [deftest is testing]]
+  (:require [clojure.test :refer [are deftest is testing]]
             [raster.compiler.ir.index-algebra :as ia]
             [raster.compiler.ir.kernel-launch :as launch]))
 
@@ -200,3 +200,74 @@
                              '(clojure.core/* m n)
                              '[{:id i :init (clojure.core/quot idx n)} {:id j :init (clojure.core/rem idx n)}]
                              {})))))
+
+(deftest a-name-inside-an-index-stands-for-its-expression
+  (is (= '(clojure.core/+ (clojure.core/* i (long (int width))) j)
+         (ia/canonical-arithmetic
+          '(let* [n (int width) row (raster.numeric/* i (long n))] (raster.numeric/+ row j)))))
+  (is (= 'i (ia/canonical-arithmetic '(let* [n i] n)))))
+
+(deftest a-local-that-names-another-value-is-that-value
+  (let [form #(ia/index-form '(+ row j) 'i 'n % '{j n})]
+    (is (ia/injective? (form '[{:id width :init (int n)} {:id row :init (* i (long width))}])))
+    (testing "a name of a value that varies is not an invariant width"
+      (is (not (ia/injective? (form '[{:id size :init (- 8 i)} {:id width :init (int size)}
+                                      {:id row :init (* i width)}]))))
+      (is (not (ia/injective? (form '[{:id width :init (int i)} {:id row :init (* i width)}])))))))
+
+(defn- tagged [tag form] (with-meta form {:raster.type/tag tag}))
+
+(deftest only-an-operation-that-does-not-wrap-enters-the-algebra
+  (let [product #(tagged % (list 'clojure.core/* (list 'clojure.core/int 'n) (list 'clojure.core/int 'n)))]
+    (testing "an `int` product wraps, a `long` product counts as exact"
+      (is (nil? (ia/monomial (product 'int))))
+      (is (nil? (ia/monomial (ia/canonical-arithmetic (product 'int)))))
+      (is (= {:const 1 :factors '[n n]}
+             (ia/monomial '(clojure.core/* (clojure.core/long n) (clojure.core/long n))))))
+    (testing "a wrapped number is no stride, no radix and no address"
+      (let [store #(ia/index-form '(+ (* i stride) j) 'i 'rows [{:id 'stride :init %}] {'j 'stride})]
+        (is (ia/injective? (store '(clojure.core/* m n))))
+        (is (not (ia/injective? (store (product 'int))))))
+      (is (nil? (ia/index-form (tagged 'int '(+ (* (int i) (int n)) (int j))) 'i 'rows [] '{j n})))
+      (is (not (ia/injective? (ia/index-form '(+ (* i (clojure.core/* m n)) j) 'i 'rows []
+                                             {'j (tagged 'int '(clojure.core/* (int m) (int n)))})))))
+    (testing "the same `int` operation is the same number, another carrier is not"
+      (is (= (ia/canonical-arithmetic (product 'int)) (ia/canonical-arithmetic (product 'int))))
+      (is (not= (ia/canonical-arithmetic (tagged 'int '(* a b)))
+                (ia/canonical-arithmetic (tagged 'long '(* a b)))))))
+  (testing "operands that are small enough cannot wrap"
+    (is (= {:const 12 :factors []}
+           (ia/monomial (ia/canonical-arithmetic
+                         (tagged 'int '(clojure.core/* (clojure.core/int 3) (clojure.core/int 4)))))))
+    (is (nil? (ia/monomial (ia/canonical-arithmetic
+                            (tagged 'int '(clojure.core/* (clojure.core/int 65536) (clojure.core/int 65536))))))))
+  (testing "a floating point number that becomes a size is another number"
+    (is (nil? (ia/monomial (list 'clojure.core/long (tagged 'double '(* x y))))))
+    (is (nil? (ia/monomial (list 'long (tagged 'double 'x)))))))
+
+(deftest a-name-is-replaced-only-where-nothing-is-lost
+  (testing "an expression that has a value for every number may stand anywhere, any number of times"
+    (are [form result] (= result (ia/without-names form))
+      '(let* [unused 1] i) 'i
+      '(let* [x (clojure.core/quot k 4)] (if c x 0)) '(if c (clojure.core/quot k 4) 0)
+      '(let* [x (clojure.core/* (long k) 2) y (clojure.core/+ x 1)] (clojure.core/* y x))
+      '(clojure.core/* (clojure.core/+ (clojure.core/* (long k) 2) 1) (clojure.core/* (long k) 2))))
+  (testing "one that can fail, has an effect or gives another number stays"
+    (are [init] (nil? (ia/without-names (list 'let* ['x init] '(clojure.core/+ i x))))
+      '(clojure.core/quot 1 0)
+      '(clojure.core/quot 1 n)
+      '(raster.numeric/quot 1 0)
+      '(clojure.core// 1 0)
+      '(clojure.core/alength a)
+      '(clojure.core/aget a 0)
+      '(clojure.core/swap! a inc)
+      '(clojure.core/int 4294967296)
+      '(clojure.core/unchecked-int n)
+      (list 'clojure.core/int (tagged 'double '(clojure.core/* x 0.5)))
+      (tagged 'int '(clojure.core/* n n))
+      (tagged 'int '(clojure.core/* (clojure.core/int 65536) (clojure.core/int 65536)))))
+  (testing "a name with two meanings stays"
+    (are [form] (nil? (ia/without-names form))
+      '(let* [x (clojure.core/+ x d)] x)
+      '(let* [y 1] (let* [y i] y))
+      '(let* [y i i 1] (clojure.core/+ y i)))))

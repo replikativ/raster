@@ -85,9 +85,6 @@
 (defn- admit-primitive-body [{:keys [params body metadata]}]
   (primitive-expression? body (set (map #(symbol (name %)) params)) (or (:ns metadata) *ns*)))
 
-(def ^:private walked-body-keys
-  [:raster.core/deftm-walked-body-typed :raster.core/deftm-walked-body])
-
 (defn- observe-body-definition!
   "Record `v`, whose metadata `read` supplied the body, as a definition input.
    Throws a stale-input failure when the observed definition no longer carries
@@ -96,7 +93,7 @@
   (when (me/observe-definition-input! v (:ns (meta v))
                                       (symbol (str (ns-name (:ns (meta v)))) (str (:name (meta v)))))
     (let [observed (get-in @me/*emission-inputs* [:definition-proofs v :metadata])]
-      (when-not (every? #(identical? (get read %) (get observed %)) walked-body-keys)
+      (when-not (identical? (:raster.core/deftm-walked-body read) (:raster.core/deftm-walked-body observed))
         (throw (ex-info "scalar operation definition changed while its body was read"
                         {:reason :stale-definition-proof-input :source v}))))))
 

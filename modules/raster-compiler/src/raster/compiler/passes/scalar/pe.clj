@@ -388,9 +388,12 @@
               r (list 'set! target (pe-pass val-form const-env))]
           (if-let [m (meta form)] (with-meta r m) r))
 
-        ;; case* — preserve structure, PE the test expression
+        ;; case* — PE the test and the arms, keep the constants
         (= head 'case*)
-        form
+        (let [[_ test shift mask default arms & more] form]
+          (util/remake-from form (list* 'case* (pe-pass test const-env) shift mask (pe-pass default const-env)
+                                        (update-vals arms (fn [[constant arm]] [constant (pe-pass arm const-env)]))
+                                        more)))
 
         ;; var — leave alone
         (= head 'var)

@@ -118,7 +118,9 @@
   "Emit the paired tangent bindings for one active :call binding.
   Returns [tenv' extra-bindings]."
   [tenv sym init tag]
-  (let [{op :operation args :arguments lexical :lexical-callee} (opdesc/call-description init)
+  (let [{op :operation args :arguments lexical :lexical-callee implementation :implementation-op}
+        (opdesc/call-description init)
+        args (cond->> args (symbol? implementation) (rev/carried-arguments implementation))
         tangent-args (mapv #(when (symbol? %) (get tenv %)) args)]
     (if-let [jf (tmpl/op-jvp-fn op)]
       (let [ctx {:bindings [] :gensym-fn jvp-gensym}
@@ -225,15 +227,24 @@
                    (list 'raster.arrays/alength out))
         map-result (list 'raster.par/map! dout idx bound cast tangent-body)]])))
 
-(defn- fold-double-scan
-  "Linearize an inclusive double scan using its output as the primal carry
-  tape. The tangent is another ordered scan; at step i, the prior primal
-  carry is init (i=0) or primal-out[i-1]. Narrowing casts require a separate
-  unrounded carry tape and are deliberately not reconstructed this way."
+(defn- in-carrier
+  "The tangent value `x` of a carry at `carrier`, converted unless it has it."
+  [x carrier]
+  (if (= carrier (:raster.type/tag (meta x)))
+    x
+    (list (symbol "clojure.core" (name carrier)) x)))
+
+(defn- fold-scan
+  "Linearize an inclusive floating scan using its output as the primal carry
+  tape. The tangent is another ordered scan at the carrier of the carry; at step
+  i, the prior primal carry is init (i=0) or primal-out[i-1]. Narrowing casts
+  require a separate unrounded carry tape and are deliberately not reconstructed
+  this way."
   [tenv sym scan-form tag]
-  (let [[_ out acc init idx bound cast body] scan-form]
+  (let [[_ out acc init idx bound cast body] scan-form
+        carrier (:raster.type/tag (meta acc))]
     (when-not (rev/exact-scan-carry-checkpoint? out acc cast)
-      (throw (ex-info "jvp: scan carry reconstruction requires double storage and cast"
+      (throw (ex-info "jvp: scan carry reconstruction requires storage and a cast of the carry's own carrier"
                       {:reason :jvp-scan-carry-precision
                        :cast cast
                        :carry-tag (:raster.type/tag (meta acc))
@@ -243,8 +254,8 @@
       (throw (ex-info "jvp: active scan init must be bound before the scan"
                       {:reason :jvp-scan-active-init :init init})))
     (let [dout (jvp-gensym (str "d_" (name sym) "_out") tag)
-          dacc (jvp-gensym (str "d_" (name acc) "_carry") 'double)
-          step (jvp-gensym "scan_step" 'double)
+          dacc (jvp-gensym (str "d_" (name acc) "_carry") carrier)
+          step (jvp-gensym "scan_step" carrier)
           [body-bindings body-exprs] (extract-let-parts body)
           body-result (if (= 1 (count body-exprs))
                         (first body-exprs)
@@ -261,30 +272,32 @@
                       init
                       (list 'clojure.core/aget sym
                             (list 'clojure.core/dec idx)))
-          step-body (list 'let* (vec (concat [acc prior] bindings)) dstep)
-          dinit (if (symbol? init) (or (get tenv init) 0.0) 0.0)
+          step-body (list 'let* (vec (concat [acc prior] bindings)) (in-carrier dstep carrier))
+          dinit (or (when (symbol? init) (get tenv init)) (tangent/zero-expr carrier nil))
           alloc (list 'raster.arrays/zeros-like sym
                       (list 'raster.arrays/alength sym))
           scan (list 'raster.par/scan dout dacc dinit idx bound cast step-body)
           result (jvp-gensym (str "d_" (name sym)) tag)]
       [result [dout alloc result scan]])))
 
-(defn- fold-double-reduce
+(defn- fold-reduce
   "Run a reduction's primal and tangent carries together in one ordered loop.
   Each scalar step is ANF-normalized once, so effects and reads are not replayed.
-  This is a forward rule for a double carry, not a reassociation of the fold."
+  This is a forward rule for a carry of one floating carrier, not a reassociation
+  of the fold."
   [tenv sym reduce-form tag]
   (let [[_ acc init idx bound body] reduce-form
         init-tag (or (:raster.type/tag (meta init))
                      (some (fn [p]
                              (when (= p init) (:raster.type/tag (meta p))))
                            (keys tenv))
-                     (when (instance? Double init) 'double))]
-    (when-not (and (= 'double tag)
-                   (= 'double init-tag)
-                   (= 'double (or (:raster.type/tag (meta body))
-                                  (inf/infer-rewritten-tag body))))
-      (throw (ex-info "jvp: reduction requires a proven double carry"
+                     (inf/literal-tag init)
+                     (inf/infer-rewritten-tag init))]
+    (when-not (and (contains? '#{double float} tag)
+                   (= tag init-tag)
+                   (= tag (or (:raster.type/tag (meta body))
+                              (inf/infer-rewritten-tag body))))
+      (throw (ex-info "jvp: reduction requires a proven carry of one floating carrier"
                       {:reason :jvp-reduce-carry-precision
                        :result-tag tag :init-tag init-tag
                        :body-tag (inf/infer-rewritten-tag body)
@@ -292,8 +305,8 @@
     (when (and (seq? init) (any-active? tenv init))
       (throw (ex-info "jvp: active reduction init must be bound before the fold"
                       {:reason :jvp-reduce-active-init :init init})))
-    (let [dacc (jvp-gensym (str "d_" (name acc) "_carry") 'double)
-          step (jvp-gensym "reduce_step" 'double)
+    (let [dacc (jvp-gensym (str "d_" (name acc) "_carry") tag)
+          step (jvp-gensym "reduce_step" tag)
           [body-bindings body-exprs] (extract-let-parts body)
           body-result (if (= 1 (count body-exprs))
                         (first body-exprs)
@@ -306,10 +319,10 @@
           (jvp-fold step-bindings (assoc tenv acc dacc))
           dstep (or (get step-tenv step-result)
                     (branch-tangent-zero step-result))
-          dinit (if (symbol? init) (or (get tenv init) 0.0) 0.0)
+          dinit (or (when (symbol? init) (get tenv init)) (tangent/zero-expr tag nil))
           loop-body (list 'let* (vec bindings)
                           (list 'recur (list 'clojure.core/inc idx)
-                                step-result dstep))
+                                step-result (in-carrier dstep tag)))
           count-sym (jvp-gensym "reduce_count" 'int)
           pair (jvp-gensym "reduce_pair")
           result (jvp-gensym (str "d_" (name sym)) tag)
@@ -322,7 +335,7 @@
                sym (list 'nth pair 0)
                result (list 'nth pair 1)]])))
 
-(defn- fold-double-ordered-loop
+(defn- fold-ordered-loop
   "Linearize a pure, typed counted recurrence without turning it into a parallel fold.
    Keep the original induction domain, comparison, step and carry checkpoints.
    Return nil outside the existing ordered-loop grammar; unsupported loops stay fail-loud."
@@ -330,9 +343,9 @@
   (when-let [{:keys [acc-sym acc-init index-sym index-init bound-expr test-expr
                      then-branch idx-update-expr update-expr scoped-update-expr else-expr]}
              (patterns/match-ordered-reduce-loop loop-form)]
-    (when (and (= 'double tag)
-               (= 'double (:raster.type/tag (meta acc-sym)))
-               (= 'double (:raster.type/tag (meta update-expr)))
+    (when (and (contains? '#{double float} tag)
+               (= tag (:raster.type/tag (meta acc-sym)))
+               (= tag (:raster.type/tag (meta update-expr)))
                (purity/pure-object-result-region? else-expr)
                (not (any-active? tenv index-init))
                (not (patterns/contains-sym? index-init acc-sym))
@@ -343,7 +356,7 @@
                (= :pure (effects/analyze-effect index-init))
                (= :pure (effects/analyze-effect acc-init))
                (= :pure (effects/analyze-effect scoped-update-expr)))
-      (let [dacc (jvp-gensym "ordered_carry_tangent" 'double)
+      (let [dacc (jvp-gensym "ordered_carry_tangent" tag)
             loop-tenv (assoc (dissoc tenv index-sym acc-sym) acc-sym dacc)
             init-pair (jvp-gensym "ordered_init_pair")
             step-pair (jvp-gensym "ordered_step_pair")
@@ -395,8 +408,8 @@
   Per binding: inactive → passthrough; alias → tangent alias; templated call
   → paired tangent bindings via the op's (derived) :jvp-fn; templated-but-no-
   jvp-fn or un-templated-active → FAIL LOUD; `if` → branch-selected tangent
-  with a typed zero for the inactive branch; double scans → a tangent scan;
-  double reductions and pure typed ordered loops → paired primal/tangent carries;
+  with a typed zero for the inactive branch; floating scans → a tangent scan;
+  floating reductions and pure typed ordered loops → paired primal/tangent carries;
   pure fresh-buffer maps → an independent tangent map;
   other loops/par forms → FAIL LOUD."
   [norm-bindings param-tangents]
@@ -453,6 +466,10 @@
                  (opdesc/comparison-kind (opdesc/semantic-op init)))
              (done tenv [])
 
+             ;; A value without tangents, such as a length, has none in any branch.
+             (and (= 'if head) (= :none (:kind (tangent/tangent-kind tag))))
+             (done (dissoc tenv sym) [])
+
              ;; if: tangent = (if test Δthen Δelse), typed zero on the
              ;; inactive branch (tangent protocol).
              (= 'if head)
@@ -504,7 +521,7 @@
                                  {:reason :jvp-scan-active-output :out out}))
 
                  active?
-                 (let [[dscan extra] (fold-double-scan tenv sym init tag)]
+                 (let [[dscan extra] (fold-scan tenv sym init tag)]
                    (done (assoc tenv sym dscan) extra))
 
                  :else (done tenv [])))
@@ -518,7 +535,7 @@
                                     (any-active? free-tenv reduce-init))
                                (any-active? free-tenv body))]
                (if active?
-                 (let [[dreduce extra] (fold-double-reduce tenv sym init tag)]
+                 (let [[dreduce extra] (fold-reduce tenv sym init tag)]
                    {:tenv (assoc tenv sym dreduce)
                     :bindings (into prior-bindings extra)})
                  (done tenv [])))
@@ -572,7 +589,7 @@
              ;; Pair its primal and tangent in the same source-order loop.
              (contains? '#{loop loop*} head)
              (if (any-active? tenv init)
-               (if-let [[dloop extra] (fold-double-ordered-loop tenv sym init tag)]
+               (if-let [[dloop extra] (fold-ordered-loop tenv sym init tag)]
                  {:tenv (assoc tenv sym dloop)
                   :bindings (into prior-bindings extra)}
                  (throw (ex-info "jvp: active loop is outside the pure typed ordered-carry grammar"
@@ -854,7 +871,7 @@
         grad-bindings (anf/anf-normalize-bindings
                        (vec (concat fwd-bindings
                                     [result-sym body-sym]
-                                    ['dy__rad 1.0]
+                                    ['dy__rad (tangent/seed-expr (rev/body-tail-tag (first walked-body)))]
                                     rev-bindings))
                        jvp-gensym)
         _ (reject-unlinearized-hvp-scopes! grad-bindings)

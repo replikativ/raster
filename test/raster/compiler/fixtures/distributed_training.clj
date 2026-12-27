@@ -31,7 +31,7 @@
             theta x y rows width)
         gradient (clojure.core/nth vg 1)]
     ;; Each local loss is a mean. Weight its gradient by its actual batch count before all-reduce.
-    (broadcast [gradient] (numeric/* gradient (float rows)))))
+    (broadcast [gradient] (float (numeric/* gradient (float rows))))))
 
 (defn batches [row-counts]
   (mapv (fn [rows worker]

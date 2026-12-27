@@ -184,8 +184,7 @@
    dtype rule shared by ALL monomorphized walk seams (compile-aot get-walked-body,
    lazy-JIT jit-walk-with-tc, specialize-fn!): array tags first (floats/doubles),
    then scalar tags (float/double). :float, :double, or nil (integer-only /
-   generic). A float-tagged body walked WITHOUT this dtype types its bare 0.0
-   accumulator inits double — the f64-in-f32 tier-divergence class."
+   generic)."
   [tags]
   (when tags
     (cond

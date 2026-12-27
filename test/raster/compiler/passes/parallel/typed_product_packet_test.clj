@@ -6,7 +6,8 @@
             [raster.compiler.ir.soac-dialect :as dialect]
             [raster.compiler.ir.parallel-program :as program]
             [raster.compiler.ir.abstract-value :as av]
-            [raster.compiler.passes.parallel.segop-lower-pass :as lower]))
+            [raster.compiler.passes.parallel.segop-lower-pass :as lower]
+            raster.par))
 
 (defn host-control [value] value)
 

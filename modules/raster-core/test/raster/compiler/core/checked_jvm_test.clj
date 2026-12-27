@@ -1,7 +1,6 @@
 (ns raster.compiler.core.checked-jvm-test
   "Differential tests of the checked importer through the JVM consumer."
   (:require [clojure.test :refer [deftest is]]
-            [raster.compiler.core.checked :as c]
             [raster.compiler.core.checked-jvm :as b]
             [raster.core :as r]
             [raster.compiler.core.applicability :as app]
@@ -9,8 +8,7 @@
             [raster.compiler.core.method-entry :as me]
             [raster.compiler.core.types :as types]
             [raster.numeric :as n]
-            [raster.math :as math]
-            [raster.compiler.core.inference :as inf]))
+            [raster.math :as math]))
 
 
 (r/deftm read-at [xs :- (Array double) i :- Long] :- Double
@@ -146,31 +144,23 @@
 (defn repeat-first [x y] (throw (AssertionError. "invoked original Var")))
 (alter-meta! #'repeat-first assoc :inline (fn [x _] (list 'StrictMath/atan2 x x)))
 
+(r/deftm reshuffled [x :- Double y :- Double] :- Double (reshuffle x y))
+(r/deftm repeated [x :- Double y :- Double] :- Double (repeat-first x y))
+(r/deftm nested-expansions [x :- Double y :- Double] :- Double (reshuffle (reshuffle x y) (repeat-first y x)))
+
 (deftest expansion-order
-  (binding [*ns* (the-ns 'raster.compiler.core.checked-jvm-test)]
-    (require 'clojure.core.typed)
-    (eval '(clojure.core.typed/ann reshuffle [Double Double :-> Double]))
-    (eval '(clojure.core.typed/ann repeat-first [Double Double :-> Double]))
-    (doseq [[body ids answer] [['(reshuffle x y) [1 0] (StrictMath/atan2 2.0 1.0)]
-                               ['(repeat-first x y) [0 0] (StrictMath/atan2 1.0 1.0)]]]
-      (let [r (inf/check-method-form 'test '[x y] '[Double Double] [body] *ns*)]
-        (is (empty? (:type-errors r)))
-        (is (nil? (:ex r)))
-        (is (some? (:checked-ast r)))
-        (when (:checked-ast r)
-          (let [program (c/import-region (:checked-ast r))]
-            (is (= ids (:arguments (first (vals (:sites program))))))
-            (is (= answer ((b/emit-jvm (c/specialize program)) 1.0 2.0)))))))))
+  (doseq [[v ids answer] [[#'reshuffled [1 0] (StrictMath/atan2 2.0 1.0)]
+                          [#'repeated [0 0] (StrictMath/atan2 1.0 1.0)]
+                          [#'nested-expansions [1 0] (StrictMath/atan2 (StrictMath/atan2 2.0 2.0) (StrictMath/atan2 2.0 1.0))]]]
+    (let [{:keys [program jvm reference declined]} (plan v)]
+      (is (= ids (:arguments (first (vals (:sites program))))) (str v " " declined))
+      (is (= answer (jvm 1.0 2.0) (reference 1.0 2.0))))))
 
 (deftest host-conversion-boundaries
   (let [{:keys [reference jvm]} (plan #'checked-int)]
     (doseq [f [checked-int reference jvm]]
       (is (thrown? ArithmeticException (f (inc (long Integer/MAX_VALUE)))))))
-  ;; Analyzer-selected parameters cannot supply missing operand evidence.
-  (let [{:keys [declined host]} (plan #'implicit-int)]
-    (is (= :static-signature declined))
-    (is (= ["long"] (:operands host)))
-    (is (= ["int"] (:parameters host)))))
+  (is (= [:static-signature '[long]] ((juxt :declined :operands) (plan #'implicit-int)))))
 
 (defn runners [v]
   (let [{:keys [jvm reference declined]} (plan v)]
@@ -209,8 +199,7 @@
   (let [{:keys [program jvm]} (plan #'read-at)
         cast (first (filter #(= "intCast" (some-> % :method .getName)) (vals (:sites program))))]
     (is (some? cast))
-    (is (nil? (get-in program [:tags (:result cast)])))
-    (is (= :host-carrier (failure #(c/specialize (assoc-in program [:tags (:result cast)] 'long)))))
+    (is (= 'int (get-in program [:tags (:result cast)])))
     (is (= :argument-class (failure #(jvm (float-array 1) 0))))
     (is (= :argument-class (failure #(jvm nil 0)))))
   (is (= :static-signature (:declined (plan #'allocate)))))
@@ -301,7 +290,7 @@
 
 (deftest boundaries
   (doseq [v [#'converted]]
-    (is (= :return-carrier (:declined (plan v))) (str v)))
+    (is (= {:declined :conversion :from 'double :to 'long} (dissoc (plan v) :form :origin)) (str v)))
   (doseq [v [#'captured]]
     (is (:declined (plan v)) (str v)))
   (let [v (backing #'identity-double) p (b/prepare v)]
@@ -313,13 +302,8 @@
     (is (= :stale (with-redefs [n/+ (fn [& _] -1.0)] (failure #((:jvm p) 1.0)))))))
 
 (deftest expression-boundaries
-  (let [v (backing #'branch-arg)
-        program (c/import-region (c/checked v))
-        id (ffirst (get-in program [:region :body :bindings]))]
-    (doseq [bad [nil 'double]]
-      (is (= :join-carrier
-             (failure #(c/verify-abi (assoc-in program [:tags id] bad) (meta v)))))))
-  (is (= :join-carrier (:declined (plan #'host-branch))))
+  (doseq [run (runners #'host-branch)]
+    (is (= 6 (run 2 5) (run 5 2))))
   (let [{:keys [jvm reference]} (plan #'branch-local)]
     (doseq [run [jvm reference branch-local]]
       (is (thrown? ArithmeticException (run true Long/MAX_VALUE))))))

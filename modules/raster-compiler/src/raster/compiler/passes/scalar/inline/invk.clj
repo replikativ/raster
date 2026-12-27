@@ -78,12 +78,11 @@
 
      ;; Scope initializers and outer operands are values, but binder names and par
      ;; layout are structural. Reuse the shared decomposition without hoisting anything.
-     (and (seq? form) (form/scope-form? form))
-     (if-let [{:keys [scopes outer rebuild]} (form/scope-info form)]
-       (let [transform #(mapv (fn [expression] (inline-invk expression)) %)]
-         (rebuild (mapv #(-> % (update :inits transform) (update :body transform)) scopes)
-                  (transform outer)))
-       form)
+     (and (seq? form) (form/scope-form? form) (form/scope-info form))
+     (let [{:keys [scopes outer rebuild]} (form/scope-info form)
+           transform #(mapv (fn [expression] (inline-invk expression)) %)]
+       (rebuild (mapv #(-> % (update :inits transform) (update :body transform)) scopes)
+                (transform outer)))
 
      ;; do block -- recurse into all expressions
      (and (seq? form) (= 'do (first form)))

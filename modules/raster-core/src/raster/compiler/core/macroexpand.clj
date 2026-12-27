@@ -231,8 +231,9 @@
   (case op
     raster.core/broadcast (when (symbols? a) (directive form 2 a))
     (raster.core/reduce! raster.core/scan)
-    (when (and (binding-pair? a) (symbols? b))
-      (with-initial form (directive form 3 (into [(first a)] b))))
+    (cond (and (binding-pair? a) (symbols? b)) (with-initial form (directive form 3 (into [(first a)] b)))
+          (and (vector? a) (< 2 (count a)))
+          (throw (ex-info (str "`" (name op) "` has one accumulator: " (pr-str form)) {:reason :accumulators :form form})))
     raster.core/stencil! (when (symbols? a) (directive form 2 '[i]))
     raster.core/muladd {:scopes [{:binders [] :inits [] :body (vec (rest form))}] :outer []
                         :rebuild (fn [[{:keys [body]}] _]

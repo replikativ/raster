@@ -30,6 +30,8 @@
          :main-opts ["-m" "cognitect.test-runner" "-d" "test" "-d" "modules/raster-core/test" "-e" ":perf" "-e" ":statistical"]
          :exec-fn cognitect.test-runner.api/test
          :exec-args {:dirs ["test" "modules/raster-core/test"] :excludes [:perf :statistical]}}
+  ;; Every root namespace against the known failures, see bin/check-roots.
+  :check-roots {:main-opts ["bin/root_tests.clj"]}
   :statistical {:main-opts ["-m" "cognitect.test-runner" "-i" ":statistical"]}
   :ci-timed {:main-opts ["-m" "raster.ci.timed-runner" "-d" "test" "-d" "modules/raster-core/test" "-e" ":perf" "-e" ":statistical"]}
   ;; Combine with :test for the normal compiler JVM options; explicitly opt in to timing.

@@ -5,7 +5,7 @@
                                     min max zero?
                                     add! sub! scale! axpy!]]
             [raster.core :refer [deftm]]
-            [raster.compiler.core.inference :refer [register-typed-macro!]]))
+            [raster.compiler.core.typed-macros :refer [register-typed-macro!]]))
 
 ;; ================================================================
 ;; Polymorphic arithmetic

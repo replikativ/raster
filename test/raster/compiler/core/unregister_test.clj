@@ -121,15 +121,12 @@
       (let [v (ns-resolve scope 'model)
             operation (symbol (str (ns-name scope)) "model")
             annotations (atom [])]
+        (require 'clojure.core.typed)
         (with-redefs-fn
-          {#'dispatch/tc-annotations-ready? (atom true)
-           #'clojure.core/requiring-resolve
+          {#'clojure.core/requiring-resolve
            (fn [symbol]
              (is (= 'clojure.core.typed/-ann symbol))
              (fn [annotation] (swap! annotations conj annotation)))}
           #(core/unregister! v))
         (is (= [[(ns-name scope) operation 'typed.clojure/Any {} nil nil]]
-               @annotations))
-        (is (identical? (:raster.core/dispatch-table (meta v))
-                        (nth (get @(var-get #'dispatch/pending-tc-annotations)
-                                  operation) 2)))))))
+               @annotations))))))

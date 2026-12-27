@@ -71,3 +71,28 @@
                      'n)
           out  (:form (ra/resolve-alength-pass form))]
       (is (= 42 (init-of out 'n))))))
+
+(deftest a-size-is-copied-only-when-that-changes-nothing
+  (let [resolved (fn [make] (last (:form (ra/resolve-alength-pass (list 'let* ['xs make] '(clojure.core/alength xs)) '{n long i int x double number Object}))))]
+    (is (= 'n (resolved '(clojure.core/double-array n))))
+    (is (= '(clojure.core/* n 2) (resolved '(clojure.core/double-array (clojure.core/* n 2)))))
+    (is (= '(clojure.core/long i) (resolved '(clojure.core/double-array i))) "a length is a long")
+    (is (= 'n (resolved '(clojure.core/double-array n 7.0))))
+    (doseq [make '[(clojure.core/double-array (clojure.core/long (next-size log)))
+                   (clojure.core/double-array elements)
+                   (clojure.core/double-array x)
+                   (clojure.core/double-array (clojure.core/long number))
+                   (clojure.core/double-array [n n])]]
+      (is (= '(clojure.core/alength xs) (resolved make))))))
+
+(deftest every-branch-has-to-return-an-array-of-the-size
+  (let [length (fn [chosen] (last (:form (ra/resolve-alength-pass
+                                          (list 'let* ['a '(clojure.core/double-array n) 'b '(clojure.core/double-array 1)
+                                                       'd '(clojure.core/double-array n) 'c chosen]
+                                                '(clojure.core/alength c))
+                                          '{n long}))))]
+    (is (= '(clojure.core/alength c) (length '(if test a b))))
+    (is (= '(clojure.core/alength c) (length '(if test (f) b))))
+    (is (= '(clojure.core/alength c) (length '(let* [a (f)] a))) "another array of the same name")
+    (is (= 'n (length '(if test a d))))
+    (is (= 'n (length '(loop* [i 0] (if (clojure.core/< i n) (recur (clojure.core/inc i)) a)))))))

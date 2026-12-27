@@ -178,12 +178,13 @@
                (descriptor/addition-op? operation)
                (not (contains? util/*shadowing-locals* operation)))
       (let [arguments (vec (descriptor/call-args value))
+          coordinate (comp strip-index-cast index-algebra/canonical-arithmetic)
           accumulator-read?
           (fn [expression]
             (and (descriptor/aget-call? expression)
                  (same-symbol? destination (descriptor/aget-array-sym expression))
-                 (= (strip-index-cast destination-index)
-                    (strip-index-cast (descriptor/aget-index expression)))))]
+                 (= (coordinate destination-index)
+                    (coordinate (descriptor/aget-index expression)))))]
       (when (= 2 (count arguments))
         (let [[left right] arguments
               contribution (cond
@@ -804,6 +805,16 @@
           (update split :body #(list head bindings %))))
       :else nil)))
 
+(defn- int-value?
+  "Whether an integral expression has a value of the `int` range by its type, as a literal
+   or as a widened one of these."
+  [expression]
+  (or (and (integer? expression) (<= Integer/MIN_VALUE expression Integer/MAX_VALUE))
+      (= :int (some-> expression retained-expression-tag dtype/dtype-for-scalar-tag))
+      (and (seq? expression) (= 2 (count expression))
+           (contains? '#{long clojure.core/long} (first expression))
+           (int-value? (second expression)))))
+
 (defn- unit-recur-step?
   [expression index int-bounded?]
   (let [update (strip-index-cast expression)]
@@ -1008,12 +1019,8 @@
                           (let [int-bounded?
                                 (and (contains? '#{< clojure.core/<} (first test))
                                      (or (= :int (retained-local-dtype loop-index lower))
-                                         (= :int (some-> lower retained-expression-tag
-                                                         dtype/dtype-for-scalar-tag))
-                                         (and (integer? lower)
-                                              (<= Integer/MIN_VALUE lower Integer/MAX_VALUE)))
-                                     (= :int (some-> (nth test 2) retained-expression-tag
-                                                     dtype/dtype-for-scalar-tag)))
+                                         (int-value? lower))
+                                     (int-value? (nth test 2)))
                                 flat (split-trailing-recur-many
                                       then loop-index (count parameters) int-bounded?)
                                 branch-tree (when (and (nil? flat) (seq parameters))
@@ -3261,8 +3268,12 @@
 
 (defn- requires-ordered-evaluation?
   [expression]
-  (boolean (some #{:checked-source-cast :source-reference-cast}
+  (boolean (some #{:checked-source-cast :source-reference-cast :throws}
                  (:flags (effects/descriptor expression)))))
+
+(defn- written-throw?
+  [expression]
+  (contains? (:flags (effects/descriptor expression)) :throws))
 
 (defn- parallel-extent
   [expression]
@@ -4509,7 +4520,10 @@
     :scalar (and (not (contains-parallel-form? (:expr description)))
                  (or (and (ordered-scalar-expression? (:expr description))
                           (or (effects/removable-expr? (:expr description))
-                              (:source-prefix? description)))
+                              ;; A written `throw` has no scalar equation; its
+                              ;; host evaluates it at its source position.
+                              (and (:source-prefix? description)
+                                   (not (written-throw? (:expr description))))))
                      (generated-scaffolding? description physical-outputs)))
     :map (let [target-dtype (or (:elem-type description)
                                 (:result-dtype description) :double)]

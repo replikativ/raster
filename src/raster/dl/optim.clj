@@ -47,12 +47,15 @@
 ;; Adam
 ;; ================================================================
 
+;; 1 - beta^t cancels: for beta 0.999 and t 1 the difference has a thousand times
+;; the relative error of the power. The bias corrections are computed in double
+;; and rounded once.
 (deftm adam-step! (All [T] [param :- (Array T) grad :- (Array T)
                             m :- (Array T) v :- (Array T)
                             n :- Long lr :- T beta1 :- T beta2 :- T
                             eps :- T t :- Long] :- (Array T)
-                       (let [bc1 (- 1.0 (n/pow beta1 t))
-                             bc2 (- 1.0 (n/pow beta2 t))]
+                       (let [bc1 (n/oftype beta1 (- 1.0 (n/pow (double beta1) t)))
+                             bc2 (n/oftype beta2 (- 1.0 (n/pow (double beta2) t)))]
                          (raster.par/map-void!
                           i n
                           (let [g (aget grad i)
@@ -76,8 +79,8 @@
                              n :- Long lr :- T beta1 :- T beta2 :- T
                              eps :- T weight-decay :- T t :- Long]
                         :- (Array T)
-                        (let [bc1 (- 1.0 (n/pow beta1 t))
-                              bc2 (- 1.0 (n/pow beta2 t))]
+                        (let [bc1 (n/oftype beta1 (- 1.0 (n/pow (double beta1) t)))
+                              bc2 (n/oftype beta2 (- 1.0 (n/pow (double beta2) t)))]
                           (raster.par/map-void!
                            i n
                            (let [g (aget grad i)

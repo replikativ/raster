@@ -35,12 +35,13 @@
                 (core/ensure-bytecode-implementation! caller)
                 (when warm? (is (= 1 (@caller (long 0)))))
                 (let [conversions (atom 0)
+                      ;; Clojure converts a Number it does not know through its double value.
                       argument (proxy [Number] []
-                                 (longValue []
+                                 (doubleValue []
                                    (swap! conversions inc)
                                    (alter-var-root old (constantly replacement))
-                                   (long 0))
-                                 (intValue [] (int 0)) (doubleValue [] (double 0))
+                                   (double 0))
+                                 (intValue [] (int 0)) (longValue [] (long 0))
                                  (floatValue [] (float 0)))]
                   (is (= 1 (@caller argument)))
                   (is (= 2 (@caller (long 0))))

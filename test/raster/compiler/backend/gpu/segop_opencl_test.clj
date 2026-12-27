@@ -1576,7 +1576,8 @@
                                      (axis-map/of-axes [['i 32]]))
                            options)))
       (is (= :uniform-scalar-storage
-             (missing-rule terminal (assoc-in options [:array-types 'a] :float))))
+             (missing-rule terminal (assoc-in options [:array-types 'a] :long))))
+      (is (nil? (missing-rule terminal (assoc-in options [:array-types 'a] :float))))
       (let [nonterminal (assoc terminal
                                :phase :block-local
                                :level (segop/->SegLevel :block :virtual)

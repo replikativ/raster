@@ -66,7 +66,7 @@
   (let [owner (c/lineage v)
         _ (require! (and (me/source-entry-current? owner) (not (dispatch/no-inline? v)))
                     :inline-source nil)
-        callee (c/specialize (c/verify-abi (c/import-region (c/checked v)) (meta v)))
+        callee (c/specialize (c/import-method v))
         tags (volatile! (:tags program))
         sites (volatile! (:sites program))
         splice
@@ -103,7 +103,7 @@
   (try
     (let [owner (c/lineage v)
           _ (require! (me/source-entry-current? owner) :source nil)
-          program (c/verify-abi (c/import-region (c/checked v)) (meta v))
+          program (c/import-method v)
           selected (c/specialize program)
           lowered (transform selected)
           compiled (emit-jvm lowered)

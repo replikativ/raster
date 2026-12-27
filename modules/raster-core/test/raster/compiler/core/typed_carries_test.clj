@@ -277,10 +277,10 @@
         (pr-str (:body program)))))
 
 (deftest slots-hold-what-their-types-tell
-  ;; `deftm` computes the types of `try`, `case`, `first` and host arithmetic itself.
-  (doseq [[tree rule] (take 20 (for [seed (range 2000 2200)
+  ;; `deftm` computes the type of `first` itself.
+  (doseq [[tree rule] (take 40 (for [seed (range 2000 2200)
                                      :let [tree (random-loop seed)]
-                                     :when (not-any? #{:try :case :host :first} (operations tree))
+                                     :when (not (contains? (operations tree) :first))
                                      :let [rule (programs/the-rule tree)]
                                      :when (:kind rule)]
                                  [tree rule]))

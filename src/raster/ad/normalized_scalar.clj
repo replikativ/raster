@@ -79,6 +79,12 @@
 (defn- tagged [expression dt]
   (if (instance? clojure.lang.IObj expression)
     (vary-meta expression assoc :raster.type/tag (tag dt)) expression))
+(defn- typed-operands
+  "The operands of a call with the types this program retains for them. A
+  derivative rule reads the type of its result from its operands."
+  [values operands]
+  (mapv #(if-let [value (and (symbol? %) (get values %))]
+           (tagged % (scalar-dtype! value)) %) operands))
 (defn- literal-dtype [expression]
   (cond (instance? Double expression) :double
         (instance? Float expression) :float))
@@ -351,8 +357,9 @@
                                               (fail! :ad-normalized-missing-forward-rule
                                                      {:operation operation}))
                              [ctx tangent] (forward-rule
-                                            {:bindings [] :gensym-fn fresh} arguments
-                                            (mapv #(get tangents %) arguments) result fresh)]
+                                            {:bindings [] :gensym-fn fresh} (typed-operands values arguments)
+                                            (mapv #(get tangents %) arguments)
+                                            (first (typed-operands values [result])) fresh)]
                          (when-not tangent
                            (fail! :ad-normalized-missing-contribution {:operation operation}))
                          {:emitted (into emitted (required-bindings (:bindings ctx) [tangent]))
@@ -398,7 +405,8 @@
                          (if cast-tag
                            [[] arguments [adjoint]]
                            (let [[ctx grads] (templates/instantiate-template-ctx
-                                              template arguments result adjoint
+                                              template (typed-operands values arguments)
+                                              (first (typed-operands values [result])) adjoint
                                               {:bindings [] :gensym-fn fresh})]
                              [(required-bindings (:bindings ctx)
                                                  (keep-indexed (fn [i argument]

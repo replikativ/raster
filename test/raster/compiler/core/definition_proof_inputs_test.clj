@@ -59,18 +59,17 @@
 (deftest transitive-empty-array-allocation-proof-retains-actual-definitions
   (let [inputs (atom {:static [] :values []})
         signature (inference/registered-call-signature 'raster.numeric/similar '[floats])
-        allocator (find-var (:mangled-sym signature))]
+        allocator (find-var (:mangled-sym signature))
+        implementation (find-var (symbol (str (:mangled-sym signature) "-impl")))]
     (binding [entry/*emission-inputs* inputs]
       (is (= {:presence :present :array-tag 'floats} (array-sum-proof))))
     (is (contains? (:definition-proofs @inputs) allocator)
         "the transitive allocation helper, not merely numeric/+, owns the proof")
     (is (true? (entry/assert-definition-inputs-current! @inputs)))
     (is (= [] (vec (n/+ (float-array 0) (float-array 0)))))
-    (with-redefs-fn {allocator (fn [_] nil)}
-      #(do
-         (is (nil? (n/+ (float-array 0) (float-array 0)))
-             "empty inputs expose the nullable allocator without a store throwing")
-         (is (= :stale-definition-proof-input
+    (doseq [v [allocator implementation]]
+      (with-redefs-fn {v (fn [_] nil)}
+        #(is (= :stale-definition-proof-input
                 (reason (fn [] (entry/assert-definition-inputs-current! @inputs)))))))
     (is (true? (entry/assert-definition-inputs-current! @inputs)))))
 

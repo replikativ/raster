@@ -37,16 +37,15 @@
                       (get-in observation [:count :operand])))
       (is (= :long (get-in observation [:count :input-type])))
       (is (= :int (get-in observation [:count :completed-type])))
-      (is (= :raw-jvm-int (get-in observation [:count :completion])))
+      (is (= :checked-int (get-in observation [:count :completion])))
       (is (= :long (get-in observation [:count :ports 'n :type])))
       (doseq [n [0 1 3]]
         (let [left (primal n) right (primal n)]
           (is (not (identical? left right)))
           (is (identical? expected-class (class left)))
           (is (= (vec (repeat n zero)) (vec left)))))
-      ;; Preserve what the actual bytecode does: its final count coercion is
-      ;; l2i, not Clojure's potentially trapping checked int conversion.
-      (is (= 1 (alength (primal 4294967297))))
+      ;; The count is converted with a check, so a size is never another number.
+      (is (thrown? ArithmeticException (primal 4294967297)))
       (is (thrown? NegativeArraySizeException (primal -1))))))
 
 (deftest zero-allocation-observation-does-not-certify-fill-or-literal-routes
@@ -67,7 +66,7 @@
     (is (thrown? NegativeArraySizeException (primal events -1)))
     (is (= 2 (aget events 0)))))
 
-(deftest count-region-preserves-raw-completion-without-allocating-or-replaying
+(deftest count-region-preserves-checked-completion-without-allocating-or-replaying
   (doseq [v [#'fresh-doubles #'fresh-floats]]
     (let [{:keys [emission allocations]} (owned-allocation v)
           original (:source (first allocations))
@@ -75,7 +74,7 @@
       (is (= ['n] (:parameters region)))
       (is (= Integer/TYPE (.getReturnType ^java.lang.reflect.Method (:method region))))
       (is (= 3 ((:invoke region) 3)))
-      (is (= 1 ((:invoke region) 4294967297)))
+      (is (thrown? ArithmeticException ((:invoke region) 4294967297)))
       (is (= -1 ((:invoke region) -1)) "the count region does not execute the allocation")
       (is (= :unowned-bytecode-array-count-region
              (try (bytecode/compile-array-count-region emission

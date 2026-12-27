@@ -23,7 +23,7 @@
 
 (deftest completed-initializer-is-not-replayed-in-backward
   (let [{:keys [record invoke]} (ordered-program)]
-    (is (= :double-carry (:residual-kind record)))
+    (is (= :carry (:residual-kind record)))
     (doseq [size [-1 0 1 3]]
       (let [events (atom 0)
             [value gradient] (invoke 2.0 size events)
@@ -53,7 +53,7 @@
                       (with-redefs-fn {#'reverse/analyze-par-map-body reject
                                       #'reverse/carry-dtype-consistent? reject}
                         #(original step active)))]
-      (is (= :double-carry (:residual-kind assembled)))
+      (is (= :carry (:residual-kind assembled)))
       (is (seq (:forward-bindings assembled)))
       (is (seq (:backward-reduces assembled))))))
 
@@ -66,7 +66,7 @@
     {:acc-sym acc :init-expr 3.0 :idx-sym 'i :bound-expr 'size
      :body-expr '(throw (ex-info "unowned source used" {}))
      :agets [] :scalar-bindings [] :body-result nil :free-syms #{x}
-     :typed-double? false :replay-values #{} :step-program program}))
+     :replayed-carrier nil :replay-values #{} :step-program program}))
 
 (deftest prepared-pullbacks-do-not-reparse-or-replay-forward-steps
   (with-bindings {#'reverse/*gensym-counter* (atom 0)}
@@ -91,7 +91,7 @@
 (deftest prepared-steps-refuse-unproved-carry-replay-and-port-changes
   (with-bindings {#'reverse/*gensym-counter* (atom 0)}
     (let [spec (prepared-step-spec)]
-      (doseq [[path value] [[[:typed-double?] true]
+      (doseq [[path value] [[[:replayed-carrier] 'double]
                             [[:step-program :active-inputs] ['x]]
                             [[:step-program :writes] #{'observations}]]]
         (is (= :ad-prepared-reduction-step-ports

@@ -2,11 +2,9 @@
   "Type inference, dispatch resolution, typed macros, and expansion helpers.
 
   This is the layer between dispatch and the walker. Contains:
-  - TypedClojure-powered type inference
   - Literal/hint type inference
   - Field type registry
   - SoA registry helpers
-  - Tag↔TC type mapping
   - Dispatch resolution (devirtualization)
   - Compatibility entry points for typed macros
   - Public API functions used by the walker
@@ -17,67 +15,14 @@
   (:require [clojure.string :as str]
             [clojure.walk]
             [raster.compiler.core.applicability :as app]
+            [raster.compiler.core.dispatch :as dispatch]
             [raster.compiler.core.op-descriptor :as descriptor]
             [raster.compiler.backend.intrinsics :as intrinsics]
             [raster.compiler.core.dtype :as dtype]
             [raster.compiler.core.types :as types]
             [raster.compiler.core.typed-macros :as macros]
-            [raster.compiler.core.util :as util]
             [raster.compiler.core.value-completion :as completion]
             [raster.compiler.ir.form :as form]))
-
-(def ^:private tc-check-form-info-fn
-  "Load Typed Clojure and Raster's checker extensions only when a caller asks
-   for checker-backed inference. Ordinary deftm definition and structural
-   walking deliberately do not pay this startup cost."
-  (delay
-    (require 'raster.compiler.core.tc-extensions)
-    (let [check-form-info (requiring-resolve 'clojure.core.typed/check-form-info)]
-      ;; The checker initializes configured var-type providers on its first
-      ;; check and may replace annotation environments while doing so. Complete
-      ;; that initialization before queued Raster annotations are published.
-      (check-form-info 1 {:check-config {:check-form-eval :never}})
-      ((requiring-resolve
-        'raster.compiler.core.dispatch/invalidate-tc-annotation-flush!))
-      check-form-info)))
-
-(defonce ^:private initialized-tc-source-namespaces (atom #{}))
-
-(defn- tc-check-form-info
-  [source-ns]
-  (let [check-form-info @tc-check-form-info-fn
-        source-ns (cond
-                    (instance? clojure.lang.Namespace source-ns) source-ns
-                    (symbol? source-ns) (the-ns source-ns)
-                    :else *ns*)]
-    ;; TC initializes namespace-local environments lazily as well. Ensure the
-    ;; source namespace exists in those environments before its queued Vars are
-    ;; annotated, otherwise the first real check can replace the annotation.
-    (let [source-name (ns-name source-ns)]
-      (when-not (contains? @initialized-tc-source-namespaces source-name)
-        (locking initialized-tc-source-namespaces
-          (when-not (contains? @initialized-tc-source-namespaces source-name)
-            (binding [*ns* source-ns]
-              (check-form-info '(clojure.core.typed/fn [x :- Long] x)
-                               {:checked-ast true
-                                :check-config {:check-form-eval :never}}))
-            (swap! initialized-tc-source-namespaces conj source-name)))))
-    ;; Typed Clojure finishes initializing/resetting its environments while the
-    ;; extension namespace loads. Publish queued annotations only afterwards.
-    ((requiring-resolve 'raster.compiler.core.dispatch/flush-tc-annotations!))
-    check-form-info))
-
-;; Signature-derived result typing lives in dispatch (with the parametric
-;; registry). dispatch → specialize → inference, so we resolve it lazily
-;; (cached) — the same requiring-resolve pattern used for parametric-registry.
-(def ^:private signature-result-tag-fn
-  (delay (requiring-resolve 'raster.compiler.core.dispatch/signature-result-tag)))
-
-(defn- signature-result-tag
-  "Signature-derived result tag (dispatch/signature-result-tag), or nil when the
-   op has no unifiable (All [T]) signature. Callers fall back to the facet."
-  [op arg-tags]
-  (when-let [f @signature-result-tag-fn] (f op arg-tags)))
 
 ;; ================================================================
 ;; Type-env accessors
@@ -96,403 +41,11 @@
   (get-in type-env [sym :element]))
 
 ;; ================================================================
-;; Type inference (typedclojure-powered)
-;; ================================================================
-
-(def ^:private class->dispatch-tag
-  "Map Java class to dispatch tag. Unboxes primitives, uses short name for others.
-  This is the SINGLE canonical mapping — do not duplicate."
-  {Long 'long, Double 'double, Integer 'int, Float 'float,
-   Boolean 'boolean, Byte 'byte, Short 'short, Character 'char,
-   String 'String, Number 'Number, Void 'void})
-
-(defn- class-sym->dispatch-tag
-  "Convert a fully-qualified class symbol to a dispatch tag.
-  Unboxes java.lang.Double→double etc. For non-primitive classes,
-  uses the fully-qualified name to ensure resolvability across namespaces.
-  Only java.lang classes use simple names (auto-imported by Clojure)."
-  [sym]
-  (or (types/boxed->primitive-tag sym)  ;; Short names: Double→double, Long→long
-      (try (let [cls (Class/forName (str sym))
-                 simple (symbol (.getSimpleName cls))
-                 fqn (symbol (.getName cls))]
-             ;; Unbox the resolved simple name too
-             ;; (java.lang.Double → Double → double)
-             (or (types/boxed->primitive-tag simple)
-                 ;; java.lang classes: use simple name (auto-imported by Clojure)
-                 (when (.startsWith (.getName cls) "java.lang.") simple)
-                 ;; All other classes: use fully-qualified name
-                 fqn))
-           (catch Exception _ nil))))
-
-(def ^:private tc-alias->dispatch-tag
-  "Map TC type aliases to dispatch tags. These are TC-specific names
-  that can't be resolved as Java classes."
-  {'typed.clojure/Int     'long
-   'typed.clojure/AnyInteger 'long
-   'typed.clojure/Num     'Number
-   'typed.clojure/Str     'String
-   'typed.clojure/Bool    'boolean})
-
-(defn- tc-type->tag
-  "Convert a TypedClojure internal type representation to a dispatch tag symbol.
-  Uses class->dispatch-tag for systematic class resolution — no hardcoded
-  per-type maps. Handles Value, RClass, Name, PrimitiveArray, Union."
-  [t]
-  (when t
-    (let [type-name (.getSimpleName ^Class (type t))]
-      (case type-name
-        "PrimitiveArray"
-        (let [jtype (:jtype t)]
-          (if (= jtype java.lang.Object)
-            'objects
-            (get types/array-elem->tag
-                 (when jtype (symbol (str jtype))))))
-
-        "Value"
-        (get class->dispatch-tag (class (:val t)))
-
-        "RClass"
-        (let [tc (:the-class t)
-              base-tag (or (class-sym->dispatch-tag tc)
-                           (symbol (name tc)))
-              poly (:poly? t)]
-          (if (and (seq poly)
-                   (every? #(and (= "Value" (.getSimpleName ^Class (type %)))
-                                 (number? (:val %)))
-                           poly))
-            (apply list base-tag (map :val poly))
-            base-tag))
-
-        "Name"
-        (let [id (:id t)]
-          (or (get tc-alias->dispatch-tag id)
-              (class-sym->dispatch-tag id)))
-
-        "Union"
-        ;; Every alternative must support the same representation. In particular
-        ;; nil in (U nil Double) cannot be dropped to obtain a primitive double.
-        (let [tags (map tc-type->tag (:types t))]
-          (when (and (first tags) (apply = tags)) (first tags)))
-
-        ;; Unknown TC type representation — no tag available
-        nil))))
-
-;; ================================================================
-;; Tag ↔ TC type form mapping
-;; ================================================================
-
-(def ^:private tag->tc-type
-  {'long 'Long, 'double 'Double, 'int 'Integer, 'float 'Float,
-   'boolean 'Boolean, 'byte 'Byte, 'short 'Short, 'char 'Character,
-   'String 'String, 'Number 'Number,
-   'doubles '(Array double), 'longs '(Array long), 'ints '(Array int),
-   'floats '(Array float), 'bytes '(Array byte), 'shorts '(Array short),
-   'chars '(Array char), 'booleans '(Array boolean), 'objects '(Array Object)})
-
-(defn tag->tc [tag]
-  "Convert a dispatch tag to a typedclojure type form."
-  (if (types/compound-tag? tag)
-    (types/compound-tag-base tag)
-    (get tag->tc-type tag tag)))
-
-;; TC stamps each checked node's type under this key (= typed.cljc.checker.utils/expr-type).
-(def ^:private tc-expr-type-key :typed.cljc.checker.utils/expr-type)
-
-(defn- tcr->dispatch-tag
-  "TCResult / raw type / [Type FilterSet] → raster dispatch tag, or nil."
-  [tcr]
-  (let [t (cond
-            (vector? tcr) (first tcr)
-            :else (try (:t tcr) (catch Exception _ tcr)))]
-    (cond
-      (nil? t) nil
-      (symbol? t) (or (class-sym->dispatch-tag t) (get tc-alias->dispatch-tag t))
-      :else (tc-type->tag t))))
-
-(defn ^:no-doc checked-node-tag [node]
-  (when-let [tcr (get node tc-expr-type-key)]
-    (tcr->dispatch-tag tcr)))
-
-(defn- collect-binding-types-from-checked-ast
-  "Walk a TC :checked-ast, collecting {binding-sym → dispatch-tag} from the
-   u/expr-type stamped on each :let / :loop binding node. This replaces reading
-   ::binding-types form metadata: let*/loop* and (via Option X) the core/let
-   extension all expose per-binding types directly on the binding AST nodes.
-
-   Keyed by the original (de-uniquified) symbol, since the walker looks tags up by
-   source name. A name may be bound in more than one scope with DIFFERENT types
-   (shadowing — e.g. a macro like `broadcast` reusing a binding name for its loop
-   element, scalar, over an outer array of the same name). Conflating those would
-   mis-tag the outer binding, so a symbol with conflicting tags across scopes is
-   dropped (left for the walker to infer per-scope); a symbol consistently typed
-   everywhere keeps its tag."
-  [ast]
-  (let [acc (atom {})]                       ; sym → set of observed tags
-    (letfn [(walk [x]
-              (when (map? x)
-                (when (#{:let :loop} (:op x))
-                  (doseq [b (:bindings x)]
-                    (let [sym (:form b)
-                          tag (checked-node-tag b)]
-                      ;; Retain missing evidence too. An unrepresentable inner
-                      ;; binding must veto a name-wide hint from an outer one.
-                      (when (symbol? sym)
-                        (swap! acc update sym (fnil conj #{}) tag)))))
-                (doseq [k (:children x)]
-                  (let [v (get x k)]
-                    (if (vector? v) (doseq [c v] (walk c)) (walk v))))))]
-      (walk ast))
-    (into {} (keep (fn [[sym tags]]
-                     (when (and (= 1 (count tags)) (first tags)) [sym (first tags)]))
-                   @acc))))
-
-(defn- raster-ann->tc-type
-  "Convert a Raster type annotation to a TypedClojure type form.
-  (Fn [Double] Double) → [Double :-> Double]
-  (Fn [(Array double) (Array double)]) → [(Array double) (Array double) :-> t/Any]
-  Other annotations (Double, (Array double), etc.) pass through unchanged."
-  [ann]
-  (if (and (seq? ann) (= 'Fn (first ann)))
-    (let [parts (rest ann)
-          param-types (first parts)
-          ret-type (if (> (count parts) 1)
-                     (second parts)
-                     'clojure.core.typed/Any)]
-      (vec (concat (map raster-ann->tc-type param-types) [:-> (raster-ann->tc-type ret-type)])))
-    ann))
-
-(def ^:dynamic *tc-warn-on-error?*
-  "When true, surface every reason Typed Clojure failed to produce binding types
-  (an analysis exception, a TCError return type, or reported type-errors) instead
-  of silently falling back to the walker's structural inference. Off by default:
-  TC failure is non-fatal (devirtualization still proceeds via structural
-  heuristics, just less precisely), but enabling this makes the failures visible
-  for diagnosis — e.g. the source-ns resolution holes that silently discard all
-  binding types and regress devirtualization."
-  false)
-
-(defn- check-with-ast-fallback
-  "TC's optional checked AST can fail during its internal compilation (primitive :tag).
-   Retain its compatibility retry, but never turn compiler invariants or JVM Errors into
-   missing type enrichment. Ordinary TC exceptions remain optional-analysis declines."
-  [check-fn wrapped fn-name]
-  (try
-    (check-fn wrapped {:checked-ast true :check-config {:check-form-eval :never}})
-    (catch Exception first-error
-      (util/rethrow-compiler-invariant! first-error)
-      (try
-        (check-fn wrapped {:check-config {:check-form-eval :never}})
-        (catch Exception retry-error
-          (util/rethrow-compiler-invariant! retry-error)
-          (when fn-name
-            (println (str "WARNING: TypedClojure check failed for `" fn-name "`: "
-                          (.getMessage first-error) " → retry: " (.getMessage retry-error))))
-          nil)))))
-
-(defn ^:no-doc check-method-form
-  "Single TypedClojure request used by the legacy projection and checked IR experiments.
-  The result includes diagnostics. Consumers must reject errors before reading the AST."
-  [fn-name params annotations body source-ns]
-  (let [check-fn (tc-check-form-info source-ns)
-        ;; Check the same JVM parameter carriers as the typed implementation.
-        ;; Host overload resolution needs these before checking the body.
-        typed-params (types/build-prim-hinted-params params annotations)
-        fn-params (vec (mapcat (fn [p ann]
-                                 (let [tc-type (if ann
-                                                 (raster-ann->tc-type ann)
-                                                 'clojure.core.typed/Any)]
-                                   [p :- tc-type]))
-                               typed-params annotations))
-        body-expr (if (= 1 (count body)) (first body) (cons 'do body))
-        wrapped (list 'clojure.core.typed/fn fn-params body-expr)]
-    ;; Resolve referred operations in the defining namespace.
-    (binding [*ns* (if source-ns (the-ns source-ns) *ns*)]
-      (check-with-ast-fallback check-fn wrapped fn-name))))
-
-(defn tc-analyze-deftm-body
-  "Analyze a deftm body once with Typed Clojure.
-
-  Returns a map with:
-    :ret-tag           — inferred return type tag
-    :stability-warning — warning if return type is unstable (Union)
-    :binding-tags      — {sym → dispatch-tag} for all let bindings
-
-  This gives the walker complete type information from a single TC pass.
-
-  source-ns (optional): the namespace the body was written in. TC's analyzer
-  resolves bare/refer'd vars (e.g. `pow` from raster.numeric) against *ns*, so at
-  re-walk time (compile-aot / lazy JIT, which run in a different ns than the
-  definition) *ns* must be bound to the source ns or every refer'd op fails to
-  resolve — yielding a TCError return and discarding ALL inferred binding types."
-  [fn-name params annotations body & [source-ns]]
-  (try
-    ;; Skip TC analysis for fully-untyped methods (all Object/Any params).
-    ;; These are polymorphic fallbacks where TC can't add value — every operation
-    ;; on Any will fail type checking, producing noise.
-    (when (some some? annotations)
-      (let [result (check-method-form fn-name params annotations body source-ns)]
-        (when result
-          (when (and (seq (:type-errors result))
-                     (or *tc-warn-on-error?*
-                         (some-> (resolve 'raster.core/*warn-on-boxed-dispatch*) deref)))
-            (binding [*out* *err*]
-              (println (str "TC type errors in `" fn-name "` (may cause boxed dispatch): "
-                            (str/join "; " (map #(-> % ex-data :message (or (str %)))
-                                                (:type-errors result)))))))
-          (when (empty? (:type-errors result))
-            (let [ret-type (:t (:ret result))]
-              (when (and *tc-warn-on-error?*
-                         (= "TCError" (some-> ret-type type .getSimpleName)))
-                (binding [*out* *err*]
-                  (println (str "[raster.tc] `" fn-name "` returned TCError — binding types "
-                                "discarded, structural fallback used (check source-ns resolution)."))))
-              (when-not (= "TCError" (some-> ret-type type .getSimpleName))
-                (let [fn-int (first (:types ret-type))
-                      f (first (:types fn-int))
-                      rng (:t (:rng f))
-                      type-name (some-> rng type .getSimpleName)
-                      union-tags (when (= "Union" type-name)
-                                   (keep tc-type->tag (:types rng)))
-                      stability-warning (when (> (count union-tags) 1)
-                                          (let [type-strs (str/join " | " (map name union-tags))]
-                                            (str "WARNING: Type-unstable method `" fn-name "` "
-                                                 (mapv name (types/extract-tags params annotations))
-                                                 " may return: " type-strs
-                                                 ". Consider adding :- RetType or fixing branches.")))
-                    ;; Extract per-binding types straight off the checked AST nodes
-                      binding-tags (when-let [ast (:checked-ast result)]
-                                     (collect-binding-types-from-checked-ast ast))]
-                  {:ret-tag (when rng (tc-type->tag rng))
-                   :stability-warning stability-warning
-                   :binding-tags (or binding-tags {})})))))))
-    (catch Exception e
-      (util/rethrow-compiler-invariant! e)
-      ;; TC analysis failure — fall through to walker heuristics
-      (when *tc-warn-on-error?*
-        (binding [*out* *err*]
-          (println (str "[raster.tc] analysis threw for `" fn-name "` — falling back to "
-                        "structural inference: " (.getMessage e)))))
-      nil)))
-
-(defn safe-tc-analysis
-  "`tc-analyze-deftm-body`, or nil on failure. TC
-  failure is non-fatal (callers fall back to structural inference); set
-  *tc-warn-on-error?* to surface the cause. Single entry point so every call
-  site shares the same fallback + diagnostics policy."
-  [fn-name params annotations body source-ns]
-  (try
-    (tc-analyze-deftm-body fn-name params annotations body source-ns)
-    (catch Exception e
-      (util/rethrow-compiler-invariant! e)
-      (when *tc-warn-on-error?*
-        (binding [*out* *err*]
-          (println (str "[raster.tc] binding-tag analysis failed for `" fn-name "`: "
-                        (.getMessage e)))))
-      nil)))
-
-(defn- desugar-invk-for-tc
-  "Rewrite .invk forms to plain function calls for TC analysis.
-  (.invk impl-sym arg1 arg2) → (impl-sym arg1 arg2)
-  TC can type-check plain calls but not the .invk IR form."
-  [form]
-  (cond
-    (seq? form)
-    (let [head (first form)]
-      (if (= '.invk head)
-        ;; (.invk impl arg1 arg2 ...) → (impl arg1 arg2 ...)
-        (let [impl (second form)
-              args (nnext form)
-              rewritten (apply list impl (map desugar-invk-for-tc args))]
-          (if-let [m (meta form)] (with-meta rewritten m) rewritten))
-        ;; Recurse into other forms
-        (let [r (apply list (map desugar-invk-for-tc form))]
-          (if-let [m (meta form)] (with-meta r m) r))))
-    (vector? form) (mapv desugar-invk-for-tc form)
-    :else form))
-
-(defn tc-infer-binding-tags
-  "Infer per-binding dispatch tags for an IR form using TypedClojure.
-  param-env: {sym → dispatch-tag} for the function's parameters.
-  form: the IR body (may contain .invk calls, raster.numeric/* etc.)
-
-  Returns {sym → dispatch-tag} for all let bindings, or nil on failure.
-  Used by the pipeline rewalk pass to type-check post-AD code."
-  [param-env form]
-  (try
-    (let [check-fn (tc-check-form-info *ns*)
-          ;; Desugar .invk → plain calls so TC can analyze them
-          tc-form (desugar-invk-for-tc form)
-          ;; Build TC fn params from param-env
-          fn-params (vec (mapcat (fn [[sym tag]]
-                                   (let [;; Map dispatch tag to TC type form
-                                         tc-type (get tag->tc-type tag tag)]
-                                     [sym :- tc-type]))
-                                 param-env))
-          wrapped (list 'clojure.core.typed/fn fn-params tc-form)
-          result (check-with-ast-fallback check-fn wrapped nil)]
-      (when (and result (empty? (:type-errors result)))
-        (when-let [ast (:checked-ast result)]
-          (collect-binding-types-from-checked-ast ast))))
-    (catch Exception error
-      (util/rethrow-compiler-invariant! error)
-      nil)))
-
-;; ================================================================
 ;; Literal type inference
 ;; ================================================================
 
 (defn literal-tag [form]
   (types/literal-tag form))
-
-(defn floating-literal-tag
-  "Type tag for a literal `form`, narrowing a bare floating (Double) literal to
-   the ambient monomorphization `element-dtype` when one is in scope. This is the
-   binding-init half of contextual literal typing: a `0.0` accumulator init in a
-   T=float body tags as 'float so the loop stays devirtualized, without the old
-   blind pre-pass that also corrupted literals bound to concrete non-T params.
-   Integer/other literals are unaffected — index/counter literals stay 'long.
-   Returns nil for non-literals."
-  [form element-dtype]
-  (when-let [lt (literal-tag form)]
-    (if (and element-dtype (instance? Double form))
-      (dtype/scalar-tag-for-dtype element-dtype)
-      lt)))
-
-(defn floating-literal-narrowed-tag
-  "The element-dtype scalar tag IFF `form` is a bare Double literal and an
-   `element-dtype` is in scope; nil otherwise. Distinct from floating-literal-tag
-   in that it fires ONLY for the narrow-worthy case, so it can be used as a
-   priority override of TC's `double` tag on a monomorphized accumulator init
-   (a policy layer above TC — TC's `double` is correct for the source literal;
-   we are deliberately narrowing to the element dtype)."
-  [form element-dtype]
-  (when (and element-dtype (instance? Double form))
-    (dtype/scalar-tag-for-dtype element-dtype)))
-
-(defn walked-init-monomorphized-tag
-  "The walked init's own re-derived :raster.type/tag IFF it equals the ambient
-   monomorphization `element-dtype`'s scalar tag and TC's dtype-blind tag would
-   widen it (nil, or 'double/'Double under :float). The transitive case of the
-   floating-literal-narrowed-tag policy above: TC types a loop-valued binding
-   like `dot = (loop [acc 0.0] …)` as Double (correct for the SOURCE), but the
-   walker has already narrowed the accumulator inside the walked init to the
-   element dtype and stamped the form bottom-up — the stamp is the truth of the
-   TRANSFORMED code. Without this override the binding enters the type-env as
-   double, every consumer (`(/ dot …)`, `(n/oftype dot …)`, `(- score mx)`)
-   devirtualizes to the DOUBLE overloads inside a float body, and the recur-LUB
-   fixpoint then widens the consuming float accumulator back to double — a
-   float kernel silently computing (and GPU-emitting) double.
-   Returns nil when no element-dtype is in scope, the init carries no stamp,
-   the stamp is not the element scalar tag, or TC asserts a non-FP type."
-  [rewritten-init tc-tag element-dtype]
-  (when element-dtype
-    (let [it (when (instance? clojure.lang.IObj rewritten-init)
-               (:raster.type/tag (meta rewritten-init)))]
-      (when (and it
-                 (= it (dtype/scalar-tag-for-dtype element-dtype))
-                 (or (nil? tc-tag) (contains? #{'double 'Double} tc-tag)))
-        it))))
 
 (defn hint-tag [form]
   (when-let [m (meta form)]
@@ -762,11 +315,10 @@ stable physical-leaf order on every backend."}
   hazard worth surfacing vs an expected speculative miss on a non-parametric fn."
   [fn-sym]
   (boolean
-   (when-let [reg (requiring-resolve 'raster.compiler.core.dispatch/parametric-registry)]
-     (let [m @@reg
-           fq (when-let [v (resolve fn-sym)]
-                (symbol (str (:ns (meta v))) (str (:name (meta v)))))]
-       (or (get m fn-sym) (and fq (get m fq)))))))
+   (let [m @dispatch/parametric-registry
+         fq (when-let [v (resolve fn-sym)]
+              (symbol (str (:ns (meta v))) (str (:name (meta v)))))]
+     (or (get m fn-sym) (and fq (get m fq))))))
 
 (defn try-parametric-specialize!
   "When a concrete dispatch entry is not found but a parametric template exists,
@@ -787,16 +339,15 @@ stable physical-leaf order on every backend."}
                               int     (int 0)
                               ;; For user-defined types, try to find a constructor
                               nil))
-                          arg-tags)
+                          arg-tags)]
+      (when (every? some? fake-args)
+        (try
           ;; Registration-only trigger: compile + register the concrete method
           ;; without INVOKING it. Invoking (try-parametric-dispatch) on these
           ;; degenerate trigger args (zero-length arrays, 0 scalars) crashes any
           ;; body that divides by a scalar param — a spurious specialization
           ;; "failure" that would silently drop the call to boxed dispatch.
-          try-reg (requiring-resolve 'raster.compiler.core.dispatch/try-parametric-register!)]
-      (when (and (every? some? fake-args) try-reg)
-        (try
-          (some? (try-reg fn-sym fake-args))
+          (some? (dispatch/try-parametric-register! fn-sym fake-args))
           (catch Exception e
             ;; try-parametric-dispatch returns nil (no throw) when no template
             ;; matches — an expected speculative miss. If it THREW, a parametric
@@ -854,11 +405,11 @@ stable physical-leaf order on every backend."}
                  :typed-iface (:typed-iface entry)
                  :has-fn-params (boolean (:raster.core/has-fn-params (meta resolved)))
                  :return-tag (:raster.core/return-tag (meta resolved))}
-          (contains? (:warning-meta entry) :raster.compiler.core.dispatch/parametric-bindings)
+          (contains? (:warning-meta entry) ::dispatch/parametric-bindings)
           (assoc :parametric-provenance
                  (select-keys (:warning-meta entry)
-                              [:raster.compiler.core.dispatch/parametric-bindings
-                               :raster.compiler.core.dispatch/parametric-annotations])))))))
+                              [::dispatch/parametric-bindings
+                               ::dispatch/parametric-annotations])))))))
 
 (defn registered-call-selection
   "Retain selected method priority even if implementation evidence is unavailable.
@@ -969,24 +520,12 @@ stable physical-leaf order on every backend."}
     (let [destination (first (descriptor/call-args form))]
       (infer-array-element-type destination type-env))))
 
-(def long-returning-core-ops
-  "clojure.core ops whose result is a primitive long — integer index/counter
-   arithmetic (bit-*/unchecked-*/count/alength). Both fully-qualified
-   and bare spellings, since the walker sees either. Single source of truth for
-   'this binding/expr is a long scalar', consumed by infer-expr-tag AND
-   infer-binding-tag so an `(alength xs)` block-count local is stamped
-   :raster.type/tag long — which the GPU C emitter needs to declare it `int`
-   instead of defaulting an untagged scalar to the kernel float element type."
-  '#{clojure.core/bit-and clojure.core/bit-or clojure.core/bit-xor
-     clojure.core/bit-not clojure.core/bit-shift-left
-     clojure.core/bit-shift-right clojure.core/unsigned-bit-shift-right
-     clojure.core/unchecked-add clojure.core/unchecked-subtract
-     clojure.core/unchecked-multiply clojure.core/unchecked-negate
-     clojure.core/unchecked-inc clojure.core/unchecked-dec
-     clojure.core/count clojure.core/alength
-     bit-and bit-or bit-xor bit-not
-     bit-shift-left bit-shift-right unsigned-bit-shift-right
-     count alength})
+(def ^:private long-ops
+  "The operations of Clojure on integers whose result is a `long`, as passes
+   write them in the code they make."
+  (into #{} (mapcat (fn [op] [op (symbol "clojure.core" (name op))]))
+        '[bit-and bit-or bit-xor bit-not bit-shift-left bit-shift-right unsigned-bit-shift-right
+          unchecked-add unchecked-subtract unchecked-multiply unchecked-negate unchecked-inc unchecked-dec]))
 
 (def ^:private integer-division-ops
   '#{clojure.core/quot clojure.core/rem clojure.core/mod quot rem mod})
@@ -1000,6 +539,7 @@ stable physical-leaf order on every backend."}
     (cond (some #{'double} tags) 'double
           (some #{'float} tags) (if (some #{'long 'int} tags) 'double 'float)
           (contains? '#{/ clojure.core//} op) 'double
+          (every? #{'int} tags) 'int
           :else 'long)))
 
 (defn- join-tags
@@ -1045,9 +585,7 @@ stable physical-leaf order on every backend."}
         ;; Value-returning atomic RMW: its old value has the destination element type.
         (descriptor/atomic-add-op? (descriptor/semantic-op expr))
         (infer-atomic-add-type expr type-env)
-        ;; Clojure core fns with known long return type
-        (contains? long-returning-core-ops head)
-        'long
+        (contains? long-ops head) 'long
         (contains? integer-division-ops head)
         (arithmetic-tag head (map #(infer-expr-tag % type-env source-ns) (rest expr)))
         ;; deftm generic call: resolve dispatch and get return tag
@@ -1249,19 +787,6 @@ stable physical-leaf order on every backend."}
          ;; e.g. par/reduce sets {:raster.type/tag acc-tag} on the walked result)
         (:raster.type/tag (meta rewritten-form)))))))
 
-;; Preserve the existing extension API for callers of inference.
-(def typed-macros macros/typed-macros)
-(defn register-typed-macro! [sym f] (macros/register-typed-macro! sym f))
-(defn typed-macro? [sym] (macros/typed-macro? sym))
-(defn get-typed-macro [sym] (macros/get-typed-macro sym))
-(defn infer-body-element-type [body env] (macros/infer-body-element-type body env))
-(defn muladd-transform [form] (macros/muladd-transform form))
-(defn expand-par-map [binding body env opts] (macros/expand-par-map binding body env opts))
-(defn expand-broadcast [syms expr env opts] (macros/expand-broadcast syms expr env opts))
-(defn expand-reduce [acc syms body env opts] (macros/expand-reduce acc syms body env opts))
-(defn expand-scan [acc syms body env opts] (macros/expand-scan acc syms body env opts))
-(defn expand-stencil [syms body env opts] (macros/expand-stencil syms body env opts))
-
 ;; ================================================================
 ;; Array constructor inference
 ;; ================================================================
@@ -1288,29 +813,22 @@ stable physical-leaf order on every backend."}
   "Infer the dispatch tag for a let binding.
   type-env: {sym → {:tag, :fn-info, :element}}
 
-  TC handles most type inference via whole-body analysis (tc-binding-tags
-  checked first by the walker). This function covers:
-    - Cases TC can't handle (field-type-registry, fn-info, element types,
-      compound shapes)
-    - Cheap structural fallbacks for when TC didn't run (parametric
-      functions, TC errors)"
-  [sym init rewritten-init type-env {:keys [source-ns element-dtype]}]
+  The walker asks for a binding that the typed program gives no type, and for
+  source that is not checked."
+  [sym init rewritten-init type-env {:keys [source-ns]}]
   (or
    ;; Explicit ^tag metadata — user override, authoritative
    (when-let [t (hint-tag sym)]
      (trace-inferred sym t :hint))
-   ;; Literal type — TC covers this, but free and needed for parametric fns.
-   ;; A bare floating literal narrows to the ambient element dtype (binding-init
-   ;; half of contextual literal typing); integer literals stay 'long.
-   (when-let [t (floating-literal-tag init element-dtype)]
+   (when-let [t (literal-tag init)]
      (trace-inferred sym t :literal))
    ;; Symbol alias — propagate known type
    (when-let [t (when (symbol? init) (type-env-tag type-env init))]
      (trace-inferred sym t :env))
-   ;; Object[] element type — TC returns Object for these
+   ;; Object[] element type
    (when-let [t (infer-aget-element-type init type-env)]
      (trace-inferred sym t :element))
-   ;; Typed array aget — TC covers, but needed for parametric fns
+   ;; Typed array aget
    (when-let [t (infer-aget-type init type-env)]
      (trace-inferred sym t :aget))
    ;; An atomic RMW returns the destination's old element value. Derive it from the same
@@ -1318,25 +836,13 @@ stable physical-leaf order on every backend."}
    (when-let [t (or (infer-atomic-add-type init type-env)
                     (infer-atomic-add-type rewritten-init type-env))]
      (trace-inferred sym t :atomic-old-value))
-   ;; Record field type — TC doesn't know field-type-registry
+   ;; Record field type
    (when-let [t (infer-field-type init type-env)]
      (trace-inferred sym t :field))
    ;; Primitive cast — cheap structural check
    (when-let [t (when (and (seq? init) (contains? types/primitive-info (first init)))
                   (first init))]
      (trace-inferred sym t :cast))
-   ;; Long-returning clojure.core op (bit-*/count/alength) — an
-   ;; integer index/counter binding. infer-expr-tag already classifies these; the
-   ;; binder must too, else an `(alength xs)` count local stays untagged and
-   ;; the GPU C emitter defaults it to the kernel's float element type (wrong for
-   ;; index arithmetic). Stamps :raster.type/tag long (never Clojure :tag —
-   ;; compute-binding-hint drops primitives).
-   (when-let [t (when (and (seq? init) (contains? long-returning-core-ops (first init)))
-                  'long)]
-     (trace-inferred sym t :long-op))
-   (when-let [t (when (and (seq? init) (contains? integer-division-ops (first init)))
-                  (infer-expr-tag init type-env (or source-ns *ns*)))]
-     (trace-inferred sym t :integer-division))
    ;; Array allocation — cheap structural check
    (when-let [t (when (and (seq? init) (contains? alloc-sym->array-tag (first init)))
                   (get alloc-sym->array-tag (first init)))]
@@ -1347,7 +853,7 @@ stable physical-leaf order on every backend."}
    (when-let [t (when (and (seq? rewritten-init) (= 'if (first rewritten-init)))
                   (infer-rewritten-tag rewritten-init init type-env))]
      (trace-inferred sym t :if))
-   ;; Fn-info return type — TC doesn't know walker fn-info
+   ;; Fn-info return type
    (when-let [t (when (and (seq? init) (symbol? (first init)))
                   (when-let [info (type-env-fn-info type-env (first init))]
                     (let [ret (:ret-tag info)]
@@ -1355,8 +861,7 @@ stable physical-leaf order on every backend."}
      (trace-inferred sym t :fn-ret))
    ;; Deftm call return type — needed during incremental walk for typed
    ;; macros (broadcast!, reduce!) that run mid-walk and need to know
-   ;; which bindings are arrays. TC can't help here because it runs
-   ;; before the walker, not during the incremental let-binding walk.
+   ;; which bindings are arrays.
    (when-let [t (when (and (seq? init) (symbol? (first init)))
                   (let [fn-sym (first init)
                         src-ns (or source-ns *ns*)]
@@ -1771,7 +1276,7 @@ stable physical-leaf order on every backend."}
                     (or (:raster.op/original (meta expr)) (form/effective-op expr))))
             (let [op (or (:raster.op/original (meta expr)) (form/effective-op expr))
                   arg-tags (map #(infer-arg-tag % env) (form/effective-args expr))]
-              (or (signature-result-tag op arg-tags)  ; signature first
+              (or (dispatch/signature-result-tag op arg-tags)  ; signature first
                   (descriptor/result-tag op arg-tags)))
 
             (= '.invk head)

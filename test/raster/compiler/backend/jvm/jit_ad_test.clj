@@ -40,7 +40,7 @@
   (let [vg ((raster.ad.reverse/value+grad
              (var raster.compiler.backend.jvm.jit-ad-test/array-loss)) x)
         gradient (nth vg 1)]
-    (broadcast [gradient] (numeric/* gradient (float scale)))))
+    (broadcast [gradient] (float (numeric/* gradient (float scale))))))
 
 (deftest lazy-jit-retains-array-gradient-through-unannotated-projection
   (with-redefs [reverse/value+grad

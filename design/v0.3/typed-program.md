@@ -42,7 +42,7 @@ value where it needs a type. The lazy JIT accepts both.
 
 | Consumer | Reads |
 | --- | --- |
-| Lazy JIT, `ftm`, `defn*`, specializers, `compile-aot` | The source the tree emits, with its conversions, and the types of its bindings. The walker adds no type of its own to a binding the tree has typed |
+| Lazy JIT, `ftm`, `defn*`, specializers, `compile-aot` | The source the tree emits, with its conversions, and the types of its bindings. A list whose value is a number or an array brings its type, a host call its member. The walker adds no type of its own to what the tree has typed. `ftm` is compiled by Clojure's compiler, so its source has every operation and loop local written at its carrier |
 | Checked route (`checked`, then V2) | The tree itself, array forms included. No emitted source and no second check |
 | Reverse and forward AD on walked code | Literals they insert are checked as an expression over the tags of its free names |
 

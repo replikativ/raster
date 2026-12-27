@@ -887,6 +887,22 @@
   them would lock the emitted backward helpers onto generic overloads."
   '#{double float long int doubles floats longs ints})
 
+(defn ^:no-doc carried-arguments
+  "`args` with the dispatch tags of the implementation they are passed to on the
+  symbols that have none, so that a rule reads the carriers of its primals. Only
+  scalar and array tags are carried: Object would lock a rule onto the generic
+  method."
+  [implementation args]
+  (let [[_ tags] (re-find #"_m_(.*?)(?:-impl)?$" (name implementation))
+        tags (when tags (mapv symbol (str/split tags #"_")))]
+    (if (= (count tags) (count args))
+      (mapv (fn [a t]
+              (if (and (symbol? a) (nil? (:raster.type/tag (meta a))) (contains? mangled-arg-stamp-tags t))
+                (vary-meta a assoc :raster.type/tag t)
+                a))
+            args tags)
+      args)))
+
 (defmethod ad-record :call [_ sym init-expr activity]
   (let [{op :operation args :arguments implementation :implementation-op lexical :lexical-callee}
         (op/call-description init-expr)
@@ -916,30 +932,7 @@
     {:record
      (when resolved
        (let [[template base-op] resolved
-             arg-tags (let [n (name implementation)
-                            idx (.indexOf ^String n "_m_")]
-                        (when (pos? idx)
-                          (let [tag-str (subs n (clojure.core/+ idx 3))
-                                tag-str (if (.endsWith ^String tag-str "-impl")
-                                          (subs tag-str 0 (clojure.core/- (count tag-str) 5))
-                                          tag-str)]
-                            (mapv symbol (.split ^String tag-str "_")))))
-             ;; Π-emission input (plan 1c): CARRY the devirtualized forward
-             ;; call's dispatch tags onto its arg SYMBOLS, so the template
-             ;; grads-fn and the emission-time resolver read them as primal
-             ;; tags. Only stamps a symbol that has no tag yet, and only
-             ;; concrete primitive scalar/array tags — 'Object (and value
-             ;; types) are excluded so backward helpers aren't locked onto
-             ;; the generic overload. Carried, never guessed.
-             args (if (and arg-tags (= (count arg-tags) (count args)))
-                    (mapv (fn [a t]
-                            (if (and (symbol? a)
-                                     (nil? (:raster.type/tag (meta a)))
-                                     (contains? mangled-arg-stamp-tags t))
-                              (vary-meta a assoc :raster.type/tag t)
-                              a))
-                          args arg-tags)
-                    args)]
+             args (carried-arguments implementation args)]
          {:type :call :sym sym :base-op base-op :resolved-template template :args args
           :active-args (set (filter #(and (symbol? %) (get activity % false)) args))}))}))))
 
@@ -3300,7 +3293,7 @@
               d-read-arr-syms read-arrs)
 
         ;; Backward par/reduce for each scalar param:
-        ;; (raster.par/reduce d_s_acc 0.0 bwd_i bound
+        ;; (raster.par/reduce d_s_acc zero bwd_i bound
         ;;   (let* [pb (aget tape bwd_i) dv (aget d_out bwd_i) grads (pb dv)]
         ;;     (raster.numeric/+ d_s_acc (nth grads scalar-index))))
         d-s-acc-sym (ad-gensym "d_s_acc")
@@ -3313,9 +3306,8 @@
                                             grads-iter-sym (list iter-pb-sym d-val-sym)]
                                      (list 'raster.numeric/+ d-s-acc-sym
                                            (list 'nth grads-iter-sym grad-idx)))]
-                  [d-scalar-sym (with-meta
-                                  (list 'raster.par/reduce d-s-acc-sym 0.0 bwd-idx-sym bound-expr bwd-body)
-                                  {:tag 'double})]))
+                  [d-scalar-sym (list 'raster.par/reduce d-s-acc-sym (tangent/zero-expr (:raster.type/tag (meta d-scalar-sym)) nil)
+                                      bwd-idx-sym bound-expr bwd-body)]))
               d-scalar-syms))]
 
     {:type :par-map
@@ -3529,8 +3521,8 @@
   Forward form: (raster.par/reduce acc init idx bound body-expr)
 
   An additive step (acc ± term, term independent of acc) needs no carry
-  residual (gen-reverse-additive-reduce). Otherwise proven-pure double-carry
-  steps use one primitive carry tape and replay the scalar step during the
+  residual (gen-reverse-additive-reduce). Otherwise proven-pure steps
+  with a floating carry use one primitive carry tape and replay the scalar step during the
   ordered reverse sweep, and other supported steps retain their per-step
   closure tape; no route reorders the forward accumulation.
 
@@ -3559,23 +3551,22 @@
         {:keys [agets scalar-bindings body-result free-syms]}
         (analyze-par-map-body body-expr idx-sym true
                               (conj (set active-params) acc-sym))
-        typed-double? (and (every? (comp replay-pure-reduce-expr? second)
-                                  scalar-bindings)
-                           (replay-pure-reduce-expr? body-result)
-                           (= :double (or (carry-scan-dtype acc-sym)
-                                          (carry-scan-dtype init-expr)
-                                          (some (fn [p]
-                                                  (when (= p init-expr)
-                                                    (carry-scan-dtype p)))
-                                                active-params)))
-                           (= 'double (or (:raster.type/tag (meta body-result))
-                                          (inf/infer-rewritten-tag body-result)))
-                           (carry-dtype-consistent? :double body-expr))]
+        dtype (or (carry-scan-dtype acc-sym)
+                  (carry-scan-dtype init-expr)
+                  (some #(when (= % init-expr) (carry-scan-dtype %)) active-params))
+        carrier (case dtype :double 'double :float 'float nil)
+        replayed-carrier (when (and carrier
+                                    (every? (comp replay-pure-reduce-expr? second) scalar-bindings)
+                                    (replay-pure-reduce-expr? body-result)
+                                    (= carrier (or (:raster.type/tag (meta body-result))
+                                                   (inf/infer-rewritten-tag body-result)))
+                                    (carry-dtype-consistent? dtype body-expr))
+                           carrier)]
     (assemble-ordered-reduce
      {:acc-sym acc-sym :init-expr init-expr :idx-sym idx-sym
       :bound-expr bound-expr :body-expr body-expr
       :agets agets :scalar-bindings scalar-bindings :body-result body-result
-      :free-syms free-syms :typed-double? typed-double?
+      :free-syms free-syms :replayed-carrier replayed-carrier
       :replay-values (util/free-syms par-reduce-form)}
      active-params)))
 
@@ -3583,16 +3574,18 @@
   "Shared ordered tape/sweep assembly after step preparation.
    Source analysis owns normalization, dtype and replay proofs above; this
    layer does not rerun source read/carry analysis. Scalar differentiation
-   still uses the common binding engine."
+   still uses the common binding engine. With a `replayed-carrier` the residual
+   is the primitive array of the carries, and the backward evaluates the step
+   again. Without one it is the pullback of every step."
   [{:keys [acc-sym init-expr idx-sym bound-expr body-expr
-           agets scalar-bindings body-result free-syms typed-double? replay-values step-program]}
+           agets scalar-bindings body-result free-syms replayed-carrier replay-values step-program]}
    active-params]
   (let [;; Read arrays (via aget in body)
         read-arrs (vec (distinct (map :arr agets)))
 
         ;; Active free symbols
         active-free (filterv (fn [p] (contains? free-syms p)) active-params)
-        prepared-array-step? (and step-program (not typed-double?) (empty? agets)
+        prepared-array-step? (and step-program (not replayed-carrier) (empty? agets)
                                   (= (into [acc-sym] active-free) (:active-inputs step-program))
                                   (= #{} (:writes step-program)))
         _ (doseq [p active-free]
@@ -3624,7 +3617,7 @@
         ;; consume them only through saved pullbacks, NEVER carry replay: the
         ;; latter additionally requires complete primal read/effect closure.
         _ (when (and step-program
-                     (not (and (not typed-double?) (empty? agets)
+                     (not (and (not replayed-carrier) (empty? agets)
                                (= iter-active (:active-inputs step-program))
                                (= #{} (:writes step-program)))))
             (throw (ex-info "Prepared ordered step requires saved pullbacks and exact tangent ports"
@@ -3648,27 +3641,30 @@
         step-bindings (if (seq pure-scalar-bindings)
                         (vec (concat pure-scalar-bindings [val-result-sym body-result]))
                         [val-result-sym body-result])
-        scalar-program (when (and (seq iter-active) (not typed-double?))
+        scalar-program (when (and (seq iter-active) (not replayed-carrier))
                          (or step-program
                              (gen-reverse-read-region step-bindings [val-result-sym] iter-active
                                                       (index-replays agets idx-sym))))
         scalar-transform (when (seq iter-active)
-                           (if typed-double?
+                           (if replayed-carrier
                              (gen-inline-step-gradients step-bindings [val-result-sym]
                                                         iter-active d-acc-chain-sym)
                              (:form scalar-program)))
         step-replays (into (index-replays agets idx-sym)
-                           (if typed-double? replay-values
+                           (if replayed-carrier replay-values
                                (:replays scalar-program)))
 
         ;; === Forward code ===
         ;; Run the reduce sequentially, storing pullbacks in tape
         fwd-loop-body
         (when scalar-transform
-          (if typed-double?
+          (if replayed-carrier
             (util/subst-syms
              {idx-sym fwd-idx-sym}
-             (list 'let* [val-result-sym body-expr
+             (list 'let* [val-result-sym (if (= 'float replayed-carrier)
+                                           ;; Clojure's compiler computes `float` arithmetic in `double`
+                                           (list 'clojure.core/float body-expr)
+                                           body-expr)
                           (ad-gensym "_store")
                           (list 'aset tape-sym fwd-idx-sym val-result-sym)]
                    val-result-sym))
@@ -3700,7 +3696,7 @@
         (when fwd-loop-body
           [count-sym (list 'clojure.core/int bound-expr)
            initial-carry-sym init-expr
-           tape-sym (list (if typed-double? 'double-array 'object-array)
+           tape-sym (list (case replayed-carrier double 'double-array float 'float-array 'object-array)
                           (list 'clojure.core/max 0 count-sym))
            reduce-result-sym
            (list 'loop* [fwd-idx-sym 0 acc-sym initial-carry-sym]
@@ -3753,7 +3749,7 @@
         j-sym (ad-gensym "j")
         bwd-body-bindings
         (vec (concat
-              (if typed-double?
+              (if replayed-carrier
                 (concat
                  [acc-sym (list 'if (list 'clojure.core/zero? j-sym)
                                 initial-carry-sym
@@ -3818,7 +3814,7 @@
         bwd-result-sym (ad-gensym "red_bwd")]
 
     {:type :par-reduce
-     :residual-kind (if typed-double? :double-carry :closure-tape)
+     :residual-kind (if replayed-carrier :carry :closure-tape)
      ;; Closures save the read values, but the scatter still reconstructs
      ;; destinations. Primitive carry replay additionally rereads the step.
      :replays step-replays
@@ -3870,14 +3866,20 @@
          (tree-seq coll? seq body))))
 
 (defn ^:no-doc exact-scan-carry-checkpoint?
-  "Whether retained scan storage and its resolved store callee preserve a Double carry.
-   Spellings are not identity evidence: source walking retains the actual callee
-   defining symbol before lexical scope is lost. Narrowing requires an unrounded residual tape."
+  "Whether the storage of a scan holds its carry exactly: carry, element and
+   store cast have the same floating carrier. Spellings are not identity evidence:
+   source walking retains the actual callee defining symbol before lexical scope
+   is lost. Narrowing requires an unrounded residual tape."
   [out acc cast]
-  (and (= 'double (:raster.type/tag (meta acc)))
-       (or (= 'clojure.core/double (:raster.op/resolved-callee (meta cast)))
-           (and (nil? cast) (= 'double (:raster.type/tag (meta acc)))))
-       (contains? '#{doubles (Array double)} (:raster.type/tag (meta out)))))
+  (let [carrier (:raster.type/tag (meta acc))
+        storage (:raster.type/tag (meta out))]
+    (boolean
+     (and (case carrier
+            double (contains? '#{doubles (Array double)} storage)
+            float (contains? '#{floats (Array float)} storage)
+            false)
+          (or (nil? cast)
+              (= (symbol "clojure.core" (name carrier)) (:raster.op/resolved-callee (meta cast))))))))
 
 (defn- gen-reverse-par-scan
   "Generate reverse-mode AD code for a raster.par/scan form — the sanctioned
@@ -3906,8 +3908,8 @@
   The carry remaining after step 0 is δinit.
 
   Cast note: the forward chains the UNCAST acc while out stores cast(acc);
-  reconstruction reads the stored value. Only Double carry/storage with an
-  identity store is admitted: rounding a checkpoint can change the point at
+  reconstruction reads the stored value. Only a carry and storage of the same
+  carrier with an identity store are admitted: rounding a checkpoint can change the point at
   which a nonlinear step's pullback is evaluated. Narrowing needs a separate
   unrounded carry tape, which this rule does not retain.
 
@@ -3915,7 +3917,7 @@
   [par-scan-form active-params]
   (let [[_ out-sym acc-sym init-expr idx-sym bound-expr cast-fn body-expr] par-scan-form
         _ (when-not (exact-scan-carry-checkpoint? out-sym acc-sym cast-fn)
-            (throw (ex-info "par/scan AD: carry reconstruction requires double storage and an identity cast"
+            (throw (ex-info "par/scan AD: carry reconstruction requires storage and a cast of the carry's own carrier"
                             {:reason :par-scan-carry-precision
                              :cast cast-fn
                              :carry-tag (:raster.type/tag (meta acc-sym))
@@ -4873,11 +4875,10 @@
   [{:keys [out dtype cast acc idx bound init body]}]
   (with-ad-gensym
     (let [scalar-tag (case dtype :float 'float :double 'double nil)
-          ;; Only the synthetic tape's proven Double carry has an identity store.
-          ;; No callable conversion may be rebound by the source lexical/namespace scope.
-          acc (if (and (nil? out) (= :double dtype))
-                (vary-meta acc assoc :raster.type/tag 'double) acc)
-          cast (if (and (nil? out) (= :double dtype)) nil cast)
+          ;; The synthetic tape has the carrier of the carry, so its store
+          ;; converts nothing.
+          acc (cond-> acc (nil? out) (vary-meta assoc :raster.type/tag scalar-tag))
+          cast (when out cast)
           array-tag  (case dtype :float 'floats :double 'doubles nil)
           alloc-fn   (case dtype :float 'clojure.core/float-array
                            :double 'clojure.core/double-array nil)
@@ -5042,7 +5043,6 @@
                   (carry-dtype-consistent? dtype body))
          (emit-carry-recurrence {:out nil
                            :dtype dtype
-                           :cast (case dtype :float 'float :double nil)
                            :acc acc-sym :idx index-sym
                            :bound bound-expr :init acc-init
                            :body body}))))
@@ -5087,7 +5087,6 @@
                   (active-reads-match-dtype? dtype scoped-update-expr))
          (emit-carry-recurrence {:out nil
                            :dtype dtype
-                           :cast (case dtype :float 'float :double nil)
                            :acc acc-sym :idx index-sym
                            :bound bound-expr :init acc-init
                            :body scoped-update-expr :exit exit}))))))
@@ -5376,6 +5375,17 @@
 
 (defonce ^:private ror-rename-counter (atom 0))
 
+(defn ^:no-doc body-tail-tag
+  "The :raster.type/tag of a walked body's TAIL expression — the type of the
+  actual primal the differentiated graph produces (which may be narrower than
+  the deftm's declared return type, e.g. a `:- Double` fn whose body is a
+  parametric T=float chain). Prefers the form's own tag, else descends
+  through binding forms to the final body expression."
+  [form]
+  (or (:raster.type/tag (meta form))
+      (when (and (seq? form) (form/binding-form? form) (seq (drop 2 form)))
+        (body-tail-tag (last form)))))
+
 (defn ^clojure.lang.IFn reified-grad
   "Reify ∂f/∂param of a scalar deftm as a deftm-style meta-fn — the
   double-backward (reverse-over-reverse) composition surface (#72).
@@ -5449,7 +5459,7 @@
         tail (if array-param? (first tail-bindings) grad-slot)
         bindings (vec (concat fwd-bindings
                               [result-sym body-sym]
-                              ['dy__rad 1.0]
+                              ['dy__rad (tangent/seed-expr (body-tail-tag (first walked-body)))]
                               rev-bindings
                               tail-bindings))
         ;; α-rename so the frozen program survives a fresh-countered second AD pass: a reified
@@ -5585,7 +5595,7 @@
         ;; Combined form: fwd + dy=1.0 + rev + dot product
           combined-bindings (vec (concat fwd-bindings
                                          [result-sym body-sym]
-                                         ['dy__rad 1.0]
+                                         ['dy__rad (tangent/seed-expr (body-tail-tag (first walked-body)))]
                                          rev-bindings-vec
                                          [dot-sym dot-expr]))
           combined-form (list 'let* combined-bindings dot-sym)
@@ -5891,17 +5901,6 @@
                            [new-loop-form])
                     new-loop-form))))))))))
 
-(defn- body-tail-tag
-  "The :raster.type/tag of a walked body's TAIL expression — the type of the
-  actual primal the differentiated graph produces (which may be narrower than
-  the deftm's declared return type, e.g. a `:- Double` fn whose body is a
-  parametric T=float chain). Prefers the form's own tag, else descends
-  through binding forms to the final body expression."
-  [form]
-  (or (:raster.type/tag (meta form))
-      (when (and (seq? form) (form/binding-form? form) (seq (drop 2 form)))
-        (body-tail-tag (last form)))))
-
 (defn ^:no-doc assert-scalar-loss-result-admissible!
   "Reject positively-known non-scalar results before a public AD constructor
   synthesizes the unit cotangent of a scalar loss.
@@ -6040,18 +6039,6 @@
           constant-gradient-arrays (set (remove (set diff-active-params)
                                                 all-params))
           source-ns (or (:ns m) *ns*)
-        ;; Π: the SEED is the cotangent of the RESULT of the differentiated
-        ;; GRAPH, so its dtype derives from the walked body's TAIL tag (the
-        ;; actual primal flowing) — not from a global binary any-param-is-float
-        ;; switch, and NOT from the declared return tag: a fn declared
-        ;; `:- Double` whose body is a parametric float chain (T=float
-        ;; cross-entropy) needs a FLOAT seed for its pullback; the Double is
-        ;; only the .invk interface boundary. The legacy binary inference
-        ;; remains as fallback for untagged tails.
-          dtype (case (body-tail-tag (first walked-body))
-                  float  :float
-                  double :double
-                  (if (some #{'floats 'float} tags) :float :double))
         ;; Entry bodies can still use source-ns aliases (e.g. dist/->Normal).
         ;; Qualify before inference/inlining: infer-arg-tag recognizes the
         ;; registered constructor by its canonical symbol, not a caller alias.
@@ -6071,8 +6058,9 @@
                                                      :replayed {} :aliases {}}
                             util/*shadowing-locals* (into util/*shadowing-locals* all-params)]
                     (transform-body hoisted diff-active-params))
-          flat (binding [ad-flatten/*flatten-dtype* dtype]
-                 (ad-flatten/flatten-for-gradient ad-form))
+        ;; The seed is the cotangent of the value that flows, which the tail of
+        ;; the body tells. A declared `:- Double` can stand for a float chain.
+          flat (ad-flatten/flatten-for-gradient ad-form (body-tail-tag (first walked-body)))
         ;; Pad the gradient output vector so positional consumers see one slot
         ;; per ORIGINAL param (loss + N grads), with nil where the param was
         ;; non-differentiable. flat's inner form is (let* bindings [primal d1
@@ -6726,7 +6714,7 @@
                                (= 2 (count (:initializer bound)))
                                (contains? '#{int clojure.core/int} (first (:initializer bound)))
                                (= bound-source (second (:initializer bound)))
-                               (= :double (:input-type init) (:completed-type init) (get-in init [:after :type]))
+                               (= :double (:input-type init) (get-in init [:after :type]))
                                (= init-source (:initializer init))
                                ;; Actual canonical loop exit loads the Double
                                ;; carry, then boxes it at the divergent-if merge.
@@ -6776,7 +6764,7 @@
                       spec {:acc-sym (:carry step) :init-expr init-value :idx-sym iterator
                             :bound-expr count-value :body-expr step-body
                             :agets [] :scalar-bindings [] :body-result (:result step) :free-syms free
-                            :typed-double? false :replay-values #{} :step-program program}]
+                            :replayed-carrier nil :replay-values #{} :step-program program}]
                   (swap! state update :helpers into (:helpers step))
                   (swap! state update :input-regions into (:input-regions step))
                   (.put reductions marker {:form marker :step spec})

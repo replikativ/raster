@@ -1,8 +1,6 @@
 (ns raster.compiler.ad.flatten
   "Closure-flattening pass for training function compilation.
 
-   Respects *flatten-dtype* for type-appropriate AD seed values.
-
   The AD transform produces:
     (let* [... fwd-bindings ...
            result__N body-sym]
@@ -27,11 +25,6 @@
   (:require [raster.ad.tangent :as tangent]
             [raster.compiler.ir.scalar-dialects :as dialects]
             [raster.compiler.ir.form :as form]))
-
-(def ^:dynamic *flatten-dtype*
-  "Pipeline dtype for type-appropriate AD seed values.
-   :float → (float 1.0), :double or nil → 1.0"
-  nil)
 
 ;; ================================================================
 ;; Structure detection
@@ -166,22 +159,17 @@
   Takes the AD output (let* [...fwd...] [primal, (fn* [dy] ...)])
   and produces (let* [...fwd..., dy=1.0, ...bwd...] primal).
 
+  The seed has the carrier of the result: its own tag, or `result-tag`.
+
   Returns {:form flattened-form
            :result-sym symbol bound to the primal value
            :param-adj-syms [d_p1 d_p2 ...] gradient symbols}
   or nil if form doesn't match AD pattern."
-  [form]
+  [form & [result-tag]]
   (when-let [{:keys [fwd-bindings result-sym body-sym dy-sym
                      rev-bindings param-adj-syms]} (extract-ad-structure form)]
-    (let [;; Seed value: 1.0 typed by the RESULT's tangent space (Π): the
-          ;; seed is the cotangent of the loss, so its dtype derives from
-          ;; the result/body sym's :raster.type/tag when present. Falls
-          ;; back to the pipeline-wide *flatten-dtype* for untagged results.
-          result-tag (or (some-> result-sym meta :raster.type/tag)
-                         (some-> body-sym meta :raster.type/tag))
-          seed (if (= :scalar (:kind (tangent/tangent-kind result-tag)))
-                 (tangent/seed-expr result-tag)
-                 (case *flatten-dtype* :float (list 'float 1.0) 1.0))
+    (let [seed (tangent/seed-expr (or (:raster.type/tag (meta result-sym)) (:raster.type/tag (meta body-sym))
+                                      result-tag))
           ;; Build flat bindings: fwd + [dy seed] + rev
           flat-bindings (vec (concat fwd-bindings
                                      [dy-sym seed]
@@ -203,8 +191,8 @@
            :param-adj-syms [d_p1 d_p2 ...] gradient symbols
            :stats   {:bindings-flattened N}}
   or nil if form doesn't match AD pattern."
-  [ad-form]
-  (when-let [{:keys [form result-sym param-adj-syms]} (flatten-ad-form ad-form)]
+  [ad-form & [result-tag]]
+  (when-let [{:keys [form result-sym param-adj-syms]} (flatten-ad-form ad-form result-tag)]
     (let [{:keys [bindings]} (decompose-flat-let* form)]
       {:form (make-flat-let* bindings
                              (vec (cons result-sym param-adj-syms)))

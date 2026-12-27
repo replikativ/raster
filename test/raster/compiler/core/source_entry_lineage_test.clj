@@ -123,10 +123,7 @@
         (is (nil? (projection selected)))
         (finally (reset-meta! source original))))))
 
-(deftest disabled-or-failed-jit-never-acquires-successful-source-lineage
-  (let [{:keys [receiver] :as selected} (binding [core/*compile-deftm-bytecode?* false] (fresh-entry))]
-    (is (nil? (:raster.core/jit-spec (meta receiver))))
-    (is (nil? (projection selected))))
+(deftest a-failed-jit-never-acquires-successful-source-lineage
   (doseq [silent? [false true]]
     (let [{:keys [receiver source]} (fresh-entry)
           source-root @source receiver-root @receiver before @body-calls

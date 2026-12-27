@@ -6,6 +6,8 @@
   (:require [raster.compiler.core.dtype :as dtype]
             [raster.compiler.core.op-descriptor :as descriptor]
             [raster.compiler.core.util :as util]
+            [raster.compiler.ir.form :as form]
+            [raster.compiler.ir.index-algebra :as index-algebra]
             [raster.compiler.ir.kernel-body :as body]
             [raster.compiler.ir.scalar-range :as scalar-range]
             [raster.compiler.ir.kernel-launch :as launch]))
@@ -31,16 +33,8 @@
   [expression]
   (boolean (some #(and (seq? %)
                        (or (contains? wrapping-int-operators (descriptor/semantic-op %))
-                           (and (= 2 (count %))
-                                (descriptor/cast-op? (first %))
-                                (contains? #{:int :long}
-                                           (dtype/dtype-for-scalar-tag
-                                            (descriptor/cast-result-tag (first %))))
-                                (contains? #{:float :double}
-                                           (dtype/dtype-for-scalar-tag
-                                            (or (:raster.type/tag (meta (second %)))
-                                                (:tag (meta (second %)))))))))
-                 (tree-seq coll? seq expression))))
+                           (not (index-algebra/exact? %))))
+                 (tree-seq coll? seq (or (index-algebra/without-names expression) expression)))))
 
 (def ^:private casts
   '#{int long clojure.core/int clojure.core/long})
@@ -99,9 +93,16 @@
    `decline!` is called as `(decline! rule message data)`.  This is normalization of explicit
    index arithmetic only; it does not infer types, layouts, or affine facts."
   [expression scope decline!]
-  (let [expression (descriptor/unwrap-int-cast expression)
+  (let [source expression
+        expression (descriptor/unwrap-int-cast expression)
         launch-kind (some-> expression class .getSimpleName)]
     (cond
+      (and (some #(and (seq? %) (not (index-algebra/exact? %))) [source expression])
+           (not (floating-ceil-div expression)))
+      (decline! :index-expression
+                "an operation that wraps, fails or rounds is not index arithmetic"
+                {:expression source})
+
       (integer? expression) expression
 
       (instance? raster.compiler.ir.kernel_body.Literal expression)
@@ -170,6 +171,13 @@
       (body/expression :sub
                        (lower (first (descriptor/call-args expression)) scope decline!)
                        1)
+
+      (and (seq? expression) (form/let-head? (first expression)) (= 3 (count expression)))
+      (if-let [arithmetic (index-algebra/without-names expression)]
+        (lower arithmetic scope decline!)
+        (decline! :index-expression
+                  "a name inside an index would lose or reorder a failure or an effect"
+                  {:expression expression}))
 
       (floating-ceil-div expression)
       (let [[numerator divisor] (floating-ceil-div expression)]

@@ -335,53 +335,13 @@
         ;; Preserve ret-tag for callers that need it (e.g. TC annotations)
         (if fn-ret-tag (assoc info :ret-tag fn-ret-tag) info)))))
 
-(defn annotation->hint
-  "Convert a typedclojure type annotation to a Clojure type hint symbol."
-  [annotation]
-  (cond
-    (nil? annotation) nil
-    (leaf-wrapper? annotation) (annotation->hint (second annotation))
-    (and (sequential? annotation) (= 'Array (first annotation)))
-    (get array-elem->tag (second annotation))
-    (and (sequential? annotation) (= 'Fn (first annotation)))
-    (:iface-name (annotation->fn-info annotation))
-    (= annotation 'Void) nil
-    (contains? boxed->primitive-tag annotation) annotation
-    (compound-tag? annotation) (compound-tag-base annotation)
-    (symbol? annotation) annotation
-    :else nil))
-
-(defn annotation->return-hint
-  "Convert a return type annotation to a Clojure return type hint."
-  [annotation]
-  (cond
-    (nil? annotation) nil
-    (leaf-wrapper? annotation) (annotation->return-hint (second annotation))
-    (and (sequential? annotation) (= 'Array (first annotation)))
-    (get array-elem->tag (second annotation))
-    (= annotation 'Void) nil
-    (= annotation 'Long)   'long
-    (= annotation 'Double) 'double
-    (compound-tag? annotation) (compound-tag-base annotation)
-    (symbol? annotation) annotation
-    :else nil))
-
 (defn extract-tags
   "Extract dispatch tags from a parsed parameter vector."
   [params annotations]
   (mapv annotation->tag annotations params))
 
-(defn build-hinted-params
-  "Build a parameter vector with Clojure type hints derived from annotations."
-  [params annotations]
-  (mapv (fn [p ann]
-          (if-let [hint (annotation->hint ann)]
-            (vary-meta p assoc :tag hint)
-            p))
-        params annotations))
-
 (defn annotation->record-hint
-  "Convert annotation to a defrecord field hint. Like annotation->hint but
+  "Convert annotation to a defrecord field hint:
   maps Double→double, Long→long etc. for primitive defrecord fields."
   [annotation]
   (cond
@@ -425,35 +385,10 @@
     (= annotation 'Character) 'char
     :else nil))
 
-(defn build-prim-hinted-params
-  "Build a parameter vector with primitive type hints for deftype methods."
-  [params annotations]
-  (mapv (fn [p ann]
-          (if-let [hint (annotation->prim-hint ann)]
-            (vary-meta p assoc :tag hint)
-            p))
-        params annotations))
-
-(defn has-primitive-annotations?
-  "Check if any annotations involve typed dispatch — primitive types,
-   (Fn [...]) annotations, or concrete reference types (not Object/nil).
-   When true, a typed IFn__ interface is generated for devirtualization."
-  [annotations ret-type]
-  (some (fn [ann]
-          (or (and ann (contains? boxed->primitive-tag ann))
-              (and ann (sequential? ann) (= 'Fn (first ann)))
-              (and ann (symbol? ann)
-                   (not= ann 'Object)
-                   (not (contains? #{'doubles 'floats 'longs 'ints
-                                     'bytes 'shorts 'chars 'booleans 'objects} ann))
-                   ;; Concrete reference type: resolves to a class via import or FQN
-                   (boolean
-                    (try (Class/forName (str ann)) true
-                         (catch Exception _
-                           (try (let [r (ns-resolve *ns* ann)]
-                                  (class? r))
-                                (catch Exception _ false))))))))
-        (if ret-type (conj (vec annotations) ret-type) annotations)))
+(defn interface-params
+  "`params` hinted for the `invk` method of the typed interface with `param-tags`."
+  [params param-tags]
+  (mapv (fn [param tag] (vary-meta param #(if (= 'Object tag) (dissoc % :tag) (assoc % :tag tag)))) params param-tags))
 
 ;; ================================================================
 ;; Shape protocol for parametric dispatch

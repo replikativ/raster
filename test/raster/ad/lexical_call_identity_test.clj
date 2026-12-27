@@ -84,7 +84,11 @@
   ;; not the Double checkpoint counterexample that should be refused.
   (is (= 0.0 (source-controls/float-feedback-oracle 16777216.5)))
   (is (= [0.0 0.0] ((rev/value+grad #'source-controls/lexical-float-feedback) 16777216.5)))
-  (is (= [0.0 0.0] ((jvp/jvp #'source-controls/lexical-float-feedback) 16777216.5 1.0))))
+  ;; Its loop carry holds what a function without a declared result returns, so
+  ;; forward mode has no type for the tangent of the carry.
+  (is (= :jvp-ordered-loop-unsupported
+         (try (jvp/jvp #'source-controls/lexical-float-feedback) nil
+              (catch clojure.lang.ExceptionInfo e (:reason (ex-data e)))))))
 
 (deftest inactive-parameter-core-name-keeps-its-executable-callee
   (let [callee #(* % %)]

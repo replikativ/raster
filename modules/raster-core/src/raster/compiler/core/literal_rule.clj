@@ -23,7 +23,8 @@
             [raster.compiler.core.macroexpand :as mex]
             [raster.compiler.core.source-arithmetic :as arithmetic]
             [raster.compiler.core.types :as types])
-  (:import [java.lang.reflect Modifier]))
+  (:import [clojure.lang Compiler Reflector]
+           [java.lang.reflect Executable Modifier]))
 
 ;; ================================================================
 ;; Carriers
@@ -55,18 +56,26 @@
   [k]
   (if (:lit k) (default-carrier k) (when (carrier? (:tag k)) (:tag k))))
 
-(defn fit
-  "The carrier a literal value of kind k takes where it meets carrier c: c,
-  but a decimal beside an integer makes both `double`."
-  [k c]
-  (if (and (= :decimal (:lit k)) (integral? c)) 'double c))
-
 (defn join-carriers
   "The one tag of `tags`, or the carrier their carriers promote to."
   [tags]
   (let [tags (distinct tags)]
     (cond (= 1 (count tags)) (first tags)
           (and (seq tags) (every? carrier? tags)) (apply max-key rank tags))))
+
+(defn fit
+  "The carrier at which a literal value of kind k and typed ones of carrier c
+  meet: that of a floating one, else the wider of c and the literal's own. So a
+  decimal beside an integer makes both `double`, and an integer beside an `int`
+  makes both `long`."
+  [k c]
+  (if (floating? c) c (join-carriers [c (default-carrier k)])))
+
+(defn holds?
+  "Whether carrier c is one for a literal value of kind k, where c is declared.
+  A decimal takes no integer one."
+  [c k]
+  (or (floating? c) (not= :decimal (:lit k))))
 
 (defn- with-names [kind names] (cond-> kind (seq names) (assoc :open names)))
 
@@ -105,7 +114,13 @@
   integer meet at `double` when it stays literal, at `float` when it becomes
   one."
   [kinds c]
-  (let [{:keys [lit open]} (joint kinds)] (and open (or (nil? c) (and (= :decimal lit) (integral? c))))))
+  (let [{:keys [open] :as k} (joint kinds)] (and open (or (nil? c) (not= c (fit k c))))))
+
+(defn widen-ints
+  "Distinct `kinds`, or that of a `long` where they are those of an `int` and a
+  `long`."
+  [kinds]
+  (if (and (next kinds) (every? (comp integral? :tag) kinds)) [{:tag 'long}] kinds))
 
 (defn join-kinds
   "The kind of the parts of an `if`: literal while all of them are, else the
@@ -290,6 +305,13 @@
 
 (defn value-kind [v] (if (nil? v) {:tag 'void} (instance-kind (class v))))
 
+(defn collection-kind
+  "The kind of the value of a vector, map or set in the source, else nil."
+  [form]
+  (cond (vector? form) {:tag 'clojure.lang.IPersistentVector}
+        (map? form) {:tag 'clojure.lang.IPersistentMap}
+        (set? form) {:tag 'clojure.lang.IPersistentSet}))
+
 (defn hint-kind
   "The kind a `:tag` hint written in namespace `ns` declares."
   [ns tag]
@@ -328,7 +350,7 @@
   [{:keys [tag] :as field} default]
   (cond (:unknown field) field
         (:lit default) (cond (not (carrier? tag)) {:unknown :branches}
-                             (= tag (fit default tag)) field
+                             (holds? tag default) field
                              :else {:unknown :decimal-at-integer})
         (or (:unknown default) (= field default)) (if (:unknown default) default field)
         :else {:unknown :branches}))
@@ -360,14 +382,17 @@
     {:tags (mapv #(or (boxed-tag %) (class-tag %)) (.getParameterTypes m)) :ret (ret m) :definition m}))
 
 (defn method-signatures
-  "The signatures of the methods of class c with this name and n parameters."
+  "The signatures of the methods of class c with this name and n parameters. A
+  bridge is one of them only where it is all there is for its parameters, as for
+  a public method of a class that is not public."
   [^Class c method static? n]
-  (vec (executable-signatures
-        (filter (fn [^java.lang.reflect.Method m]
-                  (and (= method (.getName m)) (not (.isBridge m))
-                       (= static? (Modifier/isStatic (.getModifiers m)))))
-                (.getMethods c))
-        n (fn [^java.lang.reflect.Method m] (class-kind (.getReturnType m))))))
+  (let [named (filter (fn [^java.lang.reflect.Method m]
+                        (and (= method (.getName m)) (= static? (Modifier/isStatic (.getModifiers m)))))
+                      (.getMethods c))
+        parameters (fn [^java.lang.reflect.Method m] (vec (.getParameterTypes m)))
+        written (into #{} (comp (remove #(.isBridge ^java.lang.reflect.Method %)) (map parameters)) named)]
+    (vec (executable-signatures (remove (fn [^java.lang.reflect.Method m] (and (.isBridge m) (written (parameters m)))) named)
+                                n (fn [^java.lang.reflect.Method m] (class-kind (.getReturnType m)))))))
 
 (defn constructor-signatures [^Class c n]
   (executable-signatures (.getConstructors c) n (constantly {:tag (class-tag c)})))
@@ -412,16 +437,14 @@
 
 (defn- accepts?
   "Whether a parameter of tag p takes an operand of tag `tag`. A generic
-  widens an `int` to `long`; `host` widens every carrier, and its value
-  `:only` converts any, as for a method without overloads. `Number` takes no
-  carrier here: a method for numbers in general is not a method at the
-  operands' carriers."
+  widens an `int` to `long`. A `host` member takes what Clojure's compiler
+  passes to it, and `:only` converts any carrier, as for a method without
+  overloads. `Number` takes no carrier here: a method for numbers in general is
+  not a method at the operands' carriers."
   [host p tag]
   (cond (or (nil? p) (open? p) (= p tag)) true
-        (and (carrier? p) (carrier? tag)) (case host
-                                            :only true
-                                            :overloaded (<= (rank tag) (rank p))
-                                            nil (= '[int long] [tag p]))
+        (= :overloaded host) (Reflector/paramArgTypeMatch (or (tag-class p) Object) (or (tag-class tag) Object))
+        (and (carrier? p) (carrier? tag)) (or (= :only host) (= '[int long] [tag p]))
         (carrier? tag) false
         :else (dispatch/accepts-tag? p tag)))
 
@@ -443,7 +466,7 @@
         wish (fn [k] (fit k (or c held)))
         cell (fn [p k]
                (cond (not (:lit k)) :other
-                     (carrier? p) (when (= p (fit k p)) p)
+                     (carrier? p) (when (holds? p k) p)
                      (or (open? p) (= 'Number p)) (if (= :hold open) (default-carrier k) (wish k))))
         rows (distinct (filter #(every? some? %)
                                (map #(mapv cell (:tags %) kinds) (or (seq exact) matching))))
@@ -459,18 +482,19 @@
 (defn- operand-tags
   "The carriers operands of `kinds` are converted to in a call with one of
   the signatures that `signatures-at` gives at kinds and their carrier, nil
-  where that is not decided. A decimal beside an integer makes both `double`
-  where no method takes them as they are."
+  where that is not decided. A literal value and typed ones that meet at a
+  wider carrier (`fit`) all take it, unless a method takes them as they are."
   [signatures-at kinds options]
   (let [c (operand-carrier kinds)
         pick (fn [kinds c] (choose (signatures-at kinds c) kinds c options))
         tags (pick kinds c)
-        widen? (and (integral? c) (some #(= :decimal (:lit %)) kinds)
+        met (when c (fit (joint kinds) c))
+        widen? (and (not= c met)
                     (not= tags (mapv #(when (:lit %) (fit % c)) kinds))
                     (not-any? :unknown kinds) (not-any? element-of kinds))
-        wide (map #(if (carrier? (:tag %)) {:tag 'double} %) kinds)]
+        wide (map #(if (carrier? (:tag %)) {:tag met} %) kinds)]
     (or (when widen?
-          (some->> (pick wide 'double) (mapv #(or %2 (:tag %1)) wide)))
+          (some->> (pick wide met) (mapv #(or %2 (:tag %1)) wide)))
         tags)))
 
 (defn- decide
@@ -496,7 +520,7 @@
   returns the operands' carrier at every carrier they all fit. `return`
   gives the result tag at a vector of tags."
   [return kinds]
-  (let [cs (filter (fn [c] (every? #(= c (fit % c)) kinds)) carriers)]
+  (let [cs (filter (fn [c] (every? #(holds? c %) kinds)) carriers)]
     (boolean (and (seq kinds) (every? :lit kinds) (seq cs)
                   (every? #(= % (return (vec (repeat (count kinds) %)))) cs)))))
 
@@ -533,21 +557,52 @@
                                    (not-any? #(may-take? (:tags %) kinds) (generic-signatures v kinds (operand-carrier kinds)))))
                     {:kind kind :definition definition})))))))
 
+(defn- widens?
+  "Whether a primitive of each class of a is one of b, or widens to it."
+  [a b]
+  (let [width {Byte/TYPE 0 Short/TYPE 1 Integer/TYPE 2 Long/TYPE 3 Float/TYPE 4 Double/TYPE 5}]
+    (every? true? (map #(or (= %1 %2) (< (width %1 6) (width %2 0))) a b))))
+
+(defn- selected-signature
+  "The one of several `signatures` of a member that Clojure's compiler takes for
+  operands of `classes`: that of these classes, the only one that takes them, or
+  the most specific one. Where it refuses the call because several numbers take
+  an operand, as `int` and `long` a `short`, it is the first that all of them
+  widen to. nil where the member is selected when the call runs."
+  [signatures classes]
+  (let [parameters #(.getParameterTypes ^Executable (:definition %))
+        fits? (fn [s] (every? true? (map #(Reflector/paramArgTypeMatch %1 %2) (parameters s) classes)))
+        best (fn [better? signatures]
+               (filter (fn [s] (every? #(or (= s %) (better? (parameters s) (parameters %))) signatures)) signatures))
+        fitting (filter fits? signatures)]
+    (some (fn [[signature & others]] (when-not others signature))
+          [(filter #(= classes (vec (parameters %))) signatures)
+           fitting
+           (best #(Compiler/subsumes %1 %2) fitting)
+           (best widens? (filter #(widens? classes (parameters %)) fitting))])))
+
 (defn signature-decision
   "The decision about a call with one of `signatures` (`decide`), those of a
-  host method, a constructor or a typed function. Several methods that may
-  take the operands and disagree leave the value unknown."
+  host method, a constructor or a typed function. Among several an operand
+  without a type counts as an `Object`, unless it may still get one. Then
+  methods that disagree leave the value unknown."
   [signatures kinds]
-  (let [host (if (next signatures) :overloaded :only)]
-    (decide (constantly signatures) kinds {:open :hold :host host}
+  (let [overloaded? (next signatures)
+        host (if overloaded? :overloaded :only)
+        settled? #(not (or (:open %) (= :unsettled (:unknown %))))]
+    (decide (constantly signatures) (mapv #(if (and overloaded? (:unknown %) (settled? %)) {:tag 'Object} %) kinds)
+            {:open :hold :host host}
             (fn [kinds]
-              (let [operands (map :tag kinds)
-                    accepted (filter #(takes? (partial accepts? host) % operands) signatures)
-                    classes (fn [tags] (map #(or (some-> % tag-class) %) tags))
-                    possible (or (seq (filter #(= (classes operands) (classes (:tags %))) accepted)) accepted)
+              (let [class-of (fn [{:keys [tag]}] (when-not (= 'void tag) (or (tag-class tag) Object)))
+                    known? (every? :tag kinds)
+                    selected (cond (not overloaded?) (first signatures)
+                                   known? (selected-signature signatures (mapv class-of kinds)))
+                    possible (cond selected [selected]
+                                   known? signatures
+                                   :else (filter #(takes? (partial accepts? host) % (map :tag kinds)) signatures))
                     [ret & others] (distinct (map :ret possible))]
                 (cond-> {:kind (if (and ret (empty? others)) ret {:unknown :host-method})}
-                  (= 1 (count possible)) (assoc :definition (:definition (first possible)))))))))
+                  selected (assoc :definition (:definition selected))))))))
 
 (defn arithmetic-decision
   "The decision about a call of the host arithmetic `method`: literal
@@ -556,9 +611,8 @@
   kind of its value where any operand gives the same."
   [method kinds]
   (let [c (or (operand-carrier kinds) (when (every? :lit kinds) (default-carrier (joint kinds))))
-        ;; A method for one carrier takes a decimal beside an integer when both are `double`.
-        widen? (and c (= :operand (:result (arithmetic/host-methods method)))
-                    (some #(= :decimal (:lit %)) kinds))
+        ;; A method for one carrier takes them where they meet.
+        widen? (and c (= :operand (:result (arithmetic/host-methods method))) (some :lit kinds))
         tags (mapv #(cond (:lit %) (if c (fit % c) (default-carrier %))
                           (and widen? (carrier? (:tag %))) (fit (joint kinds) (:tag %))
                           :else (:tag %))

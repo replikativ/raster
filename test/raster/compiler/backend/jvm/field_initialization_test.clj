@@ -97,7 +97,7 @@
 
 (deftest field-selection-does-not-initialize-the-owner
   (doseq [fail? [false true] arm [:clojure :raster] member ['-coefficient 'coefficient]]
-    (let [loader (.getClassLoader (class @(ns-resolve 'raster.compiler.backend.jvm.bytecode 'emit-dot-handler)))
+    (let [loader (.getClassLoader (class @(ns-resolve 'raster.compiler.backend.jvm.bytecode 'resolved-class)))
           class-name (str "raster.fixture.FieldInitialization" (clojure.lang.RT/nextID))
           property (str "raster.test.field-initialization." (clojure.lang.RT/nextID))
           owner (define-owner loader class-name property fail?)]
@@ -120,7 +120,7 @@
                                            (ClassLoader/getSystemClassLoader))]
           (let [owner (Class/forName class-name false loader)
                 emitter-loader (.getClassLoader (class @(ns-resolve 'raster.compiler.backend.jvm.bytecode
-                                                                    'emit-dot-handler)))]
+                                                                    'resolved-class)))]
             (is (= ClassNotFoundException (outcome #(Class/forName class-name false emitter-loader)))
                 "the emitter's first loader really misses; this is a fallback test")
             (with-bindings {clojure.lang.Compiler/LOADER loader}

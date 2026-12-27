@@ -1,12 +1,13 @@
 (ns raster.compiler.passes.stage-test
   (:require [clojure.test :refer [deftest is]]
             [raster.core :as r :refer [broadcast reduce!]]
+            [raster.arrays :as arrays]
             [raster.numeric :as n]
             [raster.par :as par]
             [raster.compiler.core.op-descriptor :as descriptor]
-            [raster.compiler.core.tc-extensions :as tc]
             [raster.compiler.ir.ordered :as ir]
             [raster.compiler.ir.scalar-op :as scalar-op]
+            [raster.compiler.jvm :as jvm]
             [raster.compiler.passes.forward :as fw]
             [raster.compiler.passes.reverse :as rev]
             [raster.compiler.passes.stage :as s]
@@ -47,7 +48,7 @@
 (defn- reason [thunk]
   (try (thunk) nil (catch clojure.lang.ExceptionInfo e (select-keys (ex-data e) [:declined :at]))))
 (defn- bits [xs] (mapv #(Double/doubleToRawLongBits %) (flatten xs)))
-(defn- jvm
+(defn- lazy
   "The lazy JIT result of calling the deftm on double arrays."
   [v args]
   (let [y (apply v (map #(if (vector? %) (double-array %) %) args))]
@@ -63,7 +64,7 @@
                       (tree-seq coll? seq (nth program 2))))))
     (doseq [k [1 3 17]
             :let [args [(w/values k 0) (mapv #(+ 2.0 %) (w/values k 3))]]]
-      (is (= (bits (jvm #'ratio args)) (bits (ir/interpret program args)))))))
+      (is (= (bits (lazy #'ratio args)) (bits (ir/interpret program args)))))))
 
 (deftest shared-size
   (let [{:keys [program]} (stage #'w/chain)
@@ -82,7 +83,7 @@
     (doseq [[i j] [[0 3] [2 5] [4 1]]
             :let [args [(w/values i 0) (w/values j 2)]]]
       (is (= {'n0 i 'n1 j} (ir/infer-sizes program args)))
-      (is (= (bits (jvm #'apart args)) (bits (ir/interpret program args)))))))
+      (is (= (bits (lazy #'apart args)) (bits (ir/interpret program args)))))))
 
 (deftest declines-are-data
   (is (= {:declined :operation :op 'raster.numeric/mod
@@ -90,12 +91,9 @@
          (stage #'modded)))
   ;; A discarded initializer is still an equation of the program.
   (is (= :operation (:declined (stage #'discarded-mod))))
-  ;; An explicit conversion does not reach staging. The element binding is
-  ;; an Object on the JVM, so (double xs) is RT.doubleCast(Object), which
-  ;; the importer refuses before any site exists. Owed to core.
-  (let [{:keys [declined host]} (stage #'mixed)]
-    (is (= [:static-signature 'doubleCast ["java.lang.Object"]]
-           [declined (:method host) (:operands host)])))
+  ;; A cast of clojure.core is a call of a host member, which no equation makes.
+  (is (= {:declined :operation :op "public static double clojure.lang.RT.doubleCast(float)"}
+         (select-keys (stage #'mixed) [:declined :op])))
   ;; An implicit mixed operation of a double value selects the [double
   ;; float] method of +. It is not homogeneous, so it is never silently
   ;; converted. (A literal seed takes the element carrier instead.)
@@ -110,8 +108,8 @@
   ;; The C1 slice-1 gate set. A workload outside the fragment records its reason.
   ;; dot-product keeps host arithmetic: in raster.numeric the lazy JIT runs it
   ;; about 20% slower (C1 1.3e).
-  (let [declined {#'par/dot-product {:declined :descriptor :op :static-call}
-                  #'par/cumsum {:declined :checker :op nil}}]
+  (let [declined {#'par/dot-product {:declined :operation :op "public static double clojure.lang.Numbers.multiply(double,double)"}
+                  #'par/cumsum {:declined :operation :op "public static double clojure.lang.Numbers.add(double,double)"}}]
     (doseq [{v :var args :args} w/workloads
             :let [{:keys [program guard!] :as staged} (stage v {:dtype :double})]]
       (if-let [expected (declined v)]
@@ -119,7 +117,7 @@
         (do (guard!)
             (doseq [k [0 1 17]
                     :let [xs (args k)]]
-              (is (= (bits (jvm v xs)) (bits (ir/interpret program xs))) (str v " " k))))))))
+              (is (= (bits (lazy v xs)) (bits (ir/interpret program xs))) (str v " " k))))))))
 
 (deftest parametric-methods
   ;; An (All [T]) method is staged at a specialization. The backing Var
@@ -133,9 +131,9 @@
   (let [{:keys [program guard!]} (stage #'par/sum {:dtype :float})]
     (guard!)
     (doseq [k [0 1 17] :let [xs (mapv float (w/values k 0))]]
-      (is (= (bits (jvm #'par/sum [(float-array xs)])) (bits (ir/interpret program [xs]))) (str k))))
-  (is (= {:declined :descriptor :op :static-call}
-         (select-keys (stage #'par/dot-product {:dtype :float}) [:declined :op]))))
+      (is (= (bits (lazy #'par/sum [(float-array xs)])) (bits (ir/interpret program [xs]))) (str k))))
+  (is (= {:declined :static-signature :method "clojure.lang.Numbers/multiply" :operands '[float float]}
+         (select-keys (stage #'par/dot-product {:dtype :float}) [:declined :method :operands]))))
 
 (defn- raw-bits [xs]
   (mapv #(if (instance? Float %) [:f (Float/floatToRawIntBits %)] [:d (Double/doubleToRawLongBits %)])
@@ -171,17 +169,6 @@
     (is (= {:declined :stale-source} (reason guard!)))
     (is (nil? (:declined (stage #'local-axpy {:dtype :float}))))))
 
-(deftest checked-carries
-  ;; Execute the actual checker expansion, independently of the IR importer.
-  (doseq [[op expected empty-value] [[:reduce 13.0 1.0] [:scan [4.0 8.0 13.0] []]
-                                    [:map [3.0 4.0 5.0] []]]]
-    (let [body (if (= :map op) '(+ xs __tc_i __tc_out) '(+ a xs __tc_i __tc_out))
-          form (#'tc/array-expansion op (when-not (= :map op) '[a 1.0]) '[xs] body)
-          run (eval (list 'fn '[xs __tc_i __tc_out] form))
-          call #(let [v (run (double-array %) 1.0 1.0)] (if (= :reduce op) v (vec v)))]
-      (is (= expected (call [1 2 3])))
-      (is (= empty-value (call []))))))
-
 (defn- heads [program]
   (set (keep #(when (seq? %) (first %)) (tree-seq coll? seq (nth program 2)))))
 
@@ -212,7 +199,7 @@
     (is (= :stale (:declined (with-redefs-fn {#'n/to-double identity} #(reason guard!))))))
   (is (= {:declined :conversion :op 'raster.numeric/to-double :tags '[long] :return-tag 'double}
          (stage #'from-long)))
-  (is (= {:declined :array-expression :op :static-call} (select-keys (stage #'host-root) [:declined :op])))
+  (is (= {:declined :array-expression :op :host-call} (select-keys (stage #'host-root) [:declined :op])))
   ;; A conversion is not a region operation: written inside a region, it is refused.
   (is (= {:declined :operation :at '[e raster.numeric/to-double]}
          (reason #(ir/validate!
@@ -241,24 +228,50 @@
     (is (< (abs (- dy fd)) (* 1e-3 (max 1.0 (abs fd)))))
     (is (< (abs (- dy (reduce + (map #(* (double %1) (double %2)) dir g)))) 1e-4))))
 
-(deftest lazy-jit-allocates-like-the-first-operand
-  (is (= (class (float-array 0)) (class (widen (float-array [0.5])))))
-  (is (= (class (double-array 0)) (class (narrow (double-array [0.5]))))))
+(defn- agrees
+  "Whether the staged program, compiled, and the lazy JIT return `expected`, a
+  number or an array, in class and bits."
+  [v dtype expected & args]
+  (let [{f :fn :as compiled} (jvm/compile-staged v :dtype dtype)
+        seen (fn [y] [(class y) (raw-bits [(if (number? y) y (vec y))])])]
+    (is (some? f) (str v " " (dissoc compiled :fn)))
+    (when f (is (= (seen expected) (seen (apply v args)) (seen (apply f args))) (str v " " dtype)))))
 
-(deftest carrier-change-declines
-  ;; Until core's broadcast allocates by the checked element type. A fold
-  ;; whose carrier differs from its elements stages (float-sum, narrowed-sum).
-  (is (= {:declined :carrier-change :kind :map :dtype :double :allocated :float} (stage #'widen)))
-  (is (= {:declined :carrier-change :kind :map :dtype :float :allocated :double} (stage #'narrow))))
+(deftest a-map-has-the-carrier-of-its-body
+  (doseq [xs [[] [0.5] (w/values 17 0) [3e38 1e39]]]
+    (agrees #'widen nil (double-array (map unchecked-float xs)) (float-array (map unchecked-float xs)))
+    (agrees #'narrow nil (float-array (map unchecked-float xs)) (double-array xs))))
 
-(deftest literal-seed-of-another-carrier-declines
-  ;; The rule folds in double: the seed takes the carrier of the update. The
-  ;; lazy JIT does not return that fold (the walker narrows the 0.0 seed to
-  ;; the element carrier).
+(deftest a-literal-seed-of-another-carrier
+  ;; The seed takes the carrier of the update: the fold is in double.
   (let [xs (mapv float (w/values 17 0))]
-    (is (not= (reduce #(+ %1 (double %2)) 0.0 xs) (widened-seed (float-array xs)))))
-  (is (= {:declined :literal-route :case :seed :literal 0.0 :carrier 'double :walker 'float}
-         (stage #'widened-seed))))
+    (agrees #'widened-seed nil (reduce #(+ %1 (double %2)) 0.0 xs) (float-array xs))))
+
+(r/deftm index-map (All [T] [xs :- (Array T) ys :- (Array T)] :- (Array T)
+                     (let [zs (broadcast [xs ys] (n/- xs ys))]
+                       (par/map [i (arrays/alength xs)] (n/+ (arrays/aget zs i) (n/* 0.1 (arrays/aget ys i)))))))
+(r/deftm index-fold (All [T] [xs :- (Array T)] :- T
+                      (let [n (arrays/alength xs)]
+                        (par/reduce acc 0.0 i n (n/+ acc (n/* (arrays/aget xs i) (arrays/aget xs i)))))))
+(r/deftm index-shift (All [T] [xs :- (Array T)] :- (Array T)
+                       (par/map [i (arrays/alength xs)] (arrays/aget xs (inc i)))))
+(r/deftm index-part (All [T] [xs :- (Array T) ys :- (Array T)] :- (Array T)
+                      (par/map [i (arrays/alength xs)] (arrays/aget ys i))))
+
+(deftest index-forms-over-whole-arrays
+  (doseq [d [:float :double] k [0 1 17]
+          :let [array (fn [off] (let [xs (w/values k off)] (if (= :float d) (float-array xs) (double-array xs))))
+                [xs ys] [(array 0) (array 3)]
+                round (if (= :float d) unchecked-float double)
+                tenth (round 0.1)
+                fold (reduce (fn [a x] (round (+ a (round (* x x))))) (round 0.0) xs)
+                mapped (map (fn [x y] (round (+ (round (- x y)) (round (* tenth y))))) xs ys)]]
+    (agrees #'index-fold d fold xs)
+    (agrees #'index-map d (if (= :float d) (float-array mapped) (double-array mapped)) xs ys))
+  ;; V2 reads the element at the index, of an array that has the extent of the
+  ;; form: another one may be longer.
+  (is (= {:declined :unbound :form 'i} (dissoc (stage #'index-shift {:dtype :float}) :origin)))
+  (is (= :extent (:declined (stage #'index-part {:dtype :float})))))
 
 (deftest conversion-admission
   ;; A conversion site is admitted only for the one generic function that

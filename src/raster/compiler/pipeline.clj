@@ -24,6 +24,7 @@
             [raster.compiler.ir.kernel-launch :as klaunch]
             [raster.compiler.passes.scalar.dce :as dce]
             [raster.compiler.passes.scalar.fixpoint :as scalar-fixpoint]
+            [raster.compiler.passes.scalar.length-checks :as length-checks]
             [raster.compiler.passes.scalar.inline :as inline]
             [raster.compiler.passes.scalar.inline.callee :as inline-callee]
             [raster.compiler.passes.scalar.inline.dispatch :as inline-dispatch]
@@ -181,11 +182,13 @@
 (declare check-gpu-fixpoint-edge!)
 
 (defn- pass-fixpoint
-  "The scalar inline fixpoint (`raster.compiler.passes.scalar.fixpoint/fixpoint`).
+  "The scalar inline fixpoint (`raster.compiler.passes.scalar.fixpoint/fixpoint`)
+  with the checks of lengths settled (`raster.compiler.passes.scalar.length-checks`).
   Records its census; on a GPU target the :final form must also pass
   `check-gpu-fixpoint-edge!`. (=> :* :fixpointed)"
   [form opts]
-  (let [{:keys [census] :as result} (scalar-fixpoint/fixpoint form opts)]
+  (let [{:keys [census] :as result} (update (scalar-fixpoint/fixpoint form opts) :form
+                                                 (partial length-checks/settle (assoc length-checks/nothing :tags (or (:param-env opts) {}))))]
     (reset! fixpoint-census census)
     (when (device/gpu-target? (:target-device opts))
       (check-gpu-fixpoint-edge! (:form result) opts))
@@ -714,12 +717,12 @@
   Decouples iteration counts from physical buffer sizes so mem-merge
   can freely merge different-size buffers.
   Returns {:form :stats}."
-  [form _opts]
+  [form opts]
   (if (parallel-program/parallel-program? form)
     (let [{source :form :as result}
-          (resolve-alength/resolve-alength-pass (:source form))]
+          (resolve-alength/resolve-alength-pass (:source form) (:param-env opts))]
       (assoc result :form (assoc form :source source)))
-    (resolve-alength/resolve-alength-pass form)))
+    (resolve-alength/resolve-alength-pass form (:param-env opts))))
 
 (defn- pass-mem-merge
   "Memory block merging: Futhark-style interference graph coloring.
@@ -2411,8 +2414,7 @@
   [f-var & {:keys [dtype]}]
   (let [resolved (or (when dtype (spec/resolve-deftm-var f-var dtype)) f-var)
         m (meta resolved)
-        walked (or (:raster.core/deftm-walked-body-typed m)
-                   (:raster.core/deftm-walked-body m)
+        walked (or (:raster.core/deftm-walked-body m)
                    (rcore/ensure-walked-body! resolved))]
     (when-not walked
       (println "No walked body found for" f-var))

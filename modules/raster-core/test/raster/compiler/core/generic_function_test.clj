@@ -6,7 +6,7 @@
             [raster.core :as r :refer [deftm]]
             [raster.numeric :as n]
             [raster.compiler.core.dispatch :as dispatch]
-            [raster.compiler.core.inference :as inf]))
+            [raster.compiler.core.typed-program :as typed-program]))
 
 (def ^:private here (the-ns 'raster.compiler.core.generic-function-test))
 
@@ -183,8 +183,10 @@
 (deftm dropped [x :- Double y :- Double] :- Double (n/- x y))
 (deftm dropped [x :- Long y :- Long] :- Long (n/- x y))
 
-(defn- type-errors [form ann]
-  (count (:type-errors (inf/check-method-form 'probe '[x] [ann] [form] here))))
+(defn- result
+  "The kind of `form` where x has the annotation `ann`."
+  [form ann]
+  (:result (typed-program/check-program {:params '[x] :annotations [ann] :body [form] :ns here})))
 
 (deftest a-changed-method-table-keeps-the-generic
   (testing "templates"
@@ -203,11 +205,10 @@
   (testing "typed interfaces"
     (r/remove-method! #'dropped '[long long])
     (is (= 0.0 (twice dropped 2.0) (twice (with-meta dropped {}) 2.0))))
-  (testing "the checker's signature"
-    (is (= [0 0] [(type-errors '(checked-removal x) 'Long) (type-errors '(checked-removal x) 'Double)]))
+  (testing "what the checker selects"
+    (is (= '[{:tag long} {:tag double}] (map #(result '(checked-removal x) %) '[Long Double])))
     (r/remove-method! #'checked-removal '[double])
-    (is (= 0 (type-errors '(checked-removal x) 'Long)))
-    (is (pos? (type-errors '(checked-removal x) 'Double)))))
+    (is (= '[{:tag long} {:unknown :no-method}] (map #(result '(checked-removal x) %) '[Long Double])))))
 
 (deftm reversed [x :- Long y :- Long] :- Boolean (< x y))
 (dispatch/set-variadic! #'reversed :chain)

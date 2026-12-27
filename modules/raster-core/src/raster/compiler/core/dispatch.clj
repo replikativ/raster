@@ -16,8 +16,24 @@
             [raster.compiler.core.dispatch-errors :as errors]
             [raster.compiler.core.types :as types]
             [raster.compiler.core.method-entry]
-            [raster.compiler.core.specialize :as specialize]
             [raster.compiler.core.typed-dispatch :as typed-dispatch]))
+
+;; ================================================================
+;; Calls that are selected when they run
+;; ================================================================
+
+(defn warn-on-boxed-dispatch? []
+  (when-let [v (resolve 'raster.core/*warn-on-boxed-dispatch*)] @v))
+
+(defn warn-boxed-call
+  "Say of the call `form` of `callee` that it is selected when it runs, where
+  `raster.core/*warn-on-boxed-dispatch*` asks for it. `reason` may be a delay."
+  [callee form reason]
+  (when (warn-on-boxed-dispatch?)
+    (let [{:keys [file line]} (meta form)]
+      (binding [*out* *err*]
+        (println (str "Boxed dispatch call to `" callee "`" (when file (str " (" file ":" line ")"))
+                      " — " (force reason)))))))
 
 ;; ================================================================
 ;; Method Entry & Dispatch Table
@@ -213,11 +229,15 @@
 (defn- specialization-key [entry elem-class]
   [(:target-fn entry) elem-class])
 
+(defonce ^{:doc "Counts the changes of any definition. A specialization holds for one count."}
+  definitions
+  (atom 0))
+
 (defn- drop-specializations!
   "Forget every specialization and revoke the compiles in flight. One can
   contain the code of any generic it calls, so each definition drops all."
   []
-  (specialize/definitions-changed!)
+  (locking definitions (swap! definitions inc))
   (run! #(reset! % {}) (vals @specialization-cache)))
 
 (defn- has-objects-tag? [entry]
@@ -255,6 +275,10 @@
           (recur (inc i)
                  (if (instance? object-array-class arg) (one-element-class arg found) found)))))))
 
+(def ^:private specialize-fn!
+  "The specializer. It walks source, and the walker selects methods here."
+  (delay (requiring-resolve 'raster.compiler.core.specialize/specialize-fn!)))
+
 (defn- try-auto-specialize!
   "Compile the method for one element class in the background and remember
   the result. Returns the compiled function once there is one."
@@ -270,7 +294,7 @@
           (future
             (try
               (binding [*ns* var-ns]
-                (let [spec-sym (specialize/specialize-fn!
+                (let [spec-sym (@specialize-fn!
                                 dispatch-var {:tags (:tags entry) :element-class elem-class :ns-obj var-ns})]
                   (complete-specialization! cache-atom key claim
                                             (some->> spec-sym (ns-resolve var-ns) deref))))
@@ -738,27 +762,12 @@
     (when (seq all)
       (list* 'typed.clojure/IFn all))))
 
-(defonce ^:private pending-tc-annotations (atom {}))
-(defonce ^:private pending-direct-tc-annotations (atom {}))
-(defonce ^:private pending-tc-annotation-version (atom 0))
-(defonce ^:private flushed-tc-annotation-version (atom -1))
-(defonce ^:private tc-annotations-ready? (atom false))
-
 (defn register-tc-ann!
-  "Register a direct Typed Clojure annotation now, or retain it until the
-   checker is first initialized."
+  "Annotate a Var for the checker, once that is loaded."
   [ns-sym qualified-symbol type-form]
-  (let [annotation [ns-sym qualified-symbol type-form {} nil nil]]
-    (if @tc-annotations-ready?
-      ((requiring-resolve 'clojure.core.typed/-ann) annotation)
-      (do (swap! pending-direct-tc-annotations assoc qualified-symbol annotation)
-          (swap! pending-tc-annotation-version inc)
-          ;; If a user loaded TC directly, make the annotation available now;
-          ;; retaining it in the queue still lets Raster republish after the
-          ;; checker's lazy environment initialization.
-          (when (find-ns 'clojure.core.typed)
-            (try ((requiring-resolve 'clojure.core.typed/-ann) annotation)
-                 (catch Throwable _ nil)))))))
+  (when (find-ns 'clojure.core.typed)
+    (try ((requiring-resolve 'clojure.core.typed/-ann) [ns-sym qualified-symbol type-form {} nil nil])
+         (catch Throwable _ nil))))
 
 (defn- emit-tc-ann! [target-ns-obj simple-name table-atom]
   (try
@@ -786,32 +795,6 @@
     (catch Exception e
       (binding [*out* *err*]
         (println (str "WARNING: TC annotation failed for " simple-name ": " (.getMessage e)))))))
-
-(defn invalidate-tc-annotation-flush!
-  "Force the next flush to republish annotations after checker initialization."
-  []
-  (reset! tc-annotations-ready? false)
-  (reset! flushed-tc-annotation-version -1))
-
-(defn flush-tc-annotations!
-  "Publish annotations accumulated while Typed Clojure was not loaded.
-
-   Checker-backed inference calls this after Raster's TC extensions initialize.
-   Every dispatch annotation is retained without making ordinary namespace
-   loading initialize the checker."
-  []
-  (let [version @pending-tc-annotation-version]
-    (if (= version @flushed-tc-annotation-version)
-      0
-      (let [direct (vals @pending-direct-tc-annotations)
-            ann-fn (requiring-resolve 'clojure.core.typed/-ann)
-            _ (doseq [annotation direct] (ann-fn annotation))
-            pending (vals @pending-tc-annotations)]
-        (doseq [[target-ns-obj simple-name table-atom] pending]
-          (emit-tc-ann! target-ns-obj simple-name table-atom))
-        (reset! flushed-tc-annotation-version version)
-        (reset! tc-annotations-ready? true)
-        (+ (count direct) (count pending))))))
 
 ;; ================================================================
 ;; Compiler-facing deftm metadata — one source of truth across generic and mangled vars
@@ -893,11 +876,7 @@
                                        (mapv #(symbol (str "arg" %)) (range (count tags))))
                                      methods)))
     (bump-compiler-definition-revision!)
-    (swap! pending-tc-annotations assoc (gf-key (ns-name target-ns) simple-name)
-           [target-ns simple-name table-atom])
-    (when-not @tc-annotations-ready? (swap! pending-tc-annotation-version inc))
-    (when (or @tc-annotations-ready? (find-ns 'clojure.core.typed))
-      (emit-tc-ann! target-ns simple-name table-atom))
+    (when (find-ns 'clojure.core.typed) (emit-tc-ann! target-ns simple-name table-atom))
     fn-var))
 
 (defn register-method!

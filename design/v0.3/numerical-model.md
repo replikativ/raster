@@ -65,9 +65,8 @@ known differences.
 ### Literals
 
 Revised 2026-12-25. Precision flows forward: it never depends on how a
-value is used later. Status: decided, not yet implemented; the present code
-infers a literal's carrier from its uses and is replaced by
-[package C1a](package_C1a_consolidation.md#step-4-the-typed-program).
+value is used later. The [typed program](typed-program.md) applies the rule
+for every route.
 
 A number literal has no precision of its own. A *literal value* is
 
@@ -103,6 +102,15 @@ with `0.0` in `float`, and no constant widens it.
   agree on: with methods only for `[Long Float]` and `[Double Double]`, a
   call with a `long` and `0.1` takes the second. With `[Long Float]` alone
   all methods agree, and `0.1` becomes a `float`.
+* An integer literal value beside an `int` makes both `long`, by the same
+  rule: a literal makes no result narrower than Clojure would. A sum over
+  `int` values that starts from `0` is a `long`, and so are `(+ i 1)` and
+  `(inc i)`; `(unchecked-inc-int i)` is an `int`. Where an `int` is declared,
+  as by a parameter, a field, a result or an `int` array that is stored into,
+  an integer literal is one. An operation on two `int` values is an `int` and
+  wraps, with Raster's operators and with Clojure's in a `deftm`.
+* A size is a `long`: `(alength xs)` and `(count xs)` are converted where they
+  are read, though Clojure counts in an `int`.
 * A constant is a number literal or an alias of one. Converting it is
   checked at compile time: a decimal constant that would become infinite or
   zero is refused, and an integer constant that its carrier cannot hold
@@ -123,10 +131,11 @@ with `0.0` in `float`, and no constant widens it.
      no evidence: a call whose numbers are open or literal, and which is no
      literal value itself (`(Math/abs a)`), has no type yet. Beside a typed
      operand it is a literal like any other, so `(n/+ a x)` is typed by `x`.
-     The exception is a decimal beside integers only, in a call or among the
-     parts of a carry. It makes both `double` if everything open in it
-     stays literal, but `(n/+ k a)` is a `float` once `a` is one. So it has no
-     type yet either, and such a carry is still open.
+     The exception is a decimal beside integers only, or an integer beside an
+     `int`, in a call or among the parts of a carry. They make both `double`
+     or `long` if everything open in it stays literal, but `(n/+ k a)` is a
+     `float` once `a` is one. So it has no type yet either, and such a carry
+     is still open.
   2. A value that has no type yet, or is an open literal, *waits* for open
      carries: a call for those of all its operands, a collection for those of
      all its elements, any other form for those of the parts that give its
@@ -162,8 +171,10 @@ with `0.0` in `float`, and no constant widens it.
   inherited walker adds in `float` and can differ in the last bit. This
   is accepted.
 * When the typed parts of a carry differ, the narrower ones are widened to
-  the carry's carrier. Outside promotion this is the only conversion of a
-  typed value.
+  the carry's carrier. An `int` branch of an `if` beside a `long` one is
+  widened, too, which is exact; branches at `float` and `double` have no
+  common carrier. Outside promotion these are the only conversions of a typed
+  value.
 * An array operand counts with its element carrier and an index counts for
   nothing: `(aset xs i 0.1)` over `float[]` stores a `float`.
 * A typed parameter is typed whether or not the callee is a generic.
@@ -179,6 +190,15 @@ with `0.0` in `float`, and no constant widens it.
   declared result, is refused by the checked route. It is never guessed.
   The JVM route that is not checked leaves it as written, a `double` or a
   `long`, and dispatches on it.
+* A size is the number that is given. An array constructor in a `deftm`
+  converts a `long` size with a check, where Clojure wraps it, so the length
+  of an array is known from its constructor.
+* A `long` operand of an `int` or narrower host parameter is converted with
+  a check, as in Clojure. Only an `unchecked-` conversion wraps.
+* A host member is selected once, by the checker, as Clojure's compiler
+  selects it: an operand of unknown class counts as `Object`. Where Clojure
+  refuses a call because several number types fit, the first type that all
+  of them widen to is taken.
 * Host arithmetic inside `deftm` keeps the operand carrier: `(* a b)` over
   `float` is `float`, as the bytecode compiler already computes it. Decided
   2026-12-25. The checked route declines it until the typed program types it
@@ -361,6 +381,12 @@ All array operands of one operation have the same extent. A compiled
 entry checks this before any work and fails with the sizes. It never
 reads or writes by the length of one operand alone: off the JVM heap no
 bounds check stands behind it.
+
+Sizes are checked first on every compiled route. When a call would also
+fail for another reason, the size error may be the one that is reported.
+Nothing else about failures is free: a call that succeeds in the source
+succeeds, and a check never moves before a store the caller can see or an
+unknown call, nor into, out of or across a `try`.
 
 ## 4. Memory and locality
 

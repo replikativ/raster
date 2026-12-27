@@ -31,14 +31,6 @@
       (is (= tag (:raster.type/tag (meta twice))))
       (is (= lowered (nth twice 2))))))
 
-(deftest contextual-loop-seed-retains-canonical-source-and-binding-type
-  (let [body (walker/walk-body '(loop* [seed 0.0 i 0]
-                               (if (< i 1) (recur (raster.numeric/+ seed x) (inc i)) seed))
-                             {:type-env (te {'x 'float}) :element-dtype :float})]
-    (is (= 'float (:raster.type/tag (meta (first (second body))))))
-    (is (= 0.0 (second (second body)))
-        "backend realization does not rewrite AD/SOAC source identities")))
-
 (deftest comparison-types-survive-and-macroexpansion
   (let [walked (wb '(and (>= i 0) (< i n)) {'i 'long 'n 'long})
         [_ bindings conditional] walked
@@ -477,13 +469,11 @@
 (deftest known-nested-return-constrains-both-operand-positions
   (doseq [form ['(raster.numeric// 1.0 (raster.numeric/sqrt x))
                 '(raster.numeric// (raster.numeric/sqrt x) 3.0)]]
-    (let [walked (walker/walk-body form {:source-ns *ns* :type-env (te {'x 'double})
-                                       :element-dtype :float})]
-      (is (= 'double (:raster.type/tag (meta walked)))
-          "a Float surrounding array cannot narrow a declared Double return"))))
+    (let [walked (walker/walk-body form {:source-ns *ns* :type-env (te {'x 'double})})]
+      (is (= 'double (:raster.type/tag (meta walked)))))))
 
 (deftest known-nested-double-return-executes-the-declared-arithmetic
-  (binding [core/*compile-deftm-bytecode?* true core/*jit-simd?* false
+  (binding [core/*jit-simd?* false
             core/*jit-silent-fallback?* false]
     (doseq [a [(float-array 1) (double-array 1)]
             x [0.0819668173789978 0.08658681511878967 0.0]]
@@ -496,7 +486,7 @@
                (Double/doubleToRawLongBits (nested-return-double-left a x eps))))))))
 
 (deftest known-float-return-retains-contextual-literal-narrowing
-  (binding [core/*compile-deftm-bytecode?* true core/*jit-simd?* false
+  (binding [core/*jit-simd?* false
             core/*jit-silent-fallback?* false]
     (let [x (float 3.0) root (float (Math/sqrt (double x)))
           expected (float (/ (double (float 1.0000000596046448)) (double root)))
@@ -513,14 +503,14 @@
              (Double/doubleToRawLongBits (nested-return-element-inverse (double-array 1) x)))))))
 
 (deftest reducible-call-retains-nested-double-return-before-literal-narrowing
-  (binding [core/*compile-deftm-bytecode?* true core/*jit-simd?* false
+  (binding [core/*jit-simd?* false
             core/*jit-silent-fallback?* false]
     (doseq [a [(float-array 1) (double-array 1)] x [0.0819668173789978 3.0000000000000004]]
       (is (= (Double/doubleToRawLongBits (+ (+ 1.0 (Math/sqrt x)) 3.0))
              (Double/doubleToRawLongBits (nested-return-double-reducible a x)))))))
 
 (deftest nested-return-resolution-preserves-effect-order-and-single-evaluation
-  (binding [core/*compile-deftm-bytecode?* true core/*jit-simd?* false
+  (binding [core/*jit-simd?* false
             core/*jit-silent-fallback?* false]
     (let [seen (atom []) x 3.0000000000000004 a (float-array 1)
           observe (ftm [v :- Double] :- Double (do (swap! seen conj v) v))]
@@ -535,7 +525,7 @@
   (let [source '(identity unknown)
         rewritten (walker/walk-body source {:source-ns *ns* :type-env {}})
         walked (walker/walk-body (list 'raster.numeric// 1.0 source)
-                                  {:source-ns *ns* :type-env {} :element-dtype :float})]
+                                  {:source-ns *ns* :type-env {}})]
     (is (nil? (inf/infer-rewritten-tag rewritten source {})))
     (is (nil? (:raster.type/tag (meta walked))))
     (is (= 'raster.numeric// (first walked))
@@ -544,7 +534,7 @@
 
 (deftest object-generic-return-is-dynamic-across-specific-overloads
   (let [opts {:source-ns (the-ns 'raster.compiler.core.walker-test)
-              :type-env (te {'seen 'Object 'x 'double}) :element-dtype :float}
+              :type-env (te {'seen 'Object 'x 'double})}
         source '(observed-double-return seen x)
         walked (walker/walk-body source opts)
         seen (atom []) x 3.0000000000000004

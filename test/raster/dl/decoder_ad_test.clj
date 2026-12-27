@@ -50,7 +50,7 @@
 (deftm swiglu-loss [x :- (Array float) G :- (Array float) U :- (Array float) D :- (Array float)
                     tgt :- (Array float) rows :- Long d :- Long ff :- Long] :- Double
   (let [y (raster.dl.nn/swiglu x G U D rows d ff) n* (clojure.core/* rows d)]
-    (loop [i 0 s 0.0]
+    (loop [i 0 s (double 0.0)] ; the differences below need a sum in double
       (if (clojure.core/< i n*)
         (let [e (- (ra/aget y i) (ra/aget tgt i))]
           (recur (clojure.core/inc i) (+ s (* 0.5 (* e e))))) s))))

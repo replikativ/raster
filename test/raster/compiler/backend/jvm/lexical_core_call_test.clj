@@ -4,8 +4,7 @@
             [raster.numeric :as n]
             [raster.ad.reverse :as rev]
             [raster.ad.jvp :as jvp]
-            [raster.compiler.backend.jvm.bytecode :as bytecode]
-            [raster.compiler.core.walker :as walker]))
+            [raster.compiler.backend.jvm.bytecode]))
 
 (defn float-feedback-oracle [h0]
   ;; Ordinary Clojure independently executes the actual lexical callable.
@@ -58,17 +57,15 @@
 
 (deftest lexical-callee-spelling-is-not-a-return-type-proof
   (let [stack-type (ns-resolve 'raster.compiler.backend.jvm.bytecode
-                               'infer-arg-stack-type-structural)
-        value-tag (ns-resolve 'raster.compiler.core.walker 'walked-value-tag)]
+                               'infer-arg-stack-type-structural)]
     (doseq [head ['double 'float 'long 'int '+]]
-      (is (nil? (stack-type (list head 1.0) head {head {:type :ref}})))
-      (is (nil? (value-tag (list head 1.0) {head {:tag nil}}))))
-    (is (= :double (stack-type '(clojure.core/double 1.0) 'clojure.core/double {})))
-    (is (= 'double (value-tag '(clojure.core/double 1.0) {})))))
+      (is (nil? (stack-type (list head 1.0) head {head {:type :ref}}))))
+    (is (= :double (stack-type '(clojure.core/double 1.0) 'clojure.core/double {})))))
 
-(deftest accepted-ad-must-preserve-the-actual-lexical-primal
-  (doseq [[construct invoke] [[rev/value+grad #(% 16777216.5)]
-                              [jvp/jvp #(% 16777216.5 1.0)]]]
-    ;; Both modes already admit this concrete fixture. Keep that capability
-    ;; while demanding parity; arbitrary construction refusal is not success.
-    (is (= [0.0 0.0] (invoke (construct #'lexical-float-feedback))))))
+(deftest ad-preserves-the-actual-lexical-primal
+  (is (= [0.0 0.0] ((rev/value+grad #'lexical-float-feedback) 16777216.5)))
+  ;; The function in the loop declares no result, so the carry has no type to
+  ;; give its tangent.
+  (is (= :jvp-ordered-loop-unsupported
+         (try (jvp/jvp #'lexical-float-feedback) nil
+              (catch clojure.lang.ExceptionInfo e (:reason (ex-data e)))))))

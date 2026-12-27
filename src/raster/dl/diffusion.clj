@@ -52,7 +52,7 @@
                           (let [sqrt-alpha (n/sqrt alpha-t)
                                 sqrt-1ma (n/sqrt (n/- 1.0 alpha-t))]
                             (broadcast [x0 noise]
-                                       (n/+ (n/* sqrt-alpha x0) (n/* sqrt-1ma noise))))))
+                                       (n/oftype x0 (n/+ (n/* sqrt-alpha x0) (n/* sqrt-1ma noise)))))))
 
 ;; ================================================================
 ;; Predict x0 from noise prediction
@@ -64,7 +64,7 @@
                              sqrt-1ma (n/sqrt (n/- 1.0 alpha-t))
                              inv-sqrt-alpha (n// 1.0 sqrt-alpha)]
                          (broadcast [xt eps-pred]
-                                    (n/* inv-sqrt-alpha (n/- xt (n/* sqrt-1ma eps-pred)))))))
+                                    (n/oftype xt (n/* inv-sqrt-alpha (n/- xt (n/* sqrt-1ma eps-pred))))))))
 
 ;; ================================================================
 ;; DDPM reverse sampling step
@@ -80,8 +80,8 @@
                                    coeff (n// beta-t (n/sqrt (n/- 1.0 alpha-bar-t)))
                                    sigma (n/sqrt beta-t)]
                                (broadcast [xt eps-pred noise]
-                                          (n/+ (n/* inv-sqrt-alpha (n/- xt (n/* coeff eps-pred)))
-                                               (n/* sigma noise))))))
+                                          (n/oftype xt (n/+ (n/* inv-sqrt-alpha (n/- xt (n/* coeff eps-pred)))
+                                                            (n/* sigma noise)))))))
 
 ;; ================================================================
 ;; Backward helper for forward-noise

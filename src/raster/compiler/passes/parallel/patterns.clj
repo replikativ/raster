@@ -855,9 +855,15 @@
    Exit-only arms have no update projection; recur-only arms have no exit projection. Pruning
    those arms is safe only because the caller evaluates updates when continuing and the exit
    after the continue projection returned false. Keep lexical wrappers and lazy conditionals; never
-   speculate a read from an untaken arm. TypedSOAC checks purity before accepting this projection."
+   speculate a read from an untaken arm. TypedSOAC checks purity before accepting this projection.
+
+   The exit projection has the type of the source form. The continue projection is a boolean, and
+   an update has the type of its own `recur` argument."
   [expression carries]
-  (let [head (when (seq? expression) (first expression))]
+  (let [head (when (seq? expression) (first expression))
+        exit-meta (meta expression)
+        update-meta (dissoc exit-meta :tag :raster.type/tag)
+        continue-meta (assoc update-meta :raster.type/tag 'boolean)]
     (cond
       (= 'recur head)
       (when (= (count carries) (count (rest expression)))
@@ -865,34 +871,38 @@
 
       (and (form/let-head? head) (= 3 (count expression)))
       (when-let [inner (tail-decision (last expression) carries)]
-        (let [wrap #(with-meta (list head (second expression) %) (meta expression))]
+        (let [wrap (fn [value-meta body]
+                     (with-meta (list head (second expression) body) value-meta))]
           (cond-> inner
             ;; A subtree with only one outcome does its work in that outcome's projection.
             ;; Do not speculate its initializers merely to return a constant continuation flag.
-            (and (:recurs? inner) (contains? inner :exit)) (update :continue wrap)
-            (:recurs? inner) (update :updates #(mapv wrap %))
-            (contains? inner :exit) (update :exit wrap))))
+            (and (:recurs? inner) (contains? inner :exit))
+            (update :continue #(wrap continue-meta %))
+            (:recurs? inner) (update :updates (partial mapv #(wrap update-meta %)))
+            (contains? inner :exit) (update :exit #(wrap exit-meta %)))))
 
       (and (contains? '#{if clojure.core/if} head) (= 4 (count expression)))
       (let [[_ predicate then-expression else-expression] expression
             then (tail-decision then-expression carries)
             else (tail-decision else-expression carries)
-            branch #(with-meta (list 'if predicate %1 %2) (meta expression))]
+            branch (fn [value-meta then else]
+                     (with-meta (list 'if predicate then else) value-meta))]
         (when (and then else)
           (cond-> {:continue (cond
                               (not (or (:recurs? then) (:recurs? else))) false
                               (not (or (contains? then :exit) (contains? else :exit))) true
-                              :else (branch (:continue then) (:continue else)))
+                              :else (branch continue-meta (:continue then) (:continue else)))
                    :updates (cond
                               (not (:recurs? then)) (:updates else)
                               (not (:recurs? else)) (:updates then)
-                              :else (mapv branch (:updates then) (:updates else)))
+                              :else (mapv #(branch update-meta %1 %2)
+                                          (:updates then) (:updates else)))
                    :recurs? (or (:recurs? then) (:recurs? else))}
             (or (contains? then :exit) (contains? else :exit))
             (assoc :exit (cond
                            (not (contains? then :exit)) (:exit else)
                            (not (contains? else :exit)) (:exit then)
-                           :else (branch (:exit then) (:exit else)))))))
+                           :else (branch exit-meta (:exit then) (:exit else)))))))
 
       ;; Unknown tail structure containing a recur cannot be treated as an exit. This also
       ;; conservatively declines nested loop exits until their lexical recurrence is handled.

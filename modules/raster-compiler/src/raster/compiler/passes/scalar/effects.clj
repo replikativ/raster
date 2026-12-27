@@ -16,6 +16,7 @@
    Other operation owners declare their contracts with `register-effects!`."
   (:require [beichte.core :as b]
             [beichte.registry :as beichte-registry]
+            [clojure.string :as str]
             [clojure.walk :as walk]
             [raster.compiler.core.dtype :as dtype]
             [raster.compiler.core.numeric-constant :as numeric-constant]
@@ -81,8 +82,19 @@
             (catch Exception e
               (binding [*out* *err*]
                 (println "WARNING: effects.clj failed to load raster.arrays -" (.getMessage e)))
-              {}))]
-      (merge pure-entries array-entries))))
+              {}))
+          ;; Beichte does not know Clojure's unchecked arithmetic and casts, which
+          ;; are inlined to these methods. The two divisions can fail and stay unknown.
+          ;; What an operand that is an object adds is a flag, see `object-operand?`.
+          unchecked-entries
+          (into {}
+                (for [^Class owner [clojure.lang.RT clojure.lang.Numbers]
+                      ^java.lang.reflect.Method method (.getMethods owner)
+                      :let [method (.getName method)]
+                      :when (and (str/starts-with? method "unchecked")
+                                 (not (re-find #"divide|remainder" method)))]
+                  [[(.getName owner) (symbol method)] :pure]))]
+      (merge pure-entries array-entries unchecked-entries {#'clojure.core/ex-info :pure}))))
 
 (defonce ^:private context-cache
   ;; {:declared registered-effects value, :context Beichte context}
@@ -121,7 +133,8 @@
     (seq? expr)
     ;; Skip head (operator position) — only collect from args
     (apply clojure.set/union #{} (map collect-locals (rest expr)))
-    (vector? expr)
+    ;; A vector, a set or a map, whose entries are vectors.
+    (coll? expr)
     (apply clojure.set/union #{} (map collect-locals expr))
     :else #{}))
 
@@ -168,6 +181,25 @@
           (and source target
                (= [:exact :exact] (scalar-conversion/policy source target)))))))
 
+(defn- unchecked-operation?
+  "Clojure's unchecked arithmetic and casts, also as the methods that they are
+  inlined to."
+  [operation]
+  (and (symbol? operation)
+       (contains? '#{nil "clojure.core" "clojure.lang.RT" "clojure.lang.Numbers"} (namespace operation))
+       (str/starts-with? (name operation) "unchecked")))
+
+(defn- object-operand?
+  "Whether an unchecked operation may convert an object. That runs the method
+  of the object's class: it can fail, and it can give another number each time.
+  The typed program says so on the call, a host call by its parameters. An
+  operand of unknown type counts as an object; a later pass may know better, so
+  the other operations do not have this rule yet."
+  [expression]
+  (let [{:raster.effect/keys [object-operand] :raster.host/keys [parameters]} (meta expression)]
+    (boolean (and (or object-operand (some '#{java.lang.Object} parameters))
+                  (unchecked-operation? (descriptor/semantic-op expression))))))
+
 (defn- source-cast-flags
   "Evaluation obligations for source casts derived from the shared descriptor.
 
@@ -182,8 +214,9 @@
    (mapcat (fn [node]
            (when (seq? node)
              (let [operation (descriptor/semantic-op node)]
-               (when (descriptor/cast-op? operation)
-                    (cond-> []
+               (if (not (descriptor/cast-op? operation))
+                 (when (object-operand? node) [:object-operand])
+                    (cond-> (if (object-operand? node) [:object-operand] [])
                         (and (not (proven-total-cast? node))
                              (= :reject (descriptor/cast-integral-narrowing operation))
                              (contains? '#{byte int long} (descriptor/cast-result-tag operation)))
@@ -336,3 +369,69 @@
               (some? (closed-registry-proof expression))
               (proven-total-cast? expression)
               (replay-safe-value? (first (descriptor/call-args expression)) environment))))))
+
+;; ---- integers and sizes ---------------------------------------------
+
+(def ^:private integer-operations
+  "The operations of Clojure that make an integer of integers."
+  (into #{} (mapcat #(vector % (symbol "clojure.core" (name %))))
+        '[quot rem mod min max inc dec
+          unchecked-add unchecked-subtract unchecked-multiply unchecked-negate unchecked-inc unchecked-dec
+          unchecked-add-int unchecked-subtract-int unchecked-multiply-int unchecked-negate-int
+          unchecked-inc-int unchecked-dec-int]))
+
+(defn- integer-operation? [operation]
+  (or (contains? integer-operations operation)
+      (and (descriptor/arithmetic-op? operation) (not (descriptor/division-op? operation)))))
+
+(defn integer-tag
+  "`int` or `long`, the carrier of an `expression` that is known to be an
+  integer, else nil. It is read from the checked type of a form or a name, or
+  told by a constant, a cast or a length. `tags` has the dispatch tags of names.
+  An operation without a type is a `long` when an operand is one; over `int`
+  alone it may be either and is not told."
+  [expression tags]
+  (let [operation (when (seq? expression) (descriptor/semantic-op expression))
+        checked (when (instance? clojure.lang.IObj expression) (types/sym-type-tag expression))
+        tag (cond (integer? expression) (if (instance? Integer expression) 'int 'long)
+                  checked checked
+                  (symbol? expression) (get tags expression)
+                  (descriptor/cast-result-tag operation) (descriptor/cast-result-tag operation)
+                  (descriptor/alength-op? operation) 'long
+                  (integer-operation? operation)
+                  (let [operands (map #(integer-tag % tags) (descriptor/call-args expression))]
+                    (cond (not-every? some? operands) nil
+                          (str/ends-with? (name operation) "-int") 'int
+                          (some '#{long} operands) 'long)))]
+    (get '{int int, long long, byte int, short int} tag)))
+
+(defn stable-integer?
+  "Whether `expression` is an integer that is the same number each time it is
+  evaluated, with no effect: a constant, a name of a primitive number, the
+  length of a named array, or integer arithmetic over these. An object may
+  convert to another number the next time."
+  [expression tags]
+  (letfn [(stable? [x]
+            (let [operation (when (seq? x) (descriptor/semantic-op x))
+                  operands (when operation (descriptor/call-args x))]
+              (cond (symbol? x) (contains? '#{byte short int long float double}
+                                           (or (types/sym-type-tag x) (get tags x)))
+                    (descriptor/alength-op? operation) (and (= 1 (count operands)) (symbol? (first operands))
+                                                            (nil? (namespace (first operands))))
+                    (seq? x) (and (or (descriptor/cast-op? operation) (integer-operation? operation))
+                                  (every? stable? operands))
+                    :else (integer? x))))]
+    (boolean (and (integer-tag expression tags) (stable? expression)))))
+
+(defn allocated-length
+  "The length of the array that a call of an allocator makes, as a
+  `stable-integer?`. nil where it is none, or not known."
+  [expression tags]
+  (when (seq? expression)
+    (let [operation (form/effective-op expression)
+          [argument size :as arguments] (descriptor/call-args expression)
+          length (cond (or (not (descriptor/alloc-op? operation)) (empty? arguments)) nil
+                       (contains? descriptor/alloc-sym->array-tag operation) argument
+                       (nil? size) (list 'clojure.core/alength argument)
+                       (= 2 (count arguments)) size)]
+      (when (stable-integer? length tags) length))))

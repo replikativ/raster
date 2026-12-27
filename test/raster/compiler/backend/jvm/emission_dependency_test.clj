@@ -345,8 +345,7 @@
           (let [renewed (#'bytecode/current-cached-deftm! source legacy)]
             (is (= 9.0 (invoke renewed)))
             (is (map? (:raster.compiler/emission-inputs renewed)))))
-        (alter-meta! source assoc :raster.core/deftm-walked-body '[42.0]
-                     :raster.core/deftm-walked-body-typed '[42.0])
+        (alter-meta! source assoc :raster.core/deftm-walked-body '[42.0])
         (is (= :stale-static-emission-source
                (reason #(method-entry/assert-static-emission-current! source cached))))
         (let [renewed (#'bytecode/current-cached-deftm! source cached)]
@@ -377,13 +376,11 @@
         ;; reaches the external static-cache consumer (not another sibling).
         (doseq [[v callee] [[child grandchild] [parent child]]]
           (let [body [(list (qualified callee) 'x)]]
-            (alter-meta! v assoc :raster.core/deftm-walked-body body
-                         :raster.core/deftm-walked-body-typed body)))
+            (alter-meta! v assoc :raster.core/deftm-walked-body body)))
         (binding [method-entry/*compilation-classloader* loader]
           (let [old (#'bytecode/compile-and-cache-deftm! grandchild)]
             (is (= 9.0 (invoke old)))
-            (alter-meta! grandchild assoc :raster.core/deftm-walked-body '[42.0]
-                         :raster.core/deftm-walked-body-typed '[42.0])
+            (alter-meta! grandchild assoc :raster.core/deftm-walked-body '[42.0])
             ;; Existing legacy child cache is NOT used: child is rebuilt as a
             ;; sibling. It must not cause three futile provenance retries.
             (alter-meta! child assoc :raster.core/deftm-bytecode {:unused-legacy-cache true})
@@ -394,8 +391,7 @@
               (is (some #(identical? grandchild (:source-var %)) (:static-inputs inputs)))
               (is (not-any? #(identical? child (:source-var %)) (:static-inputs inputs)))
               (is (identical? artifact (method-entry/assert-static-emission-current! parent artifact)))
-              (alter-meta! grandchild assoc :raster.core/deftm-walked-body '[43.0]
-                           :raster.core/deftm-walked-body-typed '[43.0])
+              (alter-meta! grandchild assoc :raster.core/deftm-walked-body '[43.0])
               (is (= :stale-emission-inputs
                      (try (method-entry/assert-static-emission-current! parent artifact) nil
                           (catch clojure.lang.ExceptionInfo e (:reason (ex-data e))))))))))
@@ -449,8 +445,7 @@
             body [(list (symbol leaf)
                         '(clojure.core/aset xs 0 (clojure.core/+ 1.0 (clojure.core/aget xs 0)))
                         '(clojure.core/aset xs 0 10.0))]]
-        (alter-meta! middle assoc :raster.core/deftm-walked-body body
-                     :raster.core/deftm-walked-body-typed body)
+        (alter-meta! middle assoc :raster.core/deftm-walked-body body)
         (dotimes [_ 2]
           (let [compiled (bytecode/compile-deftm-method!
                           "raster.test.StrictInputs" "run" '[xs] '[doubles] 'double

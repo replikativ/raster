@@ -1,5 +1,6 @@
 (ns raster.compiler.passes.parallel.typed-soac-ownership-test
   (:require [clojure.test :refer [deftest is]]
+            [raster.core :refer [deftm]]
             [raster.compiler.pipeline :as pipeline]
             [raster.compiler.ir.soac-dialect :as dialect]
             [raster.compiler.passes.parallel.typed-soac-frontend :as frontend]
@@ -17,6 +18,15 @@
     (is (nil? (#'ownership/ownership-signature
                (assoc access :index '(+ (* unused width) j)) 'i 'rows #{} {}))
         "the same derived digit in the address still requires a separate proof")))
+
+(deftm int-stride-address [i :- Long] :- Long
+  (let [n (int 65536) stride (* n n)] (* (int i) stride)))
+
+(deftest a-stride-that-wraps-owns-nothing
+  (is (= 0 (int-stride-address 3)))
+  (is (nil? (#'ownership/ownership-signature
+             {:index (:walked (pipeline/show-pipeline #'int-stride-address)) :locals [] :loops []}
+             'i 2 #{} {}))))
 
 (deftest windowed-prefill-softmax-has-a-certified-parallel-row-kernel
   (doseq [target [:ocl:0 :ze:0]]

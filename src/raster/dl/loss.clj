@@ -39,7 +39,7 @@
 ;; lowers to its own par/map kernel step (not inlined as a double intermediate).
 (deftm mse-grad (All [T] [pred :- (Array T) target :- (Array T)
                           scale :- Double n :- Long] :- (Array T)
-                     (broadcast [pred target] (n/* scale (n/- pred target)))))
+                     (broadcast [pred target] (n/oftype pred (n/* scale (n/- pred target))))))
 
 ;; d_pred = 2*(pred - target)/n
 (defn- alloc-like
@@ -195,7 +195,7 @@
                             n :- Long, delta :- Double] :- Double
                        (/ (reduce! [sum 0.0] [pred target]
                                    (let [d (n/abs (- pred target))
-                                         loss (if (<= d delta) (* 0.5 d d) (- (* delta d) (* 0.5 delta delta)))]
+                                         loss (if (<= d delta) (* 0.5 d d) (n/oftype d (- (* delta d) (* 0.5 delta delta))))]
                                      (+ sum loss)))
                           (double n))))
 

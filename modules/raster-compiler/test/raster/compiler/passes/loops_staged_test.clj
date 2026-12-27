@@ -54,9 +54,9 @@
     (doseq [values [finite special] k [0 1 17]
             :let [xs (lt/native program (args values k))]]
       (is (= (lt/bits [(apply v xs)]) (lt/bits [(apply f xs)])) (str v " " k " " (args values k)))))
-  ;; A staging decline is returned unchanged. par/cumsum declines with
-  ;; :checker: its bare `scan` is raster.par's IR form, not the directive.
-  (is (= :checker (:declined (stage/stage #'par/cumsum {:dtype :double}))))
+  ;; A staging decline is returned unchanged. par/cumsum adds with
+  ;; clojure.core, which is no operation of a region.
+  (is (= :operation (:declined (stage/stage #'par/cumsum {:dtype :double}))))
   (doseq [v [#'par/dot-product #'par/cumsum]]
     (is (= (stage/stage v {:dtype :double}) (jvm/compile-staged v :dtype :double)) (str v))))
 
@@ -84,23 +84,20 @@
 
 (defn- outcome [f & args]
   (try (let [y (apply f args)] (if (double? y) y (vec y)))
-       (catch clojure.lang.ExceptionInfo e (ex-data e))
-       (catch ArrayIndexOutOfBoundsException _ :out-of-bounds)))
+       (catch clojure.lang.ExceptionInfo e (ex-data e))))
 
 (deftest equal-lengths-are-the-contract
-  ;; The compiled entry checks the size equality staging records. The lazy
-  ;; JIT iterates over the first operand: shorter, it returns a value;
-  ;; longer, it reads past the second.
+  ;; The compiled entry checks the size equality staging records, the lazy JIT
+  ;; the lengths before its loop.
   (let [short (double-array [1.0 2.0]) long (double-array [1.0 2.0 4.0])
         size {:reason :size :size 'n0 :inputs '[a0 a1]}]
     (doseq [v [#'added #'dotted]
             :let [{f :fn} (jvm/compile-staged v)]]
       (is (= (assoc size :lengths [2 3]) (outcome f short long)) (str v))
       (is (= (assoc size :lengths [3 2]) (outcome f long short)) (str v)))
-    (is (= [2.0 4.0] (outcome added short long)))
-    (is (= :out-of-bounds (outcome added long short)))
-    (is (= 5.0 (outcome dotted short long)))
-    (is (= :out-of-bounds (outcome dotted long short)))))
+    (doseq [f [added dotted]]
+      (is (= {:reason :size :arrays "[xs ys]" :lengths [2 3]} (outcome f short long)))
+      (is (= {:reason :size :arrays "[xs ys]" :lengths [3 2]} (outcome f long short))))))
 
 (deftest selected-methods-are-the-lowered-methods
   ;; At every call site the lowering's exact lookup finds the method the

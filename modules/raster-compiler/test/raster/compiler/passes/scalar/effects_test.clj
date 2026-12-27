@@ -1,5 +1,5 @@
 (ns raster.compiler.passes.scalar.effects-test
-  (:require [clojure.test :refer [deftest is]]
+  (:require [clojure.test :refer [deftest is testing]]
             [raster.compiler.passes.scalar.effects :as effects]
             [raster.compiler.core.op-descriptor :as descriptor]))
 
@@ -113,6 +113,15 @@
                       :checked-source-cast))
       "the op descriptor's explicit wrapping cast has no checked exception obligation"))
 
+(deftest the-names-inside-a-literal-map-are-values-of-the-program
+  (is (= {:effect :pure :flags #{}}
+         (select-keys (effects/descriptor '(clojure.core/ex-info "size" {:lengths [a b]})) [:effect :flags]))))
+
+(deftest a-written-throw-is-kept
+  (let [expression '(if c a (throw (clojure.core/ex-info "size" {:lengths [a b]})))]
+    (is (= {:effect :pure :flags #{:throws}} (select-keys (effects/descriptor expression) [:effect :flags])))
+    (is (not (effects/removable-expr? expression)))))
+
 (deftest generated-reference-conversions-retain-their-evaluation-obligation
   (let [cast '(clojure.core/double x)
         retained (with-meta cast {:raster.effect/source-reference-cast true})
@@ -137,3 +146,30 @@
     (is (not (effects/removable-expr? form)))
     (is (effects/removable-expr? certified))
     (is (not (effects/removable-expr? form)) "a cached certified result is not reused")))
+
+(deftest unchecked-arithmetic-has-no-effect
+  (doseq [expression '[(clojure.core/unchecked-float x) (clojure.core/unchecked-int x) (clojure.core/unchecked-add x y)
+                       (clojure.core/unchecked-multiply-int x y) (clojure.core/unchecked-inc x)]]
+    (is (= :pure (effects/analyze-effect expression))))
+  (is (not= :pure (effects/analyze-effect '(clojure.core/unchecked-divide-int x y))) "it may divide by zero")
+  (testing "the conversion of an object can fail and can give another number each time"
+    (doseq [operation '[clojure.core/unchecked-int clojure.core/unchecked-inc clojure.core/unchecked-dec]
+            :let [call (list operation 'x)]]
+      (is (effects/removable-expr? call))
+      (is (not (effects/removable-expr? (vary-meta call assoc :raster.effect/object-operand true)))))
+    (let [call '(clojure.lang.RT/uncheckedIntCast x)]
+      (is (effects/removable-expr? (vary-meta call assoc :raster.host/parameters '[double])))
+      (is (not (effects/removable-expr? (vary-meta call assoc :raster.host/parameters '[java.lang.Object])))))))
+
+(deftest an-integer-is-known-by-its-type-and-not-by-its-operands
+  (let [tags '{i int j int n long x double number Object}
+        tag #(effects/integer-tag % tags)]
+    (is (= '[int long int long long]
+           (mapv tag ['i 'n '(clojure.core/int n) '(clojure.core/+ i n) '(clojure.core/alength a)])))
+    (is (nil? (tag '(clojure.core/* i j))) "an `int` or a `long`")
+    (is (nil? (tag '(clojure.core/inc i))))
+    (is (= 'long (tag (with-meta '(clojure.core/inc i) {:raster.type/tag 'long}))))
+    (is (effects/stable-integer? '(clojure.core/* (clojure.core/long i) n) tags))
+    (is (effects/stable-integer? '(clojure.core/long x) tags))
+    (doseq [size '[(clojure.core/long number) (clojure.core/long unknown) (clojure.core/long user/n) (clojure.core/long (f n))]]
+      (is (not (effects/stable-integer? size tags)) "it may be another number the next time"))))

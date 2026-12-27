@@ -150,6 +150,16 @@
          (clojure.core/aset ~out1-sym ~idx-sym ~aset-expr1)
          (clojure.core/aset ~out2-sym ~idx-sym ~aset-expr2)))))
 
+(defn- held-carry
+  "The update of a carry, or the carry as a result, at the carrier its symbol
+  is tagged with. Clojure's compiler computes `float` arithmetic in `double`
+  and keeps a `float` loop local as a `double`. The conversion rounds, also to
+  an infinity."
+  [acc-sym update]
+  (if (= 'float (:raster.type/tag (meta acc-sym)))
+    (list 'clojure.core/unchecked-float update)
+    update))
+
 (defmacro reduce
   "Parallel reduction. When compiled (eval'd), expands to a plain
   sequential loop. The compiler pipeline's backend pass uses
@@ -165,8 +175,8 @@
     `(let [~n-sym (int ~bound-expr)]
        (loop [~idx-sym 0 ~acc-sym ~init-expr]
          (if (< ~idx-sym ~n-sym)
-           (recur (inc ~idx-sym) ~body-expr)
-           ~acc-sym)))))
+           (recur (inc ~idx-sym) ~(held-carry acc-sym body-expr))
+           ~(held-carry acc-sym acc-sym))))))
 
 (defmacro product-reduce!
   "Typed segmented product reduction.
@@ -438,7 +448,7 @@
     `(let [~n-sym (int ~bound-expr)]
        (loop [~idx-sym 0 ~acc-sym ~init-expr]
          (if (< ~idx-sym ~n-sym)
-           (let [~acc-sym ~body-expr]
+           (let [~acc-sym ~(held-carry acc-sym body-expr)]
              (clojure.core/aset ~out-sym ~idx-sym ~store-expr)
              (recur (inc ~idx-sym) ~acc-sym))
            ~out-sym)))))
@@ -781,10 +791,10 @@
 
 (deftm scale
   "Scale array x by scalar alpha element-wise, retaining x's element storage type.
-   Scalar arithmetic follows alpha/x's declared types; broadcast materializes each result at T."
+   Scalar arithmetic follows alpha/x's declared types; each result is converted to T."
   (All [T S] [alpha :- S,
             x :- (Array T)] :- (Array T)
-       (broadcast [x] (* alpha x))))
+       (broadcast [x] (n/oftype x (* alpha x)))))
 
 (deftm fill
   "Fill every element of out with val."

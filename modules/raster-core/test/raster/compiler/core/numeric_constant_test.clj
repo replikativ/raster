@@ -1,5 +1,6 @@
 (ns raster.compiler.core.numeric-constant-test
   (:require [clojure.test :refer [deftest is]]
+            [raster.compiler.backend.intrinsics]
             [raster.compiler.core.numeric-constant :as constant]))
 
 (deftest primitive-casts-are-evaluated-not-stripped
@@ -15,6 +16,13 @@
                             'Float/POSITIVE_INFINITY))
   (is (= (Double/doubleToRawLongBits -0.0)
          (Double/doubleToRawLongBits (:value (constant/value '(double -0.0)))))))
+
+(deftest a-declared-conversion-is-a-cast
+  (is (= {:value Float/NEGATIVE_INFINITY} (constant/value '(raster.numeric/to-float java.lang.Double/NEGATIVE_INFINITY))))
+  (is (= {:value (float 0.1)}
+         (constant/value (with-meta '(.invk raster.numeric/to-float_m_double-impl 0.1) {:raster.op/original 'raster.numeric/to-float}))))
+  (is (= {:value 0.5} (constant/value '(raster.numeric/to-double 0.5))))
+  (is (nil? (constant/value '(raster.numeric/to-float x)))))
 
 (deftest no-evidence-for-unknown-or-failing-forms
   (doseq [form ['(int Double/POSITIVE_INFINITY) '(byte 256) '(unknown 0)

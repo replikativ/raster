@@ -13,9 +13,8 @@
   required outcome appears it fails and says so: make the claim a plain
   test of the owner and delete it here."
   (:require [clojure.test :as t :refer [deftest is]]
-            [raster.core :as r :refer [broadcast]]
             [raster.math]
-            [raster.numeric :as n]
+            [raster.numeric]
             [raster.par]
             [raster.compiler.core.closure :as closure]
             [raster.compiler.ir.ordered :as ir]
@@ -250,39 +249,6 @@
     {:finding 8 :claim (str "jvp of " (pr-str e) " at " x)
      :run (slope f/jvp e x) :today {:value :NaN} :required {:value 2.0}}))
 
-;; 9. The inherited routes: the lazy JIT and compile-aot.
-
-(r/deftm halves [xs :- (Array long)] (broadcast [xs] (n/* 0.5 xs)))
-(r/deftm sums (All [T] [xs :- (Array T) ys :- (Array T)] :- (Array T) (broadcast [xs ys] (n/+ xs ys))))
-
-(def ^:private routes
-  {"lazy" (fn [v & _] v)
-   "aot" (fn [v & options] (apply jvm/compile-aot v options))})
-
-(defn- two-carries [route]
-  (in-fresh-namespace
-   '[(deftm two-carries [xs :- (Array double)] :- Double
-       (reduce! [a 0.0 b 0.0] [xs] (n/+ a xs)))]
-   (fn [run] ((route (run '(var two-carries))) (double-array [1 2])))))
-
-(def ^:private inherited
-  (mapcat
-   (fn [[label route]]
-     [{:finding 9 :claim (str label ": a decimal literal over an integer array")
-       :run #((route #'halves) (long-array [1 3]))
-       :today {:value '[longs 0 0]} :required {:value '[doubles 0.5 1.5]}}
-      {:finding 9 :claim (str label ": a second array that is longer")
-       :run #((route #'sums :dtype :double) (double-array [1 2]) (double-array [10 20 30]))
-       :today {:value '[doubles 11.0 22.0]} :required (refused-for :size)}
-      {:finding 9 :claim (str label ": a second array that is shorter")
-       :run #((route #'sums :dtype :double) (double-array [1 2 3]) (double-array [10 20]))
-       :today {:threw 'java.lang.ArrayIndexOutOfBoundsException} :required (refused-for :size)}
-      ;; Refused at the definition or at the call.
-      {:finding 9 :claim (str label ": reduce! with two accumulators and one result")
-       :run #(two-carries route)
-       :today {:value 3.0} :required (refused-for :arity :accumulators)}])
-   routes))
-
 ;; 10. The parameters of the helpers that the JVM backend outlines.
 
 (defn- helper-tags
@@ -309,4 +275,4 @@
                     (and (= '[doubles 7.0] result) (tags 'double) (not (tags 'Object)) (not (tags nil)))))}]))
 
 (deftest open-claims
-  (run! check! (concat redefinition dead-failure names extents at-infinity inherited captures)))
+  (run! check! (concat redefinition dead-failure names extents at-infinity captures)))

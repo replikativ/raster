@@ -3,7 +3,7 @@
    Ensures bytecode optimizations (int loops, branch folding, checkcast skip)
    and dispatch table correctness (BLAS > parametric) are maintained."
   (:require [clojure.test :refer [deftest testing is use-fixtures]]
-            [raster.core :refer [deftm ftm]]
+            [raster.core :refer [deftm ensure-walked-body! ftm]]
             [raster.nn :as nn]
             [raster.linalg.blas :as blas]
             [raster.dl.optim :as optim]
@@ -50,7 +50,7 @@
 (deftest dense-transparent-loops-test
   (testing "dense-into! uses transparent dotimes loops (not opaque BLAS)"
     (let [v (ns-resolve 'raster.nn (symbol "dense-into!_m_doubles_doubles_doubles_doubles"))
-          body (:raster.core/deftm-walked-body (meta v))]
+          body (ensure-walked-body! v)]
       (is (some #(form-contains-name? % "dotimes") body)
           "dense-into! should use dotimes loops")
       (is (not (some #(form-contains-name? % "dgemv") body))
@@ -58,7 +58,7 @@
 
   (testing "dense uses par/pmap + par/reduce SOACs (not dotimes or BLAS)"
     (let [v (ns-resolve 'raster.nn (symbol "dense_m_doubles_doubles_doubles"))
-          body (:raster.core/deftm-walked-body (meta v))]
+          body (ensure-walked-body! v)]
       (is (some #(form-contains-name? % "raster.par/pmap") body)
           "dense should use par/pmap (pure) for SOAC fusion")
       (is (some #(form-contains-name? % "raster.par/reduce") body)

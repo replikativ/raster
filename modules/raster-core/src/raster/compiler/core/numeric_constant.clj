@@ -4,6 +4,17 @@
    yield no evidence; callers must retain or decline them, never erase the conversion."
   (:require [raster.compiler.core.op-descriptor :as descriptor]))
 
+(defn- conversion
+  "[operation carrier operand] of a cast or a declared conversion such as
+  `raster.numeric/to-float`, also of its devirtualized call."
+  [expression]
+  (let [operation (descriptor/semantic-op expression)
+        arguments (descriptor/call-args expression)
+        carrier (or (descriptor/cast-result-tag operation)
+                    ('{:float float :double double} (:conversion (descriptor/get-op-descriptor operation))))]
+    (when (and carrier (= 1 (count arguments)))
+      [operation carrier (first arguments)])))
+
 (defn value
   "Return {:value number} for a supported constant, nil otherwise. Integral casts use
    Clojure's checked source semantics. Floating casts use Raster's canonical IEEE conversion
@@ -31,9 +42,9 @@
         Double/POSITIVE_INFINITY {:value Double/POSITIVE_INFINITY}
         Double/NEGATIVE_INFINITY {:value Double/NEGATIVE_INFINITY}
         nil))
-    (and (seq? expression) (= 2 (count expression)))
-    (when-let [tag (descriptor/cast-result-tag (first expression))]
-      (when-let [operand (value (second expression))]
+    (seq? expression)
+    (when-let [[operation tag operand] (conversion expression)]
+      (when-let [operand (value operand)]
         (let [operand-value (:value operand)]
           ;; `value` is deliberately a proof boundary. Never allow malformed/redefined evidence
           ;; to turn constant discovery into a host ClassCastException during diagnostic builds.
@@ -41,7 +52,7 @@
             (try
               {:value (case tag
                         byte (byte operand-value)
-                        int (if (= :wrap (descriptor/cast-integral-narrowing (first expression)))
+                        int (if (= :wrap (descriptor/cast-integral-narrowing operation))
                               (unchecked-int operand-value)
                               (int operand-value))
                         long (long operand-value)

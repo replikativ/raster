@@ -369,7 +369,9 @@ Slice 1 review (Opus, 2026-12-18) and its fixes:
   `(Array double)`, the lazy JIT returns a `float[]`: core's `broadcast`
   allocates like the first operand, against the declared type. The staged
   program is right, but the routes would disagree. Owed to core; a fold
-  whose carrier differs from its elements is not affected.
+  whose carrier differs from its elements is not affected. Closed by step
+  4d of [package C1a](package_C1a_consolidation.md#step-4-the-typed-program):
+  a map has the carrier of its body on both routes and is staged.
 - **Equal lengths are the contract of the compiled entry.** All array
   operands of one operation share a size, and the entry throws
   `{:reason :size}` otherwise. The lazy JIT iterates over the first
@@ -531,7 +533,9 @@ interleaved forks, load 2 to 6):
   method (older than all of this); CLAUDE.md's 1.5 ms first-call latency
   is stale, measured about 11 ms.
 
-Literal rule in the checked route (2026-12-19):
+Literal rule in the checked route (2026-12-19). Replaced by step 4d of
+[package C1a](package_C1a_consolidation.md#step-4-the-typed-program): the
+importer reads the typed program, and staging has no model of the walker.
 
 - **Done.** `checked/adapt-literals` runs between import and
   `verify-abi`: a literal element below the carriers, a forward pass,

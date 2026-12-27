@@ -165,7 +165,11 @@
         (cond (instance? Long v) (when-not (= (bigdec v) (bigdec (BigDecimal. out))) (stop! :constant-inexact))
               (or (Double/isInfinite out) (not= (zero? v) (zero? out))) (stop! :constant-range))))))
 
-(defn- meeting [kind carrier] (if (and (= :decimal kind) (integral? carrier)) :double carrier))
+(defn- meeting
+  "Where a literal of this kind meets a carrier: neither gets narrower, but a
+  float decides."
+  [kind carrier]
+  (cond (not (integral? carrier)) carrier (= :decimal kind) :double :else :long))
 
 (defn- join [cs] (last (filter (set cs) order)))
 
@@ -186,7 +190,7 @@
   "The kind of trees of these kinds that meet each other."
   [kinds]
   (if-let [typed (seq (remove literal? kinds))]
-    (reduce #(meeting %2 %1) (join typed) kinds)
+    (reduce #(meeting %2 %1) (join typed) (filter literal? kinds))
     (join kinds)))
 
 (defn- as-part [t kind]
@@ -209,11 +213,11 @@
 (defn- names-of [ts] (not-empty (into #{} (mapcat :open) ts)))
 
 (defn- decided!
-  "Stops where a decimal meets nothing but integers and one of ts is open: it
-  is not known yet whether they are double, or float with the open one."
+  "Stops where literals meet nothing but integers at a wider carrier and one of
+  ts is open: it is not known yet whether they do, or meet a float."
   [ts]
-  (let [kinds (map :kind ts), carriers (remove literal? kinds)]
-    (when (and (names-of ts) (seq carriers) (every? integral? carriers) (some #{:decimal} kinds))
+  (let [kinds (map :kind ts), c (join (remove literal? kinds))]
+    (when (and (names-of ts) c (some #(not= c (meeting % c)) (filter literal? kinds)))
       (stop! :unsettled (names-of ts)))))
 
 (declare typed)
@@ -275,11 +279,13 @@
   (let [methods (method-tables table)
         kinds (map :kind [a b])
         c (if (every? literal? kinds) (held (meet kinds)) (join (remove literal? kinds)))
-        mixed? (and (integral? c) (some #{:decimal} kinds))
+        literal (join (filter literal? kinds))
+        met (when (and literal (some (complement literal?) kinds) (not= c (meeting literal c))) (meeting literal c))
+        mixed? (some? met)
         [ps ret f] (or (method-for methods kinds c (when mixed? #{(map #(if (literal? %) (meeting % c) %) kinds)}))
-                       (when mixed? (method-for methods (map #(if (integral? %) :double %) kinds) :double nil))
+                       (when mixed? (method-for methods (map #(if (integral? %) met %) kinds) met nil))
                        (when mixed? (method-for methods kinds c nil))
-                       (stop! (if (some (fn [[ps]] (some identity (map #(and (= :decimal %1) (or mixed? (integral? %2))) kinds ps)))
+                       (stop! (if (some (fn [[ps]] (some identity (map #(and (= :decimal %1) (or (integral? c) (integral? %2))) kinds ps)))
                                         methods)
                                 :decimal-at-integer
                                 :no-method)))
@@ -305,7 +311,7 @@
           (empty? kinds) {:stopped :unsettled :open #{name}}
           (empty? literals) {:kind (join carriers)}
           closed? {:kind (if (seq carriers) (join (cons (held literal) carriers)) literal)}
-          (or (empty? carriers) (and (= :decimal literal) (every? integral? carriers))) {:kind literal :open #{name}}
+          (or (empty? carriers) (not= (join carriers) (meeting literal (join carriers)))) {:kind literal :open #{name}}
           :else {:kind (join carriers)})))
 
 (defn- settled
@@ -372,7 +378,8 @@
   "The tree that has the value of one of `ts`; `run` gives it from their
   runs and the environment."
   [ts run]
-  (when (< 1 (count (distinct (remove literal? (map :kind ts))))) (stop! :branches))
+  (let [typed (distinct (remove literal? (map :kind ts)))]
+    (when-not (or (every? integral? typed) (= 1 (count typed))) (stop! :branches)))
   (let [[kind runs] (together ts)]
     {:kind kind
      :open (when (literal? kind) (names-of ts))
@@ -458,7 +465,7 @@
   [form]
   (walk/postwalk #(if (number? %) (value %) %) form))
 
-(defn- outcome [run]
+(defn outcome [run]
   (reset! events [])
   (let [result (try (value (run))
                     (catch ArithmeticException _ :overflow) (catch IllegalArgumentException _ :overflow)
@@ -528,6 +535,12 @@
 
 (defn- random-tree [seed]
   (let [random (java.util.Random. seed)] (tree random (+ 2 (.nextInt random 3)) '[x y k i])))
+
+(defn decided-programs
+  "The source and the outcome of the random programs that the rule decides."
+  [seeds]
+  (for [seed seeds :let [t (random-tree seed), {:keys [run]} (the-rule t)] :when run]
+    {:form (source t) :expected (outcome #(run (arguments)))}))
 
 (defn- check-programs [seeds change]
   (mapv #(check-program (change (random-tree %)) (even? %)) seeds))

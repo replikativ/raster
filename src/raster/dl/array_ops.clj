@@ -860,7 +860,7 @@
    clamp-bound :- Double n :- Long]
   :- (Array T)
   (broadcast [x]
-             (m/exp (n/min clamp-bound (n/max (- clamp-bound) (* x scale)))))))
+             (n/oftype x (m/exp (n/min clamp-bound (n/max (- clamp-bound) (* x scale))))))))
 (deftm scale-clamp-exp-backward
   "Backward for scale-clamp-exp.
   dx[i] = dy[i] * out[i] * scale * (|x[i]*scale| <= bound ? 1 : 0)"

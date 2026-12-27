@@ -876,7 +876,7 @@
           floating? (contains? #{:float :double} type)]
       (is (= (if floating? :neg :-) (:op expression)))
       (is (= (if floating? 1 2) (count (:arguments expression))))
-      (is (= (when-not floating? :trap) (get-in expression [:options :overflow])))
+      (is (= (case type :long :trap :int :wrap nil) (get-in expression [:options :overflow])))
       (let [kernel (body/make
                     {:id :unary-minus
                      :parameters [(body/->KernelParameter 'a :scalar type [] nil nil :parameter)
@@ -887,12 +887,20 @@
                      :launch (launch/spec {:workgroup-size [1] :group-count [1]})
                      :provenance {:dialect :test} :attributes {}})]
         (doseq [target [:opencl-portable :cuda :hip]]
-          (if (and (not floating?) (= :opencl-portable target))
+          (if (and (= :long type) (= :opencl-portable target))
             (is (thrown-with-msg? clojure.lang.ExceptionInfo #"no portable trapping"
                                  (emit/emit-scalar-kernel "unary_minus" kernel
                                                           {:target-dialect target})))
             (is (string? (emit/emit-scalar-kernel "unary_minus" kernel
                                                 {:target-dialect target})))))))))
+
+(deftest an-operand-wider-than-an-unchecked-int-operation-wraps
+  (let [lower (:lower-region (lowerer))
+        {:keys [operations]} (lower '{:bindings [] :results [(clojure.core/unchecked-add-int a b)]}
+                                    [:int] {} {'a :long 'b :int})
+        [cast sum] (map :expression operations)]
+    (is (= [:int {:rounding :exact :overflow :wrap}] [(:result-type cast) (:options cast)]))
+    (is (= [:+ :wrap] [(:op sum) (get-in sum [:options :overflow])]))))
 
 (deftest integer-prefix-negation-cannot-bypass-the-overflow-contract
   (doseq [type [:byte :int :long]]

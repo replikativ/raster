@@ -76,18 +76,25 @@
       (is (= {:presence :unknown} (fact call)))
       (finally (alter-var-root source (constantly original))))))
 
-(deftest missing-or-mismatched-plain-lineage-abstains
-  (let [{:keys [source call]} (selected #'plain-array)
-        original (meta source)]
-    (try
-      (doseq [metadata [(dissoc original :raster.core/clojure-source-entry)
-                        (assoc-in original [:raster.core/clojure-source-entry :source-root]
-                                  (fn [_] (double-array 0)))
-                        (assoc-in original [:raster.core/clojure-source-entry :source-var]
-                                  #'plain-null)]]
-        (reset-meta! source metadata)
-        (is (= {:presence :unknown} (fact call))))
-      (finally (reset-meta! source original)))))
+(deftest missing-or-mismatched-lineage-of-an-array-method-abstains
+  (let [{:keys [receiver call]} (selected #'plain-array)
+        check (fn [changes]
+                (let [original (meta receiver)]
+                  (is (= {:presence :present :array-tag 'doubles} (fact call)))
+                  (try
+                    (doseq [change changes]
+                      (reset-meta! receiver (change original))
+                      (is (= {:presence :unknown} (fact call))))
+                    (finally (reset-meta! receiver original)))))
+        spec :raster.core/jit-spec
+        lineage [:raster.core/bytecode-emission :source-entry]]
+    (check [#(dissoc % spec)
+            #(assoc-in % [spec :source-body] '[(clojure.core/double-array 0)])
+            #(assoc-in % [spec :mangled-sym] 'typed-null_m_double)])
+    (core/ensure-bytecode-implementation! receiver)
+    (check [#(update-in % (pop lineage) dissoc :source-entry)
+            #(assoc-in % (conj lineage :source-root) (fn [_] (double-array 0)))
+            #(assoc-in % (conj lineage :source-var) #'plain-null)])))
 
 (deftest bare-constructor-proofs-do-not-depend-on-a-mutable-walk-cache
   (let [{:keys [source receiver call]} (selected #'bare-array)]

@@ -71,6 +71,11 @@
                    :group-count (:num-blocks grid)
                    :shared-memory-bytes shared-memory-bytes}})))
 
+(defn- exact-storage?
+  "Whether an accumulator of dtype `accumulator` holds every element of dtype `input`."
+  [input accumulator]
+  (= [:exact :exact] (scalar-conversion/policy input accumulator)))
+
 (defn- validate-scalar-segred!
   "Validate the complete semantic/schedule subset implemented by the portable workgroup tree."
   [segred out-sym array-types]
@@ -152,9 +157,9 @@
                             (contains? #{:single :cross-block} phase)
                             (contains? #{:float :double} output-type)
                             (= output-type (dtype/canon (:result-dtype result-region)))))
-                   (every? #{accumulator-dtype} primary-input-types))
+                   (every? #(exact-storage? % accumulator-dtype) primary-input-types))
       (decline! :uniform-scalar-storage
-                "portable scalar SegRed requires uniform input/accumulator storage and a certified floating terminal region"
+                "portable scalar SegRed requires inputs whose elements the accumulator holds exactly and a certified floating terminal region"
                 {:operation (:id segred) :segred-dtype (:dtype segred)
                  :accumulator-dtype accumulator-dtype :input-dtypes primary-input-types
                  :output-dtype output-type}))
@@ -502,8 +507,8 @@
 (defn lower
   "Lower an eligible scalar SegRed to one verified portable workgroup-tree KernelBody.
 
-  `array-types` and `scalar-types` are authoritative ABI facts. Tensor element storage and the
-   accumulator remain uniform (int32/int64/FP32/FP64). A certified resident singleton used only
+  `array-types` and `scalar-types` are authoritative ABI facts. The accumulator is int32, int64,
+   FP32 or FP64 and holds every tensor element exactly. A certified resident singleton used only
    by the terminal result region retains its own operand dtype. Integral combines retain their
    certified wrapping policy; integral scalar parameters may also participate in index expressions."
   [segred out-sym & {:keys [dtype array-types array-shapes scalar-types coordinate-proof scalar-math]
@@ -531,12 +536,10 @@
         _ (when-not (and (contains? #{:int :long :float :double} (dtype/canon dtype))
                          (integer? workgroup-size) (pos? workgroup-size)
                          (zero? (bit-and workgroup-size (dec workgroup-size)))
-                         (every? #(= (dtype/canon dtype)
-                                     (dtype/canon (array-dtype %)))
-                                 primary-arrays)
+                         (every? #(exact-storage? (array-dtype %) dtype) primary-arrays)
                          (every? #(dtype/known? (dtype/canon (scalar-dtype %))) scalars))
             (decline! :uniform-scalar-storage
-                      "KernelBody scalar reduction requires a static power-of-two workgroup and uniform tensor storage"
+                      "KernelBody scalar reduction requires a static power-of-two workgroup and exactly widening tensor storage"
                       {:segred-id (:id segred) :dtype dtype :bound bound
                        :workgroup-size workgroup-size :arrays arrays :scalars scalars}))
         {:keys [operator identity element numerical-policy]} (scalar-plan segred)

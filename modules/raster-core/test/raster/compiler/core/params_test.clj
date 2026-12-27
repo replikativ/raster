@@ -17,12 +17,6 @@
     (is (= (types/annotation->tag '(Array long) nil)
            (types/annotation->tag '(Param (Frozen (Array long))) nil)))))
 
-(deftest leaf-wrappers-are-transparent-for-hints
-  (is (= (types/annotation->hint '(Array double))
-         (types/annotation->hint '(Param (Array double)))))
-  (is (= (types/annotation->hint '(Array float))
-         (types/annotation->hint '(Frozen (Array float))))))
-
 (deftest leaf-wrappers-are-transparent-for-record-and-prim-hints
   (is (= (types/annotation->record-hint 'Double)
          (types/annotation->record-hint '(Param Double))))

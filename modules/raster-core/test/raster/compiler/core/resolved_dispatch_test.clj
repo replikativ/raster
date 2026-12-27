@@ -2,6 +2,7 @@
   (:require [clojure.test :refer [deftest is]]
             [raster.compiler.core.resolved :as resolved]
             [raster.compiler.core.inference :as inf]
+            [raster.compiler.core.typed-program :as typed-program]
             [raster.core :as core]
             [raster.numeric :as n]))
 
@@ -43,15 +44,15 @@
 
 (def here (the-ns 'raster.compiler.core.resolved-dispatch-test))
 
-(deftest scalar-source-uses-the-same-checker-as-bindings
+(deftest a-source-is-checked-before-it-is-walked
   (let [calls (atom [])
+        check typed-program/check-program
         forms '[(n/* x x) (let [y x] y) (if (< x x) x (n/+ x 1.25))]]
-    (with-redefs [inf/safe-tc-analysis
-                  (fn [_ params anns body scope]
-                    (swap! calls conj [params anns body scope]) nil)]
+    (with-redefs [typed-program/check-program (fn [method] (swap! calls conj method) (check method))]
       (doseq [form forms]
-        (core/jit-walk-with-tc [form] '[x] '[double] '[Double] here))
-      (is (= (mapv #(vector '[x] '[Double] [%] here) forms) @calls)))))
+        (core/jit-walk-with-tc [form] '[x] '[double] '[Double] here 'double))
+      (is (= (mapv #(hash-map :params '[x] :annotations '[Double] :tags '[double] :ret 'double :body [%] :ns here) forms)
+             @calls)))))
 
 (core/deftm offset-product [x :- Double] :- Double
   (n/+ 1.25 (n/* 2.0 x)))
@@ -60,27 +61,6 @@
   (is (= 9.25 (offset-product 4.0)))
   (is (= 8.0 (choose-product 2.0 3.0)))
   (is (= 1.0 (choose-product 5.0 1.0))))
-
-(deftest projection-requires-complete-checked-evidence
-  (let [check #(inf/tc-analyze-deftm-body 'probe '[x b] '[Double Boolean] [%] here)
-        nullable (check '(let [y (if b x nil)] y))
-        shadow (check '(let [y x] (let [y nil] x)))
-        known (check '(let [y (clojure.core/+ x 1.0)] y))]
-    (is (map? nullable))
-    (is (nil? (:ret-tag nullable)))
-    (is (not (contains? (:binding-tags nullable) 'y)))
-    (is (= 'double (:ret-tag shadow)))
-    (is (not (contains? (:binding-tags shadow) 'y)))
-    (is (= {'y 'double} (:binding-tags known)))))
-
-(deftest extension-preserves-checked-call-identities
-  (let [result (inf/check-method-form 'chain '[x] '[Double] '[(n/* (n/+ x x) x)] here)
-        body (get-in result [:checked-ast :methods 0 :body :ret])]
-    (is (nil? (:ex result)))
-    (is (empty? (:type-errors result)))
-    (is (identical? #'n/* (get-in body [:fn :var])))
-    (is (identical? #'n/+ (get-in body [:args 0 :fn :var])))
-    (is (= 'double (inf/checked-node-tag body)))))
 
 (deftest diagnostics-count-walked-calls-without-evaluating-them
   (let [generic '(raster.compiler.core.resolved-dispatch-test/affine-cpu a x b)

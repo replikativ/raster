@@ -246,7 +246,7 @@
                          friend-base (* agent-id n-friends)
       ;; Keep numerical search pure. The compiler represents this as an ordered product Fold;
       ;; queue publication remains a separate typed effect continuation.
-                         best (loop [j (int 0)
+                         best (loop [j 0
                                      best-fi   (int fi)
                                      best-e    cur-e
                                      best-u    cur-u
@@ -256,18 +256,18 @@
                                   (let [fid    (aget friends (+ friend-base j))
                                         alt-fi (aget current-firm fid)]
                                     (if (== alt-fi fi)
-                                      (recur (unchecked-add-int j 1)
+                                      (recur (inc j)
                                              best-fi best-e best-u best-type)
                                       (if (== (aget alive alt-fi) 0)
-                                        (recur (unchecked-add-int j 1)
+                                        (recur (inc j)
                                                best-fi best-e best-u best-type)
                                         (let [af-Y    (double (aget output alt-fi))
                                               af-size (aget firm-size alt-fi)]
                                           (if (<= af-Y 0.0)
-                                            (recur (unchecked-add-int j 1)
+                                            (recur (inc j)
                                                    best-fi best-e best-u best-type)
                                             (if (<= af-size 0)
-                                              (recur (unchecked-add-int j 1)
+                                              (recur (inc j)
                                                      best-fi best-e best-u best-type)
                                               (let [af-te   (double (aget total-effort alt-fi))
                                                     af-wage (/ af-Y (double (inc af-size)))
@@ -279,9 +279,9 @@
                                                                  (* (- 1.0 th) (Math/log af-leis)))
                                                               (* th (Math/log (Math/max 1e-300 af-wage))))]
                                                 (if (> af-u best-u)
-                                                  (recur (unchecked-add-int j 1)
+                                                  (recur (inc j)
                                                          alt-fi af-e af-u (int 1))
-                                                  (recur (unchecked-add-int j 1)
+                                                  (recur (inc j)
                                                          best-fi best-e best-u best-type)))))))))
                                   [best-fi best-e best-u best-type]))
       ;; Compare the selected existing firm with startup, then publish one queue row. Keeping the

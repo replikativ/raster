@@ -4,18 +4,10 @@
   Takes a deftm generic function and produces a devirtualized,
   bytecode-compiled version specialized for a specific element type."
   (:require [clojure.string :as str]
+            [raster.compiler.core.dispatch :as dispatch]
             [raster.compiler.core.types :as types]
+            [raster.compiler.core.util :as util]
             [raster.compiler.core.frontend :as frontend]))
-
-(defonce ^:private definitions
-  ;; Counts the changes of any definition.
-  (atom 0))
-
-(defn definitions-changed!
-  "Invalidate every specialization, also those still being compiled. One can
-  contain the code of any generic it calls."
-  []
-  (locking definitions (swap! definitions inc)))
 
 (def ^:dynamic *specializing*
   "Set of [fn-var tags element-type] triples currently being specialized.
@@ -65,7 +57,7 @@
   "The symbol of an up-to-date specialization of the generic, or nil."
   [fn-var key bindings]
   (let [version (get-in (meta fn-var) [:raster.core/specialized-versions key])]
-    (when (and (= @definitions (:revision version)) (= bindings (:bindings version)))
+    (when (and (= @dispatch/definitions (:revision version)) (= bindings (:bindings version)))
       (:symbol version))))
 
 (defn- call-static
@@ -125,7 +117,8 @@
                   source-body
                   (mapv #(with-meta % nil) method-params)
                   (mapv #(when-not (= % 'Object) %) method-tags)
-                  {:label '<specialize> :source-ns source-ns})]
+                  {:source-ns source-ns :tags method-tags
+                   :ret (:raster.core/return-tag (meta (:mangled-var deftm-source)))})]
 ;; Recursively specialize any deftm calls found in the source
     (let [dependency-calls (atom #{})
           _ (binding [*ns* source-ns]
@@ -170,55 +163,26 @@
                            @dependency-calls)))
       ;; Walk with all dependencies specialized
           walked-body (binding [*ns* source-ns] (frontend/walk-analyzed analyzed type-env))
-      ;; Replace deftm mangled names with specialized names
-          walked-body (if (seq deftm-to-specialized)
-                        (let [replace-deftm
-                              (fn replace-deftm [form]
-                                (cond
-                                  (and (seq? form) (symbol? (first form))
-                                       (get deftm-to-specialized (first form)))
-                                  (cons (get deftm-to-specialized (first form))
-                                        (map replace-deftm (rest form)))
-                                  (seq? form)
-                                  (apply list (map replace-deftm form))
-                                  (vector? form)
-                                  (mapv replace-deftm form)
-                                  :else form))]
-                          (mapv replace-deftm walked-body))
-                        walked-body)
-      ;; Replace calls to bound params with specialized targets
+      ;; Call the specialized methods, and the targets of the bound parameters
+          walked-body (mapv #(util/subst-syms deftm-to-specialized %) walked-body)
           walked-body (if (seq fn-bindings)
                         (binding [*ns* source-ns]
-                          (let [replace-fn-calls
-                                (fn replace-fn-calls [form]
-                                  (cond
-                                ;; fn-bound symbol as call head
-                                    (and (seq? form) (symbol? (first form))
-                                         (get fn-bindings (first form)))
-                                    (let [target-sym (get fn-bindings (first form))
-                                          target-var (resolve target-sym)
-                                          target-spec (when (and target-var
-                                                                 (specializable-var? target-var))
-                                                        (specialize-fn! target-var
-                                                                        {:element-type element-type
-                                                                         :element-class element-class
-                                                                         :ns-obj target-ns}))]
-                                      (cons (or target-spec target-sym)
-                                            (mapv replace-fn-calls (rest form))))
-                                ;; fn-bound symbol in non-head position
-                                    (and (symbol? form) (get fn-bindings form))
-                                    (let [target-sym (get fn-bindings form)
-                                          target-var (resolve target-sym)]
-                                      (if target-var
-                                        (symbol (str (.name (.ns ^clojure.lang.Var target-var)))
-                                                (str (.sym ^clojure.lang.Var target-var)))
-                                        target-sym))
-                                    (seq? form)
-                                    (apply list (mapv replace-fn-calls form))
-                                    (vector? form)
-                                    (mapv replace-fn-calls form)
-                                    :else form))]
-                            (mapv replace-fn-calls walked-body)))
+                          (let [target-value (fn [target]
+                                               (if-let [v (resolve target)] (symbol v) target))
+                                called (fn [target]
+                                         (let [v (resolve target)]
+                                           (or (when (and v (specializable-var? v))
+                                                 (specialize-fn! v {:element-type element-type
+                                                                    :element-class element-class
+                                                                    :ns-obj target-ns}))
+                                               target)))
+                                calls (into {} (map (fn [[param target]] [param (called target)])) fn-bindings)
+                                values (update-vals fn-bindings target-value)
+                                bound-call (fn [form]
+                                             (if (and (seq? form) (contains? calls (first form)))
+                                               (with-meta (cons (calls (first form)) (rest form)) (meta form))
+                                               form))]
+                            (mapv #(util/subst-syms values (util/postwalk-preserving-meta bound-call %)) walked-body)))
                         walked-body)]
   ;; Compile to JVM static method via bytecode generation
       (do (require 'raster.compiler.backend.jvm.bytecode)
@@ -301,13 +265,13 @@
         (when (and tags (not (contains? *specializing* in-progress)))
           (binding [*specializing* (conj *specializing* in-progress)]
             (loop [attempt 0]
-              (let [revision @definitions]
+              (let [revision @dispatch/definitions]
                 (when-let [source (deftm-resolve-source fn-var tags)]
                   (let [{:keys [function metadata]}
                         (compile-specialization source specialized-sym element-type element-class
                                                 target-ns fn-bindings param-hints)]
-                    (or (locking definitions
-                          (when (= revision @definitions)
+                    (or (locking dispatch/definitions
+                          (when (= revision @dispatch/definitions)
                             (alter-meta! (intern target-ns specialized-sym function) merge metadata)
                             (alter-meta! fn-var assoc-in [:raster.core/specialized-versions key]
                                          {:symbol specialized-sym :revision revision :bindings bindings})

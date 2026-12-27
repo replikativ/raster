@@ -24,6 +24,14 @@ Apply the same review to new code and changes inside an extracted namespace.
    and open gates in the review. Apply [§8a](spec_03.md#8a-process) and the
    package gates before declaring a package accepted.
 
+A change of the type checker, dispatch, the JIT, AD or a shared macro also
+runs `bin/check-roots` before its commit. It tests every root namespace, the
+GPU ones included, in about an hour, and compares with the known failures in
+[root_failures.edn](root_failures.edn). That list is part of the commit and
+gives a reason for each group. A test leaves it when it passes; it enters it
+only with a reason that is not this change. Between commits the touched
+namespaces are enough.
+
 ## What the inventory establishes
 
 [ledger_03.tsv](ledger_03.tsv) records proposed destinations for the inherited

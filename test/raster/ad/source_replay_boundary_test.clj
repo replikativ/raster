@@ -158,9 +158,9 @@
     (is (not-any? #(and (seq? %) (= 'clojure.core/identical? (first %)))
                   (tree-seq coll? seq (:walked-body prepared))))))
 
-(deftest unlowered-native-guards-are-explicit-refusals
-  ;; The generated guard is an actual source effect. Until native preflight
-  ;; transports it, target compilation must refuse rather than erase it.
+(deftest a-guard-runs-or-is-refused
+  ;; A generated guard is an effect of the source: a target evaluates it before
+  ;; its kernels or refuses the program, and never erases it.
   (let [data (try (let [compiled (pipeline/compile-aot #'inlined-gradient :target :c :dtype :double)]
                 (when (instance? java.lang.AutoCloseable compiled)
                   (.close ^java.lang.AutoCloseable compiled))
@@ -168,9 +168,13 @@
                  (catch clojure.lang.ExceptionInfo e (ex-data e)))]
     (is (= :unsupported-c-family-ir (:reason data)))
     (is (= "Reverse AD replay input aliases a later write" (:expression data))))
-  (is (= :structured-control-host-continuation
-         (try (pipeline/compile-gpu-program #'explicit-guarded-map :ocl:source-replay-test :dtype :double) nil
-              (catch clojure.lang.ExceptionInfo e (:reason (ex-data e))))))
+  (let [program (pipeline/compile-gpu-program #'explicit-guarded-map :ocl:source-replay-test :dtype :double)
+        [bound :as bounds] (keep :value-fn (:argument-specs (first (:steps program))))
+        ys (double-array 2)]
+    (is (= 1 (count bounds)))
+    (is (= 2 (bound [ys (double-array 2) 2])))
+    (is (= :ad-replayed-array-alias
+           (try (bound [ys ys 2]) (catch clojure.lang.ExceptionInfo e (:reason (ex-data e)))))))
   (let [allocations (atom 0)
         prepared (rev/prepare-value+grad #'replay-then-external-write [0])
         data (with-redefs [gpu/alloc! (fn [& _]

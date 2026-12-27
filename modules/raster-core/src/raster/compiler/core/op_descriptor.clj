@@ -10,7 +10,8 @@
 
   Compiler passes and op libraries should register and query metadata directly
   through this registry."
-  (:require [raster.compiler.support.mangled :as mangled]
+  (:require [clojure.string :as str]
+            [raster.compiler.support.mangled :as mangled]
             [raster.compiler.core.method-entry :as method-entry]
             [raster.compiler.core.dtype :as dtype]
             [raster.compiler.core.types :as types]))
@@ -260,7 +261,9 @@
    ;; root or retained body without registering a manual descriptor.
    (when (and (symbol? op-sym) (namespace op-sym))
      (try
-       (let [v (resolve op-sym)]
+       ;; The implementation of a method is described by the Var of the method.
+       (let [method-name (str/replace (name op-sym) #"-impl$" "")
+             v (resolve (symbol (namespace op-sym) method-name))]
          (if-not (var? v)
            (do (swap! auto-buffer-cache dissoc op-sym) nil)
            (let [root (.getRawRoot ^clojure.lang.Var v)

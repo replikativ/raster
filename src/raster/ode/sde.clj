@@ -62,7 +62,7 @@
                      sigma :- (Array T), dW :- (Array T),
                      dt :- Double, sqrt-dt :- Double] :- (Array T)
                     (broadcast [u mu sigma dW]
-                               (+ u (+ (* mu dt) (* sigma (* sqrt-dt dW)))))))
+                               (n/oftype u (+ u (+ (* mu dt) (* sigma (* sqrt-dt dW))))))))
 
 (deftm fill-gaussian! [arr :- (Array double), rng :- Object] :- (Array double)
   (let [n (alength arr)]
@@ -115,12 +115,12 @@
 (deftm gbm-drift (All [T]
                       [u :- (Array T),
                        mu-val :- Double] :- (Array T)
-                      (broadcast [u] (* mu-val u))))
+                      (broadcast [u] (n/oftype u (* mu-val u)))))
 
 (deftm gbm-diffusion (All [T]
                           [u :- (Array T),
                            sigma-val :- Double] :- (Array T)
-                          (broadcast [u] (* sigma-val u))))
+                          (broadcast [u] (n/oftype u (* sigma-val u)))))
 
 (defn geometric-brownian-motion
   "Create an SDE problem for geometric Brownian motion:

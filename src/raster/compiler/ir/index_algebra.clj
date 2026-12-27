@@ -14,8 +14,119 @@
 
    See .internal/design/index_algebra.md for the derivation."
   (:require [clojure.set :as set]
+            [clojure.string :as str]
             [clojure.walk]
-            [raster.compiler.core.op-descriptor :as descriptor]))
+            [raster.compiler.core.op-descriptor :as descriptor]
+            [raster.compiler.core.types :as types]
+            [raster.compiler.core.util :as util]
+            [raster.compiler.ir.form :as form]
+            [raster.compiler.ir.scalar-range :as scalar-range]
+            [raster.compiler.passes.scalar.effects :as effects]))
+
+(def ^:private quotients
+  '#{quot clojure.core/quot rem clojure.core/rem mod clojure.core/mod})
+
+;; ---------------------------------------------------------------------------------------------
+;; What the algebra may take as an integer of the ring
+
+(defn- carrier [expression]
+  (or (effects/integer-tag expression {})
+      (when (instance? clojure.lang.IObj expression) (types/sym-type-tag expression))))
+
+(defn- ring-operation
+  "`[operator operands]` of an operation that the ring has, else nil."
+  [expression]
+  (let [operation (when (seq? expression) (descriptor/semantic-op expression))
+        [argument :as arguments] (when operation (descriptor/call-args expression))]
+    (cond (empty? arguments) nil
+          (descriptor/increment-op? operation) [:+ [argument 1]]
+          (descriptor/decrement-op? operation) [:- [argument 1]]
+          (descriptor/addition-op? operation) [:+ arguments]
+          (descriptor/multiplication-op? operation) [:* arguments]
+          (descriptor/subtraction-op? operation) [:- (if (next arguments) arguments [0 argument])])))
+
+(defn- narrow?
+  "Whether an operation computes in `int`. The typed program says so on the
+  operation. One without a type is made by the compiler, or is Clojure's, and
+  gives a `long` also over `int` operands."
+  [expression]
+  (or (= 'int (carrier expression))
+      (str/ends-with? (name (descriptor/semantic-op expression)) "-int")))
+
+(declare interval)
+
+(defn- ring-interval
+  "The interval of the numbers that the ring gives for an operation."
+  [[operator operands]]
+  (reduce #(scalar-range/arithmetic operator [%1 %2]) (map interval operands)))
+
+(defn- interval
+  "The interval of an integer expression. A name has every value of its type."
+  [expression]
+  (let [operation (when (seq? expression) (descriptor/semantic-op expression))
+        ring (ring-operation expression)
+        all (scalar-range/for-dtype (if (= 'int (carrier expression)) :int :long))
+        range (cond (integer? expression) {:lower expression :upper expression}
+                    (descriptor/cast-op? operation) (interval (first (descriptor/call-args expression)))
+                    ring (ring-interval ring))]
+    (if (and range (<= (:lower all) (:lower range)) (<= (:upper range) (:upper all))) range all)))
+
+(defn exact?
+  "Whether an operation gives the number that the ring gives. An operation or a
+  cast that wraps has to be proved too small for that. A checked one gives the
+  number or fails; here only one that always fails is refused, and what is lost
+  is the error of an index beyond the type. A conversion of a floating point
+  number is another number."
+  [expression]
+  (let [operation (descriptor/semantic-op expression)
+        ring (ring-operation expression)
+        within? (fn [range type] (boolean (scalar-range/contained-in-dtype? range type)))
+        meets? (fn [range type] (let [all (scalar-range/for-dtype type)]
+                                  (and (<= (:lower range) (:upper all)) (<= (:lower all) (:upper range)))))]
+    (cond (descriptor/cast-op? operation)
+          (let [argument (first (descriptor/call-args expression))
+                target (get '{byte :byte int :int long :long} (descriptor/cast-result-tag operation))]
+            (cond (contains? '#{float double} (carrier argument)) false
+                  (nil? target) true
+                  (= :reject (descriptor/cast-integral-narrowing operation)) (meets? (interval argument) target)
+                  :else (within? (interval argument) target)))
+          ring (if (narrow? expression) (within? (ring-interval ring) :int) (meets? (ring-interval ring) :long))
+          :else true)))
+
+(defn- total?
+  "Whether `expression` is integer arithmetic that has a value for every value
+  of its names, the one that the ring gives. A checked operation counts as such
+  where it is `exact?`."
+  [expression]
+  (let [operation (when (seq? expression) (descriptor/semantic-op expression))
+        [_ divisor :as arguments] (when operation (descriptor/call-args expression))]
+    (cond (not (seq? expression)) (or (integer? expression) (and (symbol? expression) (nil? (namespace expression))))
+          (not-every? total? arguments) false
+          (contains? quotients operation) (and (integer? divisor) (< 0 divisor))
+          (descriptor/cast-op? operation) (and (contains? '#{int long} (descriptor/cast-result-tag operation))
+                                               (exact? expression))
+          :else (and (some? (ring-operation expression)) (exact? expression)))))
+
+(defn- bound-names [expression]
+  (mapcat (fn [form] (when (and (seq? form) (form/let-head? (first form))) (take-nth 2 (second form))))
+          (tree-seq coll? seq expression)))
+
+(defn without-names
+  "Index arithmetic with the expressions of the names that it binds in their
+  place. nil unless each of them is `total?`, so that it may be evaluated any
+  number of times, and each name is bound once and read nowhere outside. The
+  result may hold operations that are not `exact?`."
+  [expression]
+  (if (and (seq? expression) (form/let-head? (first expression)) (= 3 (count expression)))
+    (let [[_ bindings result] expression
+          names (bound-names expression)]
+      (when (and (= (count names) (count (set names))) (not-any? (util/free-syms expression) names))
+        (when-let [meanings (reduce (fn [meanings [symbol init]]
+                                      (let [init (util/subst-syms meanings init)]
+                                        (if (total? init) (assoc meanings symbol init) (reduced nil))))
+                                    {} (partition 2 bindings))]
+          (recur (util/subst-syms meanings result)))))
+    expression))
 
 (defn canonical-arithmetic
   "Project walked numeric dispatch into the exact integer-ring vocabulary used by this algebra.
@@ -23,25 +134,25 @@
    Typed walking deliberately preserves `.invk` calls for executable dispatch.  Index proofs must
    instead compare the retained semantic operator.  Only addition, subtraction, multiplication,
    integral casts, and quotient/remainder are projected; every other operation remains opaque and
-   therefore cannot accidentally strengthen an ownership proof."
+   therefore cannot accidentally strengthen an ownership proof. So does an operation that is not
+   `exact?`: it becomes an `opaque` form, which equals only the same operation."
   [expression]
-  (if (seq? expression)
-    (let [operation (descriptor/semantic-op expression)
-          arguments (mapv canonical-arithmetic (descriptor/call-args expression))
-          canonical (cond
-                      (descriptor/addition-op? operation) 'clojure.core/+
-                      (descriptor/subtraction-op? operation) 'clojure.core/-
-                      (descriptor/multiplication-op? operation) 'clojure.core/*
-                      :else nil)
-          algebra-wrapper? (or (descriptor/cast-op? operation)
-                               (contains? '#{quot clojure.core/quot rem clojure.core/rem
-                                             mod clojure.core/mod}
-                                          operation))]
-      (cond
-        canonical (with-meta (list* canonical arguments) (meta expression))
-        algebra-wrapper? (with-meta (list* (first expression) arguments) (meta expression))
-        :else expression))
-    expression))
+  (let [expression (or (without-names expression) expression)]
+    (if (seq? expression)
+      (let [operation (descriptor/semantic-op expression)
+            arguments (mapv canonical-arithmetic (descriptor/call-args expression))
+            canonical (cond
+                        (descriptor/addition-op? operation) 'clojure.core/+
+                        (descriptor/subtraction-op? operation) 'clojure.core/-
+                        (descriptor/multiplication-op? operation) 'clojure.core/*
+                        :else nil)
+            algebra-wrapper? (or (descriptor/cast-op? operation) (contains? quotients operation))]
+        (cond
+          (not (exact? expression)) (list `opaque expression)
+          canonical (with-meta (list* canonical arguments) (meta expression))
+          algebra-wrapper? (with-meta (list* (first expression) arguments) (meta expression))
+          :else expression))
+      expression)))
 
 ;; ---------------------------------------------------------------------------------------------
 ;; Monomials over symbolic extents
@@ -49,7 +160,8 @@
 (defn- strip-cast
   [expression]
   (if (and (seq? expression) (= 2 (count expression))
-           (contains? '#{long int clojure.core/long clojure.core/int} (first expression)))
+           (contains? '#{long int clojure.core/long clojure.core/int} (first expression))
+           (exact? expression))
     (recur (second expression))
     expression))
 
@@ -86,7 +198,7 @@
 
       (integer? expression) (when (<= 0 expression) {:const (long expression) :factors []})
       (symbol? expression) {:const 1 :factors [expression]}
-      (and (seq? expression) (contains? '#{* clojure.core/*} (first expression)))
+      (and (seq? expression) (contains? '#{* clojure.core/*} (first expression)) (exact? expression))
       (reduce (fn [product operand]
                 (when-let [m (monomial operand)]
                   (when product
@@ -208,10 +320,12 @@
    quotient digit radix `E/d`, and `x` stops being a leaf only then (a lone `quot` or `rem` is a
    lossy projection, so `x` stays a leaf and a store using only the projection is incomplete).
    A scalar `(quot e c)` local becomes an opaque factor with the fact `c·factor ≤ e`. Locals
-   that are products or sums are substituted into later expressions; any other local stays an
-   unresolved symbol that `index-form` refuses."
+   that are products, sums or names of another value are substituted into later expressions; any
+   other local stays an unresolved symbol that `index-form` refuses."
   [index extent locals]
-  (let [initial {:quantities {index {:extent nil :raw extent}}
+  (let [extent (canonical-arithmetic extent)
+        locals (mapv #(update % :init canonical-arithmetic) locals)
+        initial {:quantities {index {:extent nil :raw extent}}
                  :digits {index {:radix nil :order 0}}
                  :leaves #{index}
                  :parents {}
@@ -288,10 +402,11 @@
                  (update :quot-facts conj {:factor id :times divisor :le bound}))
              state)
 
-           ;; an affine or product local (`per-row = heads*hdim2`, `base = t*width + h`):
-           ;; substitute it into later expressions
-           (and (seq? init)
-                (contains? '#{* + clojure.core/* clojure.core/+} (first init)))
+           ;; an affine or product local (`per-row = heads*hdim2`, `base = t*width + h`) or
+           ;; another name of a value (`width = (int n)`): substitute it into later expressions
+           (or (symbol? init) (integer? init)
+               (and (seq? init)
+                    (contains? '#{* + clojure.core/* clojure.core/+} (first init))))
            (assoc-in state [:substitutions id]
                      (clojure.walk/postwalk-replace (:substitutions state) init))
 
@@ -348,6 +463,9 @@
                              {:terms {expression {:const 1 :factors []}} :const 0}
                              ;; a free symbolic scalar is a symbolic constant offset
                              {:terms {} :const 0 :symbolic [expression]})
+      (and (seq? expression) (contains? '#{* + clojure.core/* clojure.core/+} (first expression))
+           (not (exact? expression)))
+      nil
       (and (seq? expression) (contains? '#{+ clojure.core/+} (first expression)))
       (reduce (fn [sum operand]
                 (when-let [a (affine operand digit-set)]
@@ -422,7 +540,7 @@
         (complete-digits (digits index extent locals) index)
         ;; a loop extent is a radix: an extent monomial over resolved, digit-free factors
         invariant-extent (fn [form]
-                           (let [m (monomial (->> (strip-cast form)
+                           (let [m (monomial (->> (strip-cast (canonical-arithmetic form))
                                                   (clojure.walk/postwalk-replace substitutions)
                                                   (clojure.walk/postwalk strip-cast)
                                                   (clojure.walk/postwalk-replace quot-expressions)))
@@ -446,7 +564,7 @@
         digits (merge digits loop-digits)
         leaves (into leaves (keys loop-digits))
         digit-set (set (keys digits))
-        expression (clojure.walk/postwalk-replace substitutions (strip-cast expression))
+        expression (clojure.walk/postwalk-replace substitutions (strip-cast (canonical-arithmetic expression)))
         ;; every local the index references must have become a digit or been substituted:
         ;; an unresolved local (a subtraction, a load, a cast of a float) is not invariant
         resolved (set/union digit-set (set (keys substitutions)))

@@ -366,6 +366,34 @@
     (when-let [source-ns (find-ns (symbol (namespace callee)))]
       (.findInternedVar ^clojure.lang.Namespace source-ns (symbol (name callee))))))
 
+(defn- registered-definition
+  "The live registration of the method `source-op`, a mangled function of the
+   generic `operation`: its entry, source Var and implementation Var. The entry
+   must still hold the roots of both."
+  [operation source-op argument-count]
+  (let [generic (retained-global-var operation)
+        source (retained-global-var source-op)
+        implementation-op (some-> source-op (str "-impl") symbol)
+        receiver (retained-global-var implementation-op)
+        table (:raster.core/dispatch-table (meta generic))]
+    (when (and table source receiver (bound? source) (bound? receiver))
+      (some
+       (fn [{:keys [tags mangled-ns typed-impl target-fn] :as entry}]
+         (let [metadata (meta source)
+               params (:raster.core/deftm-params metadata)]
+           (when (and (= source-op (symbol (str mangled-ns) (str (types/mangle (symbol (name operation)) tags))))
+                      (some? typed-impl)
+                      (identical? typed-impl (var-get receiver))
+                      (identical? target-fn (var-get source))
+                      (= tags (:raster.core/deftm-tags metadata))
+                      (= argument-count (count params) (count tags)))
+             {:entry entry :operation operation :implementation-op implementation-op
+              :source-var source :generic-var generic :receiver-var receiver :parameters params :tags tags
+              :return-tag (:raster.core/return-tag metadata)
+              :source-body (:raster.core/deftm-source-body metadata)
+              :walked-body (:raster.core/deftm-walked-body metadata)})))
+       (get @table argument-count)))))
+
 (defn selected-definition
   "Project the live registered definition of an already selected typed call.
    This is correspondence evidence, not a purity, type-inference or result
@@ -373,40 +401,31 @@
    Both the receiver and its delegated source root must still match registration.
    Unresolved/generic calls and legacy mutable-Var entries have no projection."
   [operation implementation-op argument-count]
-  (let [generic (retained-global-var operation)
-        receiver (retained-global-var implementation-op)
-        table (:raster.core/dispatch-table (meta generic))]
-    (when (and generic receiver table)
-      (some
-       (fn [{:keys [tags mangled-ns typed-impl target-fn] :as entry}]
-         (when (and (some? typed-impl) (not (var? typed-impl))
-                    (identical? typed-impl @receiver))
-           (let [source-name (types/mangle (symbol (name operation)) tags)
-                 source (when mangled-ns (retained-global-var (symbol (str mangled-ns) (str source-name))))
-                 source-meta (meta source)
-                 params (:raster.core/deftm-params source-meta)]
-             (when (and source
-                        (= implementation-op (symbol (str mangled-ns) (str source-name "-impl")))
-                        (identical? target-fn @source)
-                        (= tags (:raster.core/deftm-tags source-meta))
-                        (= argument-count (count params) (count tags)))
-               {:entry entry :operation operation :implementation-op implementation-op
-                :source-var source :generic-var generic :receiver-var receiver :parameters params :tags tags
-                :return-tag (:raster.core/return-tag source-meta)
-                :source-body (:raster.core/deftm-source-body source-meta)
-                :walked-body (:raster.core/deftm-walked-body source-meta)}))))
-       (get @table argument-count)))))
+  (let [implementation (str implementation-op)]
+    (when (and (symbol? implementation-op) (.endsWith implementation "-impl"))
+      (registered-definition operation (symbol (subs implementation 0 (- (count implementation) 5)))
+                             argument-count))))
 
-(declare direct-selected-definition)
+(defn direct-selected-definition
+  "Correspondence for an already selected plain call of a mangled function,
+   which goes to the implementation of the same method. The generic must have
+   its producer-owned root and table, since the call may have been selected
+   through it. This selects no overload, executes nothing and does not infer
+   presence or argument types."
+  [operation source-op argument-count]
+  (let [generic (retained-global-var operation)
+        {:keys [var table root]} (:raster.core/dispatch-owner (meta generic))]
+    (when (and generic (identical? generic var)
+               (identical? table (:raster.core/dispatch-table (meta generic)))
+               (bound? generic) (identical? (var-get generic) root))
+      (registered-definition operation source-op argument-count))))
 
 (defn capture-source-entry
   "Capture ORIGINAL inputs at the actual compiler producer, before publication.
    This owner-private lineage is not a portable certificate or a type registry.
    Mutable walked metadata/cache output are deliberately not source identity.
-   A plain Clojure producer may additionally freeze its exact compiled body.
    Nil means the supplied plan does not correspond to this retained definition."
-  [source-var {:keys [params tags annotations source-body source-ns typed-interface return-tag
-                     clojure-body]}]
+  [source-var {:keys [params tags annotations source-body source-ns typed-interface return-tag]}]
   (when (and (var? source-var) (bound? source-var)
              (instance? clojure.lang.Namespace source-ns))
     (let [{:keys [value metadata]} (var-snapshot source-var)]
@@ -419,11 +438,10 @@
                  (= return-tag (or (:raster.core/return-tag metadata) 'Object))
                  (some? source-body)
                  (identical? source-body (:raster.core/deftm-source-body metadata))
-                 (or (some? typed-interface) (vector? clojure-body)))
-        (cond-> {:source-var source-var :source-root value :source-name (:name metadata)
-                 :params params :tags tags :annotations annotations :source-body source-body
-                 :source-ns source-ns :typed-interface typed-interface :return-tag return-tag}
-          (vector? clojure-body) (assoc :clojure-body clojure-body))))))
+                 (some? typed-interface))
+        {:source-var source-var :source-root value :source-name (:name metadata)
+         :params params :tags tags :annotations annotations :source-body source-body
+         :source-ns source-ns :typed-interface typed-interface :return-tag return-tag}))))
 
 (defn source-entry-current?
   "Validate historical source-entry lineage, not a fresh proof around old code.
@@ -461,11 +479,10 @@
     (when *emission-inputs*
       (when-let [initial (select! operation implementation-op argument-count)]
         (doseq [[v lookup] [[(:generic-var initial) operation]
-                            [(:receiver-var initial) implementation-op]
+                            [(:receiver-var initial) (:implementation-op initial)]
                             [(:source-var initial)
                              (symbol (str (:ns (meta (:source-var initial))))
-                                     (str (:name (meta (:source-var initial)))))]]
-                :when v]
+                                     (str (:name (meta (:source-var initial)))))]]]
           (observe-definition-input! v (:ns (meta v)) lookup))
         (let [definition (select! operation implementation-op argument-count)]
           (assert-definition-inputs-current! @*emission-inputs*)
@@ -571,38 +588,30 @@
 
 (defn selected-definition-body
   "Historical body for an already observed selected definition, never current
-   walked metadata. Typed methods retain actual receiver/emission correspondence.
-   Plain deftm declarations freeze the exact Clojure body at their producer.
+   walked metadata: the source of a method that is not compiled yet, and else
+   the body its implementation was emitted from.
    Missing historical evidence abstains without compiling or invoking anything."
-  [{:keys [source-var receiver-var operation implementation-op parameters] :as definition}]
+  [{:keys [source-var operation implementation-op parameters] :as definition}]
   (when (and *emission-inputs* definition)
-    (let [projection (when receiver-var
-                       (selected-source-entry-carriers operation implementation-op
-                                                       (count parameters) source-var))
-          lineage (if receiver-var
-                    (:source-entry projection)
-                    (:raster.core/clojure-source-entry (meta source-var)))
+    (let [{lineage :source-entry :keys [pending-source? emission]}
+          (selected-source-entry-carriers operation implementation-op (count parameters) source-var)
           body (when (and (identical? source-var (:source-var lineage))
                           (identical? (:source-body definition) (:source-body lineage))
                           (source-entry-current? lineage))
-                 (if receiver-var
-                   (if (:pending-source? projection)
-                     (:source-body lineage)
-                     (get-in projection [:emission :body]))
-                   (:clojure-body lineage)))]
+                 (if pending-source? (:source-body lineage) (:body emission)))]
       (when (seq body)
         (assert-definition-inputs-current! @*emission-inputs*)
         {:body body :parameters (:params lineage) :tags (:tags lineage)
          :source-var source-var :source-ns (:source-ns lineage)
-         :pending-source? (boolean (:pending-source? projection))
-         :dependency-snapshots (get-in projection [:emission :dependency-snapshots])}))))
+         :pending-source? (boolean pending-source?)
+         :dependency-snapshots (:dependency-snapshots emission)}))))
 
 (defn observed-body-operation
   "Resolve a nonlexical call only with the selected body's lookup authority.
    Pending source may observe current resolution before its eventual compilation.
    An already compiled body needs its ORIGINAL lookup edge; a current namespace
    mapping cannot certify old code. Retain accepted historical inputs in the new
-   artifact's existing owner. Missing legacy or plain-Clojure edges abstain."
+   artifact's existing owner. Missing legacy edges abstain."
   [{:keys [source-ns pending-source? dependency-snapshots]} operation locals]
   (when (and *emission-inputs* (instance? clojure.lang.Namespace source-ns)
              (symbol? operation) (not (special-symbol? operation))
@@ -624,37 +633,6 @@
                            (get-in @*emission-inputs* [:definition-proofs v :metadata])
                            (:metadata historical))]
             (symbol (str (ns-name (:ns metadata))) (str (:name metadata)))))))))
-
-(defn direct-selected-definition
-  "Correspondence for an already selected plain mangled function call.
-   The dispatcher and table must have their producer-owned identity; the exact
-   registered invocation target must still occupy the mangled Var. This selects
-   no overload, executes nothing and does not infer presence or argument types."
-  [operation implementation-op argument-count]
-  (let [generic (retained-global-var operation)
-        source (retained-global-var implementation-op)
-        table (:raster.core/dispatch-table (meta generic))
-        owner (:raster.core/dispatch-owner (meta generic))]
-    (when (and generic source table
-               (identical? generic (:var owner))
-               (identical? table (:table owner))
-               (bound? generic) (identical? (var-get generic) (:root owner)))
-      (some
-       (fn [{:keys [tags mangled-ns target-fn typed-target-fn] :as entry}]
-         (let [name (types/mangle (symbol (name operation)) tags)
-               metadata (meta source)
-               parameters (:raster.core/deftm-params metadata)]
-           (when (and (= implementation-op (symbol (str mangled-ns) (str name)))
-                      (or (nil? typed-target-fn) (identical? target-fn typed-target-fn))
-                      (bound? source) (identical? target-fn (var-get source))
-                      (= tags (:raster.core/deftm-tags metadata))
-                      (= argument-count (count parameters) (count tags)))
-             {:entry entry :operation operation :implementation-op implementation-op
-              :source-var source :generic-var generic :parameters parameters :tags tags
-              :return-tag (:raster.core/return-tag metadata)
-              :source-body (:raster.core/deftm-source-body metadata)
-              :walked-body (:raster.core/deftm-walked-body metadata)})))
-       (get @table argument-count)))))
 
 (def ^:dynamic *compilation-classloader*
   "When bound, ALL defineClass calls during BC compilation use this DCL.

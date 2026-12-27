@@ -131,6 +131,7 @@ compiler	raster.compiler.passes.parallel.segstencil-body	246	1	1795	89
 compiler	raster.compiler.passes.parallel.typed-soac-initialization	243	2	473	297	
 compiler	raster.compiler.coverage	242	0	262	370	
 compiler	raster.runtime.hardware-catalogue	240				support
+compiler	raster.compiler.passes.scalar.length-checks	298	1	80	0	
 compiler	raster.analysis.memory	226				support
 compiler	raster.ad.tangent	219	5	2390	170	reverse AD (may become raster-ad)
 compiler	raster.compiler.ad.flatten	214	2	625	0	

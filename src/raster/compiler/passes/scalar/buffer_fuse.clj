@@ -15,6 +15,14 @@
     (or (descriptor/alloc-op? head)
         (some-> (descriptor/resolve-buffer-semantics head) first :allocates?))))
 
+(defn- states-its-length?
+  "Whether a call that only makes an array has its length as an argument."
+  [{[_ size] :constructor}]
+  (loop [size size]
+    (if (and (seq? size) (descriptor/cast-op? (descriptor/semantic-op size)))
+      (recur (second size))
+      (symbol? size))))
+
 (defn- can-reuse-arg?
   "Check if arg-sym's buffer can be reused at binding-idx.
   Uses the pre-computed memory analysis which includes escape analysis
@@ -84,6 +92,8 @@
                                       (call-args init)))]
               (if-let [[entry _base-op] resolved]
                 (if (and (:allocates? entry)
+                         ;; `(zeros-like a n)` already is an allocation of `n` elements.
+                         (not (and (descriptor/alloc-op? head) (states-its-length? (:direct-allocation entry))))
                          (or (not (:auto-detected? entry))
                              (and (= (count (:parameters entry)) (count (call-args init))
                                      (count (:parameter-tags entry)))

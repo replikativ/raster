@@ -19,7 +19,7 @@
             [typed.cljc.checker.utils :as u]
             [typed.cljc.checker.var-env :as var-env]
             [raster.compiler.core.literal-rule :as rule]
-            [raster.compiler.core.typed-annotations]
+            [raster.compiler.core.tc-extensions]
             [raster.compiler.core.typed-calls :as calls]
             [raster.compiler.core.typed-carries :as carries]
             [raster.compiler.core.typed-expansion :as expansion]

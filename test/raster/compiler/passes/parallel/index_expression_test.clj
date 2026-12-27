@@ -1,5 +1,5 @@
 (ns raster.compiler.passes.parallel.index-expression-test
-  (:require [clojure.test :refer [deftest is]]
+  (:require [clojure.test :refer [are deftest is]]
             [raster.compiler.ir.kernel-body :as body]
             [raster.compiler.ir.kernel-launch :as launch]
             [raster.compiler.ir.index-expression :as index-expression]))
@@ -73,3 +73,40 @@
     (is (not (index-expression/requires-scalar-evaluation?
               (list 'clojure.core/int
                     (with-meta '(clojure.core/rem i 4) {:raster.type/tag 'long})))))))
+
+(deftest a-name-inside-an-index-stands-for-its-expression
+  (is (= (body/expression :add (body/expression :mul 'i 'width) 'j)
+         (index-expression/lower '(let* [n (int width) row (clojure.core/* i (long n))]
+                                    (clojure.core/+ row j))
+                                 '#{i j width} fail!))))
+
+(def ^:private square
+  "The square of an `int` n, which wraps."
+  (with-meta '(clojure.core/* (clojure.core/int n) (clojure.core/int n)) {:raster.type/tag 'int}))
+
+(deftest an-index-with-a-name-that-may-fail
+  (doseq [index ['(let* [unused (clojure.core/quot 1 0)] i)
+                 '(let* [unused (throw (ex-info "x" {}))] i)
+                 '(let* [i (clojure.core/quot i 2)] i)
+                 '(let* [k (clojure.core/int 4294967296)] k)
+                 '(let* [k (clojure.core/int (clojure.core/+ 2147483647 1))] i)
+                 '(let* [n (clojure.core/int 65536) k (clojure.core/int (clojure.core/* (long n) (long n)))] i)
+                 '(let* [k (clojure.core/* (clojure.core/* 2147483647 2147483647) 3)] i)
+                 '(let* [k 4294967296] (clojure.core/int k))
+                 '(let* [k (clojure.core/unchecked-inc-int (clojure.core/int 2147483647))] (clojure.core/+ 2147483648 (long k)))
+                 (list 'let* '[n (clojure.core/int 65536)] (list 'long square))
+                 (list 'let* ['n '(clojure.core/int 65536)
+                              'stride (with-meta '(clojure.core/* n n) {:raster.type/tag 'int})]
+                       '(clojure.core/* i (long stride)))]]
+    (is (= :index-expression
+           (try (index-expression/lower index '#{i} fail!)
+                (catch clojure.lang.ExceptionInfo e (:reason (ex-data e))))))))
+
+(deftest a-wrapping-index-is-computed-in-its-own-width
+  (are [index needed?] (= needed? (index-expression/requires-scalar-evaluation? index))
+    (list 'let* '[n (clojure.core/int 65536)] (list 'long square)) true
+    (list 'let* '[n (clojure.core/int 256)] (list 'long square)) false
+    '(let* [n (clojure.core/int 65536)] (clojure.core/* (clojure.core/int n) (clojure.core/int n))) false
+    '(clojure.core/unchecked-int i) true
+    '(clojure.core/unchecked-int 7) false
+    '(clojure.core/+ (clojure.core/* i width) (clojure.core/int j)) false))

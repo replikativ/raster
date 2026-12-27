@@ -102,6 +102,7 @@
 
       :else
       (case operation
+        throw (throw (evaluate-expression source-ns environment (first arguments)))
         if (let [[predicate consequent alternate] arguments]
              (evaluate-expression source-ns environment
                                   (if (evaluate-expression source-ns environment predicate)
@@ -131,11 +132,14 @@
   "Interpret one proven-pure scalar expression in `environment`.
 
    Symbols name typed region operands/locals. Calls are dispatched by their retained semantic
-   identity; unknown or effectful expressions fail loudly."
+   identity; unknown or effectful expressions fail loudly. A written `throw` throws."
   [source-ns environment expression]
   (let [source-ns (namespace-object source-ns)]
     (cond
-      (or (number? expression) (boolean? expression) (nil? expression)) expression
+      (or (number? expression) (boolean? expression) (nil? expression)
+          (string? expression) (keyword? expression)) expression
+      (vector? expression) (mapv #(evaluate-expression source-ns environment %) expression)
+      (map? expression) (update-vals expression #(evaluate-expression source-ns environment %))
       (symbol? expression)
       (if (contains? environment expression)
         (get environment expression)
@@ -145,7 +149,8 @@
                  {:symbol expression :available (set (keys environment))})))
       (seq? expression)
       (do
-        (when-not (= :pure (effects/analyze-effect expression))
+        ;; A `throw` is the way out of a pure expression; its argument is checked.
+        (when-not (or (= 'throw (first expression)) (= :pure (effects/analyze-effect expression)))
           (fail! :typed-scalar-effect "JVM scalar backend only executes proven-pure expressions"
                  {:expression expression :effect (effects/analyze-effect expression)}))
         (invoke-operation source-ns expression environment))

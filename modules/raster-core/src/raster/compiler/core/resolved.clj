@@ -13,15 +13,11 @@
 
 (defn- slot? [x] (and (integer? x) (not (neg? x))))
 
-(defn scalar-literal?
-  "The self-evaluating scalar subset shared with the source frontend."
+(defn constant?
+  "The self-evaluating scalars: a literal of the source, or one at a float or
+  int carrier."
   [x]
-  (or (nil? x) (boolean? x) (instance? Long x) (instance? Double x)))
-
-(defn- constant?
-  "A literal of the source, or one materialized at a float or int carrier."
-  [x]
-  (or (scalar-literal? x) (instance? Float x) (instance? Integer x)))
+  (or (nil? x) (boolean? x) (instance? Long x) (instance? Double x) (instance? Float x) (instance? Integer x)))
 
 (defn validate!
   "Check every branch before executing any operation. No user predicates

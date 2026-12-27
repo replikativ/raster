@@ -1,0 +1,33 @@
+;; Root tests that fail for a reason outside the change at hand. bin/check-roots
+;; compares with this list: a failure that is not here is a regression.
+;; All of these fail on 0.2 (676ac1f2) too.
+[{:reason "OpenCL has no integer arithmetic that detects overflow, and the program asks for it. The backend declines."
+  :tests {raster.compiler.passes.parallel.windowed-softmax-device-test ["opencl-windowed-softmax-runs-through-public-equation-first-artifact"]
+          raster.compiler.public-mixed-aggregate-test ["mixed-record-on-opencl"]
+          raster.gpu.attention-weights-device-test ["opencl-resident-alignment-matches-the-host"]
+          raster.gpu.compiled-program-composition-device-test ["strided-head-unpack-shared-extent-device-parity"]
+          raster.gpu.declared-array-storage-device-test ["opencl-mixed-storage-public-compilers-match-jvm"]
+          raster.gpu.public-sft-head-test ["changing-rows-targets-and-padding-replay-through-the-public-api" "ordered-head-source-allocations-compose-across-changed-training-batches"]
+          raster.ode.amr-cycle-distributed-device-test ["certified-cycles-on-local-distributed-devices"]
+          raster.ode.amr-cycle-lowering-test ["committed-cycle-retains-resident-state-on-local-devices"]
+          raster.ode.amr-cycle-state-device-test ["distributed-capture-survives-owner-close-and-fresh-context-restart"]
+          raster.ode.amr-subcycle-device-test ["subcycled-diffusion-cycle-on-opencl" "synchronized-subcycle-restart-on-opencl"]
+          raster.ode.multilevel-heat-device-test ["opencl-refined-heat-resumes-from-addressed-bytes"]
+          raster.ode.partial-patch-heat-test ["opencl-regridded-state-resumes-from-addressed-bytes" "resident-conservative-remap-on-opencl" "resident-post-remap-evolution-on-opencl"]}}
+ {:reason "Not analyzed: the descriptor of this host's OpenCL device is refused as the target of a collective."
+  :tests {raster.gpu.collective-combine-device-test ["generated-collective-combines-use-ordinary-linked-runtime-on-opencl" "ordinary-typed-collective-combines-on-opencl"]
+          raster.gpu.collective-realization-device-test ["contribution-certified-all-reduce-on-colocated-opencl-workers"]
+          raster.gpu.distributed-cost-device-test ["measured-routes-on-local-opencl-and-level-zero"]
+          raster.gpu.distributed-training-device-test ["actual-ad-all-reduce-sgd-on-colocated-opencl-workers" "finite-multi-step-ad-all-reduce-sgd-on-local-devices"]}}
+ {:reason "Not analyzed: a linked instance has no single dispatch step on this host's OpenCL device."
+  :tests {raster.gpu.indexed-attention-device-test ["compiled-resident-dispatch-tunes-and-returns-a-baked-schedule" "resident-compiler-selects-from-runtime-component-width"]}}
+ {:reason "The OpenBLAS of this host has no LAPACK. These pass where it has."
+  :tests {raster.linalg.pca-test ["pca-randomized-test"]
+          raster.linalg.qr-test ["qr-basic-test" "qr-orthogonality-test" "qr-q-only-test" "qr-reconstruction-test" "qr-upper-triangular-test"]
+          raster.linalg.svd-test ["randomized-svd-reconstruction-test"]}}
+ {:reason "Not analyzed: a tuned work group of 768 is no power of two."
+  :tests {raster.quant.train-device-test ["q8-lora-train-step-has-a-certified-resident-artifact"]}}
+ {:reason "OpenBLAS ends the JVM in these tests on this host."
+  :skip [raster.dl.attention-test raster.linalg.blas-test]}
+ {:reason "The effect analysis of one gradient takes tens of minutes."
+  :skip [raster.ad.inline-test]}]

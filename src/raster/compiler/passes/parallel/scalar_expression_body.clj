@@ -1227,15 +1227,22 @@
                                                  (dtype/canon
                                                   (or (source-type (first arguments) :int env) :int))))
                                              source-result-type)
-                              lowered (mapv #(cast-lowered
-                                              (lower % operand-type env)
-                                              operand-type expression)
+                              overflow-policy (intrinsics/source-overflow-policy semantic-operation)
+                              ;; An operand wider than the operation wraps like its result.
+                              lowered (mapv #(let [source (or (authoritative-source-type % env)
+                                                              operand-type)
+                                                   wide? (and (= :wrap overflow-policy)
+                                                              (= [:long :int] [source operand-type]))]
+                                               (cast-lowered
+                                                (lower % (if wide? source operand-type) env)
+                                                operand-type expression (when wide? :wrap)))
                                             arguments)
                               result-type (if comparison? :predicate source-result-type)
                               ;; Typed source arithmetic has a semantic overflow contract: normal
-                              ;; Clojure integral arithmetic is checked, while the explicitly
-                              ;; `unchecked-*` forms wrap.  Retain that distinction in KernelBody
-                              ;; rather than leaving a C-family emitter to choose signed overflow.
+                              ;; Clojure `long` arithmetic is checked, while that of two `int`
+                              ;; values and the explicitly `unchecked-*` forms wrap.  Retain that
+                              ;; distinction in KernelBody rather than leaving a C-family emitter
+                              ;; to choose signed overflow.
                               integral-arithmetic?
                               (and (contains? #{:byte :int :long} operand-type)
                                    (contains? #{:+ :- :*} operator))
@@ -1243,10 +1250,10 @@
                               proven-range (when integral-arithmetic?
                                              (scalar-range/arithmetic operator operand-ranges))
                               overflow (when integral-arithmetic?
-                                         (or (intrinsics/source-overflow-policy semantic-operation)
+                                         (or overflow-policy
                                              (when (scalar-range/contained-in-dtype? proven-range operand-type)
                                                :no-overflow)
-                                             :trap))
+                                             (if (= :long operand-type) :trap :wrap)))
                               options (cond-> {} overflow (assoc :overflow overflow)
                                                (= :no-overflow overflow)
                                                (assoc :proof (assoc proven-range

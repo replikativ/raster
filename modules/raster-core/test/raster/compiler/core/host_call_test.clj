@@ -1,7 +1,9 @@
 (ns raster.compiler.core.host-call-test
   (:require [clojure.test :refer [deftest is testing]]
             [raster.core]
-            [raster.compiler.core.inference :as inf]))
+            [typed.cljc.analyzer.ast :as ast]
+            [raster.compiler.core.typed-calls :as typed-calls]
+            [raster.compiler.core.typed-program :as typed-program]))
 
 (deftest typed-host-signatures
   (doseq [[ann body parameter result]
@@ -15,12 +17,10 @@
             [Long (Math/sqrt (double x)) double double]
             [Long (Math/abs (inc x)) long long]]]
     (testing (str ann " " body)
-      (let [r (inf/check-method-form 'probe '[x] [ann] [body] *ns*)
-            call (get-in r [:checked-ast :methods 0 :body :ret])]
-        (is (nil? (:ex r)))
-        (is (empty? (:type-errors r)))
-        (is (= :static-call (:op call)))
-        (is (true? (:validated? call)))
-        (is (= result (inf/checked-node-tag call)))
-        (is (= (repeat (count (rest body)) (str parameter))
-               (map #(some-> % :tag .getName) (:args call))))))))
+      (let [{:keys [ast] :as program} (typed-program/check-program {:params '[x] :annotations [ann] :body [body] :ns 'user})
+            {:keys [definition tags]} (some ::typed-calls/call (tree-seq (comp seq ast/children) ast/children ast))]
+        (is (= {:tag result} (:result program)))
+        (is (= [] (:failures program)))
+        (is (= (repeat (count (rest body)) parameter) tags))
+        (is (= (map str tags) (map #(.getName ^Class %) (.getParameterTypes ^java.lang.reflect.Method definition))))
+        (is (= (str result) (.getName (.getReturnType ^java.lang.reflect.Method definition))))))))

@@ -61,6 +61,9 @@
    ['[x :- Float] '(let [f (ftm [y :- Float] :- Float (n/+ y 0.1))] (f (n/* 2 x))) [(float 2)]]
    ['[x :- Double] '(letfn [(g [^double u] (n/* 2 u))] (n/+ 1.0 x)) [1.0] `fn]
    ['[x :- Double] '(let [m {:a x :b [x 1]} [u v] (:b m)] (n/+ x (count m))) [1.0]]
+   ['[x :- Float y :- Double] '(let [[a b n] [(n/* 2 x) y (count "ab")]] (n/+ (n/to-double a) (n/* b n))) [(float 2) 3.0]]
+   ['[x :- Float y :- Double] '(let [sums (loop [i 0 s 0.0 t 0.0] (if (< i 3) (recur (inc i) (n/+ s x) (n/+ t y)) [s t]))]
+                                 (n/* (nth sums 1) (nth sums 0))) [(float 2) 3.0]]
    ['[xs :- (Array double)] '(n/+ 1 (reduce! [a 0.0] [xs] (n/+ a (n/* 0.5 xs)))) [(double-array [1 2])] `deftm]
    ['[xs :- (Array float)] '(ra/aget (broadcast [xs] (n/* 0.5 xs)) 1) [(float-array [1 2])] `deftm]
    ['[xs :- (Array float)] '(ra/aget (scan [a 0.0] [xs] (n/+ a xs)) 1) [(float-array [1 2])] `deftm]
@@ -83,11 +86,11 @@
     (is (every? nodes/unknown? (map type-named '[o a b])))
     (is (= Float (resolve (:the-class (type-named 'c))))))
   (testing "anything Clojure returns is told apart by a test"
-    (is (= '{:tag int} (:result (check '[xs :- (Array double)] '(let [f (first (vec xs))] (if (string? f) (.length f) 0)))))))
+    (is (= '{:tag long} (:result (check '[xs :- (Array double)] '(let [f (first (vec xs))] (if (string? f) (.length f) 0)))))))
   (testing "a test says as much where it does not hold"
     (are [out form] (= out (:result (check '[xs :- (Array double)] (list 'let '[f (first (vec xs))] form))))
-      '{:tag int} '(if (not (string? f)) 0 (.length f))
-      '{:tag int} '(if (instance? String f) (.length f) 0)
+      '{:tag long} '(if (not (string? f)) 0 (.length f))
+      '{:tag long} '(if (instance? String f) (.length f) 0)
       '{:unknown :field} '(if (not (string? f)) (.length f) 0)
       '{:unknown :type} '(let [p (string? f)] f)))
   (testing "an unknown part does not vanish from a union"
@@ -176,6 +179,16 @@
       (is (= '{:tag byte} (:result program)))
       (is (instance? Byte (run-with `fn '[b :- Byte] (typed-source/source program) [(byte 3)]))))))
 
+(deftest a-part-of-a-vector-has-its-own-type
+  (are [form result] (= result (:result (check '[x :- Float y :- Double k :- Long c :- Boolean] form)))
+    '(nth [x y] 0) '{:tag float}
+    '(let [[a b] [x y]] b) '{:tag double}
+    '(let [[a [b c]] [x [k y]]] b) '{:tag long}
+    '(let [sums (loop [i 0 s 0.0] (if (< i 3) (recur (inc i) (n/+ s y)) [s x]))] (nth sums 1)) '{:tag float}
+    '(nth [0.5 x] 0) '{:tag double}
+    '(nth [x x] k) '{:tag float})
+  (is (:unknown (:result (check '[x :- Float y :- Double k :- Long] '(nth [x y] k))))))
+
 (deftest parts-stay-where-they-were
   (is (= ["one" 2 "one"]
          (run-with `fn '[x :- Float]
@@ -216,6 +229,19 @@
              (members java.lang.reflect.Constructor))))
     (testing "the call keeps the operation of the source"
       (is (= '[half 2.0] (some (fn [{f :fn [arg] :args}] (when (= 'half (:form f)) [(:form f) (:val arg)])) (nodes-of program)))))))
+
+(deftest an-inline-call-holds-what-it-stands-for
+  (let [{:keys [kind-of] :as program} (check '[x :- Double] '(+ x (n/+ 1 2)))
+        {passed :args ::typed-calls/keys [expansion]} (some #(when (::typed-calls/expansion %) %) (nodes-of program))
+        {:keys [params body]} expansion
+        {:keys [args] :as sum} (:ret body body)]
+    (is (= [:local ::nodes/convert] (map :op passed)))
+    (testing "over its operands as they are passed"
+      (is (= params (map :name args)))
+      (is (= '[{:tag double} {:tag double}] (map kind-of args))))
+    (testing "host arithmetic names the member that takes just these carriers"
+      (is (= (.getMethod clojure.lang.Numbers "add" (into-array Class [Double/TYPE Double/TYPE]))
+             (:definition (::typed-calls/call sum)))))))
 
 (deftest a-dynamic-call-says-so
   (let [called (calls (check '[o :- Object x :- Float] '(do (n/+ o x) (o 1) (.foo o) (hash o))))]
@@ -306,6 +332,19 @@
   (with-redefs [var-env/lookup-Var-nofail (fn [& _] (throw (ex-info "broken" {:reason :raster/bug})))]
     (is (thrown-with-msg? clojure.lang.ExceptionInfo #"broken" (check '[o :- Object] '(untyped o))))))
 
+;; ---- annotations of Vars -------------------------------------------
+
+(t/ann ^:no-check any-function t/Any)
+(def any-function (fn [x] x))
+
+(deftest a-var-annotated-any-may-be-called
+  (is (= [[] {:unknown :undeclared}]
+         ((juxt :failures :result) (check '[x :- Double] '(any-function x))))))
+
+(deftest annotations-hold-whatever-was-loaded-before
+  (are [class form] (= {:tag class} (:result (check '[xs :- (Array double)] form)))
+    'clojure.lang.IPersistentCollection '(persistent! (conj! (transient []) 1))))
+
 ;; ---- loops ---------------------------------------------------------
 
 (deftest what-a-test-tells-is-part-of-what-a-loop-is-checked-with
@@ -319,7 +358,7 @@
                                                               (recur f (loop [j 0 l 0]
                                                                          (if (< j 2) (recur (inc j) (if p (.length f) l)) l)))
                                                               r)))))))
-    '{:tag int} '(string? f)
+    '{:tag long} '(string? f)
     '{:unknown :field} '(if (nil? a) (string? f) (zero? k))))
 
 (deftest a-loop-with-many-carries-settles

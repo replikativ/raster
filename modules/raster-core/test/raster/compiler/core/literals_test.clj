@@ -274,7 +274,7 @@
     '[a :- Float b :- Double] '(Math/max a b) '{:tag double}
     '[s :- String] '(.length s) '{:tag int}
     '[s :- String] '(.charAt s 0) '{:tag char}
-    '[s :- String] '(n/* 2 (count s)) '{:tag int}))
+    '[s :- String] '(n/* 2 (count s)) '{:tag long}))
 
 (deftest accumulators-of-a-declared-type
   (is (= '(par/product-reduce! [out] [[s 0.0 :double]] [[j 2]] i 3 [d (n/* f2.0 (ra/aget xs i))]
@@ -795,10 +795,22 @@
     (is (= [:inline-expansion :beside-unknown] (source x '(n/+ (add-ten-narrowed x) 0.1))))
     (is (= '{:tag double} (:result (convert-in xy nil '[(add-ten y)])))))
   (is (= '{:tag float} (:result (convert-in x nil '[(squared x)]))))
-  (testing "integers stay where a typed one is"
-    (is (= '(n/+ i i-1) (source '[i :- Integer] '(n/+ i -1))))
-    (is (= [:constant-inexact] (source '[i :- Integer] '(n/+ i 2147483648))))
-    (is (= [:constant-inexact] (source '[i :- Integer] '(n/+ i -2147483649)))))
+  (testing "an integer beside an int makes both long, but is an int where one is declared"
+    (are [form result] (= [result []] ((juxt :result :undecided) (convert-in '[i :- Integer k :- Long is :- (Array int)] nil [form])))
+      '(n/+ i -1) '{:tag long}
+      '(n/+ i 2147483648) '{:tag long}
+      '(+ i 1) '{:tag long}
+      '(inc i) '{:tag long}
+      '(unchecked-inc-int i) '{:tag int}
+      '(n/* i i) '{:tag int}
+      '(* (alength is) (count is)) '{:tag long}
+      '(if (< k 1) i 0) '{:tag long}
+      '(if (< k 1) i k) '{:tag long}
+      '(loop [j 0 best 0] (if (< j 9) (recur (inc j) (if (n/< i best) best i)) best)) '{:tag long}
+      '(ra/aget is 1) '{:tag int}
+      '(loop [j i] (if (< j 9) (recur (inc j)) j)) '{:tag long}
+      '(loop [j 0 sum 0] (if (< j 9) (recur (inc j) (n/+ sum (ra/aget is j))) sum)) '{:tag long})
+    (is (= [:constant-inexact] (source '[is :- (Array int)] '(ra/aset is 0 2147483648)))))
   (testing "the sign of zero"
     (is (= '(n/* x f-0.0) (source x '(n/* x -0.0))))
     (is (= Integer/MIN_VALUE (Float/floatToIntBits (second (ffirst (list (run x '(n/* x -0.0) one)))))))))

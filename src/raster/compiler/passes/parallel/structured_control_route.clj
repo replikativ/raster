@@ -326,6 +326,35 @@
             required' (set/union required dependencies)]
         (if (= required required') required (recur required'))))))
 
+(defn- throws?
+  "Whether `expression` has a written `throw`."
+  [expression]
+  (contains? (:flags (effects/descriptor expression)) :throws))
+
+(defn- name-checked-lengths
+  "`parallel-program` with the lengths that a check reads as bindings before it:
+   a scalar of the invocation reads scalars and no arrays."
+  [parallel-program]
+  (let [[head bindings & body] (:source parallel-program)
+        occupied (into #{} (filter symbol?) (tree-seq coll? seq (:source parallel-program)))
+        names (remove occupied (map #(symbol (str "rstr_checked_length_" %)) (range)))
+        named (fn [[names pairs] [symbol expression]]
+                (let [lengths (when (throws? expression)
+                                (distinct (filter invocation-source/shape-projection-source
+                                                  (tree-seq coll? seq expression))))
+                      by-length (zipmap lengths (map #(with-meta % {:raster.type/tag 'int}) names))]
+                  [(drop (count lengths) names)
+                   (-> pairs
+                       (into (map (juxt by-length identity)) lengths)
+                       (conj [symbol (if (seq lengths)
+                                       (util/postwalk-preserving-meta #(get by-length % %) expression)
+                                       expression)]))]))
+        pairs (second (reduce named [names []] (partition 2 bindings)))]
+    (cond-> parallel-program
+      (not= (count bindings) (* 2 (count pairs)))
+      (assoc :source (with-meta (list* head (with-meta (into [] cat pairs) (meta bindings)) body)
+                       (meta (:source parallel-program)))))))
+
 (defn- invocation-prefix
   [parallel-program public-parameters prefix-values]
   (let [source (:source parallel-program)]
@@ -364,7 +393,8 @@
                 program-values)
           roots (set/difference (set/union (set (:inputs parallel-program)) shape-roots)
                                 (set public-parameters))
-          required (required-prefix-symbols candidates roots)
+          checks (into #{} (keep (fn [[symbol expression]] (when (throws? expression) symbol))) candidates)
+          required (required-prefix-symbols candidates (into roots checks))
           bindings (filterv (comp required first) candidates)
           produced (set (map first bindings))
           missing (set/difference roots produced)]
@@ -782,8 +812,9 @@
                              (assoc :dialect :typed-parallel)
                              validate-typed-program!)
         public-parameters (vec (or public-parameters active-params))
-        parallel-program (hoist-host-invocation-equations parallel-program
-                                                         (set public-parameters))
+        parallel-program (-> parallel-program
+                             name-checked-lengths
+                             (hoist-host-invocation-equations (set public-parameters)))
         _ (when-not (seq public-parameters)
             (fail! :structured-control-public-parameters
                    "loop-free equation-first promotion requires ordered public parameters" {}))

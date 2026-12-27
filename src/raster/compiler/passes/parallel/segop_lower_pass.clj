@@ -508,7 +508,8 @@
     ;; not parallel work; unknown/effectful host code remains outside the packet boundary.
     (and (contains? #{:int :long}
                     (declared-scalar-type! result (get (:scalar-types opts) result) (:dtype opts)))
-         (= :pure (effects/analyze-effect source)))
+         (= :pure (effects/analyze-effect source))
+         (not (contains? (:flags (effects/descriptor source)) :throws)))
     (singleton-packet result source opts used 'scalar)
     :else (reduction-packet result source opts used)))
 

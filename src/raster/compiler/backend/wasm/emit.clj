@@ -571,7 +571,7 @@
 (defn- strip-int-cast
   "Strip (long …)/(int …) wrappers to reach the underlying expression."
   [x]
-  (if (and (seq? x) (#{'long 'int} (first x))) (recur (second x)) x))
+  (if (and (seq? x) (#{'long 'int} (descriptor/cast-result-tag (first x)))) (recur (second x)) x))
 
 (defn- aget-call
   "Normalize an aget call to [arr index], handling BOTH the direct
@@ -806,8 +806,7 @@
 (defn- simd-index-ok?
   "Array index is exactly the loop var (optionally wrapped in a long/int cast)."
   [i-sym idx]
-  (or (= idx i-sym)
-      (and (seq? idx) (#{'long 'int} (first idx)) (= (second idx) i-sym))))
+  (= i-sym (strip-int-cast idx)))
 
 (defn- simd-pure?
   "node is an elementwise-pure value: aget@i, arith of pure, scalar literal, or a
@@ -944,7 +943,7 @@
                (seq? ifform) (= 4 (count ifform)) (= 'if (first ifform)))
       (let [isym (first bindvec)
             init (second bindvec)
-            zero? (or (= init 0) (and (seq? init) (#{'int 'long} (first init)) (= 0 (second init))))
+            zero? (= 0 (strip-int-cast init))
             [_ cnd then els] ifform]
         (when (and zero? (symbol? isym)
                    (seq? cnd) (symbol? (first cnd)) (= "<" (name (first cnd))) (= isym (second cnd))

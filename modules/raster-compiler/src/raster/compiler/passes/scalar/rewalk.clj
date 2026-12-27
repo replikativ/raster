@@ -2,7 +2,7 @@
   "PE+CSE fixpoint plus re-walk pass.
 
   Cleans up flattened scalar code via PE+CSE, then re-runs the walker
-  with TC type inference to devirtualize scalar arithmetic back into
+  to devirtualize scalar arithmetic back into
   .invk calls. Used after AD inlining in the gradient/training pipelines."
   (:require [raster.compiler.passes.scalar.cse :as cse]
             [raster.compiler.passes.scalar.pe :as pe]
@@ -69,15 +69,9 @@
           _ (when-not (:source-ns opts)
               (binding [*out* *err*]
                 (println "WARNING: pe-rewalk invoked without :source-ns — deftm calls will not devirtualize")))
-          ;; TC binding tags: run TC once on the post-AD form for systematic
-          ;; type inference of all let bindings.
-          tc-binding-tags (inf/tc-infer-binding-tags param-env optimized)
           rewalked (walker/walk-body optimized
                                     (cond-> {:type-env type-env}
-                                      (:source-ns opts) (assoc :source-ns (:source-ns opts))
-                                      (seq tc-binding-tags) (assoc :tc-binding-tags tc-binding-tags)
-                                      ;; AOT monomorphization dtype → contextual literal typing (B)
-                                      (#{:float :double} current-dtype) (assoc :element-dtype current-dtype)))
+                                      (:source-ns opts) (assoc :source-ns (:source-ns opts))))
           orig-bindings (when (form/binding-form? form)
                           (count (partition 2 (second form))))
           final-bindings (when (form/binding-form? rewalked)

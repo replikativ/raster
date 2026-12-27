@@ -13,43 +13,29 @@
   - Testable: handlers can be unit-tested with synthetic contexts
   - Extensible: new form types can be added via defmethod"
   (:require [raster.compiler.core.callee-identity :as callee-identity]
+            [raster.compiler.core.dispatch :as dispatch]
             [raster.compiler.core.op-descriptor :as descriptor]
             [raster.compiler.core.dtype :as dtype]
             [raster.compiler.core.util :as util]
             [clojure.string :as str]
             [raster.compiler.core.types :as types]
             [raster.compiler.core.inference :as inf]
+            [raster.compiler.core.literal-rule :as rule]
+            [raster.compiler.core.typed-macros :as macros]
             [raster.compiler.ir.form :as form]
             [raster.compiler.ir.contract :as contract]
             [raster.compiler.core.macroexpand :as mex]))
 
-;; Signature-derived result typing lives in dispatch (with the parametric
-;; registry + substitute-type-var). dispatch → specialize → walker, so the
-;; walker cannot statically require dispatch; resolve lazily (cached) like
-;; inference.clj does for parametric-registry.
-(def ^:private signature-result-tag-fn
-  (delay (requiring-resolve 'raster.compiler.core.dispatch/signature-result-tag)))
-
-(defn- signature-result-tag
-  "Signature-derived result tag (dispatch/signature-result-tag), or nil when the
-   op has no unifiable (All [T]) signature. Callers fall back to the facet."
-  [op arg-tags]
-  (when-let [f @signature-result-tag-fn] (f op arg-tags)))
-
-(defn- warn-boxed-dispatch?
-  "Check if *warn-on-boxed-dispatch* is bound and true."
-  []
-  (when-let [v (resolve 'raster.core/*warn-on-boxed-dispatch*)]
-    @v))
-
-(defn- boxed-dispatch-warning
-  "Emit a boxed-dispatch warning, similar to Clojure's reflection warning."
-  [fn-sym form reason]
-  (let [m (meta form)]
-    (binding [*out* *err*]
-      (println (str "Boxed dispatch call to `" fn-sym "`"
-                    (when (:file m) (str " (" (:file m) ":" (:line m) ")"))
-                    " — " reason)))))
+(defn warn-undecided
+  "Warn like `dispatch/warn-boxed-call` of a form whose literals the typed program
+  leaves as they are written."
+  [{:keys [reason form op operands]}]
+  (when (dispatch/warn-on-boxed-dispatch?)
+    (let [{:keys [file line]} (meta form)]
+      (binding [*out* *err* *print-length* 8 *print-level* 4]
+        (println (str "Undecided literal in `" (pr-str (or op form)) "`"
+                      (when file (str " (" file ":" line ")"))
+                      " — " (name reason) ", operands " (pr-str operands)))))))
 
 ;; ================================================================
 ;; Type Context
@@ -57,8 +43,7 @@
 ;; The walker tracks type information in a unified type-env:
 ;;   {sym → {:tag dispatch-tag          ;; e.g. 'double, 'doubles, 'DP5Cache
 ;;           :fn-info {:iface-name ...} ;; for (Fn [...]) typed functions
-;;           :element dispatch-tag      ;; element type for Object[] parametric
-;;           :tc-type tc-form}}         ;; TypedClojure type (optional)
+;;           :element dispatch-tag}}    ;; element type for Object[] parametric
 ;;
 ;; This replaces the previous 5 separate env maps (env, fn-env,
 ;; element-env, fn-ret-env, tc-env). Each symbol has one type-record
@@ -73,25 +58,20 @@
 (defn make-ctx
   "Create a walker type context with unified type-env.
   type-env: {symbol → {:tag dispatch-tag, :fn-info map?, :element dispatch-tag?}}
-  tc-binding-tags: {symbol → dispatch-tag} pre-computed by TC (optional)
+  bindings: the kinds of the bindings of a checked source (`frontend/analyze-source`)
   NOTE: type-env entries are processed through ctx-assoc-type to ensure
   fn-info auto-derivation for IFn__ tagged parameters."
-  [{:keys [type-env source-ns tc-binding-tags element-dtype]
+  [{:keys [type-env source-ns bindings]
     :or {type-env {} source-ns *ns*}}]
   ;; Build the context by adding each type-env entry through ctx-assoc-type,
   ;; which auto-derives fn-info from IFn__ tags (fixing the ODE fn-param bug).
-  ;; :element-dtype is the dtype keyword (:float/:double) this body is being
-  ;; MONOMORPHIZED to (from a parametric T binding or an AOT :dtype directive),
-  ;; or nil for a polymorphic generic-definition walk. Contextual literal typing
-  ;; reads it so an untyped floating literal adopts the element dtype.
   (reduce-kv (fn [ctx sym record]
                (ctx-assoc-type ctx sym (:tag record)
                                (:fn-info record)
                                (:element record)))
              {:type-env  {}
               :source-ns source-ns
-              :tc-binding-tags (or tc-binding-tags {})
-              :element-dtype element-dtype}
+              :bindings bindings}
              type-env))
 
 (defn ctx-assoc-type
@@ -129,6 +109,29 @@
          (vary-meta assoc :raster.type/fn-info {:iface-name tag})
          element (vary-meta assoc :raster.type/element element)))
      sym)))
+
+(defn- checked-record
+  "What the typed program says of the binding of a name: its :tag, and the
+  :fn-info of a function. nil where it gives the name no type."
+  [ctx sym]
+  (let [{:keys [tag arities] :as kind} (get (:bindings ctx) (:raster.type/binding (meta sym)))
+        tag (cond (rule/held-carrier kind) (rule/held-carrier kind)
+                  (= 'void tag) nil
+                  ;; An array of references, whose class name is its tag there.
+                  (and tag (str/starts-with? (name tag) "[")) 'objects
+                  :else tag)]
+    (when tag
+      (cond-> {:tag tag}
+        (types/fn-type-tag? tag) (assoc :fn-info (cond-> {:iface-name tag}
+                                                   (:ret (first arities)) (assoc :ret-tag (:ret (first arities)))))))))
+
+(defn- unmarked
+  "A form whose names have no marks of their bindings, which hold for the walk
+  of the checked source."
+  [form]
+  (if (symbol? form)
+    (vary-meta form dissoc :raster.type/binding)
+    (mex/walk-preserving-meta unmarked identity form)))
 
 (defn ctx-get-tag
   "Get the dispatch tag for a symbol.
@@ -197,7 +200,7 @@
     (and (seq? form) (#{`fn 'fn 'fn*} (first form)))
     :fn
 
-    (and (seq? form) (= 'ftm (first form)))
+    (and (seq? form) (contains? '#{ftm raster.core/ftm} (first form)))
     :ftm
 
     ;; Parallel ops — resolve namespace aliases (par/reduce → raster.par/reduce)
@@ -294,7 +297,7 @@
                resolved (if (and (symbol? head) (namespace head))
                           (resolve-aliased-symbol head (:source-ns ctx))
                           head)]
-           (inf/typed-macro? resolved)))
+           (macros/typed-macro? resolved)))
     :typed-macro
 
     ;; deftm generic call (devirtualization target)
@@ -310,7 +313,7 @@
     :deftm-call
 
     ;; dotimes
-    (and (seq? form) (= 'dotimes (first form)))
+    (and (seq? form) (contains? '#{dotimes clojure.core/dotimes} (first form)))
     :dotimes
 
     ;; Array op with known type — auto-hint for JVM primitive arrays only.
@@ -363,6 +366,10 @@
     (and (seq? form) (#{'letfn 'letfn*} (first form)))
     :letfn
 
+    ;; (. target member args...) — a member is no expression
+    (and (seq? form) (= '. (first form)))
+    :dot
+
     ;; case — walk test expr and result exprs but not dispatch constants.
     ;; Match by name: `case` is a macro, so inlining/qualification can yield
     ;; `clojure.core/case`; treating that as a generic call would walk (and
@@ -411,6 +418,59 @@
               resolved))
           sym))
       (catch Exception _ sym))))
+
+(defn- value-tag
+  "The tag of a walked form, nil where it is not known."
+  [form type-env]
+  (cond (symbol? form) (or (:raster.type/tag (meta form)) (inf/type-env-tag type-env form))
+        (seq? form) (:raster.type/tag (meta form))
+        :else (inf/literal-tag form)))
+
+(defn- branch-results
+  "The forms that can give a walked `if`, `case` or `try` its value."
+  [[head & args]]
+  (case head
+    if (if (= 2 (count args)) [nil] (rest args))
+    case (let [clauses (rest args)]
+           (cond-> (map second (partition 2 clauses)) (odd? (count clauses)) (concat [(last clauses)])))
+    case* (let [[_ _ _ default arms] args] (cons default (map second (vals arms))))
+    try (let [clause? #(and (seq? %) (contains? '#{catch finally} (first %)))]
+          (cons (last (take-while (complement clause?) args))
+                (map last (filter #(and (seq? %) (= 'catch (first %))) args))))))
+
+(defn- derived-tag
+  "The tag of a walked list that brings none: its value is no number for the
+  checker, or a later pass made it. It is that of the callee or of the parts."
+  [[head & args :as form] {:keys [type-env source-ns]}]
+  (let [local? (contains? type-env head)
+        op (when-not local? (or (:raster.op/original (meta form)) (when (qualified-symbol? head) head)))]
+    (cond
+      local? nil
+      ;; The result follows from the operands and not from the callee, whose
+      ;; declared result can be a type variable.
+      (and op (descriptor/result-type-rule op))
+      (let [operands (if (= '.invk head) (rest args) args)
+            tags (map #(value-tag % type-env) operands)]
+        (or (dispatch/signature-result-tag op tags)
+            (when (and (= :element-of-first-arg (descriptor/result-type-rule op)) (symbol? (first operands)))
+              (inf/type-env-element type-env (first operands)))
+            (descriptor/result-tag op tags)))
+      (= '.invk head) (:raster.type/ret-tag (meta (first args)))
+      (descriptor/aget-op? head) (inf/infer-aget-type form type-env)
+      (descriptor/cast-op? head) (descriptor/cast-result-tag head)
+      (contains? types/primitive-info head) head
+      (contains? '#{if case case* try} head)
+      (let [values (remove #(and (seq? %) (contains? '#{recur throw} (first %))) (branch-results form))
+            tags (map #(value-tag % type-env) values)]
+        (when (and (seq tags) (apply = tags)) (first tags)))
+      (= 'do head) (value-tag (last args) type-env)
+      (or (form/let-head? head) (form/loop-head? head))
+      (let [result (last args)]
+        (if-let [[bound] (last (filter #(= result (first %)) (partition 2 (first args))))]
+          (:raster.type/tag (meta bound))
+          (value-tag result type-env)))
+      (qualified-symbol? head)
+      (binding [*ns* (the-ns source-ns)] (inf/infer-rewritten-tag form nil type-env)))))
 
 (defn walk
   "Walk a source form with type context. Returns the walked form.
@@ -479,179 +539,9 @@
               (vary-meta result assoc :tag field-tag :raster.type/tag field-tag)
               result)
             result)]
-      ;; Stamp return type on .invk calls and primitive casts.
-      ;; Propagates the return type from impl-sym metadata onto the call form,
-      ;; so downstream passes and GPU codegen can query (:raster.type/tag (meta expr)).
-      ;; Stripped before reify emission in ftm to avoid 64KB bytecode limit.
-      ;; Re-derive even when a tag is already present: on the specialization
-      ;; REWALK, forms arrive carrying the GENERIC phase's tags (e.g. a loop
-      ;; form tagged double whose accumulator was narrowed to float) — a
-      ;; preserved stale tag diverges from the re-stamped binding symbols and
-      ;; miscompiles any backend that trusts form tags. Each arm below only
-      ;; overwrites when it can derive a value; underivable forms keep their
-      ;; existing tag (par-form out-tags etc. are stamped by their own handlers
-      ;; and don't match these heads).
-      (if (and (seq? result)
-               (instance? clojure.lang.IObj result))
-        (let [head (first result)
-              type-env (:type-env ctx)
-              ;; Tag of an already-walked sub-form (bottom-up: inner forms are
-              ;; walked+stamped before their parent).
-              walked-tag (fn [w]
-                           (cond
-                             (seq? w)    (or (:raster.type/tag (meta w))
-                                             (inf/infer-rewritten-tag w nil type-env))
-                             (symbol? w) (or (:raster.type/tag (meta w))
-                                             (inf/type-env-tag type-env w))
-                             :else       (inf/literal-tag w)))]
-          (cond
-            ;; :result-type facet — an op whose result tag derives from its ARG types
-            ;; via a registry rule (oftype → the REF's ELEMENT type: float at :float,
-            ;; double at :double). The impl's ret-tag is the generic T, so the plain
-            ;; .invk arm below can't supply it — stamp from the first arg's env type
-            ;; (incl. the :element key for parametric array refs) so oftype-seeded
-            ;; scalars (a reduction's neg-inf/zero seed, an attention scale) are typed.
-            ;; Without it, a downstream `(- score mx)` / `(* exp inv)` can't
-            ;; devirtualize on the composed/inlined re-walk → a bare raster.numeric
-            ;; op that pass-late-cleanup rejects on GPU. Register new ops in
-            ;; op-descriptor (:result-type), not here.
-            (and (= '.invk head)
-                 (some? (descriptor/result-type-rule (:raster.op/original (meta result))))
-                 (symbol? (nth result 2 nil)))
-            (let [op   (:raster.op/original (meta result))
-                  rule (descriptor/result-type-rule op)
-                  ref  (nth result 2)
-                  ;; .invk = (.invk impl arg0 arg1 …) — the op args start at idx 2.
-                  arg-tags (map walked-tag (drop 2 result))
-                  et   (or (signature-result-tag op arg-tags)  ; signature first
-                           (when (= :element-of-first-arg rule)
-                             (get-in type-env [ref :element]))     ; parametric array ref → element
-                           (descriptor/result-tag op [(get-in type-env [ref :tag])]))]
-              (if et (vary-meta result assoc :raster.type/tag et) result))
-            ;; .invk — read ret-tag from impl-sym metadata
-            (and (= '.invk head) (symbol? (second result)))
-            (if-let [ret-tag (:raster.type/ret-tag (meta (second result)))]
-              (vary-meta result assoc :raster.type/tag ret-tag)
-              result)
-            ;; Kept-symbolic op with a :result-type facet — an op that does NOT
-            ;; devirtualize to .invk (residual-add, grad-acc: they lower via SOAC
-            ;; fusion / stay a nil-safe host defn) but whose result tag still derives
-            ;; from its ARG tags via the registry (:same-as-first-arg for
-            ;; residual-add, :first-typed-arg for grad-acc). The .invk arms above
-            ;; can't reach these (no impl-sym / ret-tag), so without this arm the
-            ;; result stays untagged and the reverse-AD fan-out reroute (which gates
-            ;; on an :array sym-tag) can't fire. Register new ops in op-descriptor
-            ;; (:result-type), not here.
-            (and (symbol? head) (namespace head)
-                 (some? (descriptor/result-type-rule head)))
-            (let [arg-tags (map walked-tag (rest result))
-                  rt (or (signature-result-tag head arg-tags)  ; signature first
-                         (descriptor/result-tag head arg-tags))]
-              (if rt (vary-meta result assoc :raster.type/tag rt) result))
-            ;; Bare scalar arithmetic has already been typed by the central rewritten-form
-            ;; inference used for overload resolution. Retain that result on the analyzed form so
-            ;; TypedSOAC/KernelBody consumers do not reconstruct promotion from operand widths.
-            ;; This adds no operator/type table: descriptor/scalar-op? and infer-rewritten-tag are
-            ;; the existing authoritative classification and typing seam.
-            (and (symbol? head)
-                 (descriptor/scalar-op? head)
-                 (not (descriptor/cast-op? head)))
-            (if-let [rt (inf/infer-rewritten-tag result nil type-env)]
-              (vary-meta result assoc :raster.type/tag rt)
-              result)
-            ;; Primitive cast — (double x), (float x), etc.
-            (and (not (contains? type-env head))
-                 (or (descriptor/cast-op? head) (contains? types/primitive-info head)))
-            (vary-meta result assoc :raster.type/tag (or (descriptor/cast-result-tag head) head))
-            ;; if — result type is the (agreeing) type of its value branches.
-            ;; A recur branch carries no value, so the result is the OTHER branch;
-            ;; this also types loop bodies of the form (if test (recur ...) acc).
-            ;; Only stamp when the type is unambiguous (both value branches agree)
-            ;; so a genuine union stays untyped (and thus dispatched — correct).
-            (and (= 'if head) (>= (count result) 3))
-            (let [recur? (fn [x] (and (seq? x) (= 'recur (first x))))
-                  then (nth result 2)
-                  els  (when (> (count result) 3) (nth result 3))
-                  tt   (when-not (recur? then) (walked-tag then))
-                  et   (when (and els (not (recur? els))) (walked-tag els))
-                  rtag (cond
-                         (and tt et (= tt et))      tt
-                         (and tt els (recur? els))  tt
-                         (and et (recur? then))     et
-                         :else nil)]              ; one-arm/ambiguous → leave untyped
-              (if rtag (vary-meta result assoc :raster.type/tag rtag) result))
-            ;; let/loop (all spellings, form/let-heads+loop-heads) and do —
-            ;; result type is the last body form's type. Must accept the OPEN-IR
-            ;; spellings, not just the normalized ones: the walker runs BEFORE
-            ;; mex/macroexpand-core normalizes let→let*/loop→loop* (walk-body),
-            ;; so a SOURCE-spelled `loop` reaches here with head 'loop — skipping
-            ;; it leaves the form permanently unstamped (macroexpand-core
-            ;; preserves meta but derives none), and a downstream monomorphized
-            ;; consumer falls back to dtype-blind TC (a float reduction typed
-            ;; double).
-            (or (= 'do head) (form/let-head? head) (form/loop-head? head))
-            (if-let [t (walked-tag (last result))]
-              (vary-meta result assoc :raster.type/tag t)
-              ;; Fallback for let*/loop*: when the terminal is a bound symbol whose
-              ;; own reference carries no tag (a reduction returning its accumulator
-              ;; as `(if test (recur …) acc)`), read the tag off the BINDER — it is
-              ;; stamped even though the terminal reference and the post-stamp ctx are
-              ;; not. Without this a composed/inlined reduction's result stays untyped,
-              ;; so its consumer `(- score mx)`/`(* exp inv)` can't devirtualize → a
-              ;; bare raster.numeric op that fails resident GPU lowering.
-              (let [binder-tag (when (or (form/let-head? head) (form/loop-head? head))
-                                 (let [t (form/terminal-value-expr (last result))
-                                       term-sym (when (symbol? t) t)]
-                                   (when term-sym
-                                     (some (fn [[s _]]
-                                             (when (= s term-sym)
-                                               (:raster.type/tag (meta s))))
-                                           (partition 2 (second result))))))]
-                (cond
-                  binder-tag
-                  (vary-meta result assoc :raster.type/tag binder-tag)
-                  ;; UNDERIVABLE: strip any pre-existing tag rather than keep it.
-                  ;; On the specialization rewalk the form may carry the GENERIC
-                  ;; phase's tag (a loop tagged double whose accumulator narrowed
-                  ;; to float) — a stale tag the walker cannot re-derive would be
-                  ;; trusted by metadata-first emitters and miscompile. No tag is
-                  ;; recoverable downstream (inference/loud default); a wrong tag
-                  ;; is silent corruption.
-                  (:raster.type/tag (meta result))
-                  (vary-meta result dissoc :raster.type/tag)
-                  :else result)))
-            ;; case — result type is the (agreeing) type of all clause results
-            ;; (every 2nd clause element) plus the optional trailing default.
-            (= 'case head)
-            (let [clauses (drop 2 result)
-                  pairs?  (even? (count clauses))
-                  results (concat (map second (partition 2 (if pairs? clauses (butlast clauses))))
-                                  (when-not pairs? [(last clauses)]))
-                  tags    (map walked-tag results)]
-              (if (and (seq tags) (every? some? tags) (apply = tags))
-                (vary-meta result assoc :raster.type/tag (first tags))
-                result))
-            ;; try — result type is the (agreeing) type of the body's last form and
-            ;; each catch's last form (finally never yields the value).
-            (= 'try head)
-            (let [parts   (rest result)
-                  cf?     (fn [f] (and (seq? f) (contains? #{'catch 'finally} (first f))))
-                  body    (take-while (complement cf?) parts)
-                  catches (filter #(and (seq? %) (= 'catch (first %))) parts)
-                  vforms  (concat (when (seq body) [(last body)]) (map last catches))
-                  tags    (map walked-tag vforms)]
-              (if (and (seq tags) (every? some? tags) (apply = tags))
-                (vary-meta result assoc :raster.type/tag (first tags))
-                result))
-            ;; Java interop overload resolution already lives in central inference.
-            ;; Retain its result on the call itself, not only on a consuming let binder:
-            ;; nested scalar conversions in TypedSOAC must not rediscover the overload.
-            (and (symbol? head) (namespace head))
-            (if-let [rt (binding [*ns* (the-ns (:source-ns ctx))]
-                          (inf/static-method-return-tag head (rest result) type-env))]
-              (vary-meta result assoc :raster.type/tag rt)
-              result)
-            :else result))
+      (if-let [tag (when (seq? result)
+                     (or (:raster.type/tag (meta form)) (derived-tag result ctx)))]
+        (vary-meta result assoc :raster.type/tag tag)
         result))))
 
 (defn walk-forms
@@ -671,90 +561,6 @@
 ;; ================================================================
 ;; Branch: let/let*/loop
 ;; ================================================================
-
-(def ^:private numeric-tag-rank
-  "Widening order for the recur-LUB: a loop var must hold every iteration's
-   value, so its type is LUB(init, recur args) — not the init's class alone.
-   A wrong (narrower) stamp is not just a slot-type issue: the walker CASTS
-   variables to their stamped type, and (long acc) on a double-carrying
-   accumulator TRUNCATES the value every iteration — silent numerical
-   corruption (found live: (loop [acc 0] (+ acc <double>)) summed 3.5 not 4.5)."
-  {'int 1 'long 2 'float 3 'double 4})
-
-(defn- walked-value-tag
-  "Numeric tag of a walked form, promotion-aware: stamped meta first, then
-   casts, clojure.core arithmetic (LUB of args — mirrors JVM promotion),
-   aget element types, symbols via type-env, literal classes. nil = unknown
-   (never widen on a guess)."
-  [x type-env]
-  (cond
-    (and (instance? clojure.lang.IObj x) (:raster.type/tag (meta x)))
-    (:raster.type/tag (meta x))
-    (symbol? x) (inf/type-env-tag type-env x)
-    (instance? Double x) 'double
-    (instance? Long x) 'long
-    (seq? x)
-    (let [h (first x)]
-      (cond
-        ;; Return stamps above remain authoritative, but a lexical callee's
-        ;; name cannot supply a primitive cast/arithmetic result proof.
-        (contains? type-env h) nil
-        (contains? '#{long int double float} h) h
-        (contains? '#{clojure.core/long clojure.core/int
-                      clojure.core/double clojure.core/float} h)
-        (symbol (name h))
-        ;; arithmetic: numeric promotion = rank-LUB of the args
-        (contains? '#{+ - * / clojure.core/+ clojure.core/- clojure.core/*
-                      clojure.core// raster.numeric/+ raster.numeric/-
-                      raster.numeric/* raster.numeric//} h)
-        (let [ranks (map #(get numeric-tag-rank (walked-value-tag % type-env))
-                         (rest x))]
-          (when (every? some? ranks)
-            (some (fn [[t r]] (when (= r (apply max ranks)) t)) numeric-tag-rank)))
-        ;; array read: element type off the array's type-env entry
-        (descriptor/aget-op? h)
-        (get-in type-env [(second x) :element])
-        :else nil))
-    :else nil))
-
-(defn- collect-recur-args
-  "Arg vectors of every `recur` belonging to THIS loop in walked body forms —
-   does not descend into nested recur targets (loop/loop*/fn*/ftm/reify*)."
-  [forms]
-  (let [out (volatile! [])]
-    (letfn [(scan [f]
-              (when (seq? f)
-                (let [h (first f)]
-                  (cond
-                    (= h 'recur) (vswap! out conj (vec (rest f)))
-                    (contains? '#{loop loop* fn* ftm reify*} h) nil
-                    :else (run! scan f)))))]
-      (run! scan forms)
-      @out)))
-
-(defn- recur-widened-types
-  "Map of binding-sym → widened tag for loop vars whose recur args carry a
-   WIDER numeric type than the stamped tag. Empty when nothing widens."
-  [new-bindings walked-body type-env]
-  (let [recurs (collect-recur-args walked-body)
-        pairs  (vec (partition 2 new-bindings))]
-    (if (or (empty? recurs) (some #(not= (count %) (count pairs)) recurs))
-      {}
-      (into {}
-            (keep-indexed
-             (fn [i [sym _]]
-               (let [stag (:raster.type/tag (meta sym))
-                     srank (get numeric-tag-rank stag)]
-                 (when srank
-                   (let [lub (reduce (fn [r args]
-                                       (let [t (walked-value-tag (nth args i) type-env)
-                                             tr (get numeric-tag-rank t)]
-                                         (if (and tr (> tr r)) tr r)))
-                                     srank recurs)]
-                     (when (> lub srank)
-                       [sym (some (fn [[t r]] (when (= r lub) t))
-                                  numeric-tag-rank)]))))))
-            pairs))))
 
 (defmethod walk-form :let [form ctx]
   (let [[let-sym bindings & body] form
@@ -794,8 +600,7 @@
                  (if extra-binds
                    (reduce (fn [[binds ctx] [esym einit]]
                              (let [etag (inf/infer-binding-tag esym einit einit (:type-env ctx)
-                                                               {:source-ns (:source-ns ctx)
-                                                                :element-dtype (:element-dtype ctx)})
+                                                               {:source-ns (:source-ns ctx)})
                                    esym (if etag (stamp-type-meta esym etag) esym)]
                                [(conj binds esym einit)
                                 (ctx-assoc-type ctx esym etag)]))
@@ -803,63 +608,38 @@
                            (partition 2 extra-binds))
                    [binds ctx])
                  type-env (:type-env ctx)
-                 ;; TC pre-computed hint takes priority (covers core arith, deftm returns)
-                 tc-tag (get (:tc-binding-tags ctx) sym)
-                 ;; A bare floating-literal init narrows to the element dtype and
-                 ;; OVERRIDES TC's `double` (monomorphization policy above TC), so a
-                 ;; `0.0` accumulator in a T=float body stays devirtualized. The
-                 ;; walked-init stamp is the TRANSITIVE case of the same policy: a
-                 ;; loop/if-valued init whose accumulator the walk just narrowed
-                 ;; carries the element scalar tag bottom-up — it beats TC's
-                 ;; dtype-blind Double for the same reason the literal does.
-                 tag (or (inf/floating-literal-narrowed-tag init (:element-dtype ctx))
-                         (inf/walked-init-monomorphized-tag rewritten-init tc-tag
-                                                            (:element-dtype ctx))
-                         ;; A tag the walker's post-stamp derived on the init FORM
-                         ;; itself (e.g. a kept-symbolic residual-add stamped via the
-                         ;; :result-type facet, which infer-binding-tag can't reach —
-                         ;; no impl-sym/.invk ret-tag). Monomorphization-correct (it
-                         ;; came from the already-walked args), so it beats TC's
-                         ;; dtype-blind guess.
+                 checked (checked-record ctx sym)
+                 sym (unmarked sym)
+                 tag (or (:tag checked)
                          (:raster.type/tag (meta rewritten-init))
-                         tc-tag
                          (inf/infer-binding-tag sym init rewritten-init type-env
-                                                {:source-ns (:source-ns ctx)
-                                                 :element-dtype (:element-dtype ctx)}))
+                                                {:source-ns (:source-ns ctx)}))
                  elem-tag (inf/infer-element-tag init tag type-env)
                  hint (inf/compute-binding-hint tag sym)
-                 sym (stamp-type-meta sym (or hint tag) elem-tag)]
+                 sym (stamp-type-meta sym (or hint tag) elem-tag)
+                 ;; A form has the checked number type of the name it is bound to,
+                 ;; so that no later pass gives it another. The carry of a loop
+                 ;; may be wider than what it starts with.
+                 rewritten-init (if (and (form/let-head? let-sym) (seq? rewritten-init)
+                                         (types/primitive-info (:tag checked)))
+                                  (vary-meta rewritten-init assoc :raster.type/tag (:tag checked))
+                                  rewritten-init)]
              [(conj binds sym rewritten-init)
-              (cond-> (ctx-assoc-type ctx sym tag)
+              (cond-> (ctx-assoc-type ctx sym tag (:fn-info checked))
                 elem-tag (update-in [:type-env sym] assoc :element elem-tag))]))
          [[] ctx]
          (take-while seq (iterate next (partition 2 bindings))))]
-    (let [walked-body (walk-forms body new-ctx)]
-      (if-not (form/loop-head? let-sym)
-        (list* let-sym (vec new-bindings) walked-body)
-        ;; recur-LUB fixpoint: if a recur passes a wider numeric type than a
-        ;; binding's stamp, REWALK the body with the widened types — the walk
-        ;; inserts casts from the stamps, so a narrow stamp doesn't just
-        ;; mistype the slot, it TRUNCATES the value ((long acc) per iteration).
-        ;; Numeric ranks are a 4-level lattice → terminates in ≤3 rewalks.
-        (loop [bindings new-bindings ctx' new-ctx wb walked-body guard 0]
-          (let [widened (recur-widened-types bindings wb (:type-env ctx'))]
-            (if (or (empty? widened) (>= guard 3))
-              (list* let-sym (vec bindings) wb)
-              (let [bindings' (vec (mapcat
-                                    (fn [[sym init]]
-                                      [(if-let [t (get widened sym)]
-                                         (stamp-type-meta sym t nil)
-                                         sym)
-                                       init])
-                                    (partition 2 bindings)))
-                    ctx'' (reduce (fn [c [sym t]] (ctx-assoc-type c sym t))
-                                  ctx' widened)]
-                (recur bindings' ctx'' (walk-forms body ctx'') (inc guard))))))))))
+    (list* let-sym (vec new-bindings) (walk-forms body new-ctx))))
 
 ;; ================================================================
 ;; Branch: fn/fn*
 ;; ================================================================
+
+(defn- with-params
+  "The context in the body of a function. A parameter has the type of its hint
+  and hides a name around it."
+  [ctx params]
+  (reduce #(ctx-assoc-type %1 %2 (inf/hint-tag %2)) ctx (filter simple-symbol? params)))
 
 (defmethod walk-form :fn [form ctx]
   (let [[fn-sym & rest-args] form
@@ -871,16 +651,8 @@
                   arities)
         rewritten-arities
         (for [arity arities]
-          (let [params (first arity)
-                body (rest arity)
-                param-ctx (reduce
-                           (fn [ctx p]
-                             (if-let [t (inf/hint-tag p)]
-                               (ctx-assoc-type ctx p t)
-                               ctx))
-                           ctx
-                           (remove #{'&} params))]
-            (cons params (walk-forms body param-ctx))))]
+          (let [params (first arity)]
+            (cons params (walk-forms (rest arity) (with-params (cond-> ctx fname (ctx-assoc-type fname nil)) params)))))]
     (if fname
       (list* fn-sym fname rewritten-arities)
       (list* fn-sym rewritten-arities))))
@@ -912,7 +684,10 @@
 ;; ================================================================
 
 (defmethod walk-form :ftm [form ctx]
-  (let [[ftm-sym param-vec & body-args] form
+  (let [[written param-vec & body-args] form
+        ;; The passes know the macro by its bare name. It stays qualified in a
+        ;; namespace where the bare name does not mean it.
+        ftm-sym (if (= 'raster.core/ftm (some-> (ns-resolve (:source-ns ctx) 'ftm) symbol)) 'ftm written)
         ;; Parse optional return type: (ftm [params] :- RetType body...)
         [ret-type tail] (if (= :- (first body-args))
                           [(second body-args) (nnext body-args)]
@@ -923,7 +698,7 @@
         ;; body and re-walk only the walked body. Re-wrapping would NEST a second
         ;; source-body and double the (64KB-method-limit-sensitive) payload.
         already-walked? (= :raster.walker/source-body (first tail))
-        src-body (if already-walked? (second tail) (vec tail))
+        src-body (if already-walked? (second tail) (mapv unmarked tail))
         body     (if already-walked? (nnext tail) tail)
         ;; Parse typed params: [a :- Double, b :- Long] → extract names + types
         {:keys [params annotations]} (types/parse-typed-params param-vec)
@@ -932,8 +707,7 @@
                    (fn [ctx [p ann]]
                      (let [tag (when ann (types/annotation->tag ann p))
                            fn-info (when ann (types/annotation->fn-info ann))]
-                       (cond-> ctx
-                         tag (ctx-assoc-type p tag fn-info))))
+                       (ctx-assoc-type ctx p tag fn-info)))
                    ctx
                    (map vector params annotations))
         walked-body (walk-forms body param-ctx)
@@ -1103,27 +877,19 @@
                    (meta source))]
       (stamp-operand-return result (rest result) ctx))))
 
+(defn- carry-tag
+  "The tag of the carry of a fold: that of its binding, or else of the walked
+  initial value."
+  [carry init ctx]
+  (or (:tag (checked-record ctx carry))
+      (inf/hint-tag carry)
+      (value-tag init (:type-env ctx))))
+
 (defmethod walk-form :par-reduce [form ctx]
   (let [[_ acc-sym init-expr i-sym bound-expr body-expr] form
         walked-init (walk init-expr ctx)
         walked-bound (walk bound-expr ctx)
-        acc-tag (or (inf/hint-tag acc-sym)
-                    (inf/floating-literal-tag init-expr (:element-dtype ctx))
-                    ;; Recognize cast expressions: (float x), (double x)
-                    (when (and (seq? init-expr) (symbol? (first init-expr)))
-                      (case (first init-expr)
-                        float 'float
-                        double 'double
-                        nil))
-                    ;; Infer from type-env if init is a symbol
-                    (when (symbol? init-expr) (ctx-get-tag ctx init-expr))
-                    ;; A compound initializer may already have a certified
-                    ;; scalar result from typed dispatch (e.g. a sum of two
-                    ;; log-densities). Reuse that stamp, rather than guessing
-                    ;; from the source operator or requiring a duplicate hint.
-                    (let [tag (:raster.type/tag (meta walked-init))]
-                      (when (contains? #{'float 'double 'int 'long} tag)
-                        tag)))
+        acc-tag (carry-tag acc-sym walked-init ctx)
         _ (when-not acc-tag
             (throw (ex-info (str "par/reduce: cannot infer accumulator type from init expression `"
                                  (pr-str init-expr) "`. "
@@ -1133,16 +899,10 @@
         body-ctx (-> ctx
                      (ctx-assoc-type i-sym 'long)
                      (ctx-assoc-type acc-sym acc-tag))]
-    (let [elem-type (case acc-tag
-                      float :float
-                      double :double
-                      int :int
-                      long :long
-                      :double)]
-      (with-meta
-        (list 'raster.par/reduce (stamp-type-meta acc-sym acc-tag)
-              walked-init i-sym walked-bound (walk body-expr body-ctx))
-        {:tag acc-tag :raster.type/tag acc-tag :raster.type/elem-type elem-type}))))
+    (with-meta
+      (list 'raster.par/reduce (stamp-type-meta (unmarked acc-sym) acc-tag)
+            walked-init i-sym walked-bound (walk body-expr body-ctx))
+      {:tag acc-tag :raster.type/tag acc-tag :raster.type/elem-type (dtype/dtype-for-scalar-tag acc-tag)})))
 
 (defmethod walk-form :par-product-reduce
   [form ctx]
@@ -1200,6 +960,8 @@
   [form ctx]
   (let [[_ outputs segment-axes idx-sym map-extent folds map-results] form
         dtype-tag {:float 'float :double 'double :int 'int :long 'long :byte 'byte}
+        ;; What `:element` names: the elements of the first output.
+        element-dtype (dtype/dtype-for-array-tag (ctx-get-tag ctx (first outputs)))
         index-env (reduce (fn [env [segment _]] (ctx-assoc-type env segment 'long))
                           (ctx-assoc-type ctx idx-sym 'long)
                           segment-axes)
@@ -1209,7 +971,7 @@
                   (let [walked-identity (walk identity env)
                         tag (or (get dtype-tag component-dtype)
                                 (when (= :element component-dtype)
-                                  (get dtype-tag (:element-dtype ctx)))
+                                  (get dtype-tag element-dtype))
                                 (inf/hint-tag acc)
                                 (inf/infer-arg-tag walked-identity (:type-env env)))
                         fold-ctx (cond-> env tag (ctx-assoc-type acc tag))
@@ -1230,8 +992,7 @@
                      hinted-outputs
                      (mapv (fn [[segment bound]] [segment (walk bound ctx)]) segment-axes)
                      idx-sym (walk map-extent ctx) (vec walked-folds)
-                     (mapv #(walk % fold-env) map-results))
-        element-dtype (:element-dtype ctx)]
+                     (mapv #(walk % fold-env) map-results))]
     (if element-dtype
       (with-meta result {:raster.type/elem-type element-dtype})
       result)))
@@ -1244,14 +1005,7 @@
                      out-sym)
         walked-init (walk init-expr ctx)
         walked-bound (walk bound-expr ctx)
-        acc-tag (or (inf/hint-tag acc-sym)
-                    (inf/floating-literal-tag init-expr (:element-dtype ctx))
-                    (when (and (seq? init-expr) (symbol? (first init-expr)))
-                      (case (first init-expr)
-                        float 'float
-                        double 'double
-                        nil))
-                    (when (symbol? init-expr) (ctx-get-tag ctx init-expr)))
+        acc-tag (carry-tag acc-sym walked-init ctx)
         _ (when-not acc-tag
             (throw (ex-info (str "par/scan: cannot infer accumulator type from init expression `"
                                  (pr-str init-expr) "`. "
@@ -1276,7 +1030,7 @@
                                                  cast-fn "` or acc-tag `" acc-tag "`")
                                             {:cast-fn cast-fn :acc-tag acc-tag :form form})))
           result (list 'raster.par/scan hinted-out
-                       (vary-meta acc-sym assoc :raster.type/tag acc-tag)
+                       (vary-meta (unmarked acc-sym) assoc :raster.type/tag acc-tag)
                        walked-init i-sym walked-bound cast-fn
                        (walk body-expr body-ctx))]
       (with-meta result (cond-> {:raster.type/elem-type elem-type}
@@ -1340,62 +1094,18 @@
 
 (defmethod walk-form :par-map-pure [form ctx]
   ;; Source form: (par/map [i n] body) or (par/map [i n] :like ref body)
-  ;; IR form (rewalk): (raster.par/pmap idx bound cast body)
-  (let [source? (and (sequential? (second form)) (vector? (second form)))
-        ;; Parse source vs IR form
-        [i-sym bound-expr cast-hint body-expr]
-        (if source?
-          (let [[_ binding & rest-args] form
-                [i-sym bound-expr] binding
-                [_ body-expr] (if (= :like (first rest-args))
-                                [(second rest-args) (nth rest-args 2)]
-                                [nil (first rest-args)])]
-            [i-sym bound-expr nil body-expr])
-          ;; IR form: (raster.par/pmap idx bound cast body)
-          (let [[_ i-sym bound-expr cast-fn body-expr] form]
-            [i-sym bound-expr cast-fn body-expr]))
-        walked-bound (walk bound-expr ctx)
+  ;; IR form: (raster.par/pmap idx bound cast body)
+  (let [[_ head & more] form
+        source? (vector? head)
+        [i-sym bound-expr] (if source? head [head (first more)])
+        body-expr (last more)
         idx-ctx (ctx-assoc-type ctx i-sym 'long)
-        walked-body (walk body-expr idx-ctx)
-        ;; Infer output element type from body context or existing cast
-        existing-elem (:raster.type/elem-type (meta form))
-        inferred-tag (or (inf/infer-body-element-type walked-body (:type-env ctx))
-                         ;; No array-typed symbols — infer from body expression type
-                         (let [body-tag (or (:tag (meta walked-body))
-                                            (inf/infer-arg-tag walked-body (:type-env idx-ctx)))]
-                           (case body-tag
-                             double 'doubles
-                             float 'floats
-                             long 'longs
-                             int 'ints
-                             nil)))
-        out-tag (or (when existing-elem
-                      (case existing-elem :float 'floats :double 'doubles
-                            :long 'longs :int 'ints nil))
-                    inferred-tag)
-        _ (when (and (not out-tag) (not cast-hint))
-            (throw (ex-info (str "par/map: cannot infer output element type from body. "
-                                 "Use a typed cast hint or :like annotation.")
-                            {:form form})))
-        out-tag (or out-tag (case cast-hint
-                              float 'floats
-                              double 'doubles
-                              long 'longs
-                              int 'ints
-                              (throw (ex-info (str "par/map: unrecognized cast hint `" cast-hint "`")
-                                              {:cast-hint cast-hint :form form}))))
-        store-cast (retain-source-callee-identity
-                    (or cast-hint (types/array-tag->cast out-tag)) idx-ctx)
-        elem-type (case out-tag
-                    floats :float
-                    doubles :double
-                    longs :long
-                    ints :int
-                    (throw (ex-info (str "par/map: unrecognized out-tag `" out-tag "`")
-                                    {:out-tag out-tag :form form})))]
+        store-cast (retain-source-callee-identity (if source? (macros/map-element form) (second more)) idx-ctx)
+        element (or (descriptor/cast-result-tag store-cast) (symbol (name store-cast)))
+        out-tag (types/array-elem->tag element)]
     (with-meta
-      (list 'raster.par/pmap i-sym walked-bound store-cast walked-body)
-      {:tag out-tag :raster.type/tag out-tag :raster.type/elem-type elem-type})))
+      (list 'raster.par/pmap i-sym (walk bound-expr ctx) store-cast (walk body-expr idx-ctx))
+      {:tag out-tag :raster.type/tag out-tag :raster.type/elem-type (dtype/dtype-for-scalar-tag element)})))
 
 ;; ================================================================
 ;; Branch: typed macro
@@ -1406,9 +1116,8 @@
         resolved (if (and (symbol? head) (namespace head))
                    (resolve-aliased-symbol head (:source-ns ctx))
                    head)
-        expand-fn (inf/get-typed-macro resolved)
-        expanded (expand-fn form (:type-env ctx))]
-    (walk expanded ctx)))
+        expand (macros/get-typed-macro resolved)]
+    (walk (expand form (:type-env ctx)) ctx)))
 
 ;; ================================================================
 ;; Branch: typed function parameter call (Fn annotation)
@@ -1431,52 +1140,17 @@
 ;; Branch: deftm call (devirtualization)
 ;; ================================================================
 
-(defn- narrow-fp-literal-form
-  "Wrap a bare Double literal in the element-dtype cast (0.044715 → (float …)) —
-   only for :float (the narrowing monomorphization; :double is identity). The
-   call-arg half of contextual literal typing, applied speculatively and kept
-   only when it yields a clean concrete overload."
-  [x element-dtype]
-  (if (and (= element-dtype :float) (instance? Double x)) (list 'float x) x))
-
 (defmethod walk-form :deftm-call [form ctx]
   (let [source-ns (:source-ns ctx)
         type-env (:type-env ctx)
         fn-sym (first form)
-        elem-dt (:element-dtype ctx)
-        rewritten-args0 (walk-forms (vec (rest form)) ctx)
-        original-args0 (vec (rest form))
-        ;; Use return evidence from the already-walked operands before selecting
-        ;; an overload. A nested known return constrains dispatch just like a local.
+        rewritten-args (walk-forms (vec (rest form)) ctx)
+        original-args (vec (rest form))
+        ;; What the operands are known to give selects the overload.
         extra-tags (mapv (fn [orig rewr]
-                           (or (inf/infer-aget-type orig type-env)
-                               ;; An alias-qualified raster.arrays/aget may be walked to
-                               ;; clojure.core/aget before overload selection. Read its
-                               ;; proven element type at this call-argument boundary;
-                               ;; infer-rewritten-tag deliberately does not stamp a
-                               ;; standalone aget because JVM case merges still box it.
-                               (inf/infer-aget-type rewr type-env)
-                               (when (seq? rewr)
-                                 (binding [*ns* source-ns]
-                                   (inf/infer-rewritten-tag rewr orig type-env)))))
-                         original-args0 rewritten-args0)
-        ;; B3 — call-arg half of contextual literal typing: a floating-literal arg
-        ;; adopts the element dtype WHEN that yields a clean concrete overload
-        ;; (arithmetic, e.g. (* 0.044715 x:float) → [Float Float]). A call whose
-        ;; narrowed args have no concrete match — a concrete non-T param like eps:Double —
-        ;; keeps the true-typed literal (the un-narrowed fallback below). Self-
-        ;; routing per call; the fallback retains the true-typed literal.
-        narrowed-orig (when (and (= elem-dt :float)
-                                 (some #(instance? Double %) original-args0))
-                        (mapv #(narrow-fp-literal-form % elem-dt) original-args0))
-        use-narrowed? (and narrowed-orig
-                           (binding [*ns* source-ns]
-                             (when-let [r (inf/try-resolve-call fn-sym narrowed-orig type-env extra-tags)]
-                               (not (some #{'Object 'Number} (:tags r))))))
-        rewritten-args (if use-narrowed?
-                         (mapv #(narrow-fp-literal-form % elem-dt) rewritten-args0)
-                         rewritten-args0)
-        original-args (if use-narrowed? narrowed-orig original-args0)]
+                           (or (when (seq? orig) (:raster.type/tag (meta orig)))
+                               (when (seq? rewr) (:raster.type/tag (meta rewr)))))
+                         original-args rewritten-args)]
     ;; A variadic deftm called with more than two arguments and no method of
     ;; that arity becomes nested binary calls, as in the dispatch function:
     ;; a fold (+ a b c) -> (+ (+ a b) c), a chain (< a b c) -> (< a b) and
@@ -1566,16 +1240,14 @@
                 {:raster.op/original qualified-op}))
             ;; Fallback: plain defn (no typed path available)
             :else
-            (do (when (warn-boxed-dispatch?)
-                  (boxed-dispatch-warning fn-sym form "resolved but no typed impl available"))
+            (do (dispatch/warn-boxed-call fn-sym form "resolved but no typed impl available")
                 (with-meta (cons mangled-sym rewritten-args)
                   {:raster.op/original qualified-op}))))
         ;; Devirtualization failed — qualify symbol
-        (do (when (warn-boxed-dispatch?)
-              (boxed-dispatch-warning fn-sym form
-                                      (str "cannot resolve dispatch for arg types "
-                                           (mapv #(or (when (symbol? %) (ctx-get-tag ctx %)) (type %))
-                                                 (rest form)))))
+        (do (dispatch/warn-boxed-call fn-sym form
+                                      (delay (str "cannot resolve dispatch for arg types "
+                                                  (mapv #(or (when (symbol? %) (ctx-get-tag ctx %)) (type %))
+                                                        (rest form)))))
             (let [v (ns-resolve source-ns fn-sym)
                   qsym (if v
                          (symbol (str (.name (.ns ^clojure.lang.Var v))) (str (.sym ^clojure.lang.Var v)))
@@ -1591,20 +1263,11 @@
         arr-tag (ctx-get-tag ctx arr-sym)
         hinted-arr (stamp-type-meta arr-sym arr-tag)
         core-f (symbol "clojure.core" (name f))
-        walked-args (map #(walk % ctx) rest-args)
-        ;; For aset on float[]: wrap value in (float ...) to ensure correct narrowing.
-        ;; Without this, double-typed values stored into float[] would bypass the cast,
-        ;; causing downstream SIMD to use DoubleVector on float arrays.
-        aset? (contains? #{"aset"} (name f))
-        walked-args (if (and aset? (= arr-tag 'floats) (= 2 (count walked-args)))
-                      (let [[idx-arg val-arg] walked-args
-                            already-float? (and (seq? val-arg) (= 2 (count val-arg))
-                                                (not (contains? (:type-env ctx) (first val-arg)))
-                                                (= 'float (descriptor/cast-result-tag
-                                                           (first val-arg))))]
-                        (if already-float?
-                          walked-args
-                          [idx-arg (compiler-cast 'float val-arg)]))
+        [index value :as walked-args] (map #(walk % ctx) rest-args)
+        ;; The method of `raster.arrays/aset` for a `float[]` converts its value.
+        walked-args (if (and (= "aset" (name f)) (= 'floats arr-tag) (= 2 (count walked-args))
+                             (not= 'float (value-tag value (:type-env ctx))))
+                      [index (compiler-cast 'float value)]
                       walked-args)]
     (apply list core-f hinted-arr walked-args)))
 
@@ -1749,8 +1412,12 @@
 (defmethod walk-form :cast [form ctx]
   ;; Primitive casts like (double x) — walk the inner form but don't add
   ;; another cast layer on re-walks (inner cast check is in :call handler).
-  (let [[cast-sym inner] form]
-    (list (retain-source-callee-identity cast-sym ctx) (walk inner ctx))))
+  (let [[cast-sym inner] form
+        walked (walk inner ctx)]
+    ;; The walked read of a record field has its cast.
+    (if (and (seq? inner) (keyword? (first inner)) (seq? walked) (= (name cast-sym) (str (first walked))))
+      walked
+      (list (retain-source-callee-identity cast-sym ctx) walked))))
 
 ;; ================================================================
 ;; Branch: Clojure special forms
@@ -1772,37 +1439,49 @@
                      ;; Method: (name [params...] body...) — walk body only
                      (let [[mname params & body] item]
                        (recur (rest remaining)
-                              (conj result (list* mname params (walk-forms body ctx)))))
+                              (conj result (list* mname params (walk-forms body (with-params ctx params))))))
                      ;; Unknown — pass through
                      (recur (rest remaining) (conj result item))))))))))
 
 (defmethod walk-form :letfn [form ctx]
-  ;; (letfn [(f [x] (g x)) (g [x] (f x))] body...)
-  ;; All fn names are mutually in scope for all bodies.
+  ;; (letfn [(f [x] (g x)) (g [x] (f x))] body...) and its expansion
+  ;; (letfn* [f (fn* f ([x] (g x))) ...] body...). All names are in scope in
+  ;; all functions.
   (let [[head bindings & body] form
-        ;; Extract fn names from bindings: [[f [x] body] [g [x] body]] → [f g]
-        fn-names (mapv first bindings)
-        ;; Add all fn names to context (no type info, just present)
-        letfn-ctx (reduce (fn [c n] (ctx-assoc-type c n 'Object)) ctx fn-names)
-        ;; Walk each fn body with all names in scope
-        walked-bindings (mapv (fn [binding]
-                                (let [[fname & fn-body] binding]
-                                  (vec (list* fname (walk-forms fn-body letfn-ctx)))))
-                              bindings)
-        walked-body (walk-forms body letfn-ctx)]
-    (list* head walked-bindings walked-body)))
+        expanded? (= 'letfn* head)
+        names (if expanded? (take-nth 2 bindings) (map first bindings))
+        ctx (reduce #(ctx-assoc-type %1 %2 nil) ctx names)
+        functions (map #(walk % ctx) (if expanded? (take-nth 2 (rest bindings)) (map #(cons 'fn %) bindings)))]
+    (list* head
+           (if expanded? (vec (interleave (map unmarked names) functions)) (mapv rest functions))
+           (walk-forms body ctx))))
+
+(defmethod walk-form :dot [form ctx]
+  (let [[_ target member & args] form]
+    (list* '. (walk target ctx)
+           (if (seq? member) (cons (first member) (walk-forms (rest member) ctx)) member)
+           (walk-forms args ctx))))
 
 (defmethod walk-form :case [form ctx]
   ;; (case test-expr const1 result1 const2 result2 ... default?)
   ;; Walk test-expr and result exprs, but NOT dispatch constants.
+  ;; (case* test-expr shift mask default {key [const result]} ...) has them in
+  ;; a map.
   (let [[head test-expr & clauses] form
         walked-test (walk test-expr ctx)]
-    (if (even? (count clauses))
+    (cond
+      (= "case*" (name head))
+      (let [[shift mask default arms & more] clauses]
+        (list* head walked-test shift mask (walk default ctx)
+               (into (empty arms) (map (fn [[k [c r]]] [k [c (walk r ctx)]])) arms)
+               more))
+      (even? (count clauses))
       ;; No default: pairs of [const result]
       (list* head walked-test
              (mapcat (fn [[c r]] [c (walk r ctx)])
                      (partition 2 clauses)))
       ;; Has default: pairs + trailing default
+      :else
       (let [pairs (butlast clauses)
             default (last clauses)]
         (list* head walked-test
@@ -1850,12 +1529,11 @@
    - Emits .invk calls for (Fn ...) annotated parameters
 
   type-env: {symbol → {:tag dispatch-tag, :fn-info map?, :element dispatch-tag?}}
-  tc-binding-tags: {symbol → dispatch-tag} pre-computed from TC (optional)"
-  [form {:keys [type-env source-ns tc-binding-tags element-dtype]}]
+  bindings: the kinds of the bindings of a checked source (`frontend/analyze-source`)"
+  [form {:keys [type-env source-ns bindings]}]
   (let [ctx (make-ctx {:type-env (or type-env {})
                        :source-ns (or source-ns *ns*)
-                       :tc-binding-tags tc-binding-tags
-                       :element-dtype element-dtype})
+                       :bindings bindings})
         walked (walk form ctx)]
     ;; Close the core: after type-directed walking (typed macros already expanded
     ;; to SOAC primitives), macroexpand the remaining macro zoo

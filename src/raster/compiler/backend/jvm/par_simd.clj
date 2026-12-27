@@ -696,15 +696,11 @@
                                                   parallel-program expr))]
                                        (transform expr)))
                                    body))]
-                (list* let-sym new-bindings new-body))
+                (util/remake-from form (list* let-sym new-bindings new-body)))
 
-              ;; do block — recurse explicitly (not via generic seq, for clarity)
-              (and (seq? form) (= 'do (first form)))
-              (apply list 'do (doall (map transform (rest form))))
-
-              ;; Generic seq — recurse
-              (seq? form) (apply list (doall (map transform form)))
-              (vector? form) (mapv transform form)
+              ;; Any other form keeps its type and the types of its parts.
+              (seq? form) (util/remake-from form (doall (map transform form)))
+              (vector? form) (with-meta (mapv transform form) (meta form))
               :else form))]
       {:form (transform source-form)
        :stats @stats})))

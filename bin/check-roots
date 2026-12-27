@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# check-roots [namespace …]: every root test namespace, GPU ones included, or
+# the given ones. About an hour. Fails on a failure that is not listed in
+# design/v0.3/root_failures.edn.
+# CUDA_HOME, RASTER_BLAKE3, KVSNAP_DIR and LD_LIBRARY_PATH as for the GPU
+# suites. ROOT_TEST_OPTS holds further options of `clojure`, for example the
+# path of a BLAS. ROOT_TEST_RUN goes in front of each `clojure`.
+set -uo pipefail
+cd "$(dirname "$0")/.."
+work=${ROOT_TEST_DIR:-$(mktemp -d)}
+mkdir -p "$work"
+out=$work/results.edn
+: > "$out"
+if [ $# -gt 0 ]; then printf '%s\n' "$@"; else
+  clojure -Srepro -M:check-roots list design/v0.3/root_failures.edn
+fi > "$work/todo"
+while [ -s "$work/todo" ]; do
+  head -30 "$work/todo" > "$work/part"
+  ${ROOT_TEST_RUN:-} timeout 1800 clojure ${ROOT_TEST_OPTS:-} -Srepro \
+    -M:test:check-roots run "$work/part" "$out" >> "$work/log" 2>&1
+  # A namespace that ended its JVM or hung counts as started.
+  grep -o '^{:start [^}]*' "$out" | cut -d' ' -f2 | sort -u > "$work/started"
+  grep -vxFf "$work/started" "$work/todo" > "$work/next"
+  if cmp -s "$work/next" "$work/todo"; then echo "no namespace started, see $work/log"; exit 2; fi
+  mv "$work/next" "$work/todo"
+done
+echo "results: $out"
+clojure -Srepro -M:check-roots compare design/v0.3/root_failures.edn "$out"

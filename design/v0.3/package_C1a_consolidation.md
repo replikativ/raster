@@ -12,15 +12,17 @@ Confirmed means reproduced by a second party on JDK 25.
 | # | Finding | State |
 | --- | --- | --- |
 | 1 | Fusion changes which aliased calls are accepted, in both directions | **Closed** 2026-12-25 (step 2) |
-| 2 | An alias of a literal (`(let [a 0.1 h a] …)`) or a shared literal term computes in `double` where the literal itself computes in `float` | Confirmed |
-| 3 | A `float` use of a carry through a literal term leaves the carry `double` | Confirmed |
+| 2 | An alias of a literal (`(let [a 0.1 h a] …)`) or a shared literal term computes in `double` where the literal itself computes in `float` | **Closed** 2026-12-26 (step 4d) |
+| 3 | A `float` use of a carry through a literal term leaves the carry `double` | **Closed** 2026-12-26 (step 4d) |
 | 4 | A compiled staged function keeps old code after redefinition, silently | Confirmed |
 | 5 | Dead-equation removal hides a failure the interpreter raises (`raster.math/round`, whose result carrier is `long`) | Confirmed |
 | 6 | A size named `i`, `s0`, `p0` or `d0` collides with generated names in fusion, JVP or VJP; inputs named `a.b` or `&` crash JVM compilation | Confirmed |
 | 7 | A constant extent of 2³¹ compiles and fails on call | Confirmed |
 | 8 | Forward AD of an operation with a literal gives NaN at infinity (`0 * ##Inf`) where reverse gives the derivative | Confirmed |
-| 9 | Decimal literals over integer arrays give zeros, a second `reduce!` accumulator is dropped, and unequal lengths are truncated, in the lazy JIT and `compile-aot` | Confirmed |
+| 9 | Decimal literals over integer arrays give zeros, a second `reduce!` accumulator is dropped, and unequal lengths are truncated, in the lazy JIT and `compile-aot` | Closed (`raster.compiler.array-lengths-test`) |
 | 10 | A fold result captured by a later loop can reach a hoisted helper as an `Object` parameter (47 of 150 random programs). Results are right; the cost is not measured | Found by the generator |
+| 11 | A device index is computed without range checks: a checked `(int size)` above 2³¹ and a `long` overflow that depend on an input are no errors there. So on 0.2 | Confirmed by the second review of step 4d |
+| 12 | `compile-aot` removes an unused conversion or addition of an `Object` that would throw, and shares two of them: `(let [_ (double x)] 42)`. So on 0.2 | Closed for the unchecked operations. The typed program marks a call with an operand of unknown type, but a type may become known later, as that of a gradient does, and the mark stays. With the marks counted for every operation the joint LoRA step lost its device program |
 
 Recorded for D3, in experiments no module uses yet (Codex): a failed page
 copy leaks its lease, a copy accepts a range outside its lease (current
@@ -38,7 +40,7 @@ Not a defect: the tangent of `1e308 / x` overflows in an intermediate at
 | 2 (done) | A destination shares storage with no other input | Finding 1 closed; generator clean |
 | 3 (done, reviewed) | Prototype: one forward literal pass before type checking, from parameter annotations and the dispatch tables, that writes explicit conversions | TypedClojure checks the result without the invoke override and the fold round trip; `nn/softmax` and `nn/cross-entropy` check at `float`; the walker can consume the same output |
 | 4 | The rule inside the checker: [the typed program](typed-program.md) | Findings 2, 3 and 9 closed; `stage`'s model of the walker deleted |
-| 5 | Validation before rewriting, reserved names, extent range, structural zeros in JVP, the redefinition contract | Findings 4 to 8 and 10 closed |
+| 5 | Validation before rewriting, reserved names, extent range, structural zeros in JVP, the redefinition contract | Findings 4 to 8 and 10 to 12 closed |
 | 6 | One softmax and cross-entropy training step at `float`: gradients and an in-place update through frontend, V2, AD, fusion and storage | Equal to an independent reference within a stated bound; time and bytes per call reported beside 0.2 |
 
 Steps 1 and 2, 2026-12-25: open findings are pinned in
@@ -94,7 +96,7 @@ would also be described twice. The second attempt is the trial below.
 | 4a (done) | The separate pass with its tests | It was the reference for 4c and is deleted |
 | 4b (done) | One entry from source to walked code: the lazy JIT, `ftm`, `defn*`, both specializers and `compile-aot` all go through `frontend` | `walk-body` has one other caller, which walks code again after AD. No result changed, except that the element specializer expands the macros of a body once instead of twice. A `float` method without a declared result computes in `double` on the JVM, as does its element specialization. 4d changes both together |
 | 4c (done) | `typed-program` in `raster-core`, called by nothing | The [acceptance](typed-program.md#acceptance) of the page. The separate pass is deleted |
-| 4d | The switch, one commit: every route reads the typed program | Findings 2, 3 and 9 closed. Deleted: the literal code of the type-checking extension and the importer, the second check of the checked route, `stage`'s model of the walker, the casts in the typed macros, the loop repair and the method-wide element type of the walker. A map is allocated by the carrier of its body on every route. Root suites and the GPU suites pass |
+| 4d (done) | The switch, one commit: every route reads the typed program | Findings 2, 3 and 9 closed. Deleted: the literal code of the type-checking extension and the importer, the second check of the checked route, `stage`'s model of the walker, the casts in the typed macros, the loop repair and the method-wide element type of the walker. A map is allocated by the carrier of its body on every route. Root suites and the GPU suites pass |
 | 4e | The remaining forms: `contract`, `stencil!`, and `product-reduce!`, `segmented-fold-map!` and `muladd` in the checked route | None is reported as unknown |
 
 4d also covers what the C emitters do with a `double` constant in a `float`
@@ -157,21 +159,55 @@ A third review found one more missing dependency (`par/map` with `:like`)
 and led to two sharper sentences in the rule: a call waits for all its
 operands, and what checking again may change.
 
-What the switch (4d) has to bring besides the table above:
+### Slice 4d
 
-* The walker reads `letfn*`, which an expanded source contains.
-* A keyword read of a number field throws where the receiver is `nil`. Today
-  the `nil` goes on until something uses it.
-* An `ftm` called as a plain function runs its body unwalked today:
-  `reduce!` throws, and a `par/map` over floats returns doubles.
-* The annotations of `jet-const` and three functions of `raster.ga.core` in
-  `tc_extensions.clj` have wrong arities, and the ones for Clojure functions
-  are lost when they load before the first use of the checker. The copies in
-  `typed-annotations` then go.
-* The bytecode compiler returns an `Integer` from a method declared
-  `:- Byte` (claimed in `open_defects_test`) and fails on some `try` forms
-  with "Stack size mismatch". The walker types `case` and host arithmetic
-  anew, so slots are compared with their types without these three so far.
+2026-12-26. Every route reads the typed program. A `deftm` has one
+implementation, typed and compiled at its first call; a call the types leave
+open dispatches at run time, by reflection for a host member.
+
+| | Before | After |
+| --- | --- | --- |
+| Library methods that compile on the JVM | 1,701 of 1,702 | all |
+| Dynamic calls in them | 598 | 303 |
+| Walk and emission of all, in seconds | 74.7 and 78.7 | 18.8 and 34.8 |
+| Programs of the coverage corpus on the typed device route, of 253 | 214 | 240 |
+| Lines of the checked route (`checked`, `tc-extensions`, `stage`, `inference`) | 3,779 | 2,168 |
+
+Two decisions came with it. A literal never makes a result narrower than
+Clojure would, so an integer literal beside an `int` gives a `long`, and
+sizes are `long`. A map has the carrier of its body on every route.
+
+The first review (other model family) held the commit with twelve findings:
+the pass that removes length checks took conversions for identities and
+other conditions for its own, sizes were computed twice, an ownership proof
+ignored that `int` arithmetic wraps, `ftm` computed `float` in `double`, and
+host calls chose or boxed by the stack slot. All are closed. Random programs
+now run through `ftm`, `deftm` and `compile-aot` side by side, and a table of
+host calls runs against Clojure's compiler.
+
+The second review found six more, in the fixes and in older code they made
+reachable: `compile-aot` took the size of one branch for that of both, two
+products of different width compared equal, a size read from a mutable
+`Number` was read twice, and index lowering dropped initializers that can
+fail or wrap and looped on a shadowed name. The third found the same kind of
+error again in index lowering, in the result instead of the initializers.
+So the proof now has one rule for every operation of an index: its interval
+decides whether it gives the number of the integer ring; if not, the index is
+computed in its own width or refused. `index-lowering-random-test` compares
+random index programs with their lowering (6,000 without a wrong number).
+Findings 11 and 12 came out of these reviews and are older than this branch.
+
+The full run then found two more. An untyped product that the compiler makes
+of `int` sizes was taken for one that wraps; it is Clojure's and gives a
+`long`. And `muladd` made `Math/fma` calls without a type, which the backend
+had to call by reflection. It now writes the types of the sum on them.
+
+All root tests, the GPU ones included, ran for the first time on this branch.
+41 test files that pass on 0.2 failed, all broken by earlier commits: the
+gate covers only a part of the root tree. 31 had one cause (`2ca94fac`), a
+derivative rule that was given its operands without their types. They pass
+again. `bin/check-roots` runs them all against a list of
+[known failures](root_failures.edn), and [porting](porting.md) says when.
 
 ## Beside the steps: the operators
 
@@ -212,4 +248,7 @@ declines on 0.2 as well.
 | Destinations are exclusive | `axpy` into `y` called with `x` and `y` the same array | A program with that array as one input |
 | Literals flow forward | `(n/+ 0.1 0.2)` at `float` may differ in the last bit | `(n/+ (n/to-float 0.1) 0.2)` |
 | A map has the carrier of its body | Nine generic methods combine a `float` array with a `Double` scalar and store the `double` result at `float`: `gbm-drift`, `gbm-diffusion`, `em-step`, `scale-clamp-exp`, `ddpm-sample-step`, `predict-x0`, `forward-noise`, `mse-grad`, and `par/scale`, which documents it | Declare the scalar `:- T`, or convert the result in the body with `oftype`. Slice 4d edits them and keeps their result types |
+| Arrays of one `broadcast`, `reduce!` or `scan` have one length | A second array of another length is an error before the loop. 0.2 read as many elements as the first has | Give `:length` |
+| An array form has one accumulator | `(reduce! [a 0.0 b 0.0] …)` is refused; 0.2 dropped the second | One fold each |
+| `byte`, `short` and `char` check their range, as in Clojure | `(byte 300)` in a `deftm` was 44 | `unchecked-byte` |
 | An undecided literal is refused | A literal beside a `deftm` call without declared result, or beside an element of a vector | Declare the result |

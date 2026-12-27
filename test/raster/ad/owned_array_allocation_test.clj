@@ -37,8 +37,8 @@
           (is (= (* 2.0 x) derivative))
           (is (nil? inactive))))
       (is (thrown? NegativeArraySizeException (gradient 2.0 -1)))
-      (is (= [4.0 4.0 nil] (gradient 2.0 4294967296))
-          "preserve original raw Int count completion instead of checked int"))))
+      (is (thrown? ArithmeticException (gradient 2.0 4294967296))
+          "the gradient converts the size with the check of the original"))))
 
 (deftest fresh-array-reads-remain-visible-and-preserve-bounds-failures
   (let [gradient (compile-owned #'read-fresh-storage)]
@@ -51,7 +51,7 @@
     (let [compiled (pipeline/compile-aot v)]
       (is (= [9.0 6.0] (vec (compiled 3.0 0))))
       (is (thrown? NegativeArraySizeException (compiled 3.0 -1)))
-      (is (= [9.0 6.0] (vec (compiled 3.0 4294967296)))))))
+      (is (thrown? ArithmeticException (compiled 3.0 4294967296))))))
 
 (deftest allocation-freshness-does-not-authorize-active-or-effectful-counts
   (doseq [v [#'active-count #'effectful-count]]

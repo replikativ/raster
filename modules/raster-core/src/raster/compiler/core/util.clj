@@ -208,7 +208,7 @@
                   (mapv #(subst-syms smap % leaf-fn) outer))
          (remake-from expr (map #(subst-syms smap % leaf-fn) expr)))
 
-       (vector? expr) (mapv #(subst-syms smap % leaf-fn) expr)
+       (vector? expr) (with-meta (mapv #(subst-syms smap % leaf-fn) expr) (meta expr))
        ;; IR records (KernelBody IndexExpr, SegOps, ...) are maps whose type must survive:
        ;; substitute inside their fields, never `empty` them.
        (record? expr) (reduce-kv (fn [r k v] (assoc r k (subst-syms smap v leaf-fn))) expr expr)

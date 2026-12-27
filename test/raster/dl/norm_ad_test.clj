@@ -170,7 +170,7 @@
                  batch :- Long in :- Long out :- Long] :- Double
   (let [y (raster.dl.nn/linear-nb x W batch in out)
         n* (clojure.core/* batch out)]
-    (loop [i 0 s 0.0]
+    (loop [i 0 s (double 0.0)] ; the differences below need a sum in double
       (if (clojure.core/< i n*)
         (let [e (- (ra/aget y i) (ra/aget tgt i))]
           (recur (clojure.core/inc i) (+ s (* 0.5 (* e e)))))

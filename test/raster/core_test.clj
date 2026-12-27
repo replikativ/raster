@@ -1,7 +1,8 @@
 (ns raster.core-test
   (:require [clojure.test :refer [deftest testing is]]
             [raster.compiler.backend.jvm.valhalla :as valhalla]
-            [raster.core :refer [deftm ftm defvalue methods-of print-methods]]))
+            [raster.core :refer [deftm ftm defvalue methods-of print-methods]]
+            [raster.numeric :as n]))
 
 ;; ================================================================
 ;; Basic single dispatch
@@ -324,3 +325,37 @@
       (is (= '[doubles doubles] (:raster.core/deftm-tags m)))
       (is (vector? (:raster.core/deftm-source-body m)))
       (is (seq (:raster.core/deftm-source-body m))))))
+
+;; ================================================================
+;; One route for every definition
+;; ================================================================
+
+(deftm redefined [xs :- (Array double)] :- Double 1.0)
+(deftm redefined-caller [xs :- (Array double)] :- Double (redefined xs))
+(deftm no-parameters [] :- Double 4.0)
+(deftm no-parameters-caller [x :- Double] :- Double (n/+ x (no-parameters)))
+(deftm hinted [^doubles xs ^long i ^String s] (str s (aget xs i)))
+(deftm with-fallback [x :- Object] :- Object [:any x])
+(deftm with-fallback [xs :- (Array long)] :- Long (aget xs 0))
+
+(deftest every-kind-of-method-has-a-typed-implementation
+  (testing "a redefinition replaces the method, also for its compiled callers"
+    (let [xs (double-array 1)]
+      (is (= [1.0 1.0] [(redefined xs) (redefined-caller xs)]))
+      (binding [*ns* (the-ns 'raster.core-test)]
+        (eval '(deftm redefined [xs :- (Array double)] :- Double 2.0)))
+      (is (= [2.0 2.0] [(redefined xs) (redefined-caller xs)]))
+      (is (= 1 (count (get (methods-of #'redefined) 1))))))
+  (testing "a method without parameters"
+    (is (= 4.0 (no-parameters)))
+    (is (= 5.0 (no-parameters-caller 1.0))))
+  (testing "parameters with Clojure's hints"
+    (is (= "a2.0" (hinted (double-array [2.0]) 0 "a"))))
+  (testing "a method for Object beside one for arrays"
+    (is (= 7 (with-fallback (long-array [7]))))
+    (is (= [:any "s"] (with-fallback "s"))))
+  (testing "all of them implement a typed interface"
+    (doseq [generic [#'redefined #'no-parameters #'hinted #'with-fallback]
+            [_ entries] (methods-of generic)
+            {:keys [typed-impl]} entries]
+      (is (instance? raster.compiler.core.types.TypedFn typed-impl)))))

@@ -75,7 +75,7 @@
                          ;; Even a malformed owner must not become unowned source.
                          :raster.compiler/source-owner nil}))]
         (is (= :unprojected-jvm-source-owner
-               (try (#'inline-callee/try-resolve-walked-body v)
+               (try (#'inline-callee/try-resolve-walked-body v (constantly true))
                     (catch clojure.lang.ExceptionInfo e (:reason (ex-data e))))))
         (is (= :unprojected-jvm-source-owner
                (try (#'ad-inline/resolve-deftm-for-ad (symbol (str (ns-name scope)) "owned"))

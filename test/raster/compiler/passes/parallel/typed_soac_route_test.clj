@@ -1108,7 +1108,7 @@
         '(let* [^long rows (clojure.core/alength b1)
                 ^long cols (clojure.core/alength x)
                 h (raster.par/pmap i rows double
-                                   (+ (clojure.core/aget b1 i)
+                                   ^double (+ (clojure.core/aget b1 i)
                                       (raster.par/reduce
                                        acc 0.0 j cols
                                        (+ acc (* (clojure.core/aget W1 (+ (* i cols) j))
@@ -1118,7 +1118,7 @@
                 ^long out-rows (clojure.core/alength b2)
                 ^long reused-cols (clojure.core/alength a)
                 out (raster.par/pmap o out-rows double
-                                     (+ (clojure.core/aget b2 o)
+                                     ^double (+ (clojure.core/aget b2 o)
                                         (raster.par/reduce
                                          acc 0.0 j reused-cols
                                          (+ acc (* (clojure.core/aget W2

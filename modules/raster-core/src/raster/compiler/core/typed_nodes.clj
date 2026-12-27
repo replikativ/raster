@@ -12,7 +12,12 @@
   makes of a value knows them too. A conversion is a node of its own:
 
     ::convert            the value of `:expr` at carrier `:carrier`
-    :const with `::at`   a constant converted to the carrier `::at`
+    :const with `::at`   a constant converted to the carrier `::at`, `::written`
+                         as its source has it
+
+  A call whose source has a cast around it has the carrier under `::cast`: a
+  keyword read of a number field without a default, where unboxing makes `nil`
+  an error, and a size, which Clojure counts in an `int`.
 
   `opts` are the checker's, with the state of one check:
 
@@ -35,7 +40,7 @@
             [typed.cljc.checker.type-rep :as r]
             [typed.cljc.checker.utils :as u]
             [typed.cljc.checker.var-env :as var-env]
-            [raster.compiler.core.literal-rule :as rule :refer [carrier? default-carrier fit]]
+            [raster.compiler.core.literal-rule :as rule :refer [carrier? default-carrier]]
             [raster.compiler.core.source-arithmetic :as arithmetic]
             [raster.compiler.core.types :as types]
             [raster.compiler.core.util :as util])
@@ -363,8 +368,8 @@
           :carrier c :expr node :children [:expr]}
          t))
 
-(defn- constant [{:keys [env]} v c t]
-  (typed {:op :const :type :number :literal? true :val v :form v :env env :children [] ::at c} t))
+(defn- constant [{:keys [env form] ::keys [written]} v c t]
+  (typed {:op :const :type :number :literal? true :val v :form v :env env :children [] ::at c ::written (or written form)} t))
 
 (defn- number-at
   "A literal value whose number is the node itself, at carrier c and of type
@@ -374,7 +379,7 @@
   (let [{:keys [const] :as k} (kind node opts)
         {:keys [value] reason :refused} (when const (arithmetic/constant-at const (keyword c)))]
     (cond (= c (default-carrier k)) (typed node t)
-          (not= c (fit k c)) (refuse opts :decimal-at-integer node c)
+          (not (rule/holds? c k)) (refuse opts :decimal-at-integer node c)
           reason (cond-> (refuse opts reason node c) (::settling? opts) (typed t))
           const (constant node value c t)
           ;; The numbers a name stands for are checked in place.
@@ -453,13 +458,14 @@
 
 (defn branches
   "`node` whose value is that of its tails. Beside one carrier the literal
-  ones are converted to it. The value of a statement is not used."
+  ones are converted to it, and an `int` beside a `long`. The value of a
+  statement is not used."
   [{:keys [form op] :as node} opts]
   (let [paths (tails node)
         parts (map #(get-in node %) paths)
         types (map type-of parts)
         kinds (map #(kind % opts) parts)
-        others (distinct (remove (some-fn :lit :none) kinds))
+        others (rule/widen-ints (distinct (remove (some-fn :lit :none) kinds)))
         literal? (some :lit kinds)
         statement? (= :ctx/statement (:context (:env node)))
         t (cond (one-unknown types opts) (one-unknown types opts)

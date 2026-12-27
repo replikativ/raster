@@ -13,7 +13,7 @@
    rows :- Long edges :- Long width :- Long heads :- Long] :- (Array float)
   (let [dk (quot width heads)
         raw (array-ops/indexed-dot q k dst src rows rows edges dk width heads)
-        scaled (array-ops/scale-clamp-exp raw (/ 1.0 (n/sqrt dk)) 5.0 (* edges heads))
+        scaled (array-ops/scale-clamp-exp raw (/ 1.0 (n/sqrt (double dk))) 5.0 (* edges heads))
         denominator (array-ops/scatter-add scaled dst rows edges heads)
         weighted (array-ops/scatter-mul-add scaled v dst src rows rows edges dk width heads)
         normalized (array-ops/segment-div weighted denominator rows width heads 1.0e-6)

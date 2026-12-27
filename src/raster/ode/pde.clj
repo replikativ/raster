@@ -151,7 +151,7 @@
   du/dt = v, dv/dt = c^2 * d^2u/dx^2. Fixed-endpoint Dirichlet boundaries."
   (All [T] [duv :- (Array T), uv :- (Array T),
             n-pts :- Long, c2-inv-dx2 :- Double]
-       (let [n (int n-pts)]
+       (let [n n-pts]
     ;; du/dt = v (copy velocity to displacement derivative)
          (par/map! duv i n nil (aget uv (+ n i)))
     ;; dv/dt = c^2 * d^2u/dx^2 with Dirichlet boundaries
@@ -160,7 +160,7 @@
          (aset duv (+ n (- n 1)) 0.0)
     ;; Interior: dv[i]/dt = c^2 * (u[i-1] - 2u[i] + u[i+1]) / dx^2
          (dotimes [j (- n 2)]
-           (let [i (int (+ j 1))]
+           (let [i (+ j 1)]
              (aset duv (+ n i) (* c2-inv-dx2
                                   (+ (aget uv (- i 1))
                                      (* -2.0 (aget uv i))
@@ -240,20 +240,20 @@
       ;; k1 = f(u)
            (heat-rhs-1d! k1 u alpha inv-dx2)
       ;; tmp = u + 0.5*dt*k1
-           (let [tmp (broadcast [u k1] (+ u (* half-dt k1)))]
+           (let [tmp (broadcast [u k1] (n/oftype u (+ u (* half-dt k1))))]
         ;; k2 = f(tmp)
              (heat-rhs-1d! k2 tmp alpha inv-dx2))
       ;; tmp = u + 0.5*dt*k2
-           (let [tmp (broadcast [u k2] (+ u (* half-dt k2)))]
+           (let [tmp (broadcast [u k2] (n/oftype u (+ u (* half-dt k2))))]
         ;; k3 = f(tmp)
              (heat-rhs-1d! k3 tmp alpha inv-dx2))
       ;; tmp = u + dt*k3
-           (let [tmp (broadcast [u k3] (+ u (* dt k3)))]
+           (let [tmp (broadcast [u k3] (n/oftype u (+ u (* dt k3))))]
         ;; k4 = f(tmp)
              (heat-rhs-1d! k4 tmp alpha inv-dx2))
       ;; u = u + (dt/6)*(k1 + 2*k2 + 2*k3 + k4)
            (acopy! (broadcast [u k1 k2 k3 k4]
-                              (+ u (* dt6 (+ k1 (* 2.0 k2) (* 2.0 k3) k4))))
+                              (n/oftype u (+ u (* dt6 (+ k1 (* 2.0 k2) (* 2.0 k3) k4)))))
                    0 u 0 n))
     ;; MSE loss: (1/n) * sum((u[i] - target[i])^2)
          (let [inv-n (/ 1.0 (double n))

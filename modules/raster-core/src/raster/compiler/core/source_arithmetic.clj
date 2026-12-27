@@ -34,11 +34,11 @@
    `clojure.core` calls (`equiv` also of `clojure.lang.Util`): the `:operator`
    the compiler knows one by, and the rule of its `:result`. `:promoted` is
    that of `binary-plan`, `:common` the comparison carrier, `:operand` the one
-   carrier of all operands."
+   carrier of all operands, `:stepped` that of adding the literal 1."
   {"add" {:operator "+" :result :promoted} "minus" {:operator "-" :result :promoted}
    "multiply" {:operator "*" :result :promoted} "divide" {:operator "/" :result :promoted}
    "quotient" {:operator "quot" :result :common} "remainder" {:operator "rem" :result :common}
-   "inc" {:result :operand} "dec" {:result :operand} "abs" {:result :operand}
+   "inc" {:result :stepped} "dec" {:result :stepped} "abs" {:result :operand}
    "max" {:result :operand} "min" {:result :operand}
    "lt" {:operator "<" :result :bool} "lte" {:operator "<=" :result :bool}
    "gt" {:operator ">" :result :bool} "gte" {:operator ">=" :result :bool}
@@ -80,22 +80,6 @@
     (> (rank recurrence) (rank initializer)) recurrence
     :else initializer))
 
-(defn loop-initializer-plan
-  "Plan the existing contextual Float-literal checkpoint before the slot join.
-   `input` is the actually emitted initializer carrier; `recurrence` must come
-   from the loop's recurrence plan. A retained Float binder can contextualize a
-   bare Double literal only when the recurrence is Float. Explicit expressions,
-   reference initializers and wider recurrences are never narrowed from a tag.
-   This does not prove a loop's normal-return carrier or reassociation legality."
-  [binder initializer input recurrence]
-  (let [contextual? (and (= input :double) (= recurrence :float)
-                         (= 'float (:raster.type/tag (meta binder)))
-                         (instance? Double initializer))
-        completed (if contextual? :float input)]
-    {:input-carrier input :completed-carrier completed
-     :slot-carrier (loop-carrier-join completed recurrence)
-     :contextual-float-literal? (boolean contextual?)}))
-
 (defn binary-plan
   "Plan one step of the source inline left fold for +, -, *, or /.
    Inputs are actual stack carriers, never logical dtype annotations. Callers
@@ -133,6 +117,7 @@
       (= :bool result) :bool
       (not (every? rank carriers)) nil
       (= :operand result) (when (apply = carriers) left)
+      (= :stepped result) (if (= :int left) :long left)
       (= :common result) (comparison-carrier left right)
       (nil? right) left
       :else (:result-carrier (binary-plan operator left right)))))

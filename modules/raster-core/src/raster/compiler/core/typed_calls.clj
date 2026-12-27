@@ -3,12 +3,18 @@
   method (`literal-rule`), and its parameters convert the literal ones.
 
   A call node says under `::call` what it calls: `:definition`, the method
-  entry or template of a generic, the Var, the member of a class or the
-  function itself, with `:tags`, those of the operands as they are passed,
-  and `:return`, the tag of the value. nil stands for a tag that is not
-  known. `{:dynamic reason}` is a call that is selected when it runs."
+  entry or template of a generic, the Var, the member of a class, the symbol of
+  host arithmetic at carriers that no member takes, or the function itself,
+  with `:tags`, those of the operands as they are passed, and `:return`, the tag
+  of the value. nil stands for a tag that is not known. `{:dynamic reason}` is
+  a call that is selected when it runs.
+
+  The call of an inline function has under `::expansion` what it stands for:
+  `:params`, the unique names of its operands as they are passed, and `:body`,
+  the checked expression over them."
   (:require [typed.cljc.analyzer :as ana]
             [typed.cljc.analyzer.ast :as ast]
+            [typed.cljc.checker.type-ctors :as c]
             [typed.cljc.checker.type-rep :as r]
             [typed.cljc.checker.utils :as u]
             [raster.compiler.core.literal-rule :as rule]
@@ -164,6 +170,14 @@
         at [[nil at]]
         :else (mapcat #(operand-carriers % names opts) (ast/children node))))
 
+(defn- over-passed
+  "A checked expression over `names`, where these stand for operands that are
+  converted already."
+  [{:keys [op expr] :as node} names]
+  (if (and (= ::nodes/convert op) (contains? names (:form expr)))
+    (assoc expr u/expr-type (u/expr-type node))
+    (ast/update-children node #(over-passed % names))))
+
 (defn- check-inline
   "The decision about a call of v with operands of `kinds`, from the check of
   its inline expansion over names of these kinds, nil where the expander
@@ -178,27 +192,36 @@
             opts (assoc opts ::nodes/log log)
             function (expansion/analyzed (ana/unanalyzed (list 'fn* names expansion)
                                                          {:context :ctx/expr :locals {} :ns ns} opts) opts)
-            {:keys [body]} (carries/check-method (first (:methods function)) (mapv #(nodes/kind-type % opts) kinds) opts)
+            {:keys [params body]} (carries/check-method (first (:methods function)) (mapv #(nodes/kind-type % opts) kinds) opts)
             carriers (distinct (operand-carriers body (set names) opts))
             decision (if (or (some (comp nil? first) carriers) (some next (vals (group-by first carriers))))
                        {:kind {:unknown :inline-expansion} :reasons [:inline-expansion]}
                        {:kind (kind body opts) :type (type-of body) :definition v
-                        :tags (mapv (into {} carriers) names) :reasons (distinct (keep :reason @log))})]
+                        :tags (mapv (into {} carriers) names) :reasons (distinct (keep :reason @log))
+                        :expansion {:params (mapv :name params) :body (over-passed body (set names))}})]
         (assoc decision :failures (filter :failure @log))))))
+
+(def ^:private sizes
+  "The functions of Clojure that count in an `int`. A size is a `long`, so that
+  arithmetic with sizes does not wrap."
+  '#{clojure.core/alength clojure.core/count})
 
 (defn- inline-call
   "A call the compiler replaces by the inline expansion of its Var."
   [{:keys [form env] :as node} args v opts]
   (let [kinds (mapv #(dissoc (kind % opts) :const) args)
-        {:keys [reasons failures] t :type :as decision}
+        {:keys [reasons failures expansion] t :type :as decision}
         (cached opts [:inline v kinds (::nodes/settling? opts)] #(check-inline v kinds env opts))]
     (if (nil? decision)
       (unknown-call node args :arity opts)
       (do (when-not (some nodes/refused? args)
             (doseq [reason reasons] (note! opts reason form (symbol v) kinds)))
           (vswap! (::nodes/log opts) into (map #(assoc % :form form)) failures)
-          (let [call (converted node args decision opts)]
-            (cond-> call (and t (not (nodes/refused? call))) (typed t)))))))
+          (let [call (cond-> (converted node args decision opts) expansion (assoc ::expansion expansion))]
+            (cond (nodes/refused? call) call
+                  (sizes (symbol v)) (typed (assoc call ::nodes/cast 'long) (nodes/kind-type {:tag 'long} opts))
+                  t (typed call t)
+                  :else call))))))
 
 ;; ================================================================
 ;; Vars
@@ -213,9 +236,12 @@
 
 (defn- annotated-call
   "A call of a Clojure function by its annotation, as the checker types it.
-  What it returns is no literal value, and it is not known to return nothing."
+  What it returns is no literal value, and it is not known to return nothing.
+  An annotation that does not take the operands tells nothing of the call."
   [{f :fn :as node} {:keys [args] :as call} v opts]
   (let [t (when-not (some nodes/refused? args) (nodes/var-type v node opts))
+        ;; A Var that may hold anything is not known to be a function.
+        t (when-not (= r/-any t) t)
         n (count args)
         arities (when (r/FnIntersection? t) (filter #(or (= n (count (:dom %))) (:rest %)) (:types t)))
         anything? (fn [i] (and (seq arities) (every? (fn [{:keys [dom rest]}] (= r/-any (nth dom i rest))) arities)))
@@ -232,11 +258,26 @@
         ;; its arities do, and nothing with type variables.
         tells? (or (not-any? (comp nodes/unknown? type-of) operands)
                    (= 1 (count (distinct (map (comp :t :rng) arities)))))
+        log (volatile! [])
         out (when (and t tells?)
-              (nodes/delegate node (cons [f (typed (expansion/analyzed f opts) t)] (map vector (:args node) operands)) opts))]
-    (if (and out (not (nodes/diverges? out)))
+              (nodes/delegate node (cons [f (typed (expansion/analyzed f opts) t)] (map vector (:args node) operands))
+                              (assoc opts ::nodes/log log)))
+        misfit? #(:type-error (ex-data (:cause %)))]
+    (vswap! (::nodes/log opts) into (remove misfit?) @log)
+    (if (and out (not-any? misfit? @log) (not (nodes/diverges? out)))
       (assoc (nodes/retyped out (result-type node args (nodes/held (type-of out) opts) opts)) :args args ::call (::call call))
       call)))
+
+(defn- part-type
+  "The type of the element that `nth` reads at a constant index of a vector with
+  known parts, nil for any other call."
+  [v args opts]
+  (when (and (= #'clojure.core/nth v) (<= 2 (count args) 3))
+    (let [t (type-of (first args))
+          vectors (if (r/Union? t) (:types t) [t])
+          {i :val} (second args)]
+      (when (and (nat-int? i) (every? #(and (r/HSequential? %) (< i (count (:types %)))) vectors))
+        (nodes/held (c/Un (map #(nth (:types %) i) vectors) opts) opts)))))
 
 (defn- var-call [node args v opts]
   (let [{:keys [ns inline inline-arities arglists tag]
@@ -273,9 +314,11 @@
     (cond
       (var? v)
       (let [call (var-call (assoc node :fn (typed (expansion/analyzed f opts) (nodes/unknown-type :function))) @args* v opts)]
-        (if (and (= :invoke (:op call)) (not (:raster.core/dispatch-table (meta v))) (tells-more? call (:args call) opts))
-          (annotated-call node call v opts)
-          call))
+        (if-let [part (part-type v (:args call) opts)]
+          (typed call part)
+          (if (and (= :invoke (:op call)) (not (:raster.core/dispatch-table (meta v))) (tells-more? call (:args call) opts))
+            (annotated-call node call v opts)
+            call)))
       (keyword? head)
       (let [node (assoc node :fn (check f opts))]
         (if (<= 1 (count args) 2)
@@ -286,7 +329,9 @@
               (undecided node @args* unknown head opts)
               (let [call (converted node @args* {:kind result :tags (when default [nil tag]) :definition head} opts)]
                 ;; The field tells the type, whatever the default becomes.
-                (cond-> call (and tag (:open (kind call opts))) (typed (nodes/kind-type result opts))))))
+                (cond-> call
+                  (and (not default) (rule/carrier? tag)) (assoc ::nodes/cast tag)
+                  (and tag (:open (kind call opts))) (typed (nodes/kind-type result opts))))))
           (unknown-call node @args* :arity opts)))
       :else
       (let [f (check f opts)
@@ -314,9 +359,10 @@
   (let [signatures (when c (cached opts [:member c member static? (count args)]
                                    #(rule/method-signatures c (munge member) static? (count args))))]
     (cond (and static? (#{Numbers Util} c) (arithmetic/host-methods member))
-          (decided node args (assoc (rule/arithmetic-decision member (kinds-of args opts))
-                                    :definition (symbol (.getName c) member))
-                   (symbol member) opts)
+          (let [{:keys [tags kind] :as decision} (rule/arithmetic-decision member (kinds-of args opts))
+                ;; The compiler has operations at carriers for which there is no member.
+                exact (some #(when (and (= tags (:tags %)) (= kind (:ret %))) (:definition %)) signatures)]
+            (decided node args (assoc decision :definition (or exact (symbol (.getName c) member))) (symbol member) opts))
           (or static? (seq signatures))
           (signature-call node args signatures (if static? (symbol (.getName c) member) (symbol member)) opts)
           (some #(:lit (kind % opts)) args) (undecided node args :beside-unknown (symbol member) opts)

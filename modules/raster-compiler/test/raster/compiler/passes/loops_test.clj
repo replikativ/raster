@@ -184,8 +184,6 @@
     "the operation table sits in raster-core's backend until it is an op-descriptor facet (owed since 1.1)"
     [raster.compiler.passes.stage raster.core]
     "resolve-deftm-var, the one resolver of a deftm Var to its method and specialization"
-    [raster.compiler.passes.stage raster.compiler.core.tc-extensions]
-    "the TypedClojure extension: staging reads the checker's array-region expansion"
     [raster.compiler.passes.derivative raster.numeric]
     "the rules name raster.numeric operations, which the validator admits only once loaded"
     [raster.compiler.passes.fusion raster.compiler.pass]

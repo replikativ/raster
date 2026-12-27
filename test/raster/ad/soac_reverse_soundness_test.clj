@@ -7,8 +7,6 @@
             [raster.core :refer [deftm scan]]
             [raster.ad.reverse :as rev]
             [raster.ad.jvp :as jvp]
-            [raster.compiler.core.inference :as inf]
-            [raster.compiler.core.types :as types]
             [raster.compiler.core.walker :as walker]
             [raster.compiler.ir.semantic-fingerprint :as fingerprint]
             [raster.arrays :as ra]
@@ -16,17 +14,6 @@
             [raster.par :as par]))
 
 (defn- close? [a b] (< (Math/abs (- (double a) (double b))) 1e-9))
-
-(deftest generated-scan-preserves-extensible-store-callees
-  (let [tag 'review-custom-scan-array
-        cast 'review.custom/store
-        registry (atom {tag {:element-cast cast :compute-cast 'double}})]
-    (with-redefs [types/array-like-registry registry]
-      (doseq [[array-tag expected] [[tag cast] ['doubles 'double]
-                                    ['floats 'float]]]
-        (let [expanded (inf/expand-scan ['acc 0.0] ['xs] 'acc {'xs {:tag array-tag}} {})
-              scan (nth expanded 2)]
-          (is (= expected (nth scan 6))))))))
 
 (deftest source-walker-retains-pure-callee-identity-without-changing-execution-spelling
   ;; Full clojure.core namespace aliases are unsupported by deftm generation.
