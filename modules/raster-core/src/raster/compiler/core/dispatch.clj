@@ -16,7 +16,9 @@
             [raster.compiler.core.dispatch-errors :as errors]
             [raster.compiler.core.types :as types]
             [raster.compiler.core.method-entry]
-            [raster.compiler.core.typed-dispatch :as typed-dispatch]))
+            [raster.compiler.core.selection]
+            [raster.compiler.core.typed-dispatch :as typed-dispatch])
+  (:import [raster.compiler.core.selection Selection]))
 
 ;; ================================================================
 ;; Calls that are selected when they run
@@ -527,8 +529,6 @@
                 (check-ambiguities! fn-name without entry)
                 (arrange-methods (conj without entry))))))))
 
-(deftype ^:private Selection [methods subtypes c0 c1 c2 target])
-
 (defn- selected-target
   "The target every call with these argument classes reaches, or nil when the
   selection needs more than classes: shapes, element types, templates, nil
@@ -862,6 +862,9 @@
     (alter-meta! fn-var assoc
                  :raster.core/generic-function true
                  :raster.core/variadic (variadic table)
+                 ;; A generic stays an opaque call when any method declares it,
+                 ;; in whatever order methods and specializations arrive.
+                 :no-inline (boolean (some #(get-in % [:warning-meta :no-inline]) methods))
                  ;; Host orchestration (JVM RNG objects, higher-order solver callbacks, mutable
                  ;; caches) is an explicit source capability, not failed GPU coverage. A
                  ;; generic is host-only only when every registered specialization is; the
@@ -901,12 +904,7 @@
        (let [cls (binding [*ns* ns-obj] (types/tag->check-class tag))]
          (when (and (symbol? tag) (not= cls Object))
            (swap! types/tag-class-registry assoc tag cls))))
-     (let [v (intern target-ns-obj simple-name)]
-       ;; Propagate ^:no-inline explicitly. For unqualified names `intern`
-       ;; copies it off `simple-name`'s meta, but a qualified name loses its
-       ;; meta above.
-       (alter-meta! v assoc :no-inline (:no-inline (meta fn-name)))
-       (publish-methods! v table-atom)))))
+     (publish-methods! (intern target-ns-obj simple-name) table-atom))))
 
 (defn set-variadic!
   "Say what a call with more than two arguments means when no method has
@@ -1501,5 +1499,5 @@
     ;; not inherit the old one, as ordinary extension does.
     (reset! table {})
     (publish-methods! fn-var table)
-    (alter-meta! fn-var dissoc :raster.core/variadic :no-inline)
+    (alter-meta! fn-var dissoc :raster.core/variadic)
     fn-var))

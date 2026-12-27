@@ -1804,7 +1804,9 @@
                                              ([a b c] (@impl-var a b c))
                                              ([a b c d] (@impl-var a b c d))
                                              ([a b c d & more] (apply @impl-var a b c d more)))
-                                           (assoc (meta (ns-resolve source-ns (symbol (name fn-name))))
+                                           ;; `:no-inline` belongs to the declared methods;
+                                           ;; a copy here would outlive its removal.
+                                           (assoc (dissoc (meta (ns-resolve source-ns (symbol (name fn-name)))) :no-inline)
                                                   ::dispatch/parametric-annotations annotations
                                                   ::dispatch/parametric-bindings bindings))
                 ;; Return the compiled -impl var; the caller decides whether to

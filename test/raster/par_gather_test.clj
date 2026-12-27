@@ -5,6 +5,7 @@
             [raster.par :as par]
             [raster.core :refer [deftm]]
             [raster.compiler.ir.par :as ir-par]
+            [raster.compiler.pipeline :as pipeline]
             [raster.compiler.backend.jvm.par-simd :as psimd]))
 
 (defn- reference-gather [^doubles src ^ints idx n]
@@ -57,3 +58,21 @@
         (is (java.util.Arrays/equals ^doubles (double-array (take n out))
                                      ^doubles expect)
             (str "n=" n))))))
+
+(deftm long-gather-kernel [out :- (Array double), src :- (Array double),
+                           idx :- (Array long), n :- Long] :- (Array double)
+  (raster.par/gather out src idx n))
+
+(deftm long-gather-map [out :- (Array double), src :- (Array double),
+                        idx :- (Array long), n :- Long] :- (Array double)
+  (raster.par/map! out i n double (raster.arrays/aget src (raster.arrays/aget idx i))))
+
+(deftest a-gather-by-longs-takes-the-scalar-loop
+  (let [n 37
+        src (double-array (map #(* 1.5 (inc %)) (range n)))
+        idx (long-array (shuffle (range n)))
+        expect (mapv #(aget src %) idx)]
+    (doseq [f [#'long-gather-kernel #'long-gather-map]
+            run [(fn [& args] (binding [raster.core/*jit-simd?* true] (apply @f args)))
+                 (pipeline/compile-aot f)]]
+      (is (= expect (vec (run (double-array n) src idx n))) (str f)))))

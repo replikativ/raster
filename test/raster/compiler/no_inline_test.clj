@@ -6,7 +6,8 @@
    on the generic var, the `_m_` devirtualized child, and a plain deftm."
   (:require [clojure.test :refer [deftest is testing]]
             [raster.core :refer [deftm]]
-            [raster.compiler.core.dispatch :as dispatch]))
+            [raster.compiler.core.dispatch :as dispatch]
+            [raster.compiler.core.inference :as inference]))
 
 (deftm ^:no-inline opaque-op
   [a :- Double, b :- Double] :- Double
@@ -27,6 +28,23 @@
 (deftm mixed-capability
   [x :- Long] :- Long
   x)
+
+(deftm ^:no-inline opaque-parametric (All [T] [xs :- (Array T)] :- (Array T) xs))
+
+(deftest a-specialization-keeps-the-mark
+  (inference/try-parametric-specialize! 'raster.compiler.no-inline-test/opaque-parametric '[floats])
+  (is (ns-resolve 'raster.compiler.no-inline-test 'opaque-parametric_m_floats))
+  (is (dispatch/no-inline? #'opaque-parametric))
+  (testing "another method without the mark does not remove it"
+    (binding [*ns* (the-ns 'raster.compiler.no-inline-test)]
+      (eval '(raster.core/deftm opaque-parametric [x :- Long] :- Long x)))
+    (is (dispatch/no-inline? #'opaque-parametric)))
+  (testing "a definition without the mark removes it, for existing specializations too"
+    (binding [*ns* (the-ns 'raster.compiler.no-inline-test)]
+      (eval '(raster.core/deftm opaque-parametric (All [T] [xs :- (Array T)] :- (Array T) xs)))
+      (is (not (dispatch/no-inline? #'opaque-parametric)))
+      (eval '(raster.core/deftm ^:no-inline opaque-parametric (All [T] [xs :- (Array T)] :- (Array T) xs))))
+    (is (dispatch/no-inline? #'opaque-parametric))))
 
 (deftest no-inline-predicate
   (testing "^:no-inline lands on the generic var (var + qualified symbol)"

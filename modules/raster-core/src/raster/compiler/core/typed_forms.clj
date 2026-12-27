@@ -209,12 +209,11 @@
 
 (defn- accumulator-type
   "The type an accumulator's declared `dtype` names. `:element` is that of the
-  elements of `output`."
-  [dtype output node opts]
-  (let [t (when (= :element dtype) (named-type output node opts))
-        {:keys [open] :as k} (when t (nodes/kind-of t opts))
-        c (if t (element-of k) (symbol (name dtype)))]
-    (cond (carrier? c) (kind-type {:tag c} opts) open t :else (nodes/unknown-type :dtype))))
+  elements of an array of type `output`."
+  [dtype output opts]
+  (let [{:keys [open] :as k} (when (= :element dtype) (nodes/kind-of output opts))
+        c (if k (element-of k) (symbol (name dtype)))]
+    (cond (carrier? c) (kind-type {:tag c} opts) open output :else (nodes/unknown-type :dtype))))
 
 (defn- region-body
   "Checks the region of a fold, whose results are the next accumulators of
@@ -227,7 +226,7 @@
 
 (defmethod check-form 'raster.par/product-reduce! [{:keys [form] :as node} opts]
   (let [[_ outputs components] form
-        types (mapv (fn [[_ _ dtype] output] (accumulator-type dtype output node opts)) components outputs)
+        types (mapv (fn [[_ _ dtype] output] (accumulator-type dtype (some-> output (named-type node opts)) opts)) components outputs)
         n (count types)
         indices (repeat (- (count (first (:binders node))) n) (index opts))
         node (outer node opts)
@@ -240,7 +239,7 @@
 
 (defmethod check-form 'raster.par/segmented-fold-map! [{:keys [form] :as node} opts]
   (let [[_ [output] segments _ _ folds] form
-        types (mapv (fn [[_ _ dtype]] (accumulator-type dtype output node opts)) folds)
+        types (mapv (fn [[_ _ dtype]] (accumulator-type dtype (named-type output node opts) opts)) folds)
         n (count types)
         node (outer node opts)
         [seeds bounds] (split-at n (:outer node))
@@ -255,6 +254,55 @@
                   :outer (into (mapv #(nodes/as-part %1 %2 opts) seeds types) bounds)
                   :scopes (mapv scope (range (inc (* 2 n)))))
            (nodes/tag-type 'void opts))))
+
+(defn- summand
+  "`node` as the value that a contraction adds to an accumulator of type t, or
+  stores. A literal value takes that type. A typed one is converted by the form,
+  to a wider carrier or to a `declared?` one."
+  [node t declared? form opts]
+  (let [c (:tag (nodes/kind-of t opts))
+        {:keys [lit tag] :as k} (kind node opts)]
+    (cond (and lit (carrier? c)) (nodes/at node c opts)
+          (and (not declared?) (carrier? c) (carrier? tag) (< (rule/rank c) (rule/rank tag)))
+          (nodes/conflict node form [{:tag c} k] opts)
+          :else node)))
+
+(defn- with-neutral
+  "The contraction `node` with the zero its accumulator of type t starts from,
+  where its form leaves out one that is no `double`."
+  [node t opts]
+  (let [{:keys [tag]} (nodes/kind-of t opts)
+        zero (cond (= 'float tag) (list 'clojure.core/float 0.0) (carrier? tag) (when (not= 'double tag) 0))]
+    (cond-> node
+      zero (update :rebuild (fn [rebuild]
+                              (fn [bodies outer]
+                                (let [form (rebuild bodies outer)]
+                                  (with-meta (concat form [:init zero]) (meta form)))))))))
+
+(defmethod check-form 'raster.par/contract [{:keys [form] :as node} opts]
+  (let [[_ _ free contracted _ & {:keys [stages acc-dtype epilogue] :as options}] form
+        {[target & bounds] :outer :as node} (outer node opts)
+        output (type-of target)
+        axes (repeat (index opts))
+        ;; The accumulator of each stage, from the outer one inwards.
+        declared? (boolean (or (seq stages) acc-dtype))
+        types (mapv #(accumulator-type % output opts) (if (seq stages) (map :dtype stages) [(or acc-dtype :element)]))
+        element (accumulator-type :element output opts)
+        at (fn [t declared?] (fn [_ body opts] (summand (check body opts) t declared? form opts)))
+        body (checked-scope node 0 (take (+ (count free) (count contracted)) axes) (at (peek types) declared?) opts)
+        lifts (map (fn [i] (checked-scope node (inc i)
+                                          (concat (take (+ (count free) (inc i)) axes) [(nth types (inc i)) (index opts)])
+                                          (at (nth types i) true) opts))
+                   (range (dec (count types))))
+        transform (when epilogue
+                    (checked-scope node (count types) (concat (take (count free) axes) [(first types) (index opts)])
+                                   (at element (:dtype epilogue)) opts))
+        scopes (cond-> (into [body] lifts) transform (conj transform))
+        node (assoc node :scopes scopes)
+        node (cond (contains? options :init) (update-in node [:outer (count bounds)] nodes/as-part (first types) opts)
+                   (seq stages) node
+                   :else (with-neutral node (first types) opts))]
+    (typed node (if (some refused? (mapcat :bodies scopes)) nodes/refused output))))
 
 ;; ================================================================
 ;; Other forms

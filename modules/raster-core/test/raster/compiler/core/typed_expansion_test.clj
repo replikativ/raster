@@ -1,7 +1,9 @@
 (ns raster.compiler.core.typed-expansion-test
   "The expansion of a typed program, read from its source: macros, lexical
   names and the forms that stay."
-  (:require [clojure.test :refer [are deftest is testing]]
+  (:require [clojure.string :as str]
+            [clojure.test :refer [are deftest is testing]]
+            [clojure.walk :as walk]
             [raster.core :as r :refer [broadcast ftm reduce!]]
             [raster.par :as par]
             [raster.compiler.core.typed-program :as typed-program]
@@ -47,6 +49,10 @@
     '(dotimes [i 3] (scope)) ["i" "x"]
     '(par/reduce a 0 i 3 (scope)) ["a" "i" "x"]
     '(ftm [a :- Double] (scope)) ["a" "x"]
+    '(par/contract out [[i 2]] [[k 2] [l 4]] (f (scope))
+                   :stages [{:axis k :extent 2 :dtype :float :lift (* inner (scope))} {:axis l :extent 4 :dtype :int}]
+                   :epilogue {:acc v :expr (g v (scope))})
+    ["i" "k" "l" "x" "_" "i" "inner" "k" "x" "_" "i" "v" "x"]
     '(reify Runnable (run [this] (scope))) ["this" "x"])
   (is (= "double" (last (expand (list 'let [(with-meta 'a {:tag 'double}) 1] '(hinted a))))))
   (is (nil? (expand '(hinted a))) "no names at all"))
@@ -83,7 +89,7 @@
     '(fn* a (when a b))
     '(par/reduce a 0 i)
     '(reduce! [a 0 b 1] [xs] (when a b))
-    '(par/contract out [[i m]] [[k n]] (when a b))
+    '(par/contract out [[i m]] [[k n]] (when a b) :stages [{:axis j :extent n :dtype :float}])
     '(try (when a b) (finally c) (catch E e d))
     '(try (when a b) (finally c) (finally d))
     '(try (when a b) (catch E))
@@ -108,18 +114,35 @@
     (par/rng-fill! seeds n b) (par/active-ids! ids count n b) (par/collect! count out a) (par/collect! count out a ids b)
     (par/reduce-by-key out ks vs n +) (par/atomic-add! out i a)
     (par/product-reduce! [out] [[a b :element]] [[j m]] i n [] [c] [[l r]] [] [l] {})
-    (par/segmented-fold-map! [out] [[j m]] i n [[a b :element m c]] [d])])
+    (par/product-reduce! [nil out] [[a b :double] [c d :long]] [] i n [] [e i] [[l r] [p q]] [] [l q] {})
+    (par/segmented-fold-map! [out] [[j m]] i n [[a b :element m c]] [d])
+    (par/contract out [[i m] [j l]] [[k n]] a) (par/contract out [] [[k n]] a :combine + :init b)
+    (par/contract out [[i m]] [[k n] [l 4]] a
+                  :stages [{:axis k :extent n :dtype :float :init 0.0 :lift (* inner (aget b _))} {:axis l :extent 4 :dtype :int}]
+                  :epilogue {:acc v :expr (g v (aget b _) i) :operands [{:sym b :map {:groups [[[i m]]]}}]})])
 
 (deftest a-form-keeps-all-its-arguments
   (testing "every macro of an array form that stays is here"
     (is (= (into #{} (keep (fn [[s v]] (when (:macro (meta v)) s))) (ns-interns 'raster.par))
-           (into '#{contract} (for [[head] kept :when (= "par" (namespace head))] (symbol (name head)))))))
+           (set (for [[head] kept :when (= "par" (namespace head))] (symbol (name head)))))))
   (doseq [[head & arguments :as form] kept]
     (is (= form (expand form)))
     (doseq [i (range (count arguments))
             :let [[before [argument & after]] (split-at i arguments)]
             changed [(list* head (concat before after)) (list* head (concat before [argument argument] after))]]
       (is (= changed (expand changed))))))
+
+(deftest a-contraction-reads-its-arrays-decoded
+  (are [written read] (= read (walk/postwalk #(if (symbol? %) (symbol (str/replace (str %) #"_α_\d+" "1")) %) (expand written '#{a out s})))
+    '(par/contract out [[i 2]] [[k 3]] (let [s (aget a k)] (f s i)) :decode {a (-> x (- s))})
+    '(par/contract out [[i 2]] [[k 3]] (let* [s1 (clojure.core/- (clojure.core/aget a k) s)] (f s1 i)))
+    '(par/contract out [[i 2]] [[when 3]] (g (when a b) (s (aget a when))) :decode {a (when x s)})
+    '(par/contract out [[i 2]] [[when 3]] (g (when a b) (s (when (clojure.core/aget a when) s))))
+    '(par/contract out [[i 2]] [[k 3]] (aget a k) :init :decode)
+    '(par/contract out [[i 2]] [[k 3]] (aget a k) :init :decode)
+    ;; A name of the body or of an axis is not the array, nor a Var.
+    '(par/contract out [[i 2]] [[count 3]] ((fn* ([a] (aget a count))) (aget a 0)) :decode {a (g x)} :init 1)
+    '(par/contract out [[i 2]] [[count 3]] ((fn* ([a1] (clojure.core/aget a1 count))) (g (clojure.core/aget a 0))) :init 1)))
 
 (deftest a-form-its-macro-refuses-is-not-expanded
   (are [form] (= form (expand form))

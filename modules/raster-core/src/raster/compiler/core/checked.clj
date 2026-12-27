@@ -153,7 +153,7 @@
             ;; The slot of a value, or the exit of a node in tail position,
             ;; where `target` holds the loop that `recur` reaches and the tag to
             ;; return.
-            (expr [env out {:keys [op] :as node} target]
+            (expr [env out {:keys [op kept] :as node} target]
               (if (and (nil? target) (#{:if :loop} op))
                 ;; A value has one continuation, which no `recur` crosses.
                 (let [tag (tag-of node)
@@ -182,7 +182,7 @@
                            (block (into env (map vector names slots)) body (assoc target :loop-id loop-id))])
                   :recur (do (require! (and (:loop-id target) (= (:loop-id target) (:loop-id node))) :recur-target node)
                              [:recur (values env out (:exprs node))])
-                  (require! false :unsupported node {:op op}))))
+                  (require! false :unsupported node {:op (or kept op)}))))
             (block [env node {:keys [ret] :as target}]
               (let [out (volatile! [])
                     result (expr env out node target)

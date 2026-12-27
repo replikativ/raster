@@ -1,5 +1,5 @@
 (ns raster.compiler.passes.stage-test
-  (:require [clojure.test :refer [deftest is]]
+  (:require [clojure.test :refer [are deftest is]]
             [raster.core :as r :refer [broadcast reduce!]]
             [raster.arrays :as arrays]
             [raster.numeric :as n]
@@ -84,6 +84,26 @@
             :let [args [(w/values i 0) (w/values j 2)]]]
       (is (= {'n0 i 'n1 j} (ir/infer-sizes program args)))
       (is (= (bits (lazy #'apart args)) (bits (ir/interpret program args)))))))
+
+(r/deftm contracted [a :- (Array float) out :- (Array float)] :- (Array float)
+  (par/contract out [[i 2]] [[j 2]] (n/* 0.5 (arrays/aget a (+ (* 2 i) j)))))
+(r/deftm diffused [out :- (Array float) u :- (Array float)] :- (Array float)
+  (r/stencil! [out u] :radius 1 (n/- (arrays/aget u (inc i)) (arrays/aget u i))))
+(r/deftm reduced-rows [out :- (Array float) a :- (Array float)] :- Void
+  (par/product-reduce! [out] [[s 0.0 :float]] [[j 2]] i 2 [] [(arrays/aget a (+ (* 2 j) i))] [[l r]] [] [(n/+ l r)] {}))
+(r/deftm normalized-rows [out :- (Array float) a :- (Array float)] :- Void
+  (par/segmented-fold-map! [out] [[j 2]] i 2 [[s 0.0 :float 2 (n/+ s (arrays/aget a (+ (* 2 j) i)))]]
+                           [(n// (arrays/aget a (+ (* 2 j) i)) s)]))
+(r/deftm fused-map [xs :- (Array float) ys :- (Array float)] :- (Array float)
+  (broadcast [xs ys] (r/muladd (n/+ ys (n/* 0.5 xs)))))
+
+(deftest forms-of-later-slices-decline-by-name
+  (are [v op] (= op (:op (stage v)))
+    #'contracted 'raster.par/contract
+    #'diffused 'raster.core/stencil!
+    #'reduced-rows 'raster.par/product-reduce!
+    #'normalized-rows 'raster.par/segmented-fold-map!
+    #'fused-map 'raster.core/muladd))
 
 (deftest declines-are-data
   (is (= {:declined :operation :op 'raster.numeric/mod

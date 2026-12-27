@@ -733,6 +733,36 @@
     (let [form (with-meta '(par/map [j 2] (untyped x)) {:raster.type/element 'float :line 7})]
       (is (= {:line 7} (meta (first (:body (convert-in x nil [form])))))))))
 
+(deftest a-contraction-accumulates-at-one-carrier
+  (let [params '[ys :- (Array float) zs :- (Array double) ks :- (Array long) x :- Float z :- Double k :- Long]
+        contraction (fn [output body & options] (list* 'par/contract output '[[i 2]] '[[j 3]] body options))]
+    (testing "that of the output's elements, where its zero starts"
+      (are [form out] (= out (source params form))
+        (contraction 'ys '(n/* 0.1 (ra/aget ys j)))
+        (contraction 'ys '(n/* f0.1 (ra/aget ys j)) :init '(clojure.core/float 0.0))
+        (contraction 'ys 0.1) (contraction 'ys 'f0.1 :init '(clojure.core/float 0.0))
+        (contraction 'ys '(ra/aget ks j)) (contraction 'ys '(ra/aget ks j) :init '(clojure.core/float 0.0))
+        (contraction 'zs '(ra/aget ys j)) (contraction 'zs '(ra/aget ys j))
+        (contraction 'ks '(ra/aget ks j)) (contraction 'ks '(ra/aget ks j) :init 0)
+        (contraction 'ys 'x :init 1.0 :combine 'n/*) (contraction 'ys 'x :init 'f1.0 :combine 'n/*)
+        (contraction 'ys '(n/to-double x)) [:element-conflict]
+        (contraction 'ks 0.5) [:decimal-at-integer]))
+    (testing "or a declared one"
+      (are [form out] (= out (source params form))
+        (contraction 'ys '(n/* z (ra/aget zs j)) :acc-dtype :double) (contraction 'ys '(n/* z (ra/aget zs j)) :acc-dtype :double)
+        (contraction 'zs 0.1 :acc-dtype :float) (contraction 'zs 'f0.1 :acc-dtype :float :init '(clojure.core/float 0.0))))
+    (testing "which the epilogue reads"
+      (are [epilogue out] (= out (:epilogue (apply hash-map (drop 5 (source params (contraction 'ys 'x :init '(float 0) :epilogue epilogue))))))
+        '{:acc v :expr (n/* 0.5 v)} '{:acc v :expr (n/* f0.5 v)}
+        '{:acc v :expr 0.5} '{:acc v :expr f0.5}
+        '{:acc v :expr (n/* z v) :dtype :double} '{:acc v :expr (n/* z v) :dtype :double})
+      (is (= [:element-conflict] (source params (contraction 'ys 'x :epilogue '{:acc v :expr (n/* z v)})))))
+    (testing "and the stage around it"
+      (let [stages (fn [lift] [{:axis 'j :extent 3 :dtype :double :lift lift} {:axis 'l :extent 4 :dtype :float}])
+            staged (fn [body lift] (list 'par/contract 'zs '[[i 2]] '[[j 3] [l 4]] body :stages (stages lift)))]
+        (is (= (staged 'f0.5 '(* inner f0.1)) (source params (staged 0.5 '(* inner 0.1)))))))
+    (is (= '{:tag floats} (:result (convert-in params nil [(contraction 'ys 0.1)]))))))
+
 (deftest a-local-function-keeps-its-hints
   (are [form out] (= out (source x form))
     '(let [f (fn [^double u] u)] (f 1)) '(let* [f (fn* ([u] u))] (f 1.0))

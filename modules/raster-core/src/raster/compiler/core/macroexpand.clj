@@ -224,6 +224,41 @@
   {:scopes [] :outer (vec (rest form))
    :rebuild (fn [_ outer] (with-meta (list* (first form) outer) (meta form)))})
 
+(defn- contract-scope
+  "The scopes of a contraction: its body, the `:lift` of each stage but the
+  last, which sees the accumulator of the next stage as `inner`, and the `:expr`
+  of its epilogue. In both `_` may stand for the index of an operand. The
+  other options are data."
+  [[head output free contracted body & options :as form]]
+  (when (and (even? (count options)) (every? #(and (vector? %) (every? binding-pair? %)) [free contracted]))
+    (let [{:keys [stages epilogue init]} (apply hash-map options)
+          axes (map first free)
+          scope (fn [names part] {:binders (vec names) :inits [] :body [part]})
+          outer-stages (vec (butlast stages))]
+      {:scopes (cond-> (into [(scope (concat axes (map first contracted)) body)]
+                             (map-indexed (fn [i {:keys [lift]}]
+                                            (scope (concat axes (map first (take (inc i) contracted)) '[inner _]) lift)))
+                             outer-stages)
+                 epilogue (conj (scope (concat axes [(:acc epilogue) '_]) (:expr epilogue))))
+       :outer (vec (concat [output] (map second free) (map second contracted) (when init [init])))
+       :rebuild (fn [scopes [output & outer]]
+                  (let [[body & parts] (map (comp first :body) scopes)
+                        [free-extents outer] (split-at (count free) outer)
+                        [extents [init]] (split-at (count contracted) outer)
+                        [lifts [transform]] (split-at (count outer-stages) parts)
+                        option (fn [[k value]]
+                                 [k (case k
+                                      :init init
+                                      ;; A stage repeats the extent of its axis.
+                                      :stages (mapv #(cond-> (assoc %1 :extent %2) %3 (assoc :lift %3))
+                                                    value extents (concat lifts [nil]))
+                                      :epilogue (assoc value :expr transform)
+                                      value)])]
+                    (with-meta (list* head output (mapv #(assoc %1 1 %2) free free-extents)
+                                      (mapv #(assoc %1 1 %2) contracted extents)
+                                      body (mapcat option (partition 2 options)))
+                      (meta form))))})))
+
 (defn- kept-scope
   "Scopes of a kept form as `form/scope-info` describes them, nil when its
   shape is not known or malformed."
@@ -239,6 +274,7 @@
                         :rebuild (fn [[{:keys [body]}] _]
                                    (with-meta (list* head body) (meta form)))}
     raster.par/map (when (binding-pair? a) (with-initial form (directive form 2 [(first a)])))
+    raster.par/contract (contract-scope form)
     (raster.par/scatter! raster.par/gather raster.par/rng-fill! raster.par/active-ids!
      raster.par/collect! raster.par/reduce-by-key raster.par/atomic-add!) (arguments form)
     (dotimes ftm raster.par/map! raster.par/pmap raster.par/map2! raster.par/reduce raster.par/scan

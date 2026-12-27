@@ -97,7 +97,7 @@ would also be described twice. The second attempt is the trial below.
 | 4b (done) | One entry from source to walked code: the lazy JIT, `ftm`, `defn*`, both specializers and `compile-aot` all go through `frontend` | `walk-body` has one other caller, which walks code again after AD. No result changed, except that the element specializer expands the macros of a body once instead of twice. A `float` method without a declared result computes in `double` on the JVM, as does its element specialization. 4d changes both together |
 | 4c (done) | `typed-program` in `raster-core`, called by nothing | The [acceptance](typed-program.md#acceptance) of the page. The separate pass is deleted |
 | 4d (done) | The switch, one commit: every route reads the typed program | Findings 2, 3 and 9 closed. Deleted: the literal code of the type-checking extension and the importer, the second check of the checked route, `stage`'s model of the walker, the casts in the typed macros, the loop repair and the method-wide element type of the walker. A map is allocated by the carrier of its body on every route. Root suites and the GPU suites pass |
-| 4e | The remaining forms: `contract`, `stencil!`, and `product-reduce!`, `segmented-fold-map!` and `muladd` in the checked route | None is reported as unknown |
+| 4e (done) | The remaining forms: `contract`, `stencil!`, `product-reduce!`, `segmented-fold-map!` and `muladd` | None is unknown to the typed program. The checked route declines each by name until its slice (below) |
 
 4d also covers what the C emitters do with a `double` constant in a `float`
 kernel: today they print it as `float`. After the switch such a constant is
@@ -208,6 +208,27 @@ gate covers only a part of the root tree. 31 had one cause (`2ca94fac`), a
 derivative rule that was given its operands without their types. They pass
 again. `bin/check-roots` runs them all against a list of
 [known failures](root_failures.edn), and [porting](porting.md) says when.
+
+### Slice 4e
+
+2026-12-27. 4d had already typed four of the five forms. `contract` was kept
+as written, so the literals in its 17 users in the fixtures and in
+`linalg.contract` stayed `double`, and a contraction into a `float` array
+added up in `double` on the JVM and in `float` on the device. Now its body,
+the lifts of its stages and its epilogue are scopes of the typed program, and
+it has the [accumulator rule](numerical-model.md#literals). The `:decode` of
+its reads becomes part of the body before typing, no longer in the walker.
+
+The V2 stage has no operation for these forms yet, and 4e adds none: that
+would do the work of later slices twice. Until then the checked route names
+the form it declines, and the other routes compile it.
+
+| Form | Staged with |
+| --- | --- |
+| `contract` | C1 slice 4 |
+| `muladd` | C1 slice 4, as a scalar operation with one rounding |
+| `stencil!` | D1 |
+| `product-reduce!`, `segmented-fold-map!` | C3 |
 
 ## Beside the steps: the operators
 

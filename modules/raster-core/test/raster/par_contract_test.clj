@@ -4,6 +4,9 @@
    independent reference across free-axis ranks + a transpose variant, and that its
    output composes with a downstream elementwise op (the fusability the IR must keep)."
   (:require [clojure.test :refer [deftest is testing]]
+            [raster.arrays :as ra]
+            [raster.core :refer [deftm]]
+            [raster.numeric :as n]
             [raster.par :as par]))
 
 (defn- ref-matmul-nn
@@ -148,3 +151,16 @@
     (is (= 3.0 (aget out 0)))
     (par/contract out [] [[i 3]] (double i) :combine +)
     (is (= -3.0 (aget out 0)))))
+
+(deftm row-sums [a :- (Array float) out :- (Array float) scale :- Float] :- (Array float)
+  (par/contract out [[i 2]] [[k 3]] (n/* 0.1 (n/* scale (ra/aget a (+ (* 3 i) k))))))
+(deftm long-sums [a :- (Array long) out :- (Array long)] :- (Array long)
+  (par/contract out [[i 2]] [[k 2]] (ra/aget a (+ (* 2 i) k))))
+
+(deftest a-method-accumulates-at-the-carrier-of-its-output
+  (let [xs (float-array [1.6777216e8 10 10 0.3 0.7 1.1])
+        fold (fn [row] (reduce (fn [sum x] (float (+ sum (float (* (float 0.1) x))))) (float 0) row))]
+    (is (= (mapv fold (partition 3 xs)) (vec (row-sums xs (float-array 2) (float 1)))))
+    (is (not= (mapv #(float (reduce (fn [sum x] (+ sum (* 0.1 x))) 0.0 %)) (partition 3 xs))
+              (vec (row-sums xs (float-array 2) (float 1)))) "a fold in double differs"))
+  (is (= [9007199254740994 3] (vec (long-sums (long-array [9007199254740993 1 1 2]) (long-array 2))))))

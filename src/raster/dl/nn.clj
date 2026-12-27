@@ -1112,7 +1112,7 @@
 ;; ================================================================
 
 ;; im2col-2d: x:[B,C_in,H,W] -> cols:[C_in*kH*kW, B*H_out*W_out]
-(deftm ^:no-inline im2col-2d (All [T] [x :- (Array T) batch :- Long c-in :- Long
+(deftm im2col-2d (All [T] [x :- (Array T) batch :- Long c-in :- Long
                                        h :- Long w :- Long kh :- Long kw :- Long
                                        stride-h :- Long stride-w :- Long
                                        pad-h :- Long pad-w :- Long] :- (Array T)

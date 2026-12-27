@@ -16,7 +16,8 @@
             [raster.compiler.core.literal-rule :as rule]
             [raster.compiler.core.macroexpand :as mex]
             [raster.compiler.core.typed-nodes :as nodes]
-            [raster.compiler.core.util :as util])
+            [raster.compiler.core.util :as util]
+            [raster.compiler.ir.contract :as contract])
   (:import [java.util IdentityHashMap]))
 
 (defn once
@@ -108,6 +109,29 @@
                            (last bodies))))})
       nil)))
 
+(defn- resolved-names
+  "`form` expanded, with the names of Vars qualified. `bound` are lexical names."
+  [form bound]
+  (let [expanded (mex/macroexpand-all-preserving form #(or (contains? bound %) (mex/core-skip-head? %)))
+        qualified (fn [s] (let [v (when-not (contains? bound s) (mex/resolve-head *ns* s))]
+                            (when (and (var? v) (not (:macro (meta v)))) (symbol v))))]
+    (util/subst-syms (into {} (keep #(some->> (qualified %) (vector %))) (filter symbol? (tree-seq coll? seq expanded)))
+                     expanded
+                     (fn [names s] (if-let [v (names s)] (with-meta v (meta s)) s)))))
+
+(defn decoded
+  "A contraction whose body reads the arrays of its `:decode` through these
+  expressions, in which `x` is the element read. They become part of the body
+  before it is typed. `bound` are the lexical names around the form."
+  [[head output free contracted body & options :as form] bound]
+  (let [{:keys [decode]} (apply hash-map options)
+        bound (into (set bound) (map first) (concat free contracted))]
+    (with-meta (list* head output free contracted
+                      (contract/apply-load-transforms (resolved-names body bound)
+                                                      (update-vals decode #(resolved-names % (conj bound 'x))))
+                      (mapcat identity (remove (comp #{:decode} first) (partition 2 options))))
+      (meta form))))
+
 (def ^:private effects
   "The forms whose bodies are evaluated for their effects."
   '#{dotimes raster.par/map-void!})
@@ -161,6 +185,8 @@
         v (when-not (contains? (:locals env) head) (mex/resolve-head *ns* head))]
     (cond
       (and (symbol? head) (special-symbol? head)) (special form env opts)
+      (and (:scope kept) (= 'raster.par/contract (:op kept)) (some #{:decode} (take-nth 2 (drop 5 form))))
+      (analyze-seq (decoded form (keys (:locals env))) env opts)
       (:scope kept) (kept-node kept form env opts)
       kept (as-written form env (:op kept))
       (and (var? v) (:macro (meta v)))

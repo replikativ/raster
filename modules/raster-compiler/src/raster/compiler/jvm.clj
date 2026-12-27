@@ -59,7 +59,7 @@
          (fn [form _] (:form (operation/expand-scalar-operations form))))])
 
 (def ^:private steps
-  [(step :lower :walked :lowered [:inline? :param-env] fixpoint/lower)
+  [(step :lower :walked :lowered [:inline? :param-env] (fn [form opts] (fixpoint/lower form opts)))
    (step :region-copy :lowered :region-copied [:param-env]
          (fn [form {:keys [param-env]}]
            (:form (region-copy/expand-region-copies form :param-env param-env))))

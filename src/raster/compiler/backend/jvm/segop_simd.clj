@@ -1016,7 +1016,9 @@
      out[j..j+L) = src[index[j..j+L)]
    via DoubleVector.fromArray(species, src, 0, index, j) (hardware vgather),
    stored contiguously into out, with a scalar tail. Flat (non-strided) form
-   only; returns SIMD S-expr or nil. elem-type ∈ {:double :float}."
+   only; returns SIMD S-expr or nil. elem-type ∈ {:double :float}.
+   The hardware takes an int[] of indices and the scheduled map does not say
+   which array it has, so any other index array takes the scalar loop."
   [out src index n elem-type]
   (let [{:keys [species-expr from-array]} (get simd-type-info elem-type)
         vec-tag     (case elem-type :double 'jdk.incubator.vector.DoubleVector
@@ -1024,14 +1026,16 @@
         species-sym (vary-meta (gensym "sp__") assoc :tag 'jdk.incubator.vector.VectorSpecies)
         lanes-sym   (vary-meta (gensym "lanes__") assoc :tag 'long)
         n-sym       (vary-meta (gensym "n__") assoc :tag 'long)
+        vn-sym      (vary-meta (gensym "vn__") assoc :tag 'long)
         j-sym       (vary-meta (gensym "j__") assoc :tag 'long)
         gv-sym      (vary-meta (gensym "gv__") assoc :tag vec-tag)]
     (when species-expr
       (list 'let* [species-sym species-expr
                    lanes-sym (list '.length species-sym)
-                   n-sym (list 'int n)]
+                   n-sym (list 'int n)
+                   vn-sym (list 'if (list 'clojure.core/instance? (Class/forName "[I") index) n-sym 0)]
             (list 'loop* [j-sym '(int 0)]
-                  (list 'if (ix<= (ix+ j-sym lanes-sym) n-sym)
+                  (list 'if (ix<= (ix+ j-sym lanes-sym) vn-sym)
                         ;; vgather: src[index[j..j+L)] → contiguous out[j..j+L)
                         (list 'let* [gv-sym (list from-array species-sym src 0 index j-sym)]
                               (list '.intoArray gv-sym out j-sym)

@@ -215,6 +215,14 @@ with `0.0` in `float`, and no constant widens it.
   the source asks for that conversion and the cast is the element type,
   qualified or not. An element type that is no carrier (`short`) is refused
   as the declared result of a map; store into such an array with `par/map!`.
+* The accumulator of a contraction has the carrier its form declares
+  (`:acc-dtype`, or the `:dtype` of its outer stage), else that of the
+  elements of its output, and starts from the zero of that carrier. A literal
+  summand takes it. A typed one of a lower carrier is converted to it, and so
+  is any other where the form declares the accumulator. Without a declaration
+  a higher one is refused. The same holds for what an epilogue
+  stores. Stages are a schedule: the JVM sums a staged contraction without
+  them, so its rounding may differ from that of a device.
 * A kind is evidence. What a call returns is known only from the method that
   dispatch selects for it, from a declaration, or from the JVM. A keyword
   read is known only for a field the type declares under exactly that key.
