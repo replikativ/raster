@@ -5,7 +5,7 @@
  [{:owner :b1/dispatch
    :sources [raster.compiler.core.applicability raster.compiler.core.dispatch
              raster.compiler.core.dispatch-errors raster.compiler.core.live raster.compiler.core.method-entry
-             raster.compiler.core.request raster.compiler.core.selection raster.compiler.core.typed-dispatch raster.compiler.core.types
+             raster.compiler.core.request raster.compiler.core.selection raster.compiler.core.typed-dispatch raster.compiler.core.tensor-class raster.compiler.core.types
              raster.compiler.core.world]
    :tests [raster.compiler.core.applicability-test raster.compiler.core.clojure-meaning-test raster.compiler.core.generic-function-test raster.compiler.core.live-test
            raster.compiler.core.numeric-dispatch-test raster.compiler.core.request-test raster.numeric-host-test]}
@@ -41,8 +41,8 @@
              raster.compiler.passes.parallel.materialize]
    :tests [raster.par-contract-test raster.compiler.ir.contract-stages-test]}
   {:owner :b1/numerics
-   :sources [raster.numeric raster.math raster.arrays raster.random raster.types.promote raster.types.traits]
-   :tests [raster.compiler.core.numeric-dispatch-test raster.numeric-host-test raster.math-test raster.random-test raster.types.traits-test]}
+   :sources [raster.numeric raster.math raster.arrays raster.tensor raster.random raster.types.promote raster.types.traits]
+   :tests [raster.compiler.core.numeric-dispatch-test raster.numeric-host-test raster.tensor-test raster.math-test raster.random-test raster.types.traits-test]}
   {:owner :b1/forward-ad
    :sources [raster.ad.forward raster.ad.forward-math raster.ad.jet]
    :tests [raster.ad.core-test raster.ad.jet-test]}
@@ -98,7 +98,7 @@
            :tests [raster.compiler.passes.derivative-test]}
           {:owner :c1/stage
            :sources [raster.compiler.passes.stage]
-           :tests [raster.compiler.passes.stage-test raster.compiler.passes.stage-workloads
+           :tests [raster.compiler.passes.stage-test raster.compiler.passes.tensor-stage-test raster.compiler.passes.stage-workloads
                    raster.compiler.passes.stage-literal-test]}
           {:owner :c1/loops
            :sources [raster.compiler.passes.loops]

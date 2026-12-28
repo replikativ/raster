@@ -558,7 +558,9 @@ of two 340 × 340 matrices of `float` the JVM takes 53 ms and C 34 ms, as a loop
   input and checks a table is declined (`:checked-write`), as the input could be half written by then. A
   check of all tables before the first write would lift this.
 * An index expression that may leave the numbers of 64 bits, for the largest extents, is declined (`:index`).
-* A staged method does not have such sizes until the source form gives arrays their shapes, and is declined (`:free-size`).
+* A staged method takes tensors apart: their arrays are the inputs, and their dimensions the sizes. A call first checks the sizes that
+  the program assumes to be equal (`:assumed`). Where they are not, it runs the method itself. CUDA declines such sizes
+  (`:free-size`).
 
 `axes-test` compares the interpreter, simplification, the JVM and C bit for bit on products, stencils, tables and
 random programs of up to three equations, with empty axes and with tables that leave the range.

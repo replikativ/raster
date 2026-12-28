@@ -2,7 +2,7 @@
 
 Draft of 2026-12-28 for review. Equations with axes and index maps are those of `ir/ordered` since the same day, without
 extents that depend on axes, remainders, `:skip`, `search` and loops, and with `scatter-add` alone of the scatters. The rest is a design.
-All of section 3 runs in a small interpreter,
+The source form is there too, for the JVM. All of section 3 runs in a small interpreter,
 [tensor_probe.clj](tensor_probe.clj), with the programs of section 8 in
 [tensor_examples.clj](tensor_examples.clj). Derivatives in them are written by hand, and schedules (sections 6 and 7)
 are on paper only. The one measurement is marked. This replaces the row "Rank 2 and contraction, with BLAS as
@@ -28,9 +28,48 @@ separate: the order of the axes, strides, an offset, blocks. A transpose or a
 slice can so be another view of the same bytes. The element count of a value and each byte offset
 are computed without overflow before a call does anything. A dimension may be zero.
 
-In source a tensor is an array with a shape, without a copy. A Java array remains a
-tensor of one axis. The number of axes is part of the type. The dimensions are found when
-the method is staged and checked when it is called, as lengths are today.
+### In source
+
+Built 2026-12-28 in `raster.tensor`, and staged for the JVM:
+
+```clojure
+(deftm product (All [T] [a :- (Tensor T 2), b :- (Tensor T 2)] :- (Tensor T 2)
+  (tabulate [i (dim a 0), j (dim b 1)]
+    (sum [l (dim a 1)] (* (aget a i l) (aget b l j))))))
+```
+
+* `(tensor xs [n m])` is an array with its dimensions, without a copy. `elements` gives the array back, `dim`
+  and `shape` the dimensions. The number of axes, 1 to 16, is part of the type, and methods are chosen by it. A Java array is the
+  tensor of one axis. `aget` takes an index for each axis, each within its dimension. Methods exist up to six axes.
+* `tabulate` gives the tensor of what its body is at each place of the axes. `fold` has a carry, which is
+  the initial value first, and `sum` is the fold by `+` from 0.0. The last axis is the fastest, and the order is part of the result.
+* They are ordinary loops when nothing is compiled, so a method can be tried at the REPL before it is staged. The compiled method
+  gives the same bits and has an error where the method has one, though not of the same kind. `tensor-stage-test` compares both for random methods.
+* A fold within the body is an equation over the axes that it reads. What is done with its result is another equation, and a value
+  that a fold within the body uses is one too. So a sum that does not depend on `j` is computed once for all `j`.
+
+**Sizes.** A dimension is a size of the program, and so are a `Long` argument and a number computed from sizes, as an extent `(- n 1)`. In
+the product above, `l` runs to `(dim a 1)` and is an index of `b`. The program takes the two dimensions as equal, and the caller is
+told which pairs these are (`:assumed`). In the method itself a longer `b` is no error, so a call whose sizes differ
+runs the method without its compiled form. It is right but slow.
+
+**Not staged yet, each with a reason:**
+
+| Reason | What it needs |
+|---|---|
+| a part of a longer array, `[i n]` with n below the dimension | runs uncompiled. The relation "not greater" as a fact of the program |
+| `:range` | a fixed place, `(aget xs 0)`, in an array that may be empty, and `(aget u (- i 1))` in the inner part of a plane, whose extent is `(- n 2)`: the proof has to know what a computed size is. Then `(get u [i j] 0.0)` for borders |
+| `:extent` | an extent that depends on an axis (section 3) |
+| `:operation` on positions | `(== i j)`, and a position or a size as a number, as in the mean of n values |
+| `:view` | another shape for a value that is not an argument. An array and views of it are inputs of the program, each with its own dimensions |
+| `:operation` on elements of an `(Array long)` | arithmetic on integers that are data. As a place, `(aget a (+ (aget at i) 1))`, it is there |
+| `:index` | integer arithmetic that may leave 64 bits, such as the product of three sizes, where the method has an error |
+| `:nested-local` | a fold within a fold that reads the carry of the outer one |
+| `:guarded-index` | a place from a table that is read in one branch only |
+
+An element of a table that is used as a place has to be below 2^31. A larger one is an error, even if arithmetic would bring it back.
+
+### Dimensions
 
 An array may be longer than what is used of it, as a cache of keys and values is. So the extent of
 an axis may be smaller than the dimension it reads. The entry checks that it is not greater.
@@ -185,6 +224,29 @@ trusts neither the pass nor the person that wrote it:
 results, and `keep` stores the choice with the program, the sizes, the device and the
 permissions it holds for. The choice is data, so a person or an agent can change one step and ask again.
 
+### Rewrites across a graph of equations
+
+`par/contract` was also meant as a language in which larger rewrites and fusions are easy to state: what is contracted, by which
+operation, and what is done before and after. That stays a requirement on the equations:
+
+1. **Contraction is a fact, found in an equation and never a form of its own.** The fact holds for a `reduce` whose step is
+   `acc ⊕ (f₁ ⊗ f₂ …)`, where each factor reads one array or is a number, and says: ⊕ and ⊗, the factors with their axes, which axes are
+   kept and which are contracted. Fusion can hide it, when a non-linear function gets into the body, so it is
+   taken from the program before fusion. A step of any other form is no error, and only has no such fact.
+2. **Rewrites use laws, and laws belong to the operations.** That ⊗ distributes over ⊕ is registered with the operations, as
+   identities are. With it one rule each gives: the order in which a chain of products is computed (the path of `einsum`), a factor taken out
+   of a fold, one fold as stages and stages as one fold, two products with a common factor as one. The same rules serve `max` and `+` or
+   `or` and `and`.
+3. **These change rounding, and need a permission of their own**, `:distribute`, beside `:reassociate`. They differ from fusion and
+   tiles, which keep every bit. A person who writes `(A B) v` as `A (B v)` in source needs none.
+4. **A rewrite is a step in the list of section 6**, before the steps that place loops, and `measure` compares the results. The
+   cost that decides is the number of operations and the largest value in between, both known from the sizes.
+
+Whether an optimizer finds much here is open. In a model the author mostly wrote the good order. Gradients are the case for it: the
+pullback of a chain of products has factors in an order nobody chose. So the fact comes with the first use, a
+product recognized for a library or for tiles, and the search over orders comes after the diffusion ensemble and only if a gradient there or in the
+transformer gets faster by it.
+
 ## 7. Where buffers live
 
 For each buffer of a call the plan says one of: a Java array, pinned for the length of a call;
@@ -242,7 +304,8 @@ Forces between particles stay a small test.
 1. The permission as a set, the report, and this design with its programs written out against a small interpreter
    of the new equations. (Done.)
 2. Values with axes and equations with index maps: validator and interpreter (done, `ir/ordered`), plain loops on
-   the JVM and in C (done, [compiler passes](compiler-passes.md#loops-over-several-axes)), staging.
+   the JVM and in C (done, [compiler passes](compiler-passes.md#loops-over-several-axes)), staging (done for the JVM,
+   section 2). Next in it: positions as numbers and in comparisons, parts of longer arrays, inner parts of a plane.
 3. Derivatives, then fusion as steps of a schedule.
 4. The checker. After it tiles, packing and instructions on the CPU, then CUDA. `candidates`, `measure`, `keep`.
 5. The diffusion ensemble with its gradient. It uses 2 to 4 and needs a loop over time.
@@ -253,7 +316,8 @@ The plan of section 7 starts with step 2, as places of buffers are a part of eac
 ## 10. Decided on 2026-12-28
 
 1. **How a tensor is written.** A value of an array with its shape, read as `(aget a i l)`, and a form that names
-   axes, `(tabulate [i m j n] (sum [l k] …))`, to which `einsum` expands.
+   axes, `(tabulate [i m j n] (sum [l k] …))`, to which `einsum` will expand. `raster.dl.tensor` moves from its global table of
+   shapes to these values, and keeps its names.
 2. **`:contract` is off by default.** A product then has the same bits on every target, at about half the speed
    on a CPU with fused multiply-add. One permission turns it on.
 3. **The second simulation** is the model of firms (section 8). This one is a proposal still.
@@ -261,13 +325,16 @@ The plan of section 7 starts with step 2, as places of buffers are a part of eac
 ### What becomes of `par/contract`
 
 It is the contraction that 0.2 has, a kind of TypedSOAC with free and contracted axes, to which `einsum` and `rearrange` expand.
-An equation over named axes takes its place, and its tests are the numbers to compare.
+An equation over named axes takes its place, and its tests are the numbers to compare. It stays until then. The
+product, a function of its result and two stages are staged today, and the product has the bits of `par/contract`.
+For two 340 × 340 `float` matrices on the JVM of a busy machine it took 94 ms, and `par/contract` with `compile-aot` 4.1 s, as
+that route leaves the method of the `+` in the fold to be found at each step.
 
 | `par/contract` | Here |
 |---|---|
 | `(aget A (+ (* i k) l))`, from which a pass finds the axes | `(aget a i l)`, whose axes are never lost |
 | `:init`, `:combine` | the identity and the step of a fold |
-| `:stages` | steps of a schedule |
+| `:stages` | a fold in a fold, or steps of a schedule |
 | `:epilogue` | fusion with the next equation |
 | `:decode` | an equation over the stored numbers, fused |
 | a pair of forms for each gradient (`raster.linalg.contract`) | section 5 |

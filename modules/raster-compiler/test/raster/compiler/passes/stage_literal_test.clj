@@ -177,7 +177,7 @@
     (doseq [[v d] [[#'alpha-d-fold nil] [#'alpha-fold-g :float]]]
       (is (= {:declined :operation :op `n/* :tags '[double float] :return-tag 'double} (declined v d)))
       (returns v v :float #(into [0.3] (array %)) (fn [a xs] (sum double (times double a xs)))))
-    (is (= {:declined :array-signature :tags '[longs]} (declined #'long-half nil)))
+    (is (= {:declined :operation :op `n/* :tags '[double long] :return-tag 'double} (declined #'long-half nil)))
     (is (= [0.5 1.0 1.5] (vec (long-half (long-array [1 2 3])))))))
 
 (deftest refused-literals

@@ -290,10 +290,11 @@
                 mapped (map (fn [x y] (round (+ (round (- x y)) (round (* tenth y))))) xs ys)]]
     (agrees #'index-fold d fold xs)
     (agrees #'index-map d (if (= :float d) (float-array mapped) (double-array mapped)) xs ys))
-  ;; V2 reads the element at the index, of an array that has the extent of the
-  ;; form: another one may be longer.
-  (is (= {:declined :unbound :form 'i} (dissoc (stage #'index-shift {:dtype :float}) :origin)))
-  (is (= :extent (:declined (stage #'index-part {:dtype :float})))))
+  ;; The place of each read has to exist.
+  (is (= {:declined :range :at '[e0 a0]} (stage #'index-shift {:dtype :float})))
+  ;; Another array may be longer. The program is for equal ones, and says so.
+  (is (= '[[n0 n1]] (:assumed (:call (stage #'index-part {:dtype :float})))))
+  (doseq [k [3 5]] (agrees #'index-part :float (float-array [0 1 2]) (float-array 3) (float-array (range k)))))
 
 (deftest conversion-admission
   ;; A conversion site is admitted only for the one generic function that

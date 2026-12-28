@@ -4,7 +4,7 @@
   the same checks as every other one."
   (:require [raster.compiler.ir.ordered :as ir]))
 
-(defn- magnitude
+(defn magnitude
   "A bound of an index expression, or a decline if the expression or a part of it may leave the numbers of 64 bits."
   [e]
   (let [bound (cond (integer? e) (abs (bigint e))

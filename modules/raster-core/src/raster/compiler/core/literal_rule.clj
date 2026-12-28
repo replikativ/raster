@@ -267,14 +267,9 @@
       (try (let [c (types/tag->check-class tag false)] (when-not (= Object c) c))
            (catch Exception _ nil))))
 
-(defn- fields-of
-  "The declared fields of a value type, {name tag}."
-  [tag]
-  (get @inf/field-type-registry tag))
-
 (defn tag-kind [tag]
   (let [tag (get types/boxed->primitive-tag tag tag)]
-    (if (or (nil? tag) (= 'Number tag) (open? tag) (not (or (tag-class tag) (fields-of tag))))
+    (if (or (nil? tag) (= 'Number tag) (open? tag) (not (or (tag-class tag) (inf/fields-of tag))))
       {:unknown :undeclared}
       {:tag tag})))
 
@@ -290,7 +285,7 @@
   [^Class c]
   (let [simple (symbol (.getSimpleName c))]
     (cond (primitive-tag c) (primitive-tag c)
-          (and (fields-of simple) (= c (tag-class simple))) simple
+          (and (inf/fields-of simple) (= c (tag-class simple))) simple
           :else (symbol (.getName c)))))
 
 (defn class-kind
@@ -328,7 +323,7 @@
 (defn field-kind
   "The kind of field `field` of a value of kind `receiver`."
   [receiver field]
-  (or (some-> (get (fields-of (:tag receiver)) field) tag-kind)
+  (or (some-> (get (inf/fields-of (:tag receiver)) field) tag-kind)
       (some-> (:tag receiver) tag-class (class-field field))
       {:unknown :field}))
 
@@ -338,7 +333,7 @@
   [receiver k]
   (let [c (some-> (:tag receiver) tag-class)]
     (if (and (nil? (namespace k))
-             (or (get (fields-of (:tag receiver)) (name k))
+             (or (get (inf/fields-of (:tag receiver)) (name k))
                  (and c (.isAssignableFrom clojure.lang.IRecord c))))
       (field-kind receiver (name k))
       {:unknown :key})))

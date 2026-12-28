@@ -10,7 +10,8 @@
   - Tag→Class resolution
   - Name mangling
   - Warning system"
-  (:require [clojure.string :as str]))
+  (:require [clojure.string :as str]
+            [raster.compiler.core.tensor-class :as tensor]))
 
 ;; ================================================================
 ;; Type Utilities
@@ -303,6 +304,14 @@
                          "is a BOXED element type -> Object[] (boxed, undevirtualizable)."
                          "Did you mean (Array" (str prim ")?") (str "param: " param))))
             'objects))
+
+    ;; (Tensor double 2) -> the class of these tensors. One axis is an array.
+    (tensor/annotation annotation)
+    (let [[element rank] (tensor/annotation annotation)]
+      (if (= 1 rank)
+        (annotation->tag (list 'Array element) param)
+        (or (:tag (tensor/tensor-class element rank))
+            (throw (ex-info (str "No tensors of " element) {:reason :annotation :form annotation})))))
 
     ;; (Fn [...]) -> fn interface name
     (and (sequential? annotation) (= 'Fn (first annotation)))

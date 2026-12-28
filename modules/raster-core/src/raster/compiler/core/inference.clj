@@ -19,6 +19,7 @@
             [raster.compiler.core.op-descriptor :as descriptor]
             [raster.compiler.backend.intrinsics :as intrinsics]
             [raster.compiler.core.dtype :as dtype]
+            [raster.compiler.core.tensor-class :as tensor-class]
             [raster.compiler.core.types :as types]
             [raster.compiler.core.typed-macros :as macros]
             [raster.compiler.core.value-completion :as completion]
@@ -58,6 +59,11 @@
 ;; ================================================================
 
 (defonce field-type-registry (atom {}))
+
+(defn fields-of
+  "The tags of the fields of a type by their names, or nil."
+  [type-tag]
+  (or (get @field-type-registry type-tag) (:fields (tensor-class/described type-tag))))
 (defonce ^{:doc "Source declaration order for registered aggregate fields. A map is sufficient
 for field lookup but is not an ABI: wide persistent maps need not retain insertion order. Scalar
 replacement and resident value projection consume this vector so a logical aggregate has one
@@ -185,7 +191,7 @@ stable physical-leaf order on every backend."}
           :else nil)]
     (when (and accessor (symbol? receiver))
       (when-let [receiver-tag (type-env-tag type-env receiver)]
-        (when-let [fields (get @field-type-registry receiver-tag)]
+        (when-let [fields (fields-of receiver-tag)]
           (when-not (and interop?
                          (contains? defrecord-method-names accessor)
                          (try

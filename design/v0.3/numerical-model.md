@@ -21,7 +21,10 @@ implement the other's checker or embed a device runtime.
 * Scalars have a specified domain, representation and conversion policy.
   Arrays have element type, rank and extents. Layout, storage and placement
   are additional facts about a realization. A rank-zero tensor, a scalar and
-  an empty vector are distinct.
+  an empty vector are distinct. A tensor of `raster.tensor` is an array with its dimensions, the
+  last axis fastest, and shares the array. An index out of a dimension is an error, even where the
+  array has an element at the place computed from it. A loop over named axes takes its places in the
+  order of the axes, the last one fastest, and `sum` adds in that order from 0.0.
 * Structured values have a logical schema. A fixed calling convention also
   needs an ordered tree of paths and leaf representations, a checked encoder
   and a decoder preserving all observations allowed at that boundary.

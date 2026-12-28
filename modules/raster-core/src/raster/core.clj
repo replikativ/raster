@@ -959,9 +959,9 @@
                                (cond
                                  (and (symbol? form) (contains? (set type-vars) form))
                                  'Double  ;; bare T → Double (boxed, for annotations)
-                                 (and (sequential? form) (= 'Array (first form))
+                                 (and (sequential? form) (contains? '#{Array Tensor} (first form))
                                       (contains? (set type-vars) (second form)))
-                                 (list 'Array 'double)  ;; (Array T) → (Array double)
+                                 (list* (first form) 'double (nnext form))  ;; (Array T) → (Array double)
                                  (vector? form) (mapv subst form)
                                  (sequential? form) (apply list (map subst form))
                                  :else form))
@@ -969,9 +969,9 @@
                                 (cond
                                   (and (symbol? form) (contains? (set type-vars) form))
                                   'double  ;; bare T → double (primitive cast fn in body)
-                                  (and (sequential? form) (= 'Array (first form))
+                                  (and (sequential? form) (contains? '#{Array Tensor} (first form))
                                        (contains? (set type-vars) (second form)))
-                                  (list 'Array 'double)
+                                  (list* (first form) 'double (nnext form))
                                   (vector? form) (mapv subst form)
                                   (sequential? form) (apply list (map subst form))
                                   :else form))

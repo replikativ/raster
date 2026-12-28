@@ -17,6 +17,7 @@
             [raster.compiler.core.types :as types]
             [raster.compiler.core.method-entry]
             [raster.compiler.core.selection]
+            [raster.compiler.core.tensor-class :as tensor]
             [raster.compiler.core.typed-dispatch :as typed-dispatch]
             [raster.compiler.core.world :as world])
   (:import [java.util.concurrent.atomic AtomicReference]
@@ -1145,6 +1146,13 @@
       (when elem
         {(second annotation) elem}))
 
+    ;; (Tensor T 2) — the element type of a tensor with so many axes
+    (contains? type-vars (first (tensor/annotation annotation)))
+    (let [[element rank] (tensor/annotation annotation) found (tensor/described arg-class)]
+      (if (= 1 rank)
+        (unify-type-var (list 'Array element) arg-class type-vars)
+        (when (= rank (:rank found)) {element (:element found)})))
+
     ;; Bare type variable: T matched against a class
     (and (symbol? annotation) (contains? type-vars annotation))
     (let [tag (cond
@@ -1178,6 +1186,15 @@
     ;; Concrete type (no variable) — just check match
     :else nil))
 
+(defn- of-another-shape?
+  "Whether arg cannot be what `(Array T)` or `(Tensor T n)` says for any T."
+  [annotation arg]
+  (when (and (some? arg) (sequential? annotation) (contains? '#{Array Tensor} (first annotation)))
+    (let [c (class arg) [_ rank] (tensor/annotation annotation)]
+      (if (and rank (< 1 rank))
+        (not= rank (:rank (tensor/described c)))
+        (not (or (.isArray c) (contains? @types/array-like-registry (symbol (.getSimpleName c)))))))))
+
 (defn- unify-parametric
   "Try to unify all parametric annotations against concrete argument types.
    Returns unified type-var bindings {T elem-type} or nil on failure."
@@ -1208,8 +1225,9 @@
                   expected-class (when-not has-type-var?
                                    (try (types/tag->check-class tag)
                                         (catch Exception _ Object)))]
-              (if (or has-type-var?
-                      (takes? tag (or expected-class Object) arg)
+              (if (or (if has-type-var?
+                        (not (of-another-shape? ann arg))
+                        (takes? tag (or expected-class Object) arg))
                       ;; Check if arg is a parametric specialization of the expected type.
                       ;; e.g. RK4Cache__Multivector matches annotation RK4Cache
                       ;; (Julia: RK4Cache{Multivector} <: RK4Cache)
@@ -1310,6 +1328,10 @@
       (contains? type-vars annotation) {annotation tag}
       (and (= 'Array head) (contains? type-vars a))
       (when-let [elem (get types/primitive-array-element-types tag)] {a elem})
+      (and (= 'Tensor head) (contains? type-vars a))
+      (if (= 1 b)
+        (bind-annotation (list 'Array a) {:tag tag} type-vars)
+        (let [{:keys [element rank]} (tensor/described tag)] (when (= b rank) {a element})))
       (and (= 'Fn head) (names-variable? [a b] type-vars))
       (when-let [{:keys [tags ret]} (or (first arities)
                                         (when-let [entry (get @types/fn-interface-by-name tag)]
@@ -1374,7 +1396,7 @@
             (when (and bindings
                        (every? true? (map (fn [annotation {:keys [tag]}]
                                             (boolean (or (contains? tvs annotation)
-                                                         (and (sequential? annotation) (= 'Array (first annotation))
+                                                         (and (sequential? annotation) (contains? '#{Array Tensor} (first annotation))
                                                               (contains? tvs (second annotation)))
                                                          (takes? annotation tag tvs))))
                                           annotations operands)))

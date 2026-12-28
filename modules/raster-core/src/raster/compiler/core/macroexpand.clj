@@ -259,6 +259,17 @@
                                       body (mapcat option (partition 2 options)))
                       (meta form))))})))
 
+(defn- axes-scope
+  "The scope of a form of `raster.tensor`: `before` its axes, the vector of them and one body, which sees the names
+  `seen` and those of the axes. `outer` are the extents."
+  [op before axes body seen form]
+  (when (and (vector? axes) (seq axes) (even? (count axes)) (every? simple-symbol? (take-nth 2 axes)) (= (count form) (+ 3 (count before))))
+    (let [names (take-nth 2 axes)]
+      {:scopes [{:binders (into seen names) :inits [] :body [body]}]
+       :outer (vec (take-nth 2 (rest axes)))
+       :rebuild (fn [[{[body] :body}] extents]
+                  (with-meta (concat [op] before [(vec (interleave names extents)) body]) (meta form)))})))
+
 (defn- kept-scope
   "Scopes of a kept form as `form/scope-info` describes them, nil when its
   shape is not known or malformed."
@@ -275,6 +286,8 @@
                                    (with-meta (list* head body) (meta form)))}
     raster.par/map (when (binding-pair? a) (with-initial form (directive form 2 [(first a)])))
     raster.par/contract (contract-scope form)
+    raster.tensor/tabulate (axes-scope op [] a b [] form)
+    raster.tensor/fold (when (binding-pair? a) (with-initial form (axes-scope op [a] b (nth form 3 nil) [(first a)] form)))
     (raster.par/scatter! raster.par/gather raster.par/rng-fill! raster.par/active-ids!
      raster.par/collect! raster.par/reduce-by-key raster.par/atomic-add!) (arguments form)
     (dotimes ftm raster.par/map! raster.par/pmap raster.par/map2! raster.par/reduce raster.par/scan

@@ -23,6 +23,7 @@
             [raster.compiler.core.live :as live]
             [raster.compiler.core.macroexpand :as mex]
             [raster.compiler.core.method-entry :as me]
+            [raster.compiler.core.tensor-class :as tensor-class]
             [raster.compiler.core.world :as world]
             [raster.compiler.ir.invariants :as invariants]
             [raster.compiler.ir.ordered :as ir]
@@ -39,7 +40,8 @@
             [raster.compiler.passes.scalar.inline.operation :as operation]
             [raster.compiler.passes.scalar.local-products :as local-products]
             [raster.compiler.passes.simplify :as simplify]
-            [raster.compiler.specialization :as spec]))
+            [raster.compiler.specialization :as spec])
+  (:import (raster.compiler.core.tensor_class Tensor)))
 
 (defn- check-dialect! [dialect form step]
   (let [[valid? validate] (get dialects/checkers dialect)]
@@ -227,6 +229,43 @@
        (catch clojure.lang.ExceptionInfo e
          (if (contains? (ex-data e) :declined) (ex-data e) (throw e)))))
 
+(defn- sizes-of
+  "The sizes of a staged method by name, for the arguments of a call, or nil if they are not as the program assumes
+  (`:call` of `raster.compiler.passes.stage/stage`)."
+  [{:keys [parameters derived assumed equal]} args]
+  (let [value (fn value [sizes e]
+                (cond (symbol? e) (sizes e)
+                      (seq? e) (apply (case (first e) + +' - -' * *') (map (partial value sizes) (rest e)))
+                      :else e))
+        given (fn [sizes [size n]] (if (and (<= 0 n) (< n ir/most-elements)) (assoc sizes size (long n)) (reduced nil)))
+        found (mapcat (fn [{:keys [kind sizes]} x]
+                        (map vector sizes (case kind :number [] :size [x] :array [(java.lang.reflect.Array/getLength x)] :tensor (.dimensions ^Tensor x))))
+                      parameters args)
+        sizes (when (= (count parameters) (count args)) (reduce given {} found))
+        sizes (reduce (fn [sizes [size e]] (if sizes (given sizes [size (value sizes e)]) (reduced nil))) sizes derived)]
+    (when (and sizes (every? (fn [[a b]] (= (value sizes a) (value sizes b))) (concat assumed equal))) sizes)))
+
+(defn- as-method
+  "The function `f` of the fused `program` of a staged method as that method, which takes and gives tensors.
+  A program assumes that some sizes are equal and that none is negative. Where they are not, the call is one of the
+  `method`, which says what is right there."
+  [f method program {:keys [parameters arguments assumed result] :as call}]
+  (let [given (ir/given-sizes program)
+        {:keys [tag shape]} result
+        {^Class c :class} (tensor-class/described tag)
+        constructor (when c (first (.getConstructors c)))]
+    (if (and (empty? given) (empty? assumed) (nil? c) (not-any? (comp #{:tensor :size} :kind) parameters))
+      f
+      (fn [& args]
+        (if-let [sizes (sizes-of call args)]
+          (let [args (vec args)
+                data (map (fn [i] (let [x (args i)] (if (= :tensor (:kind (parameters i))) (.elements ^Tensor x) x))) arguments)
+                out (apply f (concat data (map sizes given)))]
+            (if c
+              (.newInstance ^java.lang.reflect.Constructor constructor (object-array (cons out (map #(sizes % %) shape))))
+              out))
+          (apply method args))))))
+
 (defn- prepare-staged
   "Stage and compile the method for the current world. A decline comes with the
   method itself as its :fn: an array method runs without its compiled form too."
@@ -235,18 +274,15 @@
         method-var (requiring-resolve 'raster.compiler.passes.stage/method-var)
         method (declining #(method-var f-var dtype))
         compile! (fn []
-                   (let [{:keys [program guard! declined] :as staged} (stage method)]
-                     (if-let [refused (cond declined staged
-                                            ;; The arrays of a method have to give every size.
-                                            (seq (ir/given-sizes program)) {:declined :free-size :sizes (ir/given-sizes program)}
-                                            :else (ir/declined-extent program))]
+                   (let [{:keys [program guard! call declined] :as staged} (stage method)]
+                     (if-let [refused (if declined staged (ir/declined-extent program))]
                        refused
                        (let [{fused :program :as fusion} (fusion/inspect (simplify/simplify program))
                              compiled (compile-fused fused)]
                          (if (:declined compiled)
                            compiled
                            (do (world/ask method :guard #(guard!))
-                               {:fn compiled :program fused :fusion (select-keys fusion [:decisions :removed])}))))))
+                               {:fn (as-method compiled method fused call) :assumed (:assumed call) :program fused :fusion (select-keys fusion [:decisions :removed])}))))))
         {:keys [declined] :as compiled} (if (:declined method) method (declining compile!))]
     (if-not declined
       compiled
@@ -256,14 +292,15 @@
 
 (defn compile-staged
   "Stage the deftm Var `f-var` (`raster.compiler.passes.stage/stage`), simplify,
-  fuse and compile the program. Returns {:fn :program :fusion :now}: the function, the
+  fuse and compile the program. Returns {:fn :program :assumed :fusion :now}: the function, the
   fused program and the :decisions and :removed of `fusion/inspect`; or the
   decline of staging or lowering as data.
 
   :fn is live (`raster.compiler.core.live`): after a change of a definition or a
   method that the program was made from, the next call stages and compiles
   again. If the new definition is outside the staged fragment, the call runs
-  the method as any caller does. `(:now result)` returns the map in use, with
+  the method as any caller does. So does a call whose sizes are not as the program assumes. `:assumed` in the result has the
+  pairs that have to be equal, by the names of the sizes in the program: `n1_0` is the axis 0 of the argument 1. `(:now result)` returns the map in use, with
   :declined in that case.
 
   The stager runs the TypedClojure checker, an optional dependency resolved on

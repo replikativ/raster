@@ -106,7 +106,7 @@
   [{:keys [kept scopes]} [head a b & more :as out]]
   (let [carry (some-> scopes first :params first)
         marked (case kept
-                 (raster.core/reduce! raster.core/scan) (list* head (assoc a 0 (binder carry)) b more)
+                 (raster.core/reduce! raster.core/scan raster.tensor/fold) (list* head (assoc a 0 (binder carry)) b more)
                  raster.par/reduce (list* head (binder carry) b more)
                  raster.par/scan (list* head a (binder carry) more)
                  out)]

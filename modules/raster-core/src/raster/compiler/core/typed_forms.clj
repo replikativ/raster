@@ -67,8 +67,8 @@
 
 (defn- allocated
   "`node`, a map that allocates its result, whose elements have the carrier of
-  the body in its one scope."
-  [{[{[body] :bodies}] :scopes :as node} opts]
+  the body in its one scope. `array-type` gives the type of the result from their kind."
+  [{[{[body] :bodies}] :scopes :as node} array-type opts]
   (let [k (kind body opts)
         made (fn [body k opts]
                (assoc (typed (assoc-in node [:scopes 0 :bodies 0] body)
@@ -98,11 +98,11 @@
 (defmethod check-form 'raster.core/broadcast [node opts]
   (let [[arrays] (:binders node)
         types (element-types arrays true node opts)]
-    (allocated (assoc (outer node opts) :scopes [(checked-scope node 0 types check-body opts)]) opts)))
+    (allocated (assoc (outer node opts) :scopes [(checked-scope node 0 types check-body opts)]) array-type opts)))
 
 (defmethod check-form 'raster.par/map [{:keys [form] :as node} opts]
   (let [{[_ like] :outer :as node} (outer node opts)
-        node (allocated (assoc node :scopes [(checked-scope node 0 [(index opts)] check-body opts)]) opts)
+        node (allocated (assoc node :scopes [(checked-scope node 0 [(index opts)] check-body opts)]) array-type opts)
         array (when like (kind like opts))]
     (cond (nil? like) node
           (element-of array) (nodes/declared node form (:tag array) opts)
@@ -110,6 +110,14 @@
           :else (do (when (::nodes/with-element node)
                       (note! opts :beside-unknown form (first form) [array (kind node opts)]))
                     (typed (assoc (dissoc node ::nodes/with-element) ::element nil) (nodes/unknown-type :like))))))
+
+(defmethod check-form 'raster.tensor/tabulate [node opts]
+  (let [{extents :outer :as node} (outer node opts)
+        rank (count extents)
+        tensor-type (fn [k opts]
+                      (let [c (held-carrier k)]
+                        (if (or (= 1 rank) (nil? c)) (array-type k opts) (nodes/tag-type (types/annotation->tag (list 'Tensor c rank) nil) opts))))]
+    (allocated (assoc node :scopes [(checked-scope node 0 (repeat rank (index opts)) check-body opts)]) tensor-type opts)))
 
 (defn- check-indexed
   "A `raster.par` form whose bodies see one index. Its value is its first
@@ -195,6 +203,9 @@
     (assoc (cond-> node (not (refused? node)) (typed (array-type k opts))) ::element (held-carrier k))))
 
 (defmethod check-form 'raster.par/reduce [node opts] (check-fold node 0 [(index opts)] opts))
+
+(defmethod check-form 'raster.tensor/fold [node opts]
+  (check-fold node 0 (repeat (dec (count (:outer node))) (index opts)) opts))
 
 (defn- check-scan [{:keys [form] :as node} opts]
   (let [{[target :as parts] :outer :as node} (check-fold node 1 [(index opts)] opts)
@@ -344,7 +355,7 @@
 
 (def ^:private folds
   "The forms with a carry."
-  '#{raster.core/reduce! raster.core/scan raster.par/reduce raster.par/scan raster.par/scan-exclusive})
+  '#{raster.core/reduce! raster.core/scan raster.par/reduce raster.par/scan raster.par/scan-exclusive raster.tensor/fold})
 
 (defn check-kept
   "The checked node of a form that stays."
