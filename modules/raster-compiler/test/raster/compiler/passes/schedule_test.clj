@@ -80,6 +80,31 @@
     {:apply (fn [op args dtype]
               (if (scalar-op/library-call? op) (value op dtype args) (scalar-op/apply-op op dtype args)))}))
 
+(defn- kind-of-number [x]
+  (let [x (double x)]
+    (cond (Double/isNaN x) :nan (zero? x) [:zero (Double/compare x 0.0)] :else [(Double/isInfinite x) (pos? x)])))
+
+(def ^:private special-numbers
+  [##NaN ##Inf ##-Inf 0.0 -0.0 1.0 -1.0 0.5 -0.5 2.0 -2.0 3.0 1e-45 -1e-300 1e-20 -1e-5 0.999999 1.0000001 10.0 -10.0
+   720.0 -760.0 1e5 -1e5 1e10 -1e10 1e200 -1e200 1.7e308])
+
+(defn special-values
+  "Where a mathematical function of a target gives a NaN, an infinity, a zero or a
+  sign that the source does not, or more than 4 ulp of another number: [op x… source target].
+  `algebra` is a `library-algebra`."
+  [algebra]
+  (for [op (sort (map #(symbol "raster.math" (name %)) (keys (ns-publics 'raster.math))))
+        :when (scalar-op/library-call? op)
+        dtype [:float :double]
+        :let [xs (map (partial ir/literal dtype) special-numbers)]
+        args (if (= 1 (:arity (scalar-op/operation op))) (map vector xs) (for [x xs y xs] [x y]))
+        :let [want (scalar-op/apply-op op dtype args) got ((:apply algebra) op args dtype)]
+        :when (or (not= (kind-of-number want) (kind-of-number got))
+                  (and (Double/isFinite want)
+                       (< (* 4 (if (= :float dtype) (double (Math/ulp (float want))) (Math/ulp (double want))))
+                          (abs (- (double want) (double got))))))]
+    [op args want got]))
+
 (def special-programs
   "Programs that the random ones do not reach, by what is special in them."
   (let [one (fn [& outs] (program [['e (mapv #(symbol (str "a" %)) (range (count outs))) 'map (over 'n) '[x y] '[start] '[u v w] (vec outs)]]
@@ -123,6 +148,14 @@
 (defn- same-in-field? [p permission k cut]
   (let [p (in-field p) args (in-field (lt/arguments p k false))]
     (= (ir/interpret p args field) (schedule/interpret (schedule/schedule p permission) args cut field))))
+
+(deftest what-the-interpreter-admits
+  (let [p (list 'soac-program {:inputs '[x] :effects #{} :equations '{e {:effects #{} :aliases {}}}
+                               :values (zipmap '[x y] (repeat {:kind :tensor :dtype :double :shape [2] :effects #{} :representation {:kind :plain}}))}
+                '[(= e [y] (map {:index i :extent 2} [x] [] (lambda [u] (region [] [u]))))] '[y])]
+    (doseq [[x reason] [[[1.0 2.0] nil] [[1.0 2.0 3.0] :arguments] [[1 2] :arguments] [1.0 :arguments]]
+            f [#(ir/interpret p [x]) #(schedule/interpret (schedule/schedule p nil) [x] {:width 2 :limit 2} nil)]]
+      (is (= reason (try (f) nil (catch clojure.lang.ExceptionInfo e (:declined (ex-data e))))) (pr-str x)))))
 
 (deftest one-result-however-it-is-cut
   (let [kinds (volatile! {})]

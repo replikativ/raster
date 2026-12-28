@@ -13,8 +13,9 @@
   copies an array but `put` and `fetch`.
 
   A device does one operation at a time, on whichever thread, and an operation
-  returns when the device is done. When a launch or an upload fails, nobody knows
-  what still runs, so its buffers stay out of use until the device is closed."
+  returns when the device is done. When a launch or a copy fails, nobody knows
+  what still runs, so its buffers stay out of use until the device is closed, and
+  its memory on the host is never freed."
   (:refer-clojure :exclude [load])
   (:require [raster.compiler.backend.kernel :as kernel]
             [raster.compiler.ir.ordered :as ir]
@@ -50,8 +51,11 @@
         ;; Nothing is tried twice: a free that failed may have happened.
         (swap! state assoc :closed true :addresses {} :free {} :modules [])
         (attempt (:wait provider))
-        (doseq [[_ [address]] addresses] (attempt #((:free provider) address)))
-        (doseq [m modules] (attempt #((:unload provider) m)))
+        ;; While something may still run, only the end of the context ends the
+        ;; use of its buffers and its code.
+        (when-not @failure
+          (doseq [[_ [address]] addresses] (attempt #((:free provider) address)))
+          (doseq [m modules] (attempt #((:unload provider) m))))
         (attempt (:close provider))
         (some-> ^Throwable @failure throw)))))
 
@@ -65,13 +69,16 @@
 (defmethod print-method DeviceArray [^DeviceArray a ^java.io.Writer w]
   (.write w (str "#<DeviceArray " (name (.-dtype a)) " " (.-length a) ">")))
 
+(defn- refuse! [reason data] (throw (ex-info "Refused by the device" (assoc data :reason reason))))
+
 (defn open
   "A device from `provider`, by default the first CUDA device. `cut` says
-  how a fold is cut for work-groups (`schedule/blocks`)."
+  how a fold is cut for work-groups (`schedule/blocks`), whose width is one of the device."
   ([] (open ((requiring-resolve 'raster.gpu.cuda-provider/open)) schedule/default-cut))
-  ([provider cut] (Device. provider (owner/owner {}) (atom {:addresses {} :free {} :next 0 :modules []}) (schedule/check-cut cut))))
-
-(defn- refuse! [reason data] (throw (ex-info "Refused by the device" (assoc data :reason reason))))
+  ([provider cut]
+   (let [{:keys [width]} (schedule/check-cut cut) most (:max-workgroup-size (:facts provider))]
+     (when (and most (< most width)) (refuse! :cut {:cut cut :max-workgroup-size most}))
+     (Device. provider (owner/owner {}) (atom {:addresses {} :free {} :next 0 :modules []}) cut))))
 
 (defn- operation
   "Run f as the only operation of the device, which has to be open."
@@ -128,30 +135,37 @@
   [^Device device reads writes work]
   (owner/invoke! (.-memory device) reads writes (constantly nil) (fn [_] (work)) (fn [_] :success)))
 
+(defn- with-host-memory
+  "Call f with `bytes` bytes of host memory for a copy. When it fails, the device
+  may still be at work on them, so they are not freed."
+  [bytes f]
+  (let [arena (Arena/ofConfined) y (f (.allocate arena (long bytes) 8))]
+    (.close arena)
+    y))
+
 (defn put
   "A copy of a primitive array on the device."
   [^Device device xs]
   (let [dtype (or (dtype-of xs) (refuse! :argument {:class (class xs)}))
         n (java.lang.reflect.Array/getLength xs) bytes (long (* n (bytes-of dtype)))]
-    (with-open [arena (Arena/ofConfined)]
-      (let [host (.allocate arena bytes 8)]
-        (MemorySegment/copy (on-heap xs) 0 host 0 bytes)
-        (operation device
-          (fn []
-            (let [root (take-root! device bytes)]
-              (try
-                (let [[lease] (operate! device [] [[root [0 bytes]]]
-                                        #(when (pos? bytes) ((:upload (.-provider device)) (address device root) host)))]
-                  (DeviceArray. device root dtype n lease))
-                (finally (give-root! device root))))))))))
+    (operation device
+      (fn []
+        (let [root (take-root! device bytes)
+              copy (fn [^MemorySegment host]
+                     (MemorySegment/copy (on-heap xs) 0 host 0 bytes)
+                     ((:upload (.-provider device)) (address device root) host))]
+          (try
+            (let [[lease] (operate! device [] [[root [0 bytes]]] #(when (pos? bytes) (with-host-memory bytes copy)))]
+              (DeviceArray. device root dtype n lease))
+            (finally (give-root! device root))))))))
 
 (defn- download!
   "A new primitive array of n numbers from an address."
   [^Device device from dtype n]
   (let [xs (new-array dtype n) bytes (long (* n (bytes-of dtype)))]
     (when (pos? bytes)
-      (with-open [arena (Arena/ofConfined)]
-        (let [host (.allocate arena bytes 8)]
+      (with-host-memory bytes
+        (fn [^MemorySegment host]
           ((:download (.-provider device)) from host)
           (MemorySegment/copy host 0 (on-heap xs) 0 bytes))))
     xs))
@@ -270,17 +284,24 @@
   (let [program (fusion/fuse (simplify/simplify program))
         [_ {:keys [destinations]} _ outputs] program
         unreturned (first (remove (set outputs) (keys destinations)))
-        {:keys [target compile]} (.-provider device)
+        {:keys [target compile unload facts]} (.-provider device)
+        width (:width (.-cut device))
         schedule (schedule/schedule program permission)
-        {:keys [source kernels] :as module} (if (:declined schedule) schedule (kernel/module schedule target (:width (.-cut device))))]
+        {:keys [source kernels] :as module} (if (:declined schedule) schedule (kernel/module schedule target width))
+        shared (reduce max 0 (map :shared-bytes kernels))
+        room (:shared-local-memory facts)]
     (cond
       (:declined module) module
       ;; Arrays of the device are values: what a call has written it must return.
       unreturned {:declined :destination :rule :not-returned :at unreturned}
+      (and room (< room shared)) {:declined :width :width width :shared-bytes shared :shared-local-memory room}
       :else
-      (let [loaded (operation device
-                     #(let [loaded (compile source (mapv :name kernels))]
-                        (swap! (.-state device) update :modules conj loaded)
-                        loaded))
-            p {:program program :schedule schedule :module module :loaded loaded :plans (atom {})}]
-        (with-meta (fn [& args] (operation device #(call device p args))) {:schedule schedule :source source})))))
+      (operation device
+        #(let [{:keys [widths] :as loaded} (compile source (mapv :name kernels))
+               ;; A kernel with many registers runs in smaller groups only.
+               most (some (fn [{:keys [name width]}] (when (< (get widths name width) width) (widths name))) kernels)
+               p {:program program :schedule schedule :module module :loaded loaded :plans (atom {})}]
+           (if most
+             (do (unload loaded) {:declined :width :width width :max-workgroup-size most})
+             (do (swap! (.-state device) update :modules conj loaded)
+                 (with-meta (fn [& args] (operation device (fn [] (call device p args)))) {:schedule schedule :source source}))))))))

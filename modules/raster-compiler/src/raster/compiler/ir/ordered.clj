@@ -451,7 +451,7 @@
   supplies the free sizes and may repeat others; every length must agree."
   ([program args] (infer-sizes program args {}))
   ([program args given]
-   (let [[_ {:keys [inputs values]}] (validate! program)
+   (let [[_ {:keys [inputs values]}] program
          declared (set (sizes program))]
      (require! (and (sequential? args) (= (count inputs) (count args))) :arguments :program)
      (require! (and (map? given) (every? declared (keys given)) (every? nat-int? (vals given)))
@@ -467,21 +467,27 @@
        (doseq [d (sizes program)] (require! (contains? binding d) :size d))
        binding))))
 
+(defn bind-arguments
+  "The sizes of a valid program from interpreter arguments, each of which has
+  to be of the carrier and the length of its input."
+  [[_ {:keys [inputs values]} :as program] args]
+  (let [sizes (infer-sizes program args)]
+    (doseq [[id arg] (map vector inputs args)
+            :let [{:keys [dtype shape]} (values id) shape (mapv #(get sizes % %) shape)]]
+      (if (= dtype :long)
+        (require! (if (empty? shape) (int? arg) (and (vector? arg) (= shape [(count arg)]) (every? int? arg))) :index id)
+        (check-arguments! dtype [id] [shape] [arg])))
+    sizes))
+
 (defn interpret
   "Arrays are vectors. Scans emit final scalars and rows at original indices.
   A symbolic program is bound to the argument lengths first."
   ([program args] (interpret program args nil))
   ([program args algebra]
    (let [program (validate! program)
-         [_ {:keys [inputs values] :as facts} body outputs]
-         (if (concrete? program) program (bind-sizes program (infer-sizes program args)))
+         sizes (bind-arguments program args)
+         [_ {:keys [inputs values]} body outputs] (if (concrete? program) program (bind-sizes program sizes))
          algebra (or algebra {:apply (fn [op args dtype] (scalar-op/apply-op op dtype args))})]
-     (require! (= (count inputs) (count args)) :arguments :program)
-     (doseq [[id arg] (map vector inputs args)
-             :let [{:keys [dtype shape]} (values id)]]
-       (if (= dtype :long)
-         (require! (if (empty? shape) (int? arg) (and (vector? arg) (= shape [(count arg)]) (every? int? arg))) :index id)
-         (check-arguments! dtype [id] [shape] [arg])))
      (mapv (reduce (partial execute algebra values)
                    (into (update-vals (index-values values) #(vec (range (first (:shape %))))) (zipmap inputs args))
                    body)

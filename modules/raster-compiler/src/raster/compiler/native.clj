@@ -4,8 +4,9 @@
     (native/compile-program program {:permission :reassociate})
 
   gives a function that takes and returns what that of `jvm/compile-program`
-  does, with its rules for sizes and for arrays that are written. An argument of
-  another class is refused, and never converted. It computes
+  does, with its rules for sizes and for arrays that are written. An array of
+  another class is refused, and a number is converted to the carrier of its
+  input, as a primitive parameter would be. It computes
   the schedule of the devices (`raster.compiler.backend.c`). Nothing loads this
   namespace by itself, and without a C compiler a program is declined.
 
@@ -186,9 +187,9 @@
                 (refuse! "Wrong number of arguments" {:reason :arity :inputs inputs :arguments (alength xs)}))
             values (object-array all#)
             _ (dotimes [i arity] (aset values (aget places i) ((aget checks i) (aget xs i))))
+            ^Frame f (frame-of values)
             _ (doseq [[d x destination input] guarded :when (identical? (aget values d) (aget values x))]
                 (refuse! "A destination is the same array as another input" {:reason :alias :destination destination :input input}))
-            ^Frame f (frame-of values)
             _ (dotimes [i (alength makers)]
                 (aset values (+ given# i) ((aget makers i) (aget ^objects (.-new f) i))))
             ^MemorySegment w (room (.-workspace f))]

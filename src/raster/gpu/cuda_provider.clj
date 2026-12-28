@@ -29,7 +29,9 @@
      :compile (fn [source names]
                 (when (seq names)
                   (let [module (native! :module-load (:ptx (nvrtc/compile-ptx source "module" architecture)))]
-                    (try {:module module :functions (into {} (map (fn [n] [n (native! :module-function module n)])) names)}
+                    (try (let [functions (into {} (map (fn [n] [n (native! :module-function module n)])) names)]
+                           ;; :widths has the widest group of each kernel.
+                           {:module module :functions functions :widths (update-vals functions (partial native! :function-width))})
                          (catch Throwable e
                            (try (native! :module-unload module) (catch Throwable u (.addSuppressed e u)))
                            (throw e))))))

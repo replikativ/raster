@@ -13,7 +13,11 @@
 
 (def dialects
   {:cuda-c
-   {:prelude ""
+   {;; Java's pow is a NaN where that of C is 1: 1 or -1 to the power of an
+    ;; infinity, and 1 to that of a NaN.
+    :prelude (str/join (for [[t s] [["float" "f"] ["double" ""]] :let [one (str "1.0" s)]]
+                         (str "static __device__ inline " t " rstr_pow" s "(" t " x, " t " y) {\n"
+                              "  return y != y || (fabs" s "(x) == " one " && isinf(y)) ? y - y : pow" s "(x, y); }\n")))
     :kernel "extern \"C\" __global__ void "
     :buffer #(str % "* ")
     :shared "__shared__ "
@@ -21,7 +25,7 @@
     :barrier "__syncthreads();"
     :group "blockIdx.x"
     :item "threadIdx.x"
-    :math (fn [f dtype] (if (= :float dtype) (str f "f") f))
+    :math (fn [f dtype] (str ({"pow" "rstr_pow"} f f) (when (= :float dtype) "f")))
     ;; Not a finite number: its bits.
     :bits (fn [dtype x] (if (= :float dtype)
                           (format "__int_as_float(0x%08x)" (Float/floatToIntBits x))

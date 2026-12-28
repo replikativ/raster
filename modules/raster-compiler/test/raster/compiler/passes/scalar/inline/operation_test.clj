@@ -124,7 +124,7 @@
     (fn [args] (.invoke ^java.lang.reflect.Method method nil (object-array args)))))
 
 (deftest every-admitted-pair-with-a-primitive-body-expands
-  ;; Kept, exactly: bodies with a branch, and the identity conversions, whose
+  ;; Kept, exactly: bodies with a branch or a local, those that call one, and the identity conversions, whose
   ;; body is the bare parameter (staging writes their operand instead).
   (let [results (for [[op dtype m] admitted]
                   [[op dtype] m (expand (method-call m))])
@@ -133,6 +133,9 @@
     (is (< 80 (count results)))
     (is (= '#{[raster.math/trunc :float] [raster.math/trunc :double]
               [raster.math/flipsign :float] [raster.math/flipsign :double]
+              [raster.math/asinh :float] [raster.math/asinh :double]
+              [raster.math/acosh :float] [raster.math/acosh :double]
+              [raster.math/atanh :float] [raster.math/atanh :double]
               [raster.numeric/to-double :double] [raster.numeric/to-float :float]}
            kept))
     (doseq [[[op dtype :as pair] {:keys [tags] :as m} {:keys [form stats]}] results

@@ -134,7 +134,7 @@ retired from the root tree only when its workload passes on the new path.
 | 1 | Bridge into the module; open regions; symbolic extents; mixed carriers with explicit conversion; sequential JVM lowering; the R2 layer test | The six workloads above bitwise equal to the lazy JIT, across three extents with one compilation; `loaded-libs` as in C2 |
 | 2 | Map–map and map–reduce fusion as checked V2 rewrites; regions under host control; caller-owned destinations; storage placement and the reuse rule's verifier | "map then reduce" allocates no array; "map then map" allocates one; every refused reuse has a named condition |
 | 3 | SIMD maps, then SIMD reductions under a policy | Maps bitwise equal and within 10% of the inherited SIMD time; a reduction without permission is bitwise equal to the ordered result |
-| 4 | Rank 2 and contraction, with BLAS as a registered intrinsic | MLP forward equal to uncompiled `deftm`; no workload name in a pass (R6) |
+| 4 | [Tensors of any rank](tensors.md): named axes, index maps and schedules as data, with BLAS as one candidate | MLP forward equal to uncompiled `deftm`; no workload name in a pass (R6) |
 
 Slice 4 is what the C3 train-step gate needs. Slices 1–3 are enough to
 move `par_simd_test` and the typed fold tests off the root JVM branch.

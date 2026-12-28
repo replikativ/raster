@@ -9,11 +9,13 @@
 (def ^:private program @#'ft/program)
 (def ^:private fold @#'ft/fold)
 
+(def ^:private cut {:width 8 :limit 4})
+
 (defn- planned
   "The plan, with what `verify!` needs beside it as metadata."
   [p permission n]
   (let [s (schedule/schedule p permission) m (kernel/module s :cuda-c 8)]
-    (with-meta (workspace/plan s m {'n n 'm n} {:width 8 :limit 4}) {:for [s m]})))
+    (with-meta (workspace/plan s m {'n n 'm n} cut) {:for [s m {'n n 'm n} cut]})))
 
 (defn- reason [plan]
   (try (apply workspace/verify! plan (:for (meta plan))) nil (catch clojure.lang.ExceptionInfo e (:reason (ex-data e)))))
@@ -36,8 +38,21 @@
     (is (every? #(< 5 (moved % 0)) [:lost :overlap]) (pr-str moved))
     (is (every? #(nil? (reason %)) plans))
     (is (= :range (reason (-> (first (filter (comp seq :offsets) plans)) (assoc :workspace 0)))))
-    (is (= #{:missing} (set (for [plan plans i (range (count (:launches plan)))] (reason (update plan :launches without i))))))
-    (is (= #{:order} (set (for [plan plans :when (next (:launches plan))] (reason (update plan :launches (comp vec rseq)))))))))
+    (is (= #{:launches}
+           (set (for [plan plans change (into [(when (next (:launches plan)) #(update % :launches (comp vec rseq)))]
+                                              (mapcat (fn [i] [#(update % :launches without i) #(update-in % [:launches i :groups] dec)
+                                                               #(update-in % [:launches i :numbers :n] dec) #(assoc-in % [:launches i :extent] 7)]))
+                                              (range (count (:launches plan))))
+                      :when change]
+                  (reason (change plan))))))
+    (is (= #{:bytes} (set (for [plan plans x (keys (:bytes plan))] (reason (update-in plan [:bytes x] dec))))))
+    (is (= #{:outputs :outside} (set (for [plan plans [k change] {:outputs pop :outside #(disj % (first %))} :when (seq (plan k))] (reason (update plan k change))))))))
+
+(deftest a-cut-is-that-of-the-module
+  (let [s (schedule/schedule (program [['e '[s] 'reduce (fold :left '[c] [0.0]) '[x] [] '[c u] '[(raster.numeric/max c u)]]] '[s]) nil)]
+    (is (= {:reason :width :value [2 4]}
+           (try (workspace/plan s (kernel/module s :cuda-c 2) {'n 3 'm 3} {:width 4 :limit 2}) nil
+                (catch clojure.lang.ExceptionInfo e (ex-data e)))))))
 
 (deftest the-caller-reads-last
   ;; Two numbers for the caller, which no launch reads.

@@ -69,6 +69,9 @@
           (agrees! gpu cut label p permission
                    (for [k [0 1 4 23] adversarial? [false true]] (lt/arguments p k adversarial?))))))))
 
+(deftest special-values
+  (on-device {:width 8 :limit 2} (fn [gpu] (is (= [] (st/special-values (algebra gpu)))))))
+
 (deftest more-than-one-carrier
   (let [cut {:width 4 :limit 2}]
     (on-device cut
@@ -153,7 +156,17 @@
                          '[(raster.numeric/max p u) (raster.numeric/max q (+ u 1.0)) (raster.numeric/max r (+ u 2.0)) (raster.numeric/max s (+ u 3.0))]]]
                        '[a b c d])
             f (load! gpu p nil)]
-        (is (= [2.0 3.0 4.0 5.0] (call gpu f p [[1.0 2.0] [0.0 0.0] [0.0] 0.0 [0 0]])))))))
+        (is (= [2.0 3.0 4.0 5.0] (call gpu f p [[1.0 2.0] [0.0 0.0] [0.0] 0.0 [0 0]]))))))
+  (on-device {:width 1024 :limit 1}
+    (fn [gpu]
+      (let [n 7 names (fn [s] (mapv #(symbol (str s %)) (range n)))
+            p (program [['e (names "a") 'reduce (fold :left (names "p") (vec (repeat n 0.0))) '[x] [] (conj (names "p") 'u)
+                         (mapv #(list 'raster.numeric/max % 'u) (names "p"))]]
+                       (names "a"))]
+        (is (= {:declined :width :width 1024 :shared-bytes (* n 8 1024) :shared-local-memory 49152} (device/load gpu p {}))))))
+  (when @provider
+    (is (= {:reason :cut :cut {:width 1025 :limit 2} :max-workgroup-size 1024}
+           (refusal device/open @provider {:width 1025 :limit 2})))))
 
 ;; A provider without a device. `fail` is a set of steps, [:free 1] or :launch,
 ;; and `during` a function that is called in a launch.
@@ -218,6 +231,27 @@
       (is (= (count (filter #{:allocate} @events)) (+ 2 (count freed))) "two allocations failed")
       (is (apply distinct? freed))
       (is (= [:unload :close] (take-last 2 @events))))))
+
+(deftest nothing-is-freed-while-it-may-be-in-use
+  (let [{:keys [provider fail events]} (fake) host (atom nil)
+        gpu (device/open (update provider :upload (fn [f] (fn [address memory] (reset! host memory) (f address memory)))) {:width 8 :limit 4})
+        f (load! gpu doubled nil) x (device/put gpu (double-array 100)) y (device/put gpu (double-array 100))
+        alive? (fn [] (.isAlive (.scope ^java.lang.foreign.MemorySegment @host)))]
+    (is (not (alive?)))
+    (reset! fail #{:upload :wait})
+    (is (some? (refusal device/put gpu (double-array 100))))
+    (is (alive?) "the device may still read it")
+    (is (some? (refusal f x y)))
+    (reset! events [])
+    (is (= {:step :wait} (refusal (fn [] (.close gpu)))))
+    (is (= [:wait :close] @events) "no free and no unload")
+    (is (alive?))))
+
+(deftest a-kernel-that-needs-smaller-groups
+  (let [{:keys [provider events]} (fake)]
+    (with-open [gpu (device/open (assoc provider :compile (fn [_ names] {:widths (zipmap names (repeat 4))})) {:width 8 :limit 4})]
+      (is (= {:declined :width :width 8 :max-workgroup-size 4} (device/load gpu doubled {})))
+      (is (= [:unload] @events)))))
 
 (deftest a-free-that-fails
   (let [{:keys [provider fail events]} (fake)

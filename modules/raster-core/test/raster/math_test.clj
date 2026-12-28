@@ -295,6 +295,18 @@
     (is (approx= 0.0 (asinh (float 0.0)) float-tol))
     (is (instance? Float (asinh (float 0.0))))))
 
+(deftest inverse-hyperbolic-functions-over-their-domain
+  ;; The values were computed with 40 digits.
+  (doseq [[f x y] [[asinh -1e10 -23.718998110500402] [asinh 1e200 461.21016577936908] [asinh 1e-20 1e-20] [asinh -0.0 -0.0]
+                   [asinh 1e-5 9.9999999998333342e-6] [asinh ##-Inf ##-Inf]
+                   [acosh 1e200 461.21016577936908] [acosh 1.0000001 4.4721359190373473e-4]
+                   [atanh 1e-20 1e-20] [atanh -1e-5 -1.0000000000333334e-5] [atanh 1.0 ##Inf] [atanh -1.0 ##-Inf]]
+          :let [z (f x)]]
+    (is (or (= y z) (<= (Math/abs (- y z)) (* 1e-15 (Math/abs y)))) (str x " " z))
+    (is (= (Math/copySign 1.0 y) (Math/copySign 1.0 z))))
+  (doseq [[f x] [[acosh 0.5] [acosh -1e10] [atanh 1.5] [atanh -1e10] [asinh ##NaN]]] (is (Double/isNaN (f x)) (str x)))
+  (is (= (float -23.7189981105) (asinh (float -1e10)))))
+
 (deftest acosh-test
   (testing "acosh at known values"
     (is (approx= 0.0 (acosh 1.0))))

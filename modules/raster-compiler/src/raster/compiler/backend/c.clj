@@ -14,7 +14,8 @@
 
 (def ^:private own-functions
   "The mathematical functions of cpu.h."
-  {["exp" :float] "rstr_exp_f32" ["log" :float] "rstr_log_f32"})
+  {["exp" :float] "rstr_exp_f32" ["log" :float] "rstr_log_f32"
+   ["pow" :float] "rstr_pow_f32" ["pow" :double] "rstr_pow_f64"})
 
 (def library-functions
   "The functions of the C library whose results are its own. The compiler must
@@ -29,9 +30,10 @@
 
 (def ^:private dialect
   {:math (fn [f dtype]
-           (cond (= :double dtype) f
+           (cond (own-functions [f dtype]) (own-functions [f dtype])
+                 (= :double dtype) f
                  ;; As on the JVM: computed in double, then rounded.
-                 (library-functions f) (get own-functions [f dtype] (str "(float)" f))
+                 (library-functions f) (str "(float)" f)
                  ;; The others have one correct result, in each carrier.
                  :else (str f "f")))
    :bits (fn [dtype x] (if (= :float dtype)

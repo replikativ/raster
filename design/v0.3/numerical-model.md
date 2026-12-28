@@ -521,13 +521,20 @@ the program specifies independent indexed streams.
 every target: the correctly rounded one in the carrier of the operation, with
 nothing contracted and subnormals kept. Two things are the target's own:
 
-* **Mathematical functions.** `exp`, `log`, `sin`, `pow` and the others come
+* **Mathematical functions, for now.** `exp`, `log`, `sin`, `pow` and the others come
   from the target and have its documented error, for CUDA up to 2 ulp for `exp`
-  in `float`. Running on that target accepts it, and no `:reassociate` is
-  needed, since each result is still one approximation of the exact value. A
-  program that needs the numbers of the JVM on a device has no way to ask for
-  them yet. Klara decided otherwise: its functions give the results of
-  `StrictMath` on every backend.
+  in `float`. Whether a result is a NaN, an infinity or a zero, and its sign, are those
+  of the source: a target whose function differs there, as C's `pow(1, NaN)`, gets
+  a correction. The tests compare this at special arguments, not at each border where a
+  result overflows or underflows.
+
+  Decided 2026-12-28, as in Klara: the default will be the same numbers on every
+  target, those of `StrictMath` rounded to the carrier, by the fastest code that
+  gives them. The target's own functions will need a permission of their own beside
+  `:reassociate`, and the report will say for each function which one was used and
+  why. The order: the permission and the report; a fast version for GPUs, in
+  `float` with `double` only for arguments that are hard to round; then the
+  change of the default; then more functions than `exp` and `log`.
 
   Raster has the first two of such a library. `exp` and `log` of a `float` in
   [cpu.h](../../modules/raster-compiler/src/raster/compiler/backend/cpu.h) use only

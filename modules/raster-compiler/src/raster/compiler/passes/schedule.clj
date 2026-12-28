@@ -288,7 +288,7 @@
   and the `:limit` of groups."
   [{:keys [program launches]} args cut algebra]
   (let [[_ {:keys [inputs values]} _ outputs] program
-        sizes (ir/infer-sizes program args)
+        sizes (ir/bind-arguments program args)
         size #(get sizes % %)
         algebra (or algebra {:apply (fn [op args dtype] (scalar-op/apply-op op dtype args))})
         positions (update-vals (ir/index-values values) #(vec (range (size (first (:shape %))))))

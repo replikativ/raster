@@ -682,7 +682,24 @@ Consequences:
   DSL loads no compiler namespace. Whether the pure-JVM layers ship as one
   artifact or several is a packaging decision, deferred.
 
-### North star: what the 0.2 compiler does
+### North star
+
+[The compiler north star](../compiler-north-star.md) says what the compiler is for:
+simulation, and inference that uses the inside of a simulator, with neural
+networks as one kind of program among them. It holds for 0.3, and so do its
+rules against drift (§10). For 0.3 this means:
+
+* An accepted design is tried on simulators as well as on networks. The programs
+  are in [§15](#15-from-one-axis-to-tensors).
+* A program says what is computed. The schedule says where, in what order, in which tiles and
+  with what kept in memory. For a loop over time it also says
+  how it is integrated and what is saved for the derivative. Schedules are data.
+* Fidelity and precision are choices of a schedule with an error that is stated,
+  never a silent replacement.
+
+What it describes as built is 0.2, and 0.3 has a small part of it today.
+
+### Baseline: what the 0.2 compiler does
 
 The 0.2 compiler is the measure of what 0.3 must reach, in capability and
 in speed. It is not the measure of how. It fuses and vectorizes array
@@ -706,3 +723,20 @@ program, so that each of these is a pass over the same values.
 * **Results.** 0.2 is a reference for results, not the definition. Where
   it disagrees with the [numerical model](numerical-model.md), the model
   decides and the difference is listed.
+
+## 15. From one axis to tensors
+
+[The design](tensors.md) is a draft for review: values with any number of axes, equations over named
+axes with index maps, schedules as data with a checker of their own, and a plan
+that says where each buffer lives. It lists the seven programs that it has to express,
+four of them from simulation. Agreed on 2026-12-28 is the rough order: tensors with fusion and derivatives come
+before the Vector API, several CPU threads, a fast `exp` for GPUs and the rest of reverse AD.
+
+The review of the same day (Codex, on `692c905b..92c6820e`) asked for these before a schedule can be
+edited or searched, and they are part of the order in the design:
+
+* A checker that does not trust the pass that made the schedule.
+* Permissions as a set and not one keyword.
+* One way to execute: `raster.gpu.device` compiles and runs beside the executor of §5.2, and has to become a part of it.
+* A record of what each rewrite did, on the equations, as `:decisions` has it for schedules only.
+* `passes/workspace.clj` takes the kernels' parameters from `backend/kernel.clj`, against the order of the layers (R2).

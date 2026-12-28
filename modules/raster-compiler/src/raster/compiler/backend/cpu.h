@@ -32,6 +32,12 @@ RSTR float rstr_pick_f32(int test, float a, float b) {
   uint32_t m = -(uint32_t)(test != 0);
   return rstr_from_bits_f32((rstr_bits_f32(a) & m) | (rstr_bits_f32(b) & ~m)); }
 
+/* Java's pow is a NaN where that of C is 1: 1 or -1 to the power of an infinity, and
+   1 to that of a NaN. */
+RSTR double rstr_pow_f64(double x, double y) {
+  return y != y || (fabs(x) == 1.0 && fabs(y) == INFINITY) ? y - y : pow(x, y); }
+RSTR float rstr_pow_f32(float x, float y) { return (float)rstr_pow_f64(x, y); }
+
 /* exp and log of a float, computed in double. The result is StrictMath's rounded to
    float, for every argument (`raster.compiler.native-test`). The coefficients are those
    that design/v0.3/float_math.py prints. */

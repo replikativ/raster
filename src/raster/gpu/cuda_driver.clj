@@ -181,6 +181,8 @@
                          (output! arena PTR "cuModuleGetFunction" [PTR PTR]
                                   [module (.allocateFrom arena (str name))]))
       :module-unload (raw! "cuModuleUnload" [PTR] args)
+      ;; CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK
+      :function-width (output! arena I32 "cuFuncGetAttribute" [I32 PTR] [(int 0) (first args)])
       :launch (let [[function geometry parameters stream] args]
                 (raw! "cuLaunchKernel" [PTR I32 I32 I32 I32 I32 I32 I32 PTR PTR PTR]
                       (into [function] (concat (kernel-dimensions geometry)

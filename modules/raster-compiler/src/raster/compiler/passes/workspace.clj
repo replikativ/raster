@@ -2,8 +2,9 @@
   "Where the values of a device schedule live, and which launches run, for one
   binding of its sizes. Arrays that the caller gives or gets have buffers of their
   own. Every other value has a place in one workspace, which two values share
-  when no launch needs both. `verify!` replays the launches and trusts nothing of
-  how the places were found."
+  when no launch needs both. `verify!` computes again what follows from the
+  program, its module, the sizes and the cut, and replays the launches to check
+  the places."
   (:require [raster.compiler.backend.kernel :as kernel]
             [raster.compiler.ir.ordered :as ir]
             [raster.compiler.passes.schedule :as schedule]))
@@ -37,23 +38,42 @@
               [(assoc offsets x at) (max size (+ at n))]))
           [{} 0] (sort-by (juxt (comp - bytes) lives str) (keys lives))))
 
+(defn own-outputs
+  "The array outputs of a program that are neither an input nor written in one, each once."
+  [[_ {:keys [inputs destinations values]} _ outputs]]
+  (into [] (comp (distinct) (filter #(seq (:shape (values %)))) (remove (into (set inputs) (keys destinations)))) outputs))
+
+(defn- derived
+  "The part of a plan that is no choice: all but the places."
+  [{:keys [program values]} {:keys [kernels]} sizes cut]
+  (let [[_ {:keys [inputs]}] program
+        size #(get sizes % %)
+        elements (fn [{:keys [elements]}]
+                   (if (vector? elements) (:blocks (schedule/blocks (size (second elements)) cut)) (size elements)))
+        own (own-outputs program)]
+    {:launches (into [] (comp (map (fn [{:keys [extent] :as k}] (merge k (kernel/sizes k (size extent) cut))))
+                              (filter (comp pos? :groups)))
+                     kernels)
+     :bytes (update-vals values (fn [v] (* (elements v) (ir/element-bytes (:dtype v)))))
+     :outputs own
+     :outside (into (set inputs) own)}))
+
 (defn verify!
-  "The plan, if it computes the outputs of the schedule. The kernels of the
-  module run in order, and one is left out only if it writes nothing. Each
+  "The plan, if it computes the outputs of the schedule. Its launches, with their
+  groups and numbers, and the bytes of each value are those of the module for
+  these sizes and this cut, whose width is that of the module. Each
   launch, and the caller after the last one, reads only what an input holds or
   what the last writer of these bytes put there. No launch writes bytes of
   another value that it uses."
-  [{:keys [launches offsets workspace bytes outside] :as plan} {:keys [program]} {:keys [kernels]}]
+  [{:keys [launches offsets workspace bytes outside] :as plan} {:keys [program] :as schedule} {:keys [width] :as module} sizes cut]
   (let [[_ {:keys [inputs destinations]} _ outputs] program
         fail! (fn [reason x] (throw (ex-info "Invalid workspace" {:reason reason :value x})))
+        _ (when-not (= width (:width cut)) (fail! :width [width (:width cut)]))
+        _ (doseq [[k x] (derived schedule module sizes cut) :when (not= x (plan k))] (fail! k (plan k)))
         span (fn [x] [(offsets x) (+ (offsets x) (bytes x))])
         meet? (fn [x y] (when (and (offsets x) (offsets y))
                           (let [[a b] (span x) [c d] (span y)] (< (max a c) (min b d)))))
-        runs (mapv :name launches)
         check-reads! (fn [live xs] (doseq [x xs] (when-not (or (live x) (zero? (bytes x))) (fail! :lost x))))]
-    (when-not (= runs (filterv (set runs) (map :name kernels))) (fail! :order runs))
-    (doseq [{:keys [name] :as k} kernels :when (not-any? #{name} runs)]
-      (when-not (every? (comp zero? bytes) (:writes (accesses k))) (fail! :missing name)))
     (doseq [[x at] offsets]
       (when-not (and (zero? (rem at alignment)) (<= 0 at (+ at (bytes x)) workspace)) (fail! :range x)))
     (let [live (reduce (fn [live launch]
@@ -66,11 +86,6 @@
       (check-reads! live (map #(get destinations % %) outputs)))
     plan))
 
-(defn own-outputs
-  "The array outputs of a program that are neither an input nor written in one, each once."
-  [[_ {:keys [inputs destinations values]} _ outputs]]
-  (into [] (comp (distinct) (filter #(seq (:shape (values %)))) (remove (into (set inputs) (keys destinations)))) outputs))
-
 (defn plan
   "The plan of a schedule and its module (`kernel/module`) for `sizes`, a map from
   each size of the program to a number, and a `cut` (`schedule/blocks`) of the width of the module:
@@ -79,21 +94,12 @@
   :outputs    the array outputs with a buffer of their own, each once,
   :outside    these and the inputs,
   :workspace  the bytes of the workspace, and :offsets the values in it."
-  [{:keys [program values] :as schedule} {:keys [kernels] :as module} sizes cut]
-  (let [[_ {:keys [inputs]} _ outputs] program
-        size #(get sizes % %)
-        elements (fn [{:keys [elements]}]
-                   (if (vector? elements) (:blocks (schedule/blocks (size (second elements)) cut)) (size elements)))
-        bytes (update-vals values (fn [v] (* (elements v) (ir/element-bytes (:dtype v)))))
-        launches (into [] (comp (map (fn [{:keys [extent] :as k}] (merge k (kernel/sizes k (size extent) cut))))
-                                (filter (comp pos? :groups)))
-                       kernels)
-        own (own-outputs program)
-        outside (into (set inputs) own)
+  [{:keys [program] :as schedule} {:keys [kernels] :as module} sizes cut]
+  (let [[_ _ _ outputs] program
+        {:keys [launches bytes outside] :as derived} (derived schedule module sizes cut)
         inside (into #{} (comp (mapcat (comp :writes accesses)) (remove outside)) kernels)
         ;; A scalar output is read once more, after the last launch.
         launches* (conj launches {:parameters (for [x (distinct outputs) :when (inside x)] {:name x :kind :input})})
         room (update-vals bytes aligned)
         [offsets workspace] (pack (lives inside launches*) room)]
-    (verify! {:launches launches :bytes bytes :outputs own :outside outside :offsets offsets :workspace workspace}
-             schedule module)))
+    (verify! (assoc derived :offsets offsets :workspace workspace) schedule module sizes cut)))

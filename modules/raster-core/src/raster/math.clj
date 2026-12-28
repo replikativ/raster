@@ -162,21 +162,29 @@
 
 (deftm asinh "Compute the inverse hyperbolic sine of x."
   [x :- Double] :- Double
-  (Math/log (+ x (Math/sqrt (+ (* x x) 1.0)))))
-(deftm asinh [x :- Float] :- Float
-  (float (Math/log (+ (double x) (Math/sqrt (+ (* (double x) (double x)) 1.0))))))
+  ;; Of |x|, as the sum in the logarithm of the definition cancels for x < 0.
+  ;; From 2^28 on, 1 + x^2 is x^2, which can overflow.
+  (let [a (Math/abs x)]
+    (Math/copySign (if (> a 268435456.0)
+                     (+ (Math/log a) 0.6931471805599453)
+                     (Math/log1p (+ a (/ (* a a) (+ 1.0 (Math/sqrt (+ 1.0 (* a a))))))))
+                   x)))
+(deftm asinh [x :- Float] :- Float (float (asinh (double x))))
 
 (deftm acosh "Compute the inverse hyperbolic cosine of x. Requires x >= 1."
   [x :- Double] :- Double
-  (Math/log (+ x (Math/sqrt (- (* x x) 1.0)))))
-(deftm acosh [x :- Float] :- Float
-  (float (Math/log (+ (double x) (Math/sqrt (- (* (double x) (double x)) 1.0))))))
+  (if (> x 268435456.0)
+    (+ (Math/log x) 0.6931471805599453)
+    (if (< x 1.0)
+      Double/NaN
+      (let [t (- x 1.0)] (Math/log1p (+ t (Math/sqrt (* t (+ t 2.0)))))))))
+(deftm acosh [x :- Float] :- Float (float (acosh (double x))))
 
 (deftm atanh "Compute the inverse hyperbolic tangent of x. Requires |x| < 1."
   [x :- Double] :- Double
-  (* 0.5 (Math/log (/ (+ 1.0 x) (- 1.0 x)))))
-(deftm atanh [x :- Float] :- Float
-  (float (* 0.5 (Math/log (/ (+ 1.0 (double x)) (- 1.0 (double x)))))))
+  (let [a (Math/abs x)]
+    (Math/copySign (* 0.5 (Math/log1p (/ (* 2.0 a) (- 1.0 a)))) x)))
+(deftm atanh [x :- Float] :- Float (float (atanh (double x))))
 
 ;; ================================================================
 ;; Degree/radian conversion

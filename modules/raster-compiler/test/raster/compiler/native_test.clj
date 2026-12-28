@@ -6,6 +6,7 @@
             [raster.compiler.ir.carriers-test :as carriers]
             [raster.compiler.ir.ordered :as ir]
             [raster.compiler.ir.positions-test :as positions]
+            [raster.compiler.jvm :as jvm]
             [raster.compiler.native :as native]
             [raster.compiler.passes.fusion-test :as ft]
             [raster.compiler.passes.loops-test :as lt]
@@ -103,11 +104,23 @@
   {:exp (wrong-values step '(raster.math/exp u) (reify java.util.function.DoubleUnaryOperator (applyAsDouble [_ x] (StrictMath/exp x))))
    :log (wrong-values step '(raster.math/log u) (reify java.util.function.DoubleUnaryOperator (applyAsDouble [_ x] (StrictMath/log x))))})
 
+(deftest special-values
+  (when @compiler? (is (= [] (st/special-values @algebra)))))
+
 (deftest exp-and-log-of-a-float
   ;; `(check-functions 1)` takes every float, and some minutes.
   (when @compiler? (is (= {:exp [] :log []} (check-functions 4099)))))
 
 (defn- refusal [f & args] (try (apply f args) nil (catch clojure.lang.ExceptionInfo e (ex-data e))))
+
+(deftest a-size-is-checked-before-an-alias
+  (let [value {:kind :tensor :dtype :double :shape [3] :effects #{} :representation {:kind :plain}}
+        p (ir/place (list 'soac-program {:inputs '[x y] :effects #{} :equations '{e {:effects #{} :aliases {}}} :values (zipmap '[x y a] (repeat value))}
+                          '[(= e [a] (map {:index i :extent 3} [x y] [] (lambda [u v] (region [] [(raster.numeric/+ u v)]))))] '[a])
+                    'a 'x)
+        short (double-array 2) long (double-array 3)]
+    (doseq [f (cond-> [(jvm/compile-program p)] @compiler? (conj (compiled p {})))]
+      (is (= [:size :alias] (mapv :reason [(refusal f short short) (refusal f long long)]))))))
 
 (deftest what-is-refused
   (when @compiler?

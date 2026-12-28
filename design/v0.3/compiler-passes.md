@@ -296,6 +296,11 @@ none with another, so no number changes, and 0.0 and -0.0 stay two. Reverse AD
 needs it most: it writes the general rule with a flag for every contribution,
 and most flags of a program are known.
 
+Differentiate first and simplify then. Simplifying makes two uses of one captured
+scalar one, and the pullback adds up the contributions of each use separately. So the
+order of additions in a gradient changes when the program is simplified before, although
+its own results do not.
+
 ### Composing scan consumers
 
 Functional combinators are the primary source of recurrence structure.
@@ -407,10 +412,12 @@ it on the JVM. Checks:
 
 [`workspace/plan`](../../modules/raster-compiler/src/raster/compiler/passes/workspace.clj)
 then places the temporaries of one call in one buffer, for given sizes. Two
-values share bytes when no launch needs both. `verify!` replays a plan without
-regard to how it was found: a launch is left out only if it writes nothing, and
-each launch, like the caller after the last one, reads what an input holds or
-what the last writer of these bytes put there.
+values share bytes when no launch needs both. `verify!` computes the launches, their
+groups and numbers, and the bytes of each value again from the program, the module,
+the sizes and the cut. It then replays the launches: each one, like the caller after the
+last one, reads what an input holds or what the last writer of these bytes put
+there. It relies on the schedule and on `schedule/blocks`. A checker that does not is
+needed before schedules can be edited or searched ([spec](spec_03.md#15-from-one-axis-to-tensors)).
 
 [`raster.gpu.device`](../../src/raster/gpu/device.clj) runs the result:
 
@@ -429,12 +436,15 @@ array for two inputs of which one is written (`:alias`), and an input to be
 written whose bytes another handle holds as well (`:in-use`). A refused call
 changes nothing. A program that writes an input and does not return it is
 declined when it is loaded (`:not-returned`), because the caller would lose the
-array.
+array. So is one whose groups are too wide for the device or need more shared memory
+than it has (`:width`), and a cut wider than the device allows is refused when it is opened.
 
 A device does one operation at a time, and the other threads wait. That covers
 an operation from its admission to its clean-up, so closing the device or giving
-an array up waits for a running call. When a launch or an upload fails, nobody knows
-what still runs. Its buffers then stay reserved until the device is closed. After
+an array up waits for a running call. When a launch or a copy fails, nobody knows
+what still runs. Its buffers then stay reserved until the device is closed, and the
+host memory of such a copy is never freed. If the wait at closing fails as well, no buffer is freed
+and no code unloaded by itself: only the end of the context ends their use. After
 the launches are done, a failure (of the copy of a number to the host) is
 final: the call throws, its buffers are free again and an array that it wrote in
 place is gone. The device test checks these orders on a provider that computes
@@ -468,8 +478,8 @@ compiles the same schedule with the C compiler of the machine:
 ```
 
 The function takes and returns Java arrays, with the rules of
-`jvm/compile-program` for sizes and for arrays that are written. It converts no
-argument of another class. It is optional: nothing loads the namespace by itself, and
+`jvm/compile-program` for sizes and for arrays that are written. An array of another
+class is refused. A number is converted to the carrier of its input. It is optional: nothing loads the namespace by itself, and
 without a C compiler (`cc`, or the one that RASTER_CC names) the program is
 declined with `:compiler`.
 
@@ -489,7 +499,8 @@ compiler can treat so without a permission of its own:
   functions are those of the C library, one element at a time.
 
 The numbers are those of `schedule/interpret`, bit for bit, for any cut, as on a
-device. `native-test` checks this on random programs, together with a computation
+device. Excepted are the functions that come from the C library: for these the
+test gives the interpreter the library's values. `native-test` checks this on random programs, together with a computation
 that is split into several calls and with calls from several threads. The code runs
 on one thread.
 
