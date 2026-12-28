@@ -116,10 +116,11 @@
                         [(body i) (get-in facts [:equations (second (body i))])]))
                     groups)
         retained (into (set (:inputs facts)) (mapcat #(nth (first %) 2)) fused)
+        positions (select-keys (ir/index-values (:values facts)) (mapcat (comp ir/operands first) fused))
         removed (vec (remove retained (mapcat #(nth % 2) body)))
         next-facts (assoc facts
                           :equations (into {} (map (fn [[eq f]] [(second eq) f])) fused)
-                          :values (select-keys (:values facts) retained))]
+                          :values (into positions (select-keys (:values facts) retained)))]
     {:program (if (and (empty? removed) (= (count body) (count fused))) program
                   (ir/validate! (list tag next-facts (mapv first fused) outputs)))
      :decisions decisions :removed removed}))

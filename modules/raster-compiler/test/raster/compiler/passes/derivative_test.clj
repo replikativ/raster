@@ -80,5 +80,10 @@
     (let [p (pointwise 3 (list op 'x 'y)) args [[1.0 5.0 2.0] [4.0 -1.0 2.0]]]
       (is (= [dx dy] (rest (ir/interpret (r/vjp p) (conj args [2.0 3.0 1.0])))))
       (is (= [(mapv + dx dy)] (rest (ir/interpret (f/jvp p) (into args [[2.0 3.0 1.0] [2.0 3.0 1.0]])))))))
+  ;; NaN is the value of a choice, and its operand has the derivative, the first of two.
+  (doseq [op ['raster.numeric/max 'raster.numeric/min]]
+    (let [p (pointwise 3 (list op 'x 'y)) args [[##NaN 1.0 ##NaN] [2.0 ##NaN ##NaN]]]
+      (is (= [[1.0 0.0 1.0] [0.0 1.0 0.0]] (rest (ir/interpret (r/vjp p) (conj args [1.0 1.0 1.0])))))
+      (is (= [[2.0 5.0 2.0]] (rest (ir/interpret (f/jvp p) (into args [[2.0 2.0 2.0] [5.0 5.0 5.0]])))))))
   (let [p (pointwise 1 '(raster.numeric/max 1.0 (raster.math/log x)))]
     (is (= [[1.0] [0.0] [0.0]] (ir/interpret (r/vjp p) [[0.0] [0.0] [1.0]])))))

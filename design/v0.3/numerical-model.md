@@ -56,6 +56,14 @@ check with a proof covering the values and all paths to that use.
   completed index. Floating adjoints project to the input tangent space
   on each edge before fan-in. The choice of derivative for a rounding
   operation must be explicit in the AD rules.
+* `max` and `min` have the derivative of one operand alone: the one that wins, and
+  the first one at a tie and when it is NaN. Zeros of either sign tie here,
+  although the value tells them apart: `(max -0.0 0.0)` is `0.0` and has the derivative
+  of `-0.0`. So one element of an array has the whole cotangent of the greatest. A
+  fold that calls `(max carry x)` gives it to the first of several equal ones that
+  it meets, or to the first NaN, and one that calls `(max x carry)` to the last. The reverse
+  templates of `raster.ad` still differ in one case: they take the second operand
+  when the first is NaN. The value is NaN there, and the same in both.
 * Device code must prove equivalent behavior, provide ordered failure
   handling or decline. Replaying a failed kernel after writes is unsafe.
 

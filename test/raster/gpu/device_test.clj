@@ -7,6 +7,7 @@
   (:require [clojure.test :refer [deftest is]]
             [raster.compiler.ir.carriers-test :as carriers]
             [raster.compiler.ir.ordered :as ir]
+            [raster.compiler.ir.positions-test :as positions]
             [raster.compiler.ir.scalar-op :as scalar-op]
             [raster.compiler.passes.fusion-test :as ft]
             [raster.compiler.passes.loops-test :as lt]
@@ -121,6 +122,21 @@
                       y (mapv #(* (- 0.3 (mod % 3)) ([1.0 1e-41 1e-60 1e300] (mod % 4))) (range n))]]
           (agrees! gpu cut :mixed (carriers/mixed n) permission [[x y 1.25] [x y 1e20]]))))))
 
+(defn- refusal [f & args] (try (apply f args) nil (catch clojure.lang.ExceptionInfo e (ex-data e))))
+
+(deftest a-place-in-a-loop
+  (doseq [cut [{:width 4 :limit 3} {:width 256 :limit 256}]]
+    (on-device cut
+      (fn [gpu]
+        (doseq [order [:left :right] dtype [:float :double]]
+          (agrees! gpu cut [order dtype] (positions/latest order dtype) nil
+                   (for [[xs c] positions/cases] [(mapv (partial ir/literal dtype) xs) (ir/literal dtype c)])))
+        ;; A position of a program is an output too.
+        (let [[tag facts body] (positions/latest :left :float)]
+          (agrees! gpu cut :given (list tag facts body '[before p z]) nil [[[(float 1) (float 0) (float 2)] (float 0.5)]]))
+        (doseq [[p xs] positions/limits] (agrees! gpu cut :limits p nil (map vector xs)))
+        (is (= :argument (:reason (refusal (load! gpu (ffirst positions/limits) nil) 0.5))))))))
+
 (deftest a-training-step
   (doseq [cut [{:width 16 :limit 4} {:width 256 :limit 64}]]
     (on-device cut
@@ -132,8 +148,6 @@
           (let [p (training/gradient dtype) f (load! gpu p permission)]
             (doseq [[x t :as args] cases :let [[value found] (call gpu f p args)]]
               (is (training/within? dtype x t value found) (pr-str dtype permission cut x t value found)))))))))
-
-(defn- refusal [f & args] (try (apply f args) nil (catch clojure.lang.ExceptionInfo e (ex-data e))))
 
 (deftest what-a-call-admits
   (on-device {:width 8 :limit 4}

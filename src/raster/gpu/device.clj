@@ -172,7 +172,7 @@
   "An argument as the program takes it: an array of this device, or a number,
   converted to the carrier of its input as a primitive parameter would be."
   [device id {:keys [dtype shape]} x]
-  (cond (empty? shape) (if (number? x) (ir/literal dtype x) (refuse! :argument {:input id :class (class x)}))
+  (cond (empty? shape) (if (if (= :long dtype) (int? x) (number? x)) (ir/literal dtype x) (refuse! :argument {:input id :class (class x)}))
         (and (instance? DeviceArray x) (identical? device (.-device ^DeviceArray x)) (= dtype (.-dtype ^DeviceArray x))) x
         :else (refuse! :argument {:input id :argument x})))
 

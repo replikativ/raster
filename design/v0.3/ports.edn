@@ -82,7 +82,7 @@
            :tests [raster.compiler.ir.scalar-op-test]}
           {:owner :c1/ordered-ir
            :sources [raster.compiler.ir.ordered]
-           :tests [raster.compiler.ir.ordered-test raster.compiler.ir.sizes-test
+           :tests [raster.compiler.ir.ordered-test raster.compiler.ir.positions-test raster.compiler.ir.sizes-test
                    raster.compiler.ir.carriers-test raster.compiler.ir.destinations-test]}
           {:owner :c1/composition
            :sources [raster.compiler.ir.compose]

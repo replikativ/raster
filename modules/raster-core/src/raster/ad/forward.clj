@@ -509,29 +509,35 @@
                                 (->Dual hv result))))
 
 ;; ================================================================
-;; min/max — primal-select (branch on .v, like the comparisons above)
-;; + partial routing: the winner's partials flow, the loser's are
-;; dropped. Tie-breaking mirrors the reverse templates (min: x on
-;; ties via <=; max: x on ties via >=) so both modes agree at kinks.
+;; min/max. The value is that of the operation on numbers, also for
+;; NaN and zeros of either sign. The partials are those of the operand
+;; that gives it: the first one at a tie, as in the reverse templates,
+;; and when it is NaN.
 ;; ================================================================
 
+(deftm first-least? [a :- Double, b :- Double] :- Boolean
+  (if (clojure.core/<= a b) true (Double/isNaN a)))
+
+(deftm first-greatest? [a :- Double, b :- Double] :- Boolean
+  (if (clojure.core/>= a b) true (Double/isNaN a)))
+
 (deftm raster.numeric/min [x :- Dual, y :- Dual] :- Dual
-  (if (clojure.core/<= (.v x) (.v y)) x y))
+  (->Dual (n/min (.v x) (.v y)) (if (first-least? (.v x) (.v y)) (.partials x) (.partials y))))
 
 (deftm raster.numeric/min [x :- Dual, y :- Double] :- Dual
-  (if (clojure.core/<= (.v x) y) x (->Dual y (zero-partials (.partials x)))))
+  (->Dual (n/min (.v x) y) (if (first-least? (.v x) y) (.partials x) (zero-partials (.partials x)))))
 
 (deftm raster.numeric/min [x :- Double, y :- Dual] :- Dual
-  (if (clojure.core/<= x (.v y)) (->Dual x (zero-partials (.partials y))) y))
+  (->Dual (n/min x (.v y)) (if (first-least? x (.v y)) (zero-partials (.partials y)) (.partials y))))
 
 (deftm raster.numeric/max [x :- Dual, y :- Dual] :- Dual
-  (if (clojure.core/>= (.v x) (.v y)) x y))
+  (->Dual (n/max (.v x) (.v y)) (if (first-greatest? (.v x) (.v y)) (.partials x) (.partials y))))
 
 (deftm raster.numeric/max [x :- Dual, y :- Double] :- Dual
-  (if (clojure.core/>= (.v x) y) x (->Dual y (zero-partials (.partials x)))))
+  (->Dual (n/max (.v x) y) (if (first-greatest? (.v x) y) (.partials x) (zero-partials (.partials x)))))
 
 (deftm raster.numeric/max [x :- Double, y :- Dual] :- Dual
-  (if (clojure.core/>= x (.v y)) (->Dual x (zero-partials (.partials y))) y))
+  (->Dual (n/max x (.v y)) (if (first-greatest? x (.v y)) (zero-partials (.partials y)) (.partials y))))
 
 ;; ================================================================
 ;; Re-export math functions for backward compatibility.

@@ -21,9 +21,9 @@
 (defn- decline! [ok data]
   (when-not ok (throw (ex-info "Outside sequential lowering" data))))
 
-(def ^:private scalar-tags {:double 'double :float 'float})
+(def ^:private scalar-tags {:double 'double :float 'float :long 'long})
 (def ^:private array-tags {:double 'doubles :float 'floats :long 'longs})
-(def ^:private allocators {:double 'clojure.core/double-array :float 'clojure.core/float-array})
+(def ^:private allocators {:double 'clojure.core/double-array :float 'clojure.core/float-array :long 'clojure.core/long-array})
 
 (defn- tag-of [{:keys [dtype shape]}]
   ((if (empty? shape) scalar-tags array-tags) dtype))
@@ -44,7 +44,7 @@
 (defn- cast-to [dtype x] (list (symbol "clojure.core" (name dtype)) x))
 
 (defn- literal [dtype x]
-  (case dtype :double (double x) :float (cast-to :float (double x))))
+  (case dtype :double (double x) :float (cast-to :float (double x)) :long (long x)))
 
 (defn- call [{:keys [implementation-op typed-iface operation return-tag]} args]
   (util/make-invk (vary-meta implementation-op assoc :tag typed-iface) args
@@ -93,7 +93,7 @@
                   [(call m [(term out env x c) (term out env y c)]) true])
                 [(list 'clojure.core/zero?
                        (cond (symbol? a) (env a)
-                             (ir/real-literal? a) (literal (ir/literal-dtype a) a)
+                             (ir/literal? a) (literal (ir/literal-dtype a) a)
                              :else (bind! out "flag" (scalar-tags d) (term out env a d))))
                  false]))
             (choice [out env [_ a yes no] d arm]
@@ -103,7 +103,7 @@
                 (if positive? (list 'if test y n) (list 'if test n y))))
             (term [out env x d]
               (cond (symbol? x) (env x)
-                    (ir/real-literal? x) (literal d x)
+                    (ir/literal? x) (literal d x)
                     :else
                     (let [[op a & more] x]
                       (case op
@@ -168,7 +168,7 @@
             body (volatile! [])
             elements (mapv (fn [a d]
                              (let [s (stamp (gensym "x") (scalar-tags d))]
-                               (vswap! body conj s (list 'clojure.core/aget (env a) i)) s))
+                               (vswap! body conj s (if (ir/index-value? (values a)) (cast-to :long i) (list 'clojure.core/aget (env a) i))) s))
                            arrays (subvec param-dtypes k))
             outs (region body lambda param-dtypes
                          (-> carries (into elements) (into (map env) captures)) out-dtypes)

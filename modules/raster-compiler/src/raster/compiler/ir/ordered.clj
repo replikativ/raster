@@ -3,13 +3,18 @@
   Immutable tensors with explicit rank-zero captures, no alias promises or implicit effect roots.
   The one effect is a declared write: a row placed in an input array (`:destinations`, `place`).
   A region calls operations admitted by `raster.compiler.ir.scalar-op` at one carrier; only
-  `(convert {:from f :to t} x)` changes the carrier of a value."
+  `(convert {:from f :to t} x)` changes the carrier of a value.
+  A `:long` is a position. A region compares, chooses and carries it, and does no arithmetic on it.
+  A value of the representation `{:kind :index}` is the array 0, 1, 2, … of its shape. It is no
+  input, result or output, and has no storage: a loop that reads it reads the place it is at."
   (:require [pattern.nanopass.dialect :as dialect :refer [def-dialect]]
             [raster.compiler.ir.scalar-op :as scalar-op]))
 
 (defn real-literal? [x] (or (double? x) (instance? Float x)))
 
-(def ^:private floating #{:float :double})
+(def floating "The carriers of numbers." #{:float :double})
+
+(defn literal? "A number or a position." [x] (or (real-literal? x) (instance? Long x)))
 
 (defn single-carrier
   "The one floating dtype of all values, or nil when a program mixes carriers."
@@ -17,22 +22,23 @@
   (let [dtypes (disj (set (map :dtype (vals values))) :long)]
     (when (= 1 (count dtypes)) (first dtypes))))
 
-(defn literal-dtype [x] (if (instance? Float x) :float :double))
+(defn literal-dtype [x] (condp instance? x Float :float Long :long :double))
 
-(defn element-bytes [dtype] (case dtype :float 4 :double 8))
+(defn element-bytes [dtype] (case dtype :float 4 (:double :long) 8))
 
 (defn literal [dtype x]
-  (case dtype :float (unchecked-float x) :double (double x)))
+  (case dtype :float (unchecked-float x) :double (double x) :long (long x)))
 
 (defn- matches? [dtype x]
-  (case dtype :float (instance? Float x) :double (double? x) false))
+  (case dtype :float (instance? Float x) :double (double? x) :long (instance? Long x) false))
 
 (defn- canonical?
   "Not NaN, or the canonical NaN of its carrier: the lowering embeds a
   literal as a number and the bytecode writes that NaN."
   [x]
-  (if (instance? Float x)
-    (or (not (Float/isNaN x)) (= 0x7fc00000 (Float/floatToRawIntBits x)))
+  (condp instance? x
+    Float (or (not (Float/isNaN x)) (= 0x7fc00000 (Float/floatToRawIntBits x)))
+    Long true
     (or (not (Double/isNaN x)) (= 0x7ff8000000000000 (Double/doubleToRawLongBits x)))))
 
 (defn- literal-of? [dtype x] (and (matches? dtype x) (canonical? x)))
@@ -43,13 +49,13 @@
   (case to :double (double x) :float (unchecked-float x)))
 
 (def-dialect OrderedSOAC
-  (terminals [sym symbol?] [m map?] [z real-literal?])
+  (terminals [sym symbol?] [m map?] [z literal?])
   (Scalar [s :enforce]
           ?sym ?z
           (select ?s:flag ?s:yes ?s:no)
           (convert ?m ?s:x)
           (?sym:op (?:* ?s:args)))
-  (Local [d :enforce] (let-value ?sym :double ?s) (let-value ?sym :float ?s))
+  (Local [d :enforce] (let-value ?sym :double ?s) (let-value ?sym :float ?s) (let-value ?sym :long ?s))
   (Region [r :enforce] (region [(?:* d)] [(?:+ s)]))
   (Lambda [l :enforce] (lambda [(?:* ?sym:parameter)] ?r))
   (Operation [o :enforce]
@@ -94,11 +100,20 @@
 
 (defn- tensor? [declared {:keys [kind dtype shape effects representation logical-layout] :as value}]
   (and (= :tensor kind) (vector? shape)
-       (or (#{:double :float} dtype) (and (= :long dtype) (= 1 (count shape))))
+       (or (floating dtype) (= :long dtype))
        (<= (count shape) 1) (every? #(dimension? declared %) shape)
-       (= #{} effects) (= {:kind :plain} representation) (nil? logical-layout)
+       (= #{} effects) (nil? logical-layout)
+       (or (= {:kind :plain} representation)
+           (and (= {:kind :index} representation) (= :long dtype) (= 1 (count shape))))
        (every? #(nil? (get value %)) [:memory-space :placement :sharding :ownership])
        (or (nil? (:attributes value)) (= {} (:attributes value)))))
+
+(defn index-value? [value] (= {:kind :index} (:representation value)))
+
+(defn index-values
+  "Those of `values`, {name value}, that are positions of a loop."
+  [values]
+  (into {} (filter (comp index-value? val)) values))
 
 (defn parameter-dtypes
   "Carriers of a lambda's parameters: carries (the fold's :dtypes), then
@@ -110,31 +125,31 @@
   "The carrier of a region term, given those of the names in it."
   [types x]
   (cond (symbol? x) (types x)
-        (real-literal? x) (literal-dtype x)
+        (literal? x) (literal-dtype x)
         :else (let [[op a b] x]
                 (case op select (term-dtype types b) convert (:to a) (term-dtype types a)))))
 
 (defn- check-region!
   "Every operand of an operation, both arms of a select and every literal
-  have the carrier of the value they produce. A flag is an atom of either
-  floating carrier, or a comparison of two terms of one."
+  have the carrier of the value they produce. A flag is an atom of any
+  carrier, or a comparison of two terms of one."
   [[_ params [_ locals results]] index in out id]
   (require! (and (= (count in) (count params)) (= (count out) (count results))
                  (unique? (conj params index))) :arity id)
   (letfn [(check! [types x d]
             (cond (symbol? x) (do (require! (contains? types x) :unbound [id x])
                                   (require! (= d (types x)) :carrier [id x]))
-                  (real-literal? x) (require! (literal-of? d x) :carrier id)
+                  (literal? x) (require! (literal-of? d x) :carrier id)
                   :else
                   (let [[op & args] x]
                     (case op
                       select (let [[flag & arms] args]
                                (require! (= 3 (count args)) :arity [id op])
                                (cond (symbol? flag) (require! (contains? types flag) :unbound [id flag])
-                                     (real-literal? flag) (require! (canonical? flag) :carrier id)
+                                     (literal? flag) (require! (canonical? flag) :carrier id)
                                      (scalar-op/comparison (first flag))
                                      (let [[compare & xs] flag c (term-dtype types (first xs))]
-                                       (require! (and (= 2 (count xs)) (floating c)) :arity [id compare])
+                                       (require! (and (= 2 (count xs)) c) :arity [id compare])
                                        (doseq [x xs] (check! types x c)))
                                      :else (check! types flag d))
                                (doseq [a arms] (check! types a d)))
@@ -146,7 +161,7 @@
                         (require! arity :operation [id op])
                         (require! (pos? arity) :arity [id op])
                         (require! (= arity (count args)) :arity [id op])
-                        (require! (scalar-op/accepts? op d) :operation-dtype [id op])
+                        (require! (and (floating d) (scalar-op/accepts? op d)) :operation-dtype [id op])
                         (doseq [a args] (check! types a d)))))))]
     (let [types (reduce (fn [types [_ name d expr]]
                           (require! (and (not (types name)) (not= name index)) :shadow [id name])
@@ -161,7 +176,7 @@
   (concat arrays captures (filter symbol? (:identities attrs))))
 
 (defn differentiable-inputs [{:keys [inputs values]}]
-  (filterv #(#{:float :double} (:dtype (values %))) inputs))
+  (filterv #(floating (:dtype (values %))) inputs))
 
 (defn indexed-op? [op] (boolean (#{'gather 'scatter-add} op)))
 
@@ -170,7 +185,7 @@
         rows (:shape (values indices))
         [from to] (if (= 'gather kind) [[groups] rows] [rows [groups]])]
     (require! (and (= #{:groups} (set (keys attrs))) (dimension? declared groups)
-                   (= 1 (count results)) (bound indices) (= :long (:dtype (values indices)))
+                   (= 1 (count results)) (bound indices) (= :long (:dtype (values indices))) (= 1 (count rows))
                    (bound x) (#{:float :double} (:dtype (values x)))
                    (same-shape? from (:shape (values x))) (same-shape? to (:shape (values (first results)))))
               :indexed id)
@@ -220,8 +235,7 @@
         facts (equations id)
         out (mapv (comp :dtype values) results)]
     (require! (and (= (get writes id #{}) (:effects facts)) (= {} (:aliases facts))) :effect id)
-    (require! (and (unique? results) (not-any? bound results)
-                   (every? #(#{:float :double} (:dtype (values %))) results)) :duplicate id)
+    (require! (and (unique? results) (not-any? bound results) (every? some? out)) :duplicate id)
     (if (indexed-op? kind)
       (check-indexed! declared values bound eq)
       (do
@@ -239,11 +253,11 @@
                          (vector? accumulators)
                          (= accumulators (vec (take n (second lambda))))
                          (vector? identities) (= n (count identities))
-                         (every? #(or (real-literal? %) (and (symbol? %) (bound %) (= [] (:shape (values %)))))
+                         (every? #(or (literal? %) (and (symbol? %) (bound %) (= [] (:shape (values %)))))
                                  identities)
                          (vector? dtypes) (= n (count dtypes))) :fold id)
           (require! (every? #{:index :extent :attributes} (keys attrs)) :map id))
-        (require! (every? #(and (bound %) (#{:float :double} (:dtype (values %))) (same-shape? shape (:shape (values %)))) arrays) :operand id)
+        (require! (every? #(and (bound %) (same-shape? shape (:shape (values %)))) arrays) :operand id)
         (require! (every? #(same-shape? (if (< % n) [] shape) (:shape (values (results %))))
                           (range (count results))) :shape id)
         (require! (every? #(and (bound %) (= [] (:shape (values %)))) captures) :capture id)
@@ -295,9 +309,11 @@
                    (unique? ids) (= (set ids) (set (keys equations)))) :facts :program)
     (let [writes (check-destinations! facts body outs)
           _ (require! (= (reduce into #{} (vals writes)) effects) :facts :program)
-          bound (reduce (partial check-equation! writes facts) (set inputs) body)]
+          positions (keys (index-values values))
+          _ (require! (and (every? simple-symbol? positions) (not-any? (set positions) inputs)) :index :program)
+          bound (reduce (partial check-equation! writes facts) (into (set inputs) positions) body)]
       (require! (= bound (set (keys values))) :values :program)
-      (require! (and (seq outs) (every? #(and (bound %) (#{:float :double} (:dtype (values %)))) outs)) :outputs :program))
+      (require! (and (seq outs) (every? #(and (bound %) (not (index-value? (values %)))) outs)) :outputs :program))
     program))
 
 (defn place
@@ -340,7 +356,7 @@
   (let [types (into (zipmap params dtypes) (map (fn [[_ name d]] [name d])) locals)]
     (letfn [(term [env x]
               (cond (symbol? x) (get env x)
-                    (real-literal? x) ((get algebra :constant identity) x)
+                    (literal? x) ((get algebra :constant identity) x)
                     :else
                     (let [[op a & xs] x]
                       (case op
@@ -368,7 +384,7 @@
             groups (:groups attrs)
             dtype (:dtype (values (first results)))
             zero ((get algebra :constant identity) (literal dtype 0))]
-        (require! (every? #(< % groups) indices) :index (second arrays))
+        (require! (every? #(< -1 % groups) indices) :index (second arrays))
         (assoc env (first results)
                (if (= kind 'gather)
                  (mapv data indices)
@@ -454,6 +470,9 @@
      (doseq [[id arg] (map vector inputs args)
              :let [{:keys [dtype shape]} (values id)]]
        (if (= dtype :long)
-         (require! (and (vector? arg) (= shape [(count arg)]) (every? nat-int? arg)) :index id)
+         (require! (if (empty? shape) (int? arg) (and (vector? arg) (= shape [(count arg)]) (every? int? arg))) :index id)
          (check-arguments! dtype [id] [shape] [arg])))
-     (mapv (reduce (partial execute algebra values) (zipmap inputs args) body) outputs))))
+     (mapv (reduce (partial execute algebra values)
+                   (into (update-vals (index-values values) #(vec (range (first (:shape %))))) (zipmap inputs args))
+                   body)
+           outputs))))

@@ -3,8 +3,12 @@
             [raster.compiler.ir.ordered :as ir]
             [raster.compiler.ir.ordered-test :as fixture]
             [raster.compiler.ir.scalar-op :as scalar-op]
+            [raster.compiler.jvm :as jvm]
             [raster.compiler.passes.forward :as f]
-            [raster.compiler.passes.reverse :as r]))
+            [raster.compiler.passes.fusion :as fusion]
+            [raster.compiler.passes.reverse :as r]
+            [raster.compiler.passes.schedule :as schedule]
+            [raster.compiler.passes.simplify :as simplify]))
 
 (defn recurrence [n order]
   ;; Repeated array, duplicated scalar result, dynamic initial state,
@@ -233,7 +237,7 @@
     (is (Double/isNaN (first (run [0 1 1] [0.0 0.0 0.0]))))
     (is (thrown? Exception (ir/validate! (list tag (assoc-in facts [:values 'group :dtype] :double)
                                                (nth p 2) '[rows]))))
-    (is (thrown? Exception (ir/validate! (list tag facts (nth p 2) '[group]))))))
+    (is (some? (ir/validate! (list tag facts (nth p 2) '[group]))))))
 
 (defn- delayed [bundle args seeds]
   (let [{:keys [forward backward borrowed retained saved]} bundle
@@ -307,3 +311,84 @@
       (is (contains? (heads (r/vjp (fixture/example 3))) 'raster.numeric/-))
       (is (= [[-2.0 -2.0 1.0] [-1.0 4.0 0.0 0.0]]
              (ir/interpret (indexed-program 3) [[1.0 -2.0 3.0 4.0] [1 1 0]]))))))
+
+(defn- extremum
+  "The greatest or least element of x, from `start` or a number."
+  [{:keys [op order carry-first? initial]}]
+  (let [reduce? (= :left order)]
+    (list 'soac-program
+          {:inputs '[x start] :sizes '[n] :effects #{} :equations '{e {:effects #{} :aliases {}}}
+           :values {'x (fixture/tensor '[n]) 'start (fixture/tensor []) 'm (fixture/tensor [])}}
+          [(list '= 'e '[m] (list (if reduce? 'reduce 'scan)
+                                  {:index 'i :extent 'n :order order :accumulators '[a] :identities [initial] :dtypes [:double]}
+                                  '[x] [] (list 'lambda '[a u] (list 'region [] [(if carry-first? (list op 'a 'u) (list op 'u 'a))]))))]
+          '[m])))
+
+(defn- origin
+  "Where the fold has its result from: an index, or :start. A step takes its first
+  operand if that is NaN or wins or ties."
+  [{:keys [op order carry-first?]} xs start]
+  (let [wins? ({'raster.numeric/max >= 'raster.numeric/min <=} op)
+        numbered (map vector xs (range))]
+    (second (reduce (fn [a u] (let [[p q] (if carry-first? [a u] [u a])
+                                    [v w] (map first [p q])]
+                                (if (or (NaN? v) (wins? v w)) p q)))
+                    [start :start] (if (= :left order) numbered (reverse numbered))))))
+
+(deftest the-greatest-has-the-cotangent
+  (let [random (java.util.Random. 3)
+        pick (fn [xs] (nth xs (.nextInt random (count xs))))
+        numbers [1.0 1.0 2.0 -1.0 0.0 -0.0 ##Inf ##-Inf ##NaN]
+        bits (fn [x] (mapv #(Double/doubleToLongBits %) (flatten [x])))]
+    (doseq [op '[raster.numeric/max raster.numeric/min] order [:left :right] carry-first? [true false]
+            initial ['start ##-Inf 1.0 ##NaN]
+            :let [case {:op op :order order :carry-first? carry-first? :initial initial}
+                  p (extremum case)
+                  d (r/vjp p)
+                  general (with-redefs [r/choice-fold (constantly nil)] (r/vjp p))
+                  compiled (jvm/compile-program d)
+                  {:keys [decisions] :as launches} (schedule/schedule d nil)]]
+      ;; No array beside the gradient, and no fold that waits for an order.
+      (is (empty? (keep :reason decisions)))
+      (is (= '[m] (nth (first (nth d 2)) 2)))
+      (dotimes [_ 25]
+        (let [xs (vec (repeatedly (.nextInt random 7) #(pick (if (.nextBoolean random) numbers (subvec numbers 0 6)))))
+              start (pick numbers)
+              from (origin case xs (if (symbol? initial) start initial))
+              given (fn [here] (if (= here from) 3.0 0.0))
+              want [(first (ir/interpret p [xs start])) (mapv given (range (count xs)))
+                    (if (symbol? initial) (given :start) 0.0)]
+              args [xs start 3.0]]
+          (is (= (bits want) (bits (ir/interpret d args))) (pr-str case args))
+          (is (= (bits want) (bits (ir/interpret general args))) (pr-str case args))
+          (is (= (bits want) (bits (schedule/interpret launches args {:width 2 :limit 2} nil))) (pr-str case args))
+          (is (= (bits want) (bits (update (compiled (double-array xs) start 3.0) 1 vec))) (pr-str case args)))))))
+
+(deftest the-greatest-in-a-longer-program
+  ;; m * m * start for the greatest element m of x, from start.
+  (let [[tag facts body] (extremum {:op 'raster.numeric/max :order :left :carry-first? true :initial 'start})
+        p (list tag (-> facts (assoc-in [:values 'y] (fixture/tensor [])) (assoc-in [:equations 's] {:effects #{} :aliases {}}))
+                (conj body '(= s [y] (scalar {:index i :extent 1} [m start] []
+                                             (lambda [m c] (region [(let-value t :double (raster.numeric/* m m))]
+                                                                   [(raster.numeric/* t c)])))))
+                '[y])
+        d (r/vjp p) args [[1.0 3.0 2.0 3.0] 0.5]
+        whole (into args [1.0])]
+    (is (= [4.5 [0.0 3.0 0.0 0.0] 9.0] (ir/interpret d whole)))
+    ;; The gradient again, along v and as a pullback of w, by either mode.
+    (let [v [[1.0 2.0 4.0 8.0] 0.25 0.0] w [0.0 [1.0 5.0 1.0 1.0] 2.0]
+          along (drop 3 (ir/interpret (f/jvp d) (into whole v)))
+          pulled (drop 3 (ir/interpret (r/vjp d) (into whole w)))]
+      ;; dx1 = 2 m c, dc = m m: 2 c v1 + 2 m vc and 2 m v1, beside dy.
+      (is (= [(+ (* 3.0 2.0) (* 9.0 0.25)) [0.0 (+ (* 2 0.5 2.0) (* 6.0 0.25)) 0.0 0.0] 12.0] along))
+      (is (= (dot w along) (dot v pulled))))
+    (let [[keep replay] (r/delayed-options p {})]
+      (is (= [4.5 [0.0 3.0 0.0 0.0] 9.0] (delayed keep args [1.0])))
+      (is (some? (:backward keep)))
+      (when replay (is (= [4.5 [0.0 3.0 0.0 0.0] 9.0] (delayed replay args [1.0])))))
+    ;; A pullback of the pullback for a later call. Fused, it saves the position.
+    (is (= (ir/interpret (r/vjp d) (into whole [0.0 [1.0 5.0 1.0 1.0] 2.0]))
+           (delayed (r/linearize d) whole [0.0 [1.0 5.0 1.0 1.0] 2.0])))
+    (let [fused (fusion/fuse (simplify/simplify d)) {:keys [forward saved] :as split} (r/linearize fused) w [0.0 [1.0 5.0 1.0 1.0] 2.0]]
+      (is (some #(= :long (get-in (second forward) [:values % :dtype])) saved))
+      (is (= (ir/interpret (r/vjp fused) (into whole w)) (delayed split whole w))))))

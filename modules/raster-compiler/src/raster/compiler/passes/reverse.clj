@@ -6,7 +6,10 @@
   zero: a zero times an infinite factor is NaN. The value beside a flag of 0 is
   any number and is read under the flag only; an output is 0 there. A sum takes
   -0 for an absent part, as -0 + x is x for every x, so that it stays a fold
-  with + and its flag one with max."
+  with + and its flag one with max.
+
+  A fold with a choice, as the greatest element, gives one of its numbers. Its
+  pullback finds the position of that number and keeps no carry (`chosen`)."
   (:require [clojure.walk :as walk]
             [raster.compiler.ir.ordered :as ir]
             [raster.compiler.ir.scalar-op :as scalar-op]
@@ -32,11 +35,12 @@
 
 (defn- active-results
   "A dependency on a carry parameter makes the corresponding result
-  active on the preceding iteration. Close this relation over the loop."
-  [primal params results k live]
+  active on the preceding iteration. Close this relation over the loop. A
+  position is read and has no cotangent."
+  [types primal params results k live]
   (loop [active live]
     (let [[needed] (slice primal (map results active))
-          more (into active (filter #(needed (params %))) (range k))]
+          more (into active (filter #(and (ir/floating (types %)) (needed (params %)))) (range k))]
       (if (= active more) active (recur more)))))
 
 (defn- add-bars
@@ -51,15 +55,17 @@
   for an unconditional region. Otherwise carry explicit presence bits."
   [primal params results k live optional]
   (or (seq optional)
-      (some (fn [[_ _ _ [op]]] (or (= 'select op) (derivative/choice op))) primal)
+      (some (fn [[_ _ _ [op]]] (or (= 'select op) (derivative/choice? op))) primal)
       (let [[needed] (slice primal (map results live))]
         (some #(not= (contains? live %) (contains? needed (params %))) (range k)))))
 
 (defn- transpose-binding [bind contribute env [_ id d [op & args]]]
   (if-let [[dz mask :as bar] (env id)]
-    (case (if (derivative/choice op) 'select op)
+    (case (if (derivative/choice? op) 'select op)
       select
-      (let [[x y z] (if-let [compare (derivative/choice op)] (cons (cons compare args) args) args)]
+      (let [[x y z] (if (derivative/choice? op)
+                      (cons (derivative/first? {:bind (partial bind d) :literal (partial ir/literal d)} op args) args)
+                      args)]
         (-> env
             (contribute y [dz (bind d 'select x (or mask (one d)) (zero d))])
             (contribute z [dz (bind d 'select x (zero d) (or mask (one d)))])))
@@ -102,7 +108,7 @@
                             :compare (fn [op args _] (apply list op args))
                             :convert (fn [attrs x] (bind (:to attrs) 'convert attrs x))})
         primal @locals
-        active (active-results primal params results k live)
+        active (active-results types primal params results k live)
         ;; A captured scalar has no contribution before the first row,
         ;; including when the loop is empty.
         guarded? (boolean (or (seq captures) (varying? primal params results k live optional)))
@@ -170,17 +176,58 @@
     (case (count bar) 0 [(zero dtype) (zero dtype)] 1 [(first bar) (one dtype)] bar)
     [(or (first bar) (zero dtype))]))
 
+(defn- choice-fold
+  "What a fold of one choice between its carry and an element is, or nil:
+  the :op, the array :from, the :carrier and whether the carry is its first operand."
+  [values [_ _ results [_ {:keys [identities dtypes]} arrays _ [_ params [_ locals [out]]]] :as eq]]
+  (when (and (= 1 (count identities) (count results)))
+    (let [expr (if (symbol? out) (some (fn [[_ x _ expr]] (when (= x out) expr)) locals) out)
+          [op & operands] (when (seq? expr) expr)
+          carry (first params)
+          from (zipmap (subvec params 1 (inc (count arrays))) arrays)]
+      (when (and op (derivative/choice? op))
+        (when-let [x (some from operands)]
+          (when (some #{carry} operands)
+            {:op op :from x :carrier (first dtypes) :carry-first? (= carry (first operands))}))))))
+
+(defn- chosen
+  "The fold that finds the position of the element that a fold of a choice gave,
+  or -1 when that gave its initial value. At a tie the step takes its first
+  operand, so the element is the first one of the traversal that is the result, or
+  the last one if the element stands before the carry. A traversal that meets
+  this one last lets the position be written over: the fold is a choice too, of
+  a step that reads no carry."
+  [{:keys [extent order identities]} {:keys [from carrier carry-first?]} result positions]
+  (let [locals (volatile! [])
+        bind (fn [dtype op & args]
+               (let [id (symbol (str "v" (count @locals)))]
+                 (vswap! locals conj (list 'let-value id dtype (apply list op args))) id))
+        context {:bind (partial bind carrier) :literal (partial ir/literal carrier)}
+        ;; The result m is one of the numbers, so the one that equals it, or is NaN.
+        given? (fn [x] (derivative/nan-or context x (list 'raster.numeric/== x 'm)))
+        [initial] identities
+        dynamic (if (symbol? initial) [initial] [])
+        element (bind carrier 'select (given? 'x) (one carrier) (zero carrier))
+        hit (if carry-first?
+              (bind carrier 'select (given? (if (symbol? initial) 'x0 initial)) (zero carrier) element)
+              element)
+        next (bind :long 'select hit 'i 'p)]
+    (list 'scan {:index 'k :extent extent :accumulators '[p] :identities [-1] :dtypes [:long]
+                 :order (if carry-first? (if (= :left order) :right :left) order)}
+          [from positions] (into [result] dynamic)
+          (list 'lambda (into '[p x i m] (when (seq dynamic) '[x0])) (list 'region @locals [next])))))
+
 (defn- influenced
   "Conservative equation-level activity. Passive operands may still be
   primal reads, but never require adjoint storage."
-  [body wrt]
+  [values body wrt]
   (reduce (fn [active [_ _ ids _ :as eq]]
             (if (some active (ir/operands eq))
-              (into active ids) active))
+              (into active (filter #(ir/floating (:dtype (values %)))) ids) active))
           (set wrt) body))
 
 (defn- joint [[_ {:keys [values inputs] :as program-facts} body outs] wrt]
-  (let [active (influenced body wrt)
+  (let [active (influenced values body wrt)
         sizes (get program-facts :sizes [])
         reserved (-> (set (keys values)) (into (map second body)) (into sizes))
         counter (volatile! -1)
@@ -195,7 +242,16 @@
                    (vswap! types assoc id {:kind :tensor :dtype d :shape dims
                                            :effects #{} :representation {:kind :plain}})
                    id))
-        seeds (mapv (comp value! port) outs)
+        ;; One value of the positions of a loop per extent.
+        positions (let [known (volatile! {})]
+                    (fn [extent]
+                      (or (@known extent)
+                          (let [id (value! [[extent] :long])]
+                            (vswap! types assoc-in [id :representation] {:kind :index})
+                            (vswap! known assoc extent id)
+                            id))))
+        numbers (filterv (comp ir/floating dtype) outs)
+        seeds (mapv (comp value! port) numbers)
         reverse-body (volatile! [])
         emit! (fn [ports op]
                 (let [ids (mapv value! ports)]
@@ -215,7 +271,7 @@
                     :else (first (emit! [(port x)]
                                         (list (if (seq (shape x)) 'map 'scalar) {:index 'i :extent (or (first (shape x)) 1)} dx []
                                               (list 'lambda '[x0 x1] (list 'region [] [(list 'select 'x1 'x0 (zero (dtype x)))])))))))]
-    (doseq [[x seed] (map vector outs seeds)] (add! x [seed]))
+    (doseq [[x seed] (map vector numbers seeds)] (add! x [seed]))
     (letfn [(transpose [[_ _ results [kind attrs arrays captures f] :as equation]]
               (cond
                 (not (some @bars results)) equation
@@ -234,6 +290,26 @@
                                                    (list 'map {:index 'i :extent (first (shape indices))}
                                                          [] [] (list 'lambda [] (list 'region [] [(one (dtype x))])))))))]
                   (add! x (mapv apply-op (cond-> [dy] presence (conj presence))))
+                  equation)
+                (choice-fold values equation)
+                (let [{:keys [from carrier] :as choice} (choice-fold values equation)
+                      {:keys [extent] [initial] :identities} attrs
+                      [m] results
+                      bar (@bars m)
+                      place (positions extent)
+                      [p] (emit! [[[] :long]] (chosen attrs choice m place))
+                      ;; The cotangent of the result, present where `test` holds.
+                      scalars (into [p] bar)
+                      part (fn [test] (list 'region [] ['d0 (list 'select test (if (next bar) 'd1 (one carrier)) (zero carrier))]))
+                      params (into '[p] (names "d" (count bar)))]
+                  (when (active from)
+                    (add! from (emit! (repeat 2 (port from))
+                                      (list 'map {:index 'k :extent extent} [place] scalars
+                                            (list 'lambda (into '[i] params) (part '(raster.numeric/== i p)))))))
+                  (when (active initial)
+                    (add! initial (emit! (repeat 2 (port initial))
+                                         (list 'scalar {:index 'k :extent 1} scalars []
+                                               (list 'lambda params (part '(raster.numeric/< p 0)))))))
                   equation)
                 :else
                 (let [{:keys [extent identities order]} attrs
@@ -287,8 +363,8 @@
         (ir/validate! (list 'soac-program facts equations outputs))))))
 
 (defn vjp
-  "Inputs are primals then one seed per output position. Results are
-  primals then cotangents in :wrt order (defaults to floating inputs)."
+  "Inputs are primals then one seed per output, but none for a position. Results
+  are primals then cotangents in :wrt order (defaults to floating inputs)."
   ([program] (vjp program {}))
   ([program options]
    (let [[_ facts] (ir/validate! program)
@@ -307,6 +383,7 @@
   ;; partition input fixes is a free size, supplied by the caller.
   (let [ids (into inputs (mapcat #(nth % 2)) body)
         values (select-keys (:values facts) ids)
+        values (into values (select-keys (ir/index-values (:values facts)) (mapcat ir/operands body)))
         used (set (concat (mapcat :shape (vals values)) (map #(:extent (second (last %))) body)))
         sizes (filterv used (:sizes facts))]
     (ir/validate!

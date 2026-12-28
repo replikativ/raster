@@ -80,7 +80,7 @@
              (get-in (intrinsics/descriptor key) [:algebra k]))))
 
 (def ^:private carrier {:float Float :double Double})
-(def ^:private scalar-tag {:float 'float :double 'double})
+(def ^:private scalar-tag {:float 'float :double 'double :long 'long})
 
 (defn- exact-method
   "The registered method of generic `op` with parameter tags `tags` and

@@ -1,7 +1,7 @@
 (ns raster.ad.core-test
   (:refer-clojure :exclude [+ - * / abs])
   (:require [clojure.test :refer [deftest testing is]]
-            [raster.numeric :refer [+ - * / abs]]
+            [raster.numeric :as n :refer [+ - * / abs]]
             [raster.ad.forward :refer [dual derivative gradient jacobian
                                        exp sin cos sqrt log pow]]))
 
@@ -203,3 +203,14 @@
       (is (< (Math/abs (- (aget j 1) 3.0)) 1e-12))
       (is (< (Math/abs (- (aget j 2) 4.0)) 1e-12))
       (is (< (Math/abs (- (aget j 3) 5.0)) 1e-12)))))
+
+(deftest the-greater-and-the-less-with-nan-and-zeros
+  ;; The value is that of the numbers. The partials are those of the operand it
+  ;; comes from, the first of two.
+  (let [seen (fn [d] [(Double/doubleToLongBits (.v d)) (vec (.partials d))])]
+    (doseq [[op f] [[n/max #(Math/max (double %1) (double %2))] [n/min #(Math/min (double %1) (double %2))]]
+            [a b first?] [[##NaN 2.0 true] [2.0 ##NaN false] [##NaN ##NaN true] [0.0 -0.0 true] [-0.0 0.0 true] [1.0 1.0 true]]
+            :let [value (Double/doubleToLongBits (f a b))]]
+      (is (= [value (if first? [1.0] [2.0])] (seen (op (dual a 1.0) (dual b 2.0)))))
+      (is (= [value (if first? [1.0] [0.0])] (seen (op (dual a 1.0) b))))
+      (is (= [value (if first? [0.0] [1.0])] (seen (op a (dual b 1.0))))))))

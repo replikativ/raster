@@ -79,7 +79,7 @@
         size #(get sizes % %)
         elements (fn [{:keys [elements]}]
                    (if (vector? elements) (:blocks (schedule/blocks (size (second elements)) {:width width :limit limit})) (size elements)))
-        bytes (update-vals values (fn [v] (* (elements v) (if (= :long (:dtype v)) 8 (ir/element-bytes (:dtype v))))))
+        bytes (update-vals values (fn [v] (* (elements v) (ir/element-bytes (:dtype v)))))
         launches (into [] (comp (map (fn [{:keys [extent] :as k}] (merge k (kernel/sizes module k (size extent) limit))))
                                 (filter (comp pos? :groups)))
                        kernels)

@@ -166,8 +166,10 @@ must already have resolved the numerical operations.
 * `(gather {:groups g} [values group] [])` reads a length-g vector at
   each runtime index. `scatter-add` is its transpose. It initializes
   all g destinations to positive zero and accumulates in increasing
-  source-index order. Only values are differentiable. Indices must be
-  immutable inputs in [0,g). The interpreter supports empty domains.
+  source-index order. Only values are differentiable. Indices are an array of
+  positions, an input or the result of an equation, in [0,g). One out of range
+  is refused, also when nobody reads the result: simplification keeps the first
+  equation that reads by these indices. The interpreter supports empty domains.
   During transposition of a gather, a second scatter counts present
   contributions. This distinguishes an unused group from a group that
   received an explicit zero, even before a nonfinite product.
@@ -175,6 +177,15 @@ must already have resolved the numerical operations.
   comparison of two terms of one carrier: `(select (raster.numeric/< x y) a b)`.
   A comparison is no value: no name, row or port holds one. Its operands can
   have another carrier than the choice. No derivative passes through a flag.
+* A `:long` is a position. A region compares positions, chooses between them and
+  carries them, and does no arithmetic on them, no conversion and no
+  comparison with a number of another carrier. Equations give positions to later
+  ones, and a program takes and gives them. A position has no derivative: it
+  has no tangent, and an output that is one takes no seed.
+* A value of the representation `{:kind :index}` is the array 0, 1, 2, … of its
+  shape. A loop that has it among its arrays reads the place it is at. It has no
+  equation and no storage and is neither input nor output, so a pass treats it as
+  any array and only the last step of each backend knows it.
 * A reduce with `:order :left` visits indices in increasing order. Each
   transition reads the same incoming tuple, then replaces all carries
   together. On an empty domain it returns its initial tuple unchanged.
@@ -185,7 +196,7 @@ must already have resolved the numerical operations.
   scalars. Remaining results are vectors of per-step emissions, always
   written at their original indices. The lambda returns the k next
   carries and the emissions together, all computed before the update.
-  An initial value can be a double or an earlier scalar value ID.
+  An initial value is a number or a position, or an earlier scalar value ID.
 * Output positions may repeat. For example the two partial derivatives
   of `(x+y)²` share a value. The legacy fusion adapter supplies distinct
   roots, restores the projection and checks the full ordered result.
@@ -202,7 +213,7 @@ is evaluated by the pass.
 
 The [reverse pass](../../modules/raster-compiler/src/raster/compiler/passes/reverse.clj)
 takes the same program and produces another checked program. Its input
-ports are the primal inputs followed by a seed for each output position.
+ports are the primal inputs followed by a seed for each output that is a number.
 By default the results are primal outputs followed by one cotangent per
 input. For example, `(vjp p {:wrt '[scale offset]})` requests only the
 two named gradients in that order. A forward pass marks equations that
@@ -243,6 +254,21 @@ flag may be any number and is read only under its flag. A sum of contributions
 takes -0.0 for an absent one, which changes no other number, so the sum is a
 fold by `+` and its flag a fold by `max`. Both are associative folds that a
 parallel schedule can recognise; an output whose flag is zero is 0.0.
+
+`max` and `min` give one of their operands, and the derivative is that of
+this operand: the first one when it wins, at a tie and when it is NaN. A fold
+that takes the greatest element gives one of its numbers too, or its initial
+value. Its pullback needs no history. A second fold finds the position of the
+element, by comparing each one with the result, and the cotangent goes there,
+or to the initial value when that is the result. With the carry as the
+first operand it is the first such element of the traversal. The second fold
+therefore goes the other way and writes the position over at each match, so
+that it is a choice whose steps compose, without permission. A fold is taken this way when its
+step is one `max` or `min` of the carry and an element and it has no rows. Any
+other fold with a choice has the pullback of its steps. Both give the same numbers,
+which `reverse-test` compares with special values and an evaluator that follows
+the operand.
+
 The scalar `select` operation chooses a value by a nonzero flag. It is
 pure, and every operation of a region is total. So a backend may compute both
 arms or one; the JVM lowering skips a mathematical function that only the other
@@ -352,8 +378,7 @@ neighbouring elements. When every step commutes, each work-item instead keeps
 the sum of its own elements and the group combines once. When a row reads a
 carry, a third launch computes all rows of the equation from the start of each
 block. Otherwise the first launch writes them. The same four forms serve sums, a masked sum,
-segmented scans and the backward pass of `max`, whose carry is "nothing greater
-came since".
+segmented scans and the fold that finds the position of the greatest element.
 
 An operation that rounds gives other numbers when its steps are combined, so
 it needs the permission `:reassociate`. `min`, `max` and the choice between
@@ -416,22 +441,21 @@ place is gone. The device test checks these orders on a provider that computes
 nothing.
 
 One step in `float` on an RTX 3080 Ti, in microseconds, least of 20 rounds with
-the loss copied to the host. The device was shared with another process, so take
-the numbers as rough. 0.2 has no CUDA runtime for this program ("use :opencl"),
+the loss copied to the host. All columns were measured one after the other, on a
+machine with other work, so take the numbers as rough. 0.2 has no CUDA runtime for this program ("use :opencl"),
 so it ran in its `:equation-first` mode through OpenCL, without returning the loss.
 
-| Elements | 0.3, CUDA | 0.2, OpenCL |
-|---:|---:|---:|
-| 1,000 | 202 | 168 |
-| 100,000 | 336 | 156 |
-| 1,000,000 | 444 | 169 |
-| 10,000,000 | 2,140 | 1,116 |
+| Elements | 0.3, CUDA | the same with the pullback of each `max` | 0.2, OpenCL |
+|---:|---:|---:|---:|
+| 1,000 | 184 | 192 | 147 |
+| 100,000 | 200 | 216 | 187 |
+| 1,000,000 | 297 | 376 | 211 |
+| 10,000,000 | 1,294 | 1,934 | 1,443 |
 
-0.3 is slower here. It has 14 launches and 0.2 has 11. Two of the 14 are scans
-that come from differentiating through the `max` of softmax as the source has it.
-They need about 0.6 of the 2.1 ms at the greatest size. Known steps, by expected gain: a derivative
-of `max` that records where the greatest element is, in place of two scans; the
-blocks combined as a tree; and one-element launches joined to the launch before.
+0.3 has 13 launches and 0.2 has 11, which decides the small sizes. Known steps, by
+expected gain: folds over the same elements computed in one launch, although
+neither reads what the other gives; the blocks combined as a tree; and
+one-element launches joined to the launch before.
 
 ### Bounded checkpoint replay
 

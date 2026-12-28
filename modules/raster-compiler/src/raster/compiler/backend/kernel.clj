@@ -29,7 +29,11 @@
 
 (defn- literal [{:keys [bits]} x]
   (let [dtype (ir/literal-dtype x)]
-    (cond (not (Double/isFinite x)) (bits dtype x)
+    (cond (= :long dtype) (if (= Long/MIN_VALUE x)
+                            ;; C has no such literal: its digits are too great before the sign.
+                            "(-9223372036854775807LL - 1LL)"
+                            (str "(" x "LL)"))
+          (not (Double/isFinite x)) (bits dtype x)
           (= :float dtype) (str "(" (Float/toHexString x) "f)")
           :else (str "(" (Double/toHexString x) ")"))))
 
@@ -75,7 +79,7 @@
         place #(get destinations % %)
         [slots-read slots-written starts-read starts-written]
         (case kind :blocks [[] slots [] []] :combine [slots [] [] starts] :rows [[] [] starts []] [[] [] [] []])
-        reads (concat (map place arrays) (remove by-value? scalars) slots-read starts-read)
+        reads (concat (map place (remove (comp ir/index-value? values) arrays)) (remove by-value? scalars) slots-read starts-read)
         writes (concat finals (map place rows) slots-written starts-written)
         read? (set reads) written? (set writes)]
     (vec (concat
@@ -102,7 +106,7 @@
         open (fn [& xs] (apply line (concat xs [" {"]))) close #(line "}")
         emit (partial emit-region dialect w)
         ;; The operands of the element i.
-        operands (fn [] (into (mapv #(bind (:dtype (values %)) (at % "i")) arrays) (map scalar) captures))
+        operands (fn [] (into (mapv #(bind (:dtype (values %)) (if (ir/index-value? (values %)) "i" (at % "i"))) arrays) (map scalar) captures))
         store (fn [names xs i] (doseq [[x v] (map vector names xs)] (line (at x i) " = " v ";")))
         define (fn [prefix dtypes xs] (mapv (fn [j d x] (let [v (str prefix j)] (line (name d) " " v " = " x ";") v)) (range) dtypes xs))
         ;; All at once: an x may be the old value of another name.

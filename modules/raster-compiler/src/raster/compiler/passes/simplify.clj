@@ -25,7 +25,7 @@
                             :compare (fn [op xs _] (apply list op xs))
                             :convert (fn [attrs x] (bind (:to attrs) 'convert attrs x))
                             :select (fn [flag yes no dtype]
-                                      (cond (ir/real-literal? flag) (if (zero? flag) no yes)
+                                      (cond (ir/literal? flag) (if (zero? flag) no yes)
                                             (same? yes no) yes
                                             :else (bind dtype 'select flag yes no)))})]
     [@locals results]))
@@ -70,7 +70,7 @@
                                :let [x (outs i)
                                      v (cond (contains? fixed i) (fixed i)
                                              (< i k) nil
-                                             (ir/real-literal? x) x
+                                             (ir/literal? x) x
                                              :else (operand x))]
                                :when (some? v)]
                            [r v]))
@@ -98,11 +98,21 @@
             (if (needed x) [(into needed (names-in expr)) (cons local kept)] [needed kept]))
           [(into #{} (mapcat names-in) xs) ()] (rseq locals)))
 
+(defn- checking
+  "The equations that are the first to read an array by its indices. One of them
+  refuses an index that is out of range, also when nobody reads what it gives."
+  [body]
+  (:ids (reduce (fn [{:keys [seen] :as state} [_ id _ [kind {:keys [groups]} [_ indices]]]]
+                  (if (and (ir/indexed-op? kind) (not (seen [indices groups])))
+                    (-> state (update :seen conj [indices groups]) (update :ids conj id))
+                    state))
+                {:seen #{} :ids #{}} body)))
+
 (defn- backward
   "The equation without the results, carries and operands that nobody reads."
-  [{:keys [needed] :as state} [tag id results [kind attrs arrays captures lambda] :as eq]]
+  [checks {:keys [needed] :as state} [tag id results [kind attrs arrays captures lambda] :as eq]]
   (cond
-    (not-any? needed results) state
+    (and (not-any? needed results) (not (checks id))) state
     (ir/indexed-op? kind) (-> state (update :body conj eq) (update :needed into (ir/operands eq)))
     :else
     (let [k (count (:identities attrs))
@@ -145,10 +155,11 @@
                    (map (fn [id x] (list '= id [x] (list 'scalar {:index 'i :extent 1} [] []
                                                          (list 'lambda [] (list 'region [] [(known x)])))))
                         ids literals))
-        {:keys [body]} (reduce backward {:needed (into (set outputs) (keys destinations)) :body ()} (rseq body))
+        {:keys [body]} (reduce (partial backward (checking body)) {:needed (into (set outputs) (keys destinations)) :body ()} (rseq body))
         writes (fn [results] (into #{} (keep #(some->> (get destinations %) (vector :write))) results))]
     (ir/validate!
      (list tag (assoc facts
-                      :values (select-keys values (into (set inputs) (mapcat #(nth % 2)) body))
+                      :values (into (select-keys values (into (set inputs) (mapcat #(nth % 2)) body))
+                                    (select-keys (ir/index-values values) (mapcat ir/operands body)))
                       :equations (into {} (map (fn [[_ id results]] [id {:effects (writes results) :aliases {}}])) body))
            (vec body) outputs))))

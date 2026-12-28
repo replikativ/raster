@@ -46,7 +46,7 @@
                   :compose (lambda '[k a l b] (list 'select 'l 'k zero) (list 'select 'l (list op 'a 'b) 'b))
                   :apply (lambda '[x k a] (list 'select 'k (list op 'x 'a) 'a))})))
 
-(defn- atom? [x] (or (symbol? x) (ir/real-literal? x)))
+(defn- atom? [x] (or (symbol? x) (ir/literal? x)))
 
 (defn- analyze
   "Evaluate the step of a fold over names. Returns the :locals that read no
@@ -165,7 +165,7 @@
                           [x {:dtype (dtypes j) :elements [:blocks extent]}])]
         {:program program
          :launches (into [] cat each)
-         :values (into (into {} (map (fn [[id {:keys [dtype shape]}]] [id {:dtype dtype :elements (get shape 0 1)}])) values)
+         :values (into (into {} (map (fn [[id {:keys [dtype shape representation]}]] [id {:dtype dtype :elements (get shape 0 1) :representation representation}])) values)
                        temporaries)
          :decisions (mapv (fn [[l :as ls]] (cond-> {:equation (:equation l) :launches (mapv :kind ls)}
                                              (:reason l) (assoc :reason (:reason l))))
@@ -279,5 +279,6 @@
         sizes (ir/infer-sizes program args)
         size #(get sizes % %)
         algebra (or algebra {:apply (fn [op args dtype] (scalar-op/apply-op op dtype args))})
-        env (reduce (partial run values algebra cut size) (zipmap inputs args) launches)]
+        positions (update-vals (ir/index-values values) #(vec (range (size (first (:shape %))))))
+        env (reduce (partial run values algebra cut size) (into positions (zipmap inputs args)) launches)]
     (mapv env outputs)))

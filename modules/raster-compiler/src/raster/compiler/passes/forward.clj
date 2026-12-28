@@ -1,6 +1,7 @@
 (ns raster.compiler.passes.forward
   "Source-to-source JVP on closed ordered TypedSOAC. Differentiate every
-  floating input. Input and output ports are primals followed by tangents."
+  floating input. Input and output ports are primals followed by tangents. A
+  position has no tangent."
   (:require [raster.compiler.ir.ordered :as ir]
             [raster.compiler.passes.derivative :as derivative]))
 
@@ -31,16 +32,17 @@
                                 args (mapv first pairs)
                                 tangents (mapv second pairs)
                                 result (apply bind dtype op args)]
-                            [result (if-let [compare (derivative/choice op)]
-                                      (choose dtype (cons compare args) (tangents 0) (tangents 1))
+                            [result (if (derivative/choice? op)
+                                      (when (some some? tangents)
+                                        (choose dtype (derivative/first? context op args) (tangents 0) (tangents 1)))
                                       (let [{:keys [jvp]} (derivative/rule! op)]
                                         (when (some some? tangents) (jvp context args tangents result))))]))}
-        pairs (mapv (fn [_] [(fresh) (fresh)]) (second lambda))
-        flatten-ports (fn [xs] (into (mapv first xs) (map second xs)))
+        pairs (mapv (fn [dtype] (if (ir/floating dtype) [(fresh) (fresh)] [(fresh) nil])) types)
+        flatten-ports (fn [xs] (into (mapv first xs) (keep second) xs))
         carries (flatten-ports (take carry-count pairs))
         [elements captures] (split-at array-count (drop carry-count pairs))
         parameters (into (into carries (flatten-ports elements)) (flatten-ports captures))
-        values (mapv (fn [[x dx] dtype] [x (or dx (zero dtype))])
+        values (mapv (fn [[x dx] dtype] [x (when (ir/floating dtype) (or dx (zero dtype)))])
                      (ir/region lambda types pairs algebra) result-dtypes)
         outputs (into (flatten-ports (take carry-count values))
                       (flatten-ports (drop carry-count values)))]
@@ -52,20 +54,21 @@
             (throw (ex-info "JVP of a program with declared writes" {:declined :destination})))
         sizes (ir/sizes program)
         names (concat inputs (mapcat #(nth % 2) body))
-        available (remove (into (set names) sizes) (map #(symbol (str "t" %)) (range)))
+        available (remove (-> (set (keys values)) (into names) (into sizes)) (map #(symbol (str "t" %)) (range)))
         real (ir/differentiable-inputs facts)
-        tangent (zipmap (filter #(#{:float :double} (:dtype (values %))) names) available)
+        tangent (zipmap (filter #(ir/floating (:dtype (values %))) names) available)
         spare (volatile! (remove (set (keys (:equations facts))) (drop (count tangent) available)))
         fresh (fn [] (let [id (first @spare)] (vswap! spare rest) id))
-        both (fn [ids] (into ids (map tangent ids)))
+        both (fn [ids] (into ids (keep tangent) ids))
         lift-region-op (fn [[_ id results [kind attrs arrays captures lambda] :as eq]]
                (let [n (count (:accumulators attrs))
                      [accs f] (lift-region (ir/parameter-dtypes values eq) (mapv (comp :dtype values) results) lambda n (count arrays) (:index attrs))
                      zero #(if (symbol? %) (tangent %) (ir/literal (ir/literal-dtype %) 0))
+                     moving (filter ir/floating (:dtypes attrs))
                      attributes (cond-> attrs
                                   (pos? n) (assoc :accumulators accs)
-                                  (pos? n) (update :identities into (map zero (:identities attrs)))
-                                  (pos? n) (update :dtypes into (:dtypes attrs)))]
+                                  (pos? n) (update :identities into (keep (fn [[d x]] (when (ir/floating d) (zero x)))) (map vector (:dtypes attrs) (:identities attrs)))
+                                  (pos? n) (update :dtypes into moving))]
                  (list '= id (into (both (subvec results 0 n)) (both (subvec results n)))
                        (list kind attributes (both arrays) (both captures) f))))
         lift (fn [[_ _ results [kind attrs [x indices]] :as eq]]

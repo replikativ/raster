@@ -13,9 +13,9 @@
   entry may be a delay: the reverse pass forces it when it accumulates that
   argument, so a rule's code interleaves with the accumulation in argument order.
 
-  An operation that gives one of its two operands has a choice instead: the
-  comparison that says when it is the first. Its derivative is that of
-  `(select (comparison x y) x y)`, so the other operand has no cotangent."
+  An operation that gives one of its two operands has a choice instead. Its
+  derivative is that of `(select flag x y)` with the flag that `first?` gives: the
+  operand that the value comes from has the derivative and the other has none."
   ;; The rules below name these Vars, and the transforms emit + and * to
   ;; accumulate. The validator only admits operations of loaded namespaces.
   (:require [raster.math]
@@ -31,15 +31,28 @@
 
 (defn rule [op] (get @registry op))
 
-;; At a tie the first operand is taken, as by the rules of `raster.ad`.
+;; When the first operand is the value: also at a tie, as by the rules of
+;; `raster.ad`, and when it is NaN.
 (def ^:private choices
   '{raster.numeric/max raster.numeric/>=
     raster.numeric/min raster.numeric/<=})
 
-(defn choice
-  "The comparison of an operation that gives one of its operands, or nil."
+(defn choice?
+  "Whether an operation gives one of its operands."
   [op]
-  (choices op))
+  (contains? choices op))
+
+(defn nan-or
+  "A flag: `x` is NaN, or else `flag`, a comparison that is false for NaN."
+  [{:keys [bind literal]} x flag]
+  (cond (symbol? x) (bind 'select flag (literal 1) (bind 'select (list 'raster.numeric/== x x) (literal 0) (literal 1)))
+        (Double/isNaN x) (literal 1)
+        :else flag))
+
+(defn first?
+  "The flag that says whether the value of the choice `op` is its operand x."
+  [context op [x y]]
+  (nan-or context x (list (choices op) x y)))
 
 (defn rule!
   "The rule of op, or a decline naming the operation."
