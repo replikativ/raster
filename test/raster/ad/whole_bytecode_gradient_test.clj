@@ -61,8 +61,10 @@
 (def index-events (atom []))
 (deftm effectful-index-region [x :- Double data :- (Array double)] :- Double
   (n/* x (aget data (do (swap! index-events conj :index) 0))))
+;; A method that is no operation is called through its receiver and leaves an Object.
+(deftm squared [x :- Double] :- Double (n/* x x))
 (deftm array-carry-region [xs :- (Array double) coefficient :- Double cnt :- Long] :- Double
-  (let [gain (n/* coefficient coefficient)]
+  (let [gain (squared coefficient)]
     (par/reduce acc 0.0 i cnt (n/+ acc (n/* gain (aget xs i))))))
 (deftm mismatched-array-alias [xs :- (Array double) x :- Double] :- Double
   (let [^floats unused xs] (n/* x x)))

@@ -313,7 +313,7 @@ stable physical-leaf order on every backend."}
   "What of a selected method a caller depends on."
   [v entry]
   (when entry
-    [(dispatch/method-identity entry) (:mangled-ns entry) (:typed-iface entry)
+    [(dispatch/method-identity entry) (:mangled-ns entry) (:typed-iface entry) (:promotion entry)
      (:raster.core/return-tag (meta (dispatch/backing-var v entry)))]))
 
 (defn- select-method
@@ -333,6 +333,17 @@ stable physical-leaf order on every backend."}
   (world/ask v [:exact tags] #(dispatch/method-at v tags) #(choice v %)))
 
 (declare try-parametric-specialize!)
+
+(defn promoted
+  "The method of the generic in `v` to call instead of `selected`, with the
+  walked operands for it. For a method that is a promotion these are the method
+  it promotes to and the operands converted: `(* i k)` of a long and an int is
+  `(* i (long k))`, one multiplication and not a call of the mixed method."
+  [v {:keys [tags promotion] :as selected} operands]
+  (if-let [to (when promotion (exact-method v promotion))]
+    [to (mapv (fn [operand from to] (if (= from to) operand (list (symbol "clojure.core" (name to)) operand)))
+              operands tags promotion)]
+    [selected operands]))
 
 (defn exact-or-specialized-method
   "`exact-method`, made from a parametric template first where there is none."
@@ -419,7 +430,7 @@ stable physical-leaf order on every backend."}
   [fn-sym result]
   (when result
     (let [entry (:entry result)
-          resolved (dispatch/backing-var (resolve fn-sym) entry)
+          resolved (dispatch/backing-var (if (var? fn-sym) fn-sym (resolve fn-sym)) entry)
           actual-sym (when resolved
                        (symbol (str (:ns (meta resolved)))
                                (str (:name (meta resolved)))))]
@@ -430,11 +441,18 @@ stable physical-leaf order on every backend."}
                  :typed-iface (:typed-iface entry)
                  :has-fn-params (boolean (:raster.core/has-fn-params (meta resolved)))
                  :return-tag (:raster.core/return-tag (meta resolved))}
+          (:promotion entry) (assoc :promotion (:promotion entry))
           (contains? (:warning-meta entry) ::dispatch/parametric-bindings)
           (assoc :parametric-provenance
                  (select-keys (:warning-meta entry)
                               [::dispatch/parametric-bindings
                                ::dispatch/parametric-annotations])))))))
+
+(defn promoted-call
+  "`promoted` for a signature that `try-resolve-call` gave."
+  [v signature operands]
+  (let [[to operands] (promoted v signature operands)]
+    [(if (identical? to signature) signature (method-signature v {:entry to})) operands]))
 
 (defn registered-call-selection
   "Retain selected method priority even if implementation evidence is unavailable.
@@ -463,7 +481,10 @@ stable physical-leaf order on every backend."}
   generic parametric fallback (`objects`-tagged) matches concrete primitive-array
   args, it ALSO specializes and prefers the concrete entry — so a monomorphized
   compile pass devirtualizes inner parametric calls to their concrete element
-  type instead of the boxed fallback."
+  type instead of the boxed fallback.
+
+  :promotion is in the answer only where every operand has exactly the tag of
+  its parameter: a caller can then convert the operands itself."
   ([fn-sym arg-forms type-env]
    (try-resolve-call fn-sym arg-forms type-env nil))
   ([fn-sym arg-forms type-env extra-tags]
@@ -489,7 +510,8 @@ stable physical-leaf order on every backend."}
        (when (or (nil? direct) (parametric-fallback-entry? direct arg-tags))
          (try-parametric-specialize! fn-sym arg-tags))
        ;; Asked last: a specialization made above is part of the answer.
-       (method-signature fn-sym (select-method fn-sym arg-tags))))))
+       (let [signature (method-signature fn-sym (select-method fn-sym arg-tags))]
+         (cond-> signature (not= arg-tags (:tags signature)) (dissoc :promotion)))))))
 
 ;; ================================================================
 ;; aget/rewritten-tag inference

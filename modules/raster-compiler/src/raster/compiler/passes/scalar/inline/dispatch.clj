@@ -21,7 +21,9 @@
           (when (dispatch/method-arity? v (count args))
             ;; Only resolve when ALL arg types are known and concrete
             (let [match (when (every? some? arg-tags)
-                          (inf/exact-or-specialized-method v arg-tags))]
+                          (inf/exact-or-specialized-method v arg-tags))
+                  ;; As in the walker: the method it promotes to, operands converted.
+                  [match args] (inf/promoted v match args)]
               (when match
                 (let [ms (some-> (dispatch/backing-var v match) symbol)
                       ms-impl (when ms (symbol (namespace ms) (str (name ms) "-impl")))]

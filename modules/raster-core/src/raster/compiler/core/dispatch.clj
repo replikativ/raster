@@ -1056,6 +1056,7 @@
            (fn [methods]
              (with-meta (mapv #(cond-> % (= tags (:tags %)) (assoc :promotion to)) methods)
                (meta methods))))
+    (world/advance! fn-var)
     fn-var))
 
 (defn promotion

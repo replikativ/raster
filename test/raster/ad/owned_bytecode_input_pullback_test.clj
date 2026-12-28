@@ -26,9 +26,11 @@
   (n/* 2.0 (response a k (n/+ x 1.0))))
 (deftm branch-factor [a :- Double k :- Double x :- Double] :- Double
   (n/* 2.0 (response a (if (pos? x) k x) x)))
+;; A method that is no operation is called through its receiver and leaves an Object.
+(deftm shifted [x :- Double] :- Double (n/+ x 0.0))
 (deftm shadow-tree-factor [a :- Double k :- Double x :- Double] :- Double
-  (let [amplitude (n/+ a 0.0)
-        threshold (n/+ k 0.0)]
+  (let [amplitude (shifted a)
+        threshold (shifted k)]
     (n/* 2.0 (response amplitude (n/+ threshold x) x))))
 
 (use-fixtures :once (fn [run] (response 0.8 0.7 1.0) (run)))

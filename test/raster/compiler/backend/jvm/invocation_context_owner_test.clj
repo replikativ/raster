@@ -10,9 +10,10 @@
 (deftm scalar-helper [x :- Double] :- Double (n/* x x))
 (deftm duplicate-calls [x :- Double] :- Double
   (n/+ (scalar-helper x) (scalar-helper x)))
+(deftm successor [x :- Double] :- Double (n/+ x 1.0))
 (deftm shadowed-calls [x :- Double] :- Double
   (let [left (scalar-helper x)
-        x (n/+ x 1.0)
+        x (successor x)
         right (scalar-helper x)]
     (n/+ left right)))
 (deftm float-helper [x :- Float] :- Float x)
@@ -28,6 +29,7 @@
     ;; emissions. A later unrelated lazy JIT is a real historical invalidation,
     ;; not permission to refresh an already captured owner's certificate.
     (scalar-helper 1.0)
+    (successor 1.0)
     (n/+ 1.0 1.0)
     (run)))
 
@@ -70,8 +72,8 @@
         ports (mapv #(first (vals (get-in % [:inputs 0 :ports]))) records)]
     (is (= 25.0 (shadowed-calls 3.0)))
     (is (= 2 (count ports)))
-    ;; Logical Double is not a physical ABI: the shadowing arithmetic result
-    ;; is Object-carried, whereas the original parameter is primitive.
+    ;; Logical Double is not a physical ABI: the shadowing result
+    ;; of a method is Object-carried, whereas the original parameter is primitive.
     (is (= {:double 1 :ref 1} (frequencies (map :type ports))))
     (is (= 2 (count (set (map :slot ports)))))))
 

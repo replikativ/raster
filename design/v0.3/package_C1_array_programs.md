@@ -528,6 +528,8 @@ interleaved forks, load 2 to 6):
 - Rejected: a primitive-returning interface method (no gain; the box is
   already removed), `invokestatic` and operation expansion in the lazy
   JIT (both end live redefinition; no index of lazily compiled callers).
+  Since 2026-12-27 compiled code follows its basis, so scalar operations are
+  static calls ([package C1a, step 6](package_C1a_consolidation.md#step-6-a-training-step)).
 - Not addressed: about 400 ns and 344 bytes of generic dispatch per REPL
   call; an already compiled caller does not see a new, more specific
   method (older than all of this); CLAUDE.md's 1.5 ms first-call latency

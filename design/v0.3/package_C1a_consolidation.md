@@ -42,7 +42,7 @@ Not a defect: the tangent of `1e308 / x` overflows in an intermediate at
 | 3 (done, reviewed) | Prototype: one forward literal pass before type checking, from parameter annotations and the dispatch tables, that writes explicit conversions | TypedClojure checks the result without the invoke override and the fold round trip; `nn/softmax` and `nn/cross-entropy` check at `float`; the walker can consume the same output |
 | 4 | The rule inside the checker: [the typed program](typed-program.md) | Findings 2, 3 and 9 closed; `stage`'s model of the walker deleted |
 | 5 | Validation before rewriting, reserved names, extent range, structural zeros in JVP, the redefinition contract | Findings 4 to 8 and 10 to 13 closed |
-| 6 (done but for LeNet) | One softmax and cross-entropy training step at `float`: gradients and an in-place update through frontend, V2, AD, fusion and storage | Equal to an independent reference within a stated bound; time and bytes per call reported beside 0.2 |
+| 6 (done) | One softmax and cross-entropy training step at `float`: gradients and an in-place update through frontend, V2, AD, fusion and storage | Equal to an independent reference within a stated bound; time and bytes per call reported beside 0.2 |
 
 Steps 1 and 2, 2026-12-25: open findings are pinned in
 `raster.compiler.open-defects-test` and
@@ -275,6 +275,33 @@ instructions. The five backward loops take 18 µs: each carries presence flags,
 27 `select`s in all, although the flag of a fold's cotangent never changes. The
 first belongs to the SIMD slice of C1, the second to C3.
 
+**LeNet.** A training step on the CPU took 8.9 ms on this branch and 4.7 ms on
+0.2. A profile showed `im2col-2d`, an ordinary method that the lazy JIT
+compiles: 4,000 µs per call for 19,600 elements. Each `+` and `*` of its
+indices was a call through the receiver of a method, with a boxed result, and
+`(* i (int k))` a call of the mixed method that called another one. Two rules
+close it, for every lazily compiled method:
+
+* A selected method that is a promotion (`dispatch/record-promotion!`) is
+  replaced at the call by the method it promotes to, with the conversions
+  written at the operands (`inference/promoted`). The record is part of the
+  answer that the basis keeps.
+* A method of a scalar operation (`intrinsics/operation?`) that gives a number
+  or a flag is called as a static method in the class of its caller. C1 had
+  rejected this because it ended live redefinition. Since code follows its
+  basis, it does not: a new definition of `+` compiles the callers again. Every
+  other callee is still called through its receiver.
+
+`im2col-2d` takes 95 µs, the step 4.4 ms with the same values, and it allocates
+1.2 MB where it allocated 6.7 MB. `raster.compiler.backend.jvm.operation-test`
+claims both rules: no box in a loop, also before HotSpot compiles it, and
+callers that follow a new definition. 0.2 was not measured again beside it.
+
+What changed for a reader of the emitted code: replacing the root of the
+implementation of such an operation by hand, without defining it, no longer
+reaches compiled callers, and its result is a number in the slot of a local and
+no `Object`.
+
 ## Beside the steps: compile time and reloads
 
 2026-12-27. The full root run took 80 minutes. Most of it was the compiler
@@ -298,7 +325,7 @@ Open, found on the way:
 
 | Finding | Where it belongs |
 | --- | --- |
-| A LeNet training step on the CPU takes 8.9 ms, on 0.2 4.7 ms (same machine and inputs; compile time 17 s against 200 s). Helpers that the old host route splits off take unboxed sizes as `Object`. | Step 6 measures it; C1 slice 4 replaces the route |
+| A LeNet training step on the CPU spends three quarters of its 4.4 ms in `im2col-2d!` and `col2im-2d!`, which divide ten times per element to find a row and a column. | C1 slice 4: nested maps, or an index that is counted and not divided |
 | AD at run time types and evaluates the template of each operation again on every call. | C3 |
 | Convolution helpers keep `^:no-inline`: inlined, the step above takes 12.5 ms. The device then calls them instead of having one program. | D1 |
 | Registries of descriptors, typed macros and promotion rules keep what a source file no longer declares, and no basis asks them. | Step 5 |

@@ -7,6 +7,7 @@
   This generalizes to arbitrary Clojure code in deftm bodies."
   (:require [raster.compiler.backend.jvm.carrier :as carrier :refer [class-type->stack class-desc-of typed-interface?]]
             [raster.compiler.backend.jvm.invocation :as invocation]
+            [raster.compiler.backend.intrinsics :as intrinsics]
             [raster.compiler.ir.par :as par]
             [raster.compiler.ir.form :as form-ir]
             [raster.compiler.passes.parallel.materialize :as materialize]
@@ -754,6 +755,21 @@
   (when (and (seq typed-sibling-methods) (symbol? head))
     (get typed-sibling-methods (ns-resolve (or source-ns *ns*) head))))
 
+(defn- operation-method
+  "The method in this class for the global receiver `impl` of a scalar
+  operation: a method of a generic that the registry describes as one, which
+  gives a number or a flag, such as `+` of two longs. Its body is in this class
+  and in the basis of the code, which is made again when the operation is
+  defined again. Every other callee is called through its receiver."
+  [impl ctx]
+  (let [n (name impl)]
+    (when (.endsWith n "-impl")
+      (let [{:keys [source-var return-tag] :as method}
+            (typed-sibling (symbol (namespace impl) (subs n 0 (- (count n) 5))) ctx)]
+        (when (and method (contains? '#{int long float double boolean} return-tag)
+                   (some-> (:raster.core/generic (meta source-var)) intrinsics/operation?))
+          method)))))
+
 (defn- method-local-callee-candidate?
   "Conservative denial for operands whose original method-local callees are
    not retained by the input outliner. Match the emitter's actual lookup keys;
@@ -978,7 +994,8 @@
       :void)))
 
 ;; Counter for unique anonymous class names
-(def ^:private anon-counter (atom 0))
+;; The names it numbers outlive a reload of this namespace.
+(defonce ^:private anon-counter (atom 0))
 
 ;; ================================================================
 ;; fn* support — anonymous function / closure compilation
@@ -3679,7 +3696,12 @@
             plan (invocation/plan iface (count operands) mode (:raster.type/ret-tag (meta obj))
                                   object-call-result? consumer)]
         (retain-invocation-context! (:method plan) obj operands mode (:return-carrier plan) locals ctx)
-        (invocation/emit!
+        (if-let [{:keys [owner method-name method-type param-infos return-stack-type]}
+                 (when global? (operation-method obj ctx))]
+          (do (emit-operands code operands (mapv :class param-infos) locals ctx)
+              (.invokestatic code owner method-name method-type)
+              return-stack-type)
+          (invocation/emit!
          code plan
          #(if global?
             (emit-root-read! code (namespace obj) (name obj))
@@ -3692,7 +3714,7 @@
                  (emit-coerce code t :ref)
                  (when (not= pt Object) (.checkcast code (class-desc-of pt)))))))
          #(emit-boxed-ifn-call code operands locals ctx)
-         #(emit-unbox-to-prim code %)))
+         #(emit-unbox-to-prim code %))))
       (emit-instance-member code obj meth-name method-args locals whole-ctx consumer)))))
 
 ;; ================================================================

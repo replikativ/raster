@@ -15,6 +15,8 @@
   has another local `try-inline-deftm`.
 * The [JVM emitter](../../modules/raster-core/src/raster/compiler/backend/jvm/bytecode.clj)
   can compile referenced methods into the same class and emit `invokestatic`.
+  In a lazily compiled method it does so for scalar operations
+  (`intrinsics/operation?`); other methods are called through their receivers.
   HotSpot may inline those calls after profiling. The lazy typed compiler
   considers helper extraction for a leading let containing recognized parallel
   forms in its initializers or body above an estimated 280 bytes in total.

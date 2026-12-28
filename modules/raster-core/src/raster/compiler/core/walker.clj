@@ -1160,7 +1160,8 @@
                             ;; untyped fallbacks that box everything.
                             (when (and r (not (some #{'Object} (:tags r))))
                               r)))]
-        (let [{:keys [mangled-sym typed-iface has-fn-params]} resolved
+        (let [[resolved rewritten-args] (inf/promoted-call (ns-resolve source-ns fn-sym) resolved rewritten-args)
+              {:keys [mangled-sym typed-iface has-fn-params]} resolved
               ;; Emit .invk when we have a typed-impl AND either:
               ;; (a) no (Fn ...) params, OR
               ;; (b) all (Fn ...) args are known typed fns in the walker env.

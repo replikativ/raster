@@ -15,8 +15,10 @@
   (let [a (aget theta 0) a (aget theta 1)] (response a a x)))
 (deftm inferred-binding [x :- Double] :- Double
   (let [power (n/* x x)] power))
+;; A method that is no operation is called through its receiver and leaves an Object.
+(deftm squared [x :- Double] :- Double (n/* x x))
 (deftm weighted-reduction [xs :- (Array double) coefficient :- Double cnt :- Long] :- Double
-  (let [gain (n/* coefficient coefficient)]
+  (let [gain (squared coefficient)]
     (par/reduce acc 0.0 i cnt (n/+ acc (n/* gain (aget xs i))))))
 (deftm float-reduced [xs :- (Array float) cnt :- Long] :- Float
   (par/reduce acc (float 0.0) i cnt (n/+ acc (aget xs i))))

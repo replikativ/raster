@@ -370,6 +370,13 @@
 
 (defn descriptor [op] (get table (canonical op)))
 
+(defn operation?
+  "Whether the registry describes the qualified symbol as an operation on
+  numbers or on the size of an array: a row of the table, one spelled in such
+  rows, or `alength`."
+  [op]
+  (boolean (or (descriptor op) (:spelling (operation/get-op-descriptor op)) (operation/alength-op? op))))
+
 (defn primitive-fp-total?
   "Whether this intrinsic is nonthrowing on already completed JVM primitive FP
    operands. `carriers` are actual primitive Classes, not logical dtype tags.

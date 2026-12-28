@@ -33,6 +33,9 @@
                       (when (instance? InvokeInstruction ins)
                         (.stringValue (.name ^InvokeInstruction ins))))]
     {:method (:method c)
+     :static-calls (vec (for [^InvokeInstruction ins instructions
+                              :when (and (instance? InvokeInstruction ins) (.contains (str (method-name ins)) "_m_"))]
+                          [(method-name ins) (.stringValue (.type ins))]))
      :run (fn [args] (.invoke ^java.lang.reflect.Method (:method c) nil (object-array args)))
      :opcodes (frequencies (map #(str (.opcode ^Instruction %)) instructions))
      :typed-calls (mapv #(.stringValue (.type ^InvokeInstruction %))
@@ -150,7 +153,8 @@
 
 (deftest direct-float-recurrences-use-the-selected-slot
   (doseq [v [#'reduce-sum #'dot]]
-    (let [{:keys [typed-calls opcodes]} (inspect v)]
-      (is (seq typed-calls))
-      (is (every? #{"(Lraster/fn/IFn__float_float;FF)F"} typed-calls))
+    (let [{:keys [typed-calls static-calls opcodes]} (inspect v)]
+      (is (= [] typed-calls) "an operation needs no receiver")
+      (is (contains? (set static-calls) ["_plus__m_float_float" "(FF)F"]))
+      (is (every? #{"(FF)F" "([F)J" "([F)I" "([FI)F"} (map second static-calls)))
       (is (not-any? opcodes ["F2D" "D2F"])))))

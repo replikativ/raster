@@ -39,7 +39,7 @@
             (is (= 2 (count @emitted)))
             (is (not (identical? (first @emitted) implementation)))
             (is (identical? (last @emitted) implementation))
-            (is (= 9.0 (implementation 3.0)))
+            (is (= 0.0 (implementation 3.0)) "the operation is in the code, as it is now")
             (is (identical? emission (method-entry/assert-emission-inputs-current! emission))))
           (finally (reset-meta! dependency original)))
         (reset! emitted [])

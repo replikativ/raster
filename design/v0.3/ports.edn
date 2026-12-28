@@ -32,7 +32,7 @@
    :tests [raster.compiler.core.outline-test raster.compiler.core.resolved-dispatch-test raster.compiler.core.index-test
            raster.compiler.backend.jvm.float-test raster.compiler.backend.jvm.carrier-test
            raster.compiler.backend.jvm.comparison-test raster.compiler.backend.jvm.reference-local-test
-           raster.compiler.backend.jvm.reference-owner-fixture raster.compiler.backend.jvm.root-callsite-test
+           raster.compiler.backend.jvm.operation-test raster.compiler.backend.jvm.reference-owner-fixture raster.compiler.backend.jvm.root-callsite-test
            raster.compiler.backend.jvm.host-member-test
            raster.compiler.backend.jvm.host-call-table-test]}
   {:owner :b1/parallel

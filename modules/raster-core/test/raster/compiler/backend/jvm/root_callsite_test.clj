@@ -51,7 +51,8 @@
 
 (def ^:private leaf-and-caller
   '[(raster.core/deftm leaf [x :- Double y :- Double] :- Double (raster.numeric/* x y))
-    (raster.core/deftm caller [x :- Double] :- Double (raster.numeric/+ (leaf x 2.0) 0.0))])
+    (raster.core/deftm total [x :- Double y :- Double] :- Double (raster.numeric/+ x y))
+    (raster.core/deftm caller [x :- Double] :- Double (total (leaf x 2.0) 0.0))])
 
 (deftest receiver-read-is-a-root-callsite-before-the-operands
   (with-scope
@@ -75,7 +76,7 @@
                                     (when (instance? InvokeInstruction ins)
                                       [i (.stringValue (.name ^InvokeInstruction ins))]))
                                   instructions)]
-        (is (= [["raster.numeric" "_plus__m_double_double-impl"]
+        (is (= [[(str (ns-name scope)) "total_m_double_double-impl"]
                 [(str (ns-name scope)) "leaf_m_double_double-impl"]]
                (mapv second roots)))
         (is (not-any? #(= "getRawRoot" (second %)) invoked))
@@ -109,17 +110,19 @@
         (is (= 7.0 (caller 5.0)))))))
 
 (deftest root-replacement-reaches-a-hot-caller
-  ;; Research probe R3, as a reversible root change of raster.numeric/+.
+  ;; Research probe R3, as a reversible root change. An operation of the
+  ;; registry has no such site, see `operation-test`.
   (with-scope
-    '[(raster.core/deftm dot [xs :- (Array double) ys :- (Array double)] :- Double
+    '[(raster.core/deftm total [x :- Double y :- Double] :- Double (raster.numeric/+ x y))
+      (raster.core/deftm dot [xs :- (Array double) ys :- (Array double)] :- Double
         (loop [i 0 acc 0.0]
           (if (< i (alength xs))
-            (recur (inc i) (raster.numeric/+ acc (raster.numeric/* (aget xs i) (aget ys i))))
+            (recur (inc i) (total acc (raster.numeric/* (aget xs i) (aget ys i))))
             acc)))]
     (fn [scope]
       (let [dot (ns-resolve scope 'dot)
-            plus #'raster.numeric/_plus__m_double_double-impl
-            original @plus
+            plus (impl scope 'total)
+            original (r/ensure-bytecode-implementation! plus)
             minus (reify raster.fn.IFn__double_double
                     (invk [_ a b] (clojure.core/- a b)))
             xs (double-array [1 2 3]) ys (double-array [4 5 6])]
