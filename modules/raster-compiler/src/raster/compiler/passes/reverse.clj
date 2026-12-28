@@ -69,10 +69,10 @@
         (-> env
             (contribute y [dz (bind d 'select x (or mask (one d)) (zero d))])
             (contribute z [dz (bind d 'select x (zero d) (or mask (one d)))])))
-      ;; The transpose of a conversion converts back, presence included.
+      ;; The transpose of a conversion converts back, presence included. A whole number has no cotangent.
       convert
       (let [[{:keys [from to]} x] args]
-        (if (symbol? x)
+        (if (and (symbol? x) (ir/floating from))
           (contribute env x (mapv #(bind from 'convert {:from to :to from} %) bar))
           env))
       ;; The rule supplies the value part. Presence travels with the bar.
@@ -282,6 +282,15 @@
                                (pointwise emit! (port x) old dx)
                                dx)]
                    (vswap! bars assoc x total))))
+        ;; The cotangent of x from that of its first `extent` elements: absent after them, which a flag says.
+        whole (fn [x extent [v flag :as dx]]
+                (let [[[d] dtype :as x-port] (port x)
+                      axis (if (= 'i extent) 'j 'i) outside [[axis] (zero dtype)]]
+                  (if (or (= :none extent) (= d extent)) dx
+                      (emit! [x-port x-port]
+                             (list 'map {:axes [[axis d]]} (into [(into [v] outside)] (if flag [(into [flag] outside)] [axis extent]))
+                                   (if flag '(lambda [x m] (region [] [x m]))
+                                       (list 'lambda '[x i n] (list 'region [] ['x (list 'select '(raster.numeric/< i n) (one dtype) (zero dtype))]))))))))
         ;; A cotangent for a reader without its flag: 0 where it is absent.
         bar (fn [x [v flag :as dx]]
               (cond (nil? dx) (first (pointwise emit! (port x) [] []))
@@ -301,7 +310,7 @@
                     (let [[dy mask] (cond-> (@bars y) gather? (assoc 0 (bar y (@bars y))))
                           through [(list 'at table '[i])]
                           apply-op (fn [v]
-                                     (first (emit! [(port x)]
+                                     (first (emit! [(if gather? (port x) [[n] (dtype x)])]
                                                    (if gather?
                                                      (list 'scatter-add {:axes [['i n]] :to through} [(element v)] '(lambda [x] (region [] [x])))
                                                      (list 'map {:axes [['i n]]} [[v through]] '(lambda [x] (region [] [x])))))))
@@ -311,7 +320,7 @@
                                        (when gather?
                                          (first (emit! [[[n] (dtype x)]]
                                                        (list 'map {:axes [['i n]]} [] (list 'lambda [] (list 'region [] [(one (dtype x))])))))))]
-                      (add! x (mapv apply-op (cond-> [dy] presence (conj presence))))))
+                      (add! x (cond-> (mapv apply-op (cond-> [dy] presence (conj presence))) (not gather?) (->> (whole x n))))))
                   equation)
                 (not (ir/line equation))
                 (throw (ex-info "The derivative of an equation over several axes" {:declined :index-map :at id}))
@@ -327,9 +336,10 @@
                       part (fn [test] (list 'region [] ['d0 (list 'select test (if (next bar) 'd1 (one carrier)) (zero carrier))]))
                       params (into '[p] (names "d" (count bar)))]
                   (when (active from)
-                    (add! from (emit! (repeat 2 (port from))
-                                      (list 'map (ir/line-attrs extent) (into ['i] scalars)
-                                            (list 'lambda (into '[i] params) (part '(raster.numeric/== i p)))))))
+                    (add! from (whole from extent
+                                      (emit! (repeat 2 [[extent] (dtype from)])
+                                             (list 'map (ir/line-attrs extent) (into ['i] scalars)
+                                                   (list 'lambda (into '[i] params) (part '(raster.numeric/== i p))))))))
                   (when (active initial)
                     (add! initial (emit! (repeat 2 (port initial))
                                          (list 'map {:axes []} scalars (list 'lambda params (part '(raster.numeric/< p 0)))))))
@@ -366,7 +376,7 @@
                       sources (-> (mapv here (concat (mapcat #(@bars (results %)) row-seeds) (map results rows) tape))
                                   (into (map #(ir/at-i (reads (- % k)))) (drop (count saved) pulled)))
                       ports-out (concat (map #(vector [] %) initial-dtypes)
-                                        (mapcat #(repeat stride (port (operands %))) elements))
+                                        (mapcat #(repeat stride [(if (= :none extent) [] [extent]) (dtype (operands %))]) elements))
                       gradients (when (seq ports-out)
                                   (emit! ports-out
                                          (if (empty? initial)
@@ -376,14 +386,15 @@
                                                  sources lambda))))]
                   (doseq [[i dx] (map vector ports (partition stride gradients))
                           :when (or (active-params i) (and (< i k) (live i)))]
-                    (add! (operands i) (vec dx)))
+                    (let [x (operands i)] (add! x (if (some #{i} elements) (whole x extent (vec dx)) (vec dx)))))
                   (save-carries equation missing extra))))]
       (let [forward (reverse (mapv transpose (rseq body)))
             outputs (into outs (map #(bar % (@bars %))) wrt)
             equations (into (vec forward) @reverse-body)
             facts (cond-> {:values @types :inputs (into inputs seeds) :effects #{}
                            :equations (zipmap (map second equations) (repeat {:effects #{} :aliases {}}))}
-                    (seq sizes) (assoc :sizes sizes))]
+                    (seq sizes) (assoc :sizes sizes)
+                    (:where program-facts) (assoc :where (:where program-facts)))]
         (ir/validate! (list 'soac-program facts equations outputs))))))
 
 (defn vjp
@@ -402,18 +413,18 @@
        (throw (ex-info "Expected distinct input names in :wrt" {:declined :wrt})))
      (joint program wrt))))
 
-(defn- subprogram [facts inputs body outputs]
-  ;; Keep the size parameters this partition mentions. One that no
+(defn- subprogram [facts inputs body outputs needed]
+  ;; Keep the size parameters this partition mentions, and those `needed`. One that no
   ;; partition input fixes is a free size, supplied by the caller.
   (let [ids (into inputs (mapcat #(nth % 2)) body)
         values (select-keys (:values facts) ids)
-        used (set (concat (mapcat :shape (vals values)) (mapcat (fn [[_ _ _ [_ attrs]]] (map second (ir/axes-of attrs))) body)))
-        sizes (filterv used (:sizes facts))]
+        used (set (concat needed (mapcat :shape (vals values)) (mapcat (fn [[_ _ _ [_ attrs]]] (map second (ir/axes-of attrs))) body)))
+        sizes (:sizes facts)]
     (ir/validate!
      (list 'soac-program
-           (cond-> {:inputs inputs :effects #{} :values values
-                    :equations (select-keys (:equations facts) (map second body))}
-             (seq sizes) (assoc :sizes sizes))
+           (ir/related {:inputs inputs :effects #{} :values values :sizes (filterv used sizes)
+                        :equations (select-keys (:equations facts) (map second body))}
+                       sizes (:where facts))
            body outputs))))
 
 (defn linearize
@@ -439,8 +450,8 @@
          saved (into [] (comp (mapcat #(nth % 2)) (filter needed) (remove visible)) prefix)
          ports (vec (concat borrowed retained saved seeds))]
      {:combined combined :borrowed borrowed :retained retained :saved saved :seeds seeds
-      :forward (subprogram facts inputs prefix (into results saved))
-      :backward (when (seq gradients) (subprogram facts ports suffix gradients))})))
+      :forward (subprogram facts inputs prefix (into results saved) (:sizes facts))
+      :backward (when (seq gradients) (subprogram facts ports suffix gradients nil))})))
 
 (defn- replay [program {:keys [forward backward seeds]}]
   ;; Recompute the dependency slice, stopping at immutable input values.
@@ -455,9 +466,9 @@
         borrowed (filterv live inputs)
         facts (assoc (merge-with merge (select-keys facts [:values :equations])
                                  (select-keys bf [:values :equations]))
-                     :sizes (ir/sizes program))]
+                     :sizes (ir/sizes program) :where (:where (second program)))]
     {:mode :replay :forward program :borrowed borrowed :retained [] :saved [] :seeds seeds
-     :backward (subprogram facts (into borrowed seeds) (vec body) gradients)}))
+     :backward (subprogram facts (into borrowed seeds) (vec body) gradients nil)}))
 
 (defn delayed-options
   "Produce a retained boundary first. Only construct a replay alternative

@@ -25,9 +25,13 @@
   Values are immutable, without alias promises or implicit effect roots. The one effect is a declared
   write: a row placed in an input array (`:destinations`, `place`). A region calls operations admitted by
   `raster.compiler.ir.scalar-op` at one carrier; only `(convert {:from f :to t} x)` changes the
-  carrier of a value. A `:long` is a position. A region compares, chooses and carries it, and does no
-  arithmetic on it."
+  carrier of a value. A `:long` is a position. A region compares, chooses, carries and converts it, and does no
+  arithmetic on it.
+
+  `:where` in the facts has relations of the sizes, as [= m (- n 2)] and [<= n k] (`raster.compiler.ir.affine`). The proofs
+  use them, and whoever binds the sizes checks them."
   (:require [pattern.nanopass.dialect :as dialect :refer [def-dialect]]
+            [raster.compiler.ir.affine :as affine]
             [raster.compiler.ir.scalar-op :as scalar-op]))
 
 (defn real-literal? [x] (or (double? x) (instance? Float x)))
@@ -66,7 +70,7 @@
 (defn- literal-of? [dtype x] (and (matches? dtype x) (canonical? x)))
 
 (defn convert-value
-  "Exact widening, or round to nearest-even as the JVM's d2f."
+  "Exact widening, or round to nearest-even as the JVM's d2f, l2d and l2f."
   [{:keys [to]} x]
   (case to :double (double x) :float (unchecked-float x)))
 
@@ -166,47 +170,6 @@
   [r]
   (if (vector? r) (cons (first r) (mapcat tables (second r))) (tables r)))
 
-(defn- linear
-  "An index expression without tables as {name factor, 1 constant}, or nil."
-  [e]
-  (cond (integer? e) {1 e}
-        (symbol? e) {e 1}
-        :else (let [[op & args] e
-                    parts (when-not (= 'at op) (map linear args))
-                    scaled (fn [k m] (update-vals m #(* k %)))
-                    number (fn [m] (when (every? #{1} (keys m)) (get m 1 0)))]
-                (when (and (seq parts) (every? some? parts))
-                  (case op
-                    + (apply merge-with + parts)
-                    - (merge-with + (first parts) (scaled -1 (second parts)))
-                    * (reduce (fn [a b] (cond (nil? a) nil (number a) (scaled (number a) b) (number b) (scaled (number b) a))) parts))))))
-
-(defn- no-less
-  "Whether a linear expression over sizes is never negative, where those of `full` are 1 or more."
-  [form full]
-  (let [sizes (dissoc form 1)]
-    (and (every? (comp nat-int? val) sizes)
-         (<= 0 (reduce + (get form 1 0) (map (fn [[s k]] (if (full s) k 0)) sizes))))))
-
-(defn within?
-  "Whether an index expression without tables is a place on an axis of extent `d`
-  at every point of `axes`. At a point no axis is empty."
-  [axes e d]
-  (or (some (fn [[i n]] (or (= 0 n) (and (= i e) (= n d)))) axes)
-      (when-let [form (linear e)]
-        (let [extent (into {} axes)
-              full (set (filter symbol? (vals extent)))
-              ;; The least value of the expression times `sign`.
-              least (fn [sign]
-                      (reduce (fn [m [x k]]
-                                (let [k (* sign k)]
-                                  (merge-with + m (if-let [n (extent x)]
-                                                    (if (neg? k) (merge-with + {1 (- k)} (if (integer? n) {1 (* k n)} {n k})) {})
-                                                    {x k}))))
-                              {} form))]
-          (and (no-less (least 1) full)
-               (no-less (merge-with + (least -1) (if (integer? d) {1 (dec d)} {d 1 1 -1})) full))))))
-
 ;; Equations
 
 (defn axes-of
@@ -261,7 +224,7 @@
                                      :else (check! types flag d))
                                (doseq [a arms] (check! types a d)))
                       convert (let [[{:keys [from to] :as attrs} y] args]
-                                (require! (and (= #{:from :to} (set (keys attrs))) (floating from)
+                                (require! (and (= #{:from :to} (set (keys attrs))) (or (floating from) (= :long from))
                                                (floating to) (not= from to) (= to d)) :carrier [id op])
                                 (check! types y from))
                       (let [{:keys [arity]} (scalar-op/operation op)]
@@ -346,16 +309,16 @@
 
 (defn- check-index!
   "Every name of the expression is one of its scope, and every table has positions."
-  [{:keys [values sizes]} bound axes e id]
+  [{:keys [values sizes where]} bound axes e id]
   (let [scope (into (set sizes) (map first) axes)]
     (letfn [(check [e]
               (cond (symbol? e) (require! (scope e) :index [id e])
                     (seq? e) (if (= 'at (first e))
                                (let [[_ table at] e {:keys [dtype shape]} (values table)]
                                  (require! (and (bound table) (= :long dtype) (= (count shape) (count at))) :index [id table])
-                                 (doseq [[e d] (map vector at shape)] (check e) (require! (or (seq (tables e)) (within? axes e d)) :range [id table])))
+                                 (doseq [[e d] (map vector at shape)] (check e) (require! (or (seq (tables e)) (affine/within? where axes e d)) :range [id table])))
                                (do (run! check (rest e))
-                                   (require! (or (not= '* (first e)) (seq (tables e)) (linear e)) :index [id e])))))]
+                                   (require! (or (not= '* (first e)) (seq (tables e)) (affine/linear e)) :index [id e])))))]
       (check e))))
 
 (defn- check-place!
@@ -365,7 +328,7 @@
   (require! (= (count at) (count shape)) :operand [id x])
   (doseq [[e d] (map vector at shape)]
     (check-index! facts bound axes e id)
-    (require! (or outside? (seq (tables e)) (within? axes e d)) :range [id x])))
+    (require! (or outside? (seq (tables e)) (affine/within? (:where facts) axes e d)) :range [id x])))
 
 (defn- check-equation! [writes {:keys [values equations sizes] :as facts} bound
                         [_ id results [kind attrs reads lambda] :as eq]]
@@ -405,12 +368,29 @@
     (check-region! lambda (parameter-dtypes values eq) out id)
     (into bound results)))
 
+(defn size-number
+  "The number of an expression over sizes."
+  [sizes e]
+  (cond (symbol? e) (sizes e)
+        (integer? e) e
+        :else (apply (case (first e) + +' - -' * *') (map (partial size-number sizes) (rest e)))))
+
+(defn- relation-names
+  "The sizes in a relation."
+  [[_ & sides]]
+  (letfn [(names [e] (cond (symbol? e) [e] (seq? e) (mapcat names (rest e))))] (mapcat names sides)))
+
+(defn broken-relation
+  "The first relation in `:where` of a program that its sizes do not satisfy, or nil."
+  [where sizes]
+  (first (remove (partial affine/holds? (partial size-number sizes)) where)))
+
 (defn- check-sizes!
   "Size parameters are fresh program-level names. One that no input shape
   mentions is free: the caller supplies it (see `free-sizes`). A region is a
   scope of its own that reads no size, so its parameters and locals may
   have the name of one."
-  [{:keys [values equations inputs] :as facts} body]
+  [{:keys [values equations inputs where] :as facts} body]
   (let [sizes (get facts :sizes [])
         declared (if (coll? sizes) (set sizes) #{})
         dims (concat (mapcat #(when (sequential? (:shape %)) (:shape %)) (vals values))
@@ -418,7 +398,10 @@
         names (concat (keys values) (keys equations) inputs (map second body))]
     (require! (and (vector? sizes) (every? symbol? sizes) (unique? sizes)
                    (not-any? declared names)
-                   (every? #(dimension? declared %) (filter symbol? dims))) :size :program)))
+                   (every? #(dimension? declared %) (filter symbol? dims))) :size :program)
+    (require! (or (nil? where) (and (vector? where) (seq where) (every? (partial affine/relation? declared) where)
+                                    ;; One of numbers alone holds or the program is for no sizes.
+                                    (nil? (broken-relation (filter (comp empty? relation-names) where) {})))) :where :program)))
 
 (defn- names
   "The names a program binds: inputs, sizes, equation ids, results, axes, and
@@ -625,16 +608,33 @@
                 (mapv (fn [r] (if (vector? r) (let [[x at & outside] r] (into [(value x) (mapv index at)] outside)) (index r))) reads)
                 lambda))))
 
+(defn map-relations
+  "The relations with `size` applied to the sizes, without those that say nothing."
+  [size where]
+  (into [] (comp (map (fn [[op a b]] [op (map-index identity size a) (map-index identity size b)])) (remove (fn [[_ a b]] (= a b))) (distinct)) where))
+
+(defn related
+  "The facts with those relations of `where` that say something of its sizes, and the sizes in
+  them. `sizes` are all of a program, in their order."
+  [{used :sizes :as facts} sizes where]
+  (let [used (loop [used (set used)]
+               (let [more (into used (comp (map relation-names) (filter (partial some used)) cat) where)] (if (= more used) used (recur more))))
+        kept (filterv (comp (partial some used) relation-names) where)]
+    (cond-> (dissoc facts :sizes :where)
+      (seq used) (assoc :sizes (filterv used sizes))
+      (seq kept) (assoc :where kept))))
+
 (defn bind-sizes
   "Replace every size parameter by its non-negative integer in `binding`."
   [[tag facts body outputs :as program] binding]
   (validate! program)
   (require! (and (map? binding) (= (set (keys binding)) (set (sizes program)))
                  (every? nat-int? (vals binding))) :size :program)
+  (when-let [r (broken-relation (:where (second program)) binding)] (require! false :size r))
   (let [dim #(get binding % %)]
     (validate!
      (list tag
-           (-> facts (dissoc :sizes)
+           (-> facts (dissoc :sizes :where)
                (update :values update-vals #(update % :shape (partial mapv dim))))
            (mapv (partial map-names identity dim) body)
            outputs))))
@@ -693,6 +693,7 @@
                                              binding (map vector shape found))))))
                            given (map vector inputs args))]
        (doseq [d (sizes program)] (require! (contains? binding d) :size d))
+       (when-let [r (broken-relation (:where (second program)) binding)] (require! false :size r))
        binding))))
 
 (defn bind-arguments

@@ -191,18 +191,20 @@
         :else (refuse! :argument {:input id :argument x})))
 
 (defn- sizes-of
-  "The size parameters, from the lengths of the arrays. Every length is checked."
-  [inputs facts args]
-  (first
-   (reduce (fn [[sizes from] [id x]]
-             (let [[d] (:shape (facts id))]
-               (if (nil? d)
-                 [sizes from]
-                 (let [length (.-length ^DeviceArray x) expected (if (symbol? d) (get sizes d length) d)]
-                   (when-not (= expected length)
-                     (refuse! :size {:size d :lengths [expected length] :inputs (filterv some? [(from d) id])}))
-                   [(cond-> sizes (symbol? d) (assoc d length)) (cond-> from (symbol? d) (update d #(or % id)))]))))
-           [{} {}] (map vector inputs args))))
+  "The size parameters, from the lengths of the arrays. Every length is checked, and every relation in `where`."
+  [inputs facts where args]
+  (let [[sizes]
+        (reduce (fn [[sizes from] [id x]]
+                  (let [[d] (:shape (facts id))]
+                    (if (nil? d)
+                      [sizes from]
+                      (let [length (.-length ^DeviceArray x) expected (if (symbol? d) (get sizes d length) d)]
+                        (when-not (= expected length)
+                          (refuse! :size {:size d :lengths [expected length] :inputs (filterv some? [(from d) id])}))
+                        [(cond-> sizes (symbol? d) (assoc d length)) (cond-> from (symbol? d) (update d #(or % id)))]))))
+                [{} {}] (map vector inputs args))]
+    (when-let [relation (ir/broken-relation where sizes)] (refuse! :size {:size relation}))
+    sizes))
 
 (defn- admit!
   "Refuse a handle that was given up or used up, and an array that is written
@@ -215,11 +217,11 @@
       (refuse! :alias {:destination d :input id}))))
 
 (defn- call [^Device device {:keys [program schedule module loaded plans]} args]
-  (let [[_ {:keys [inputs destinations] facts :values} _ outputs] program
+  (let [[_ {:keys [inputs destinations where] facts :values} _ outputs] program
         _ (when-not (= (count inputs) (count args)) (refuse! :arity {:inputs inputs :arguments (count args)}))
         array? #(seq (:shape (facts %)))
         given (zipmap inputs (map (fn [id x] (argument device id (facts id) x)) inputs args))
-        sizes (sizes-of inputs facts (map given inputs))
+        sizes (sizes-of inputs facts where (map given inputs))
         arrays (into {} (filter (comp array? key)) given)
         _ (admit! device destinations arrays)
         {:keys [launches bytes offsets] own :outputs room :workspace}

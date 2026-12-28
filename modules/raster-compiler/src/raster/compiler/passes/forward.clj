@@ -87,5 +87,6 @@
                      :equations (zipmap (map second equations)
                                         (repeat {:effects #{} :aliases {} :provenance {} :attributes {}}))
                      :provenance {} :attributes {} :diagnostics []}
-                      (seq sizes) (assoc :sizes sizes))]
+                      (seq sizes) (assoc :sizes sizes)
+                      (:where facts) (assoc :where (:where facts)))]
     (ir/validate! (list 'soac-program fresh-facts equations (both outs)))))

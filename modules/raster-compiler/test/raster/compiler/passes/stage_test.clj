@@ -219,8 +219,8 @@
     (is (= 1 (count (nth program 2))))
     (is (not (contains? (heads program) 'convert)))
     (is (= :stale (:declined (with-redefs-fn {#'n/to-double identity} #(reason guard!))))))
-  (is (= {:declined :conversion :op 'raster.numeric/to-double :tags '[long] :return-tag 'double}
-         (stage #'from-long)))
+  ;; A whole number becomes a floating one in an equation of its own.
+  (is (contains? (heads (:program (stage #'from-long))) 'convert))
   (is (= {:declined :array-expression :op :host-call} (select-keys (stage #'host-root) [:declined :op])))
   ;; A conversion is not a region operation: written inside a region, it is refused.
   (is (= {:declined :operation :at '[e raster.numeric/to-double]}
@@ -281,6 +281,7 @@
                       (par/map [i (arrays/alength xs)] (arrays/aget ys i))))
 
 (deftest index-forms-over-whole-arrays
+  (doseq [xs [[] [1.0 2.5]]] (agrees #'from-long nil (from-long (double-array xs)) (double-array xs)))
   (doseq [d [:float :double] k [0 1 17]
           :let [array (fn [off] (let [xs (w/values k off)] (if (= :float d) (float-array xs) (double-array xs))))
                 [xs ys] [(array 0) (array 3)]
@@ -291,9 +292,9 @@
     (agrees #'index-fold d fold xs)
     (agrees #'index-map d (if (= :float d) (float-array mapped) (double-array mapped)) xs ys))
   ;; The place of each read has to exist.
-  (is (= {:declined :range :at '[e0 a0]} (stage #'index-shift {:dtype :float})))
-  ;; Another array may be longer. The program is for equal ones, and says so.
-  (is (= '[[n0 n1]] (:assumed (:call (stage #'index-part {:dtype :float})))))
+  (is (= {:declined :range :form '(arrays/aget xs (inc i))} (stage #'index-shift {:dtype :float})))
+  ;; Another array may be longer. The program says for which lengths it is.
+  (is (= '[[<= n0 n1]] (:assumed (:call (stage #'index-part {:dtype :float})))))
   (doseq [k [3 5]] (agrees #'index-part :float (float-array [0 1 2]) (float-array 3) (float-array (range k)))))
 
 (deftest conversion-admission

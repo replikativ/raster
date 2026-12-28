@@ -4,7 +4,9 @@
   operation over several arrays makes their sizes one; the remaining
   distinct sizes are the program's :sizes. A decline is returned as data.
   A staged program is valid at its guard boundary."
-  (:require [clojure.string :as str]
+  (:refer-clojure :exclude [iteration])
+  (:require [clojure.set :as set]
+            [clojure.string :as str]
             [typed.cljc.analyzer.ast :as ast]
             [raster.core :as core]
             [raster.compiler.core.checked :as checked]
@@ -15,6 +17,7 @@
             [raster.compiler.core.typed-calls :as calls]
             [raster.compiler.core.typed-expansion :as expansion]
             [raster.compiler.core.typed-nodes :as nodes]
+            [raster.compiler.ir.affine :as affine]
             [raster.compiler.ir.ordered :as ir]
             [raster.compiler.ir.places :as places]
             [raster.compiler.ir.scalar-op :as scalar-op]))
@@ -28,6 +31,7 @@
 (defn- slot [i] (symbol (str "s" i)))
 
 (def ^:private carriers '{float :float double :double})
+(def ^:private region-carriers "Those of the values of a region. A long is a position." (assoc carriers 'long :long))
 (def ^:private array-carriers '{floats :float doubles :double longs :long})
 
 (defn- array-type
@@ -83,7 +87,7 @@
   [{:keys [var entry implementation]}]
   (let [op (symbol var)
         to (scalar-op/conversion op)
-        from (carriers (first (:tags entry)))]
+        from (region-carriers (first (:tags entry)))]
     (cond-> {:op op :implementation implementation :typed-impl (:typed-impl entry)}
       to (assoc :conversion {:from from :to to})
       (not to) (assoc :dtype from))))
@@ -95,9 +99,9 @@
   comparison. A region operation is the generic function's qualified symbol, at
   the carrier of its operands. Admitted when scalar-op admits it there and the
   selected method is homogeneous: its parameter tags (the entry's :tags) are one
-  floating scalar tag, and its return tag that or, of a comparison, boolean. A
+  floating scalar tag, and its return tag that or, of a comparison, boolean. Positions are compared too. A
   conversion that the checker made, or a call of the `scalar-op/converter` of
-  its target, is `convert` between two floating carriers, and the operand of
+  its target, is `convert` to a floating carrier from another one or from a position, and the operand of
   such a call when both are one. A call with a `scalar-op/spelling` is that. The
   body of any other method over floating scalars stands for its call. The step
   `out` takes the guards, and the locals of such a body."
@@ -105,12 +109,12 @@
   (let [op (some-> var symbol)
         ret (tags result)
         [from & more :as operands] (if conversion (butlast conversion) (:tags entry))
-        dtype (carriers from)
+        dtype (region-carriers from)
         homogeneous? (and dtype (every? #{from} more))
         evidence {:op (or op (str method)) :tags (some-> operands vec) :return-tag ret}
         guard! (fn []
                  (let [check (checked/selection-check site)
-                       zeros (mapv #(ir/literal (carriers %) 0) (:args site))]
+                       zeros (mapv #(ir/literal (region-carriers %) 0) (:args site))]
                    (vswap! out update :checks conj #(check zeros))))
         admit! (fn [] (guard!) (vswap! out update :selected conj (selected site)))]
     (if-let [to (or conversion (scalar-op/conversion op))]
@@ -120,11 +124,11 @@
           ;; The lowering guards the methods of the conversions that the checker made.
           (when-not conversion (admit!))
           (if (= from ret) (first args) (list 'convert {:from dtype :to (carriers ret)} (first args))))
-      (let [spelling (when (and homogeneous? (contains? #{from 'boolean} ret)) (scalar-op/spelling op (count args)))]
+      (let [spelling (when (and homogeneous? (carriers from) (contains? #{from 'boolean} ret)) (scalar-op/spelling op (count args)))]
         (cond
           spelling (do (guard!)
                        (map #(cond (= 'x %) (first args) (int? %) (ir/literal dtype %) :else %) spelling))
-          (and homogeneous? (or (and (= ret from) (scalar-op/operation op) (scalar-op/accepts? op dtype))
+          (and homogeneous? (or (and (= ret from) (carriers from) (scalar-op/operation op) (scalar-op/accepts? op dtype))
                                 (and (= ret 'boolean) (scalar-op/comparison op))))
           (do (admit!) (apply list op args))
           :else
@@ -146,20 +150,21 @@
   its result. A term that is an atom (a conversion to its own carrier) names its
   operand instead of a new local, and so does a comparison, which is no value of
   a region. An `if` is a `select`: every operation of a region is total, so both
-  arms are computed."
+  arms are computed. One that gives a truth value, as `and` does, gives the position 1 or 0."
   [out path {:keys [region tags sites]} naming args]
   (letfn [(term [names id] (get names id (naming id)))
           (result [names id]
             (let [x (term names id)]
-              (decline! (or (symbol? x) (seq? x)) :constant)
+              (decline! (or (symbol? x) (seq? x) (boolean? x)) :constant)
               x))
+          (truth [x] (cond (boolean? x) (if x 1 0) (and (seq? x) (scalar-op/comparison (first x))) (list 'select x 1 0) :else x))
           (local! [id dtype x]
             (decline! dtype :control)
             (vswap! out update :locals conj (list 'let-value (naming id) dtype x)))
           (bind [names id x]
             (if (or (not (seq? x)) (scalar-op/comparison (first x)))
               (assoc names id x)
-              (do (local! id (carriers (tags id)) x) names)))
+              (do (local! id (if (= 'boolean (tags id)) :long (region-carriers (tags id))) x) names)))
           (step [names [id [op arg xs]]]
             (case op
               :call (bind names id (call out path tags (sites arg) (mapv (partial term names) xs)))
@@ -174,7 +179,8 @@
                   [kind x yes no] exit]
               (case kind
                 :return (result names x)
-                :if (list 'select (result names x) (block names yes) (block names no))
+                :if (let [[flag & arms] [(result names x) (block names yes) (block names no)]]
+                      (list* 'select (if (boolean? flag) (truth flag) flag) (if (some #(not= % (truth %)) arms) (map truth arms) arms)))
                 (decline! false :control))))]
     (block (zipmap (:params region) args) (:body region))))
 
@@ -250,20 +256,31 @@
   [state {:keys [names]} {:keys [op name]}]
   (when (= :local op) (some-> (:id (names name)) ((:values @state)) :shape)))
 
+(defn- facts
+  "What is known of the sizes, for `affine`: those made one, those derived and what the caller asks."
+  [{:keys [same derived assumed]}]
+  (filterv (partial affine/relation? symbol?) (concat (map (fn [[a b]] ['= a b]) same) (map (fn [[size e]] ['= size e]) derived) assumed)))
+
 (defn- assume
-  "Takes the sizes x and d as equal. The caller of the program has to ask."
-  [state x d]
-  (when (not= (root (:same @state) x) (root (:same @state) d))
-    (vswap! state #(-> % (update :same unify [x d]) (update :assumed conj [x d])))))
+  "Takes a relation of the sizes as given. The caller of the program has to ask."
+  [state relation]
+  (when-not (some #{relation} (:assumed @state)) (vswap! state update :assumed conj relation)))
 
 (defn- place
-  "The index expressions `at` as a place in a value of `shape`. An axis that is an index
-  has the dimension as its extent: where they are two sizes, they are assumed to be equal."
-  [state {:keys [axes]} at shape form]
+  "Checks that the index expressions `at` are a place in a value of `shape` at every point of the axes. Returns whether they are one
+  only where the tests around it hold, `:worlds` of the scope. What the sizes have to
+  satisfy for a place to exist everywhere is assumed."
+  [state {:keys [axes worlds]} at shape form]
   (decline! (and (every? some? at) (= (count at) (count shape))) :index {:form form})
-  (doseq [[e d] (map vector at shape) :let [n (some (fn [[i n]] (when (= i e) n)) axes)]]
-    (when (and (symbol? n) (symbol? d)) (assume state n d)))
-  (vec at))
+  (reduce (fn [tested? [e d]]
+            (let [where (facts @state)]
+              (cond (or (seq (ir/tables e)) (affine/within? where axes e d)) tested?
+                    (and worlds (every? #(affine/within? where axes % e d) worlds)) true
+                    :else (let [needed (affine/condition where axes e d)]
+                            (decline! (vector? needed) :range {:form form})
+                            (run! (partial assume state) needed)
+                            tested?))))
+          false (map vector at shape)))
 
 (defn- guard-call
   "Adds the check that a call which stands for no operation of a region still selects its method."
@@ -302,7 +319,9 @@
             (descriptor/increment-op? f) (parts #(list '+ % 1))
             (descriptor/decrement-op? f) (parts #(list '- % 1))
             (and (elements-of f) (= :local (:op a)) (= :long (:dtype ((:values @state) (:id (names (:name a)))))))
-            (list 'at (:id (names (:name a))) (place state scope (mapv part (rest args)) (shape-at state scope a) form)))]
+            (let [at (mapv part (rest args))]
+              (decline! (not (place state scope at (shape-at state scope a) form)) :guarded-index {:form form})
+              (list 'at (:id (names (:name a))) at)))]
     (when e
       (places/magnitude e)
       (when f (guard-call state node)))
@@ -311,12 +330,11 @@
 (defn- total?
   "Whether an index expression has a number at every point of the axes, without a check."
   [state {:keys [axes]} e]
-  (let [r (partial root (:same @state))
-        axes (mapv (fn [[i n]] [i (r n)]) axes)]
+  (let [where (facts @state)]
     (or (empty? (ir/tables e))
         (let [[op table at] e]
           (and (= 'at op) (every? (comp empty? ir/tables) at)
-               (every? true? (map (fn [e d] (boolean (ir/within? axes (ir/map-index identity r e) (r d)))) at (:shape ((:values @state) table)))))))))
+               (every? true? (map (partial affine/within? where axes) at (:shape ((:values @state) table)))))))))
 
 (defn- derived
   "The size that the caller computes from others by the expression e."
@@ -357,7 +375,7 @@
                   (vswap! state #(-> % (assoc-in [:values out] (assoc value :shape dimensions))
                                      (assoc-in [:sources out] source)
                                      (update :inputs conj out)
-                                     (update :assumed conj [whole (cons '* dimensions)])))
+                                     (update :assumed conj ['= whole (cons '* dimensions)])))
                   out))))
 
 (declare expression lifted)
@@ -567,7 +585,78 @@
     :if (used-always? name test)
     (boolean (some (partial used-always? name) (ast/children node)))))
 
-(declare folded computed)
+(def ^:private anywhere "What a test says that says nothing: the worlds in which it holds, and those in which it does not." {:yes [[]] :no [[]]})
+
+(defn- in-both
+  "The worlds of two tests that hold together, or one that says nothing if there are too many."
+  [as bs]
+  (let [worlds (for [a as b bs] (into a b))] (if (seq (drop 32 worlds)) [[]] (vec worlds))))
+
+(defn- tested
+  "What the test `node` says of the axes and sizes: {:yes :no}, each the worlds in which it holds or does not, a world being the relations
+  that are true in it. Of what it does not understand it says nothing."
+  [state {:keys [names] :as scope} {:keys [op name val test then else bindings body args] :as node}]
+  (let [part (partial tested state scope)
+        constant (constant scope node)]
+    (cond
+      (= :const op) (if val {:yes [[]] :no []} {:yes [] :no [[]]})
+      constant (part constant)
+      (= :local op) (get-in names [name :test] anywhere)
+      (and (= :do op) (empty? (:statements node))) (part (:ret node))
+      (= :let op) (recur state (reduce (fn [scope {:keys [name init]}]
+                                         (assoc-in scope [:names name] (if-let [e (index state scope init)] {:index e} {:test (tested state scope init)})))
+                                       scope bindings)
+                         body)
+      (= :if op) (let [t (part test) a (part then) b (part else)
+                       side (fn [k] (into (in-both (:yes t) (k a)) (in-both (:no t) (k b))))]
+                   {:yes (side :yes) :no (side :no)})
+      (= 'clojure.core/not (callee node)) (set/rename-keys (part (first args)) {:yes :no :no :yes})
+      :else
+      (let [key (scalar-op/comparison-key (callee node))
+            [a b :as es] (when (and key (= 2 (count args))) (map (partial index state scope) args))
+            less (fn [a b] [['<= (list '+ a 1) b]]) most (fn [a b] [['<= a b]])]
+        (if (and (seq es) (every? #(and % (affine/linear %)) es))
+          (case key
+            :lt {:yes [(less a b)] :no [(most b a)]}
+            :le {:yes [(most a b)] :no [(less b a)]}
+            :gt {:yes [(less b a)] :no [(most a b)]}
+            :ge {:yes [(most b a)] :no [(less a b)]}
+            :eq {:yes [[['= a b]]] :no [(less a b) (less b a)]}
+            :ne {:yes [(less a b) (less b a)] :no [[['= a b]]]}
+            anywhere)
+          anywhere)))))
+
+(defn- decided
+  "Whether a test on places and sizes is always true or always false where it stands, or nil."
+  [state {:keys [axes worlds] :as scope} node]
+  (let [test (tested state scope node)]
+    (when-not (= anywhere test)
+      (let [where (facts @state)
+            may? (fn [k] (some (partial affine/possible? where axes) (in-both (or worlds [[]]) (k test))))]
+        (cond (not (may? :no)) true (not (may? :yes)) false)))))
+
+(defn- on-positions
+  "The node with an operator of the host on positions as the generic one that says the same of them, and `not` as a choice."
+  [{::calls/keys [call] :keys [args] :as node}]
+  (let [f (callee node)
+        long? (and (seq (:tags call)) (every? #{'long} (:tags call)))
+        generic (when long? (or (scalar-op/generic-comparison f)
+                                (some-> ('{clojure.core/double :double clojure.core/float :float} f) scalar-op/converter)))
+        not-node (fn [test] (assoc node :op :if :children [:test :then :else] :test test
+                                   :then (assoc node :op :const :val false :children []) :else (assoc node :op :const :val true :children [])))]
+    (cond (= 'clojure.core/not f) (not-node (first args))
+          generic (-> (dissoc node ::calls/expansion) (assoc-in [:fn :var] (find-var generic)) (assoc-in [::calls/call :definition] (find-var generic)))
+          (and long? (= :ne (scalar-op/comparison-key f))) (not-node (on-positions (assoc-in node [:fn :var] #'clojure.core/==)))
+          :else node)))
+
+(defn- on-place?
+  "Whether `node` calls a method that takes an array or a position and gives a number."
+  [{::calls/keys [call] :keys [op] f :fn :as node}]
+  (and (= :invoke op) (:definition call) (::core/dispatch-table (meta (:var f)))
+       (not (scalar-op/described? (callee node))) (not (elements-of (callee node)))
+       (carriers (:return call)) (some #(or (= 'long %) (array-type %)) (:tags call))))
+
+(declare folded computed inlined expression)
 
 (defn- rewritten
   "`node` as the body of an equation over the axes of its scope: the `:node`, in which every read has a name,
@@ -582,10 +671,15 @@
                       element (or known (let [name (gensym "element__")] (assoc node :op :binding :name name :form name :children [])))]
                   (when-not known (vswap! reads conj [read element]))
                   (assoc element :op :local)))]
-    (letfn [(walk [{:keys [names] :as scope} {:keys [op name args form] :as node}]
-              (let [e (when (not= :const op) (index state scope node))
-                    walk-in #(walk scope %)]
+    (letfn [(walk [{:keys [names] :as scope} node]
+              (let [{:keys [op name args form] :as node} (on-positions node)
+                    e (when (not= :const op) (index state scope node))
+                    walk-in #(walk scope %)
+                    choice (partial decided state scope)
+                    always (when (and (or (= :local op) (scalar-op/comparison-key (callee node))) (= 'boolean (:tag ((:kind-of (:program scope)) node))))
+                             (choice node))]
                 (cond
+                  (some? always) (assoc node :op :const :val always :children [])
                   (constant scope node) (constant scope node)
                   ;; An element of a table that is no index is read as any other. There is no arithmetic on it, but for a place.
                   e (let [element? (and (seq? e) (= 'at (first e)))]
@@ -599,12 +693,22 @@
                   (let [[array & at] args shape (shape-at state scope array)]
                     (decline! shape :array-expression {:form form})
                     (guard-call state node)
-                    (read! scope [(:id (names (:name array))) (place state scope (mapv #(index state scope %) at) shape form)] node))
+                    (let [id (:id (names (:name array))) at (mapv #(index state scope %) at)]
+                      ;; Where no test holds nobody uses what is read.
+                      (read! scope (if (place state scope at shape form) [id at (ir/literal (:dtype ((:values @state) id)) 0)] [id at]) node)))
                   (= ::expansion/kept op) (let [{:keys [carry] :as loops} (iteration node)]
                                             (decline! carry :nested-array {:form form})
                                             (read! scope (folded state scope loops) node))
-                  (= :if op) (let [arm #(walk (assoc scope :guarded true) %)]
-                               (-> node (update :test walk-in) (update :then arm) (update :else arm)))
+                  (= :if op) (let [{:keys [yes no]} (tested state scope (:test node))
+                                   arm (fn [worlds] #(walk (assoc scope :guarded true :worlds (in-both (:worlds scope [[]]) worlds)) %))
+                                   before (count @reads)
+                                   test (walk-in (:test node))]
+                               ;; A test that reads stays, as what it reads may not exist.
+                               (case (when (= before (count @reads)) (choice (:test node)))
+                                 true (walk-in (:then node))
+                                 false (walk-in (:else node))
+                                 (-> (assoc node :test test) (update :then (arm yes)) (update :else (arm no)))))
+                  (on-place? node) (read! scope (inlined state scope node) node)
                   (= :let op) (let-node scope node)
                   :else (ast/update-children node walk-in))))
             (let-node [scope {:keys [bindings body] :as node}]
@@ -619,7 +723,8 @@
                                              ;; An alias of a value of the region stays one.
                                              (if (and bound (not (:region bound)))
                                                [(assoc-in scope [:names name] bound) kept]
-                                               [(assoc-in scope [:names name] {:region token}) (conj kept (assoc binding :init (walk scope init)))])))
+                                               [(assoc-in scope [:names name] {:region token :test (tested state scope init)})
+                                                (conj kept (assoc binding :init (walk scope init)))])))
                                          [scope []] bindings)]
                 (assoc node :bindings kept :body (walk scope body))))]
       {:node (walk scope node) :reads @reads})))
@@ -642,11 +747,16 @@
           (assoc :reads (mapv first reads))))))
 
 (defn- named-in
-  "The axes among `axes` that the reads name, or all of them if a table is read, whose check is one of every point."
-  [axes reads]
-  (let [named (fn named [e] (cond (symbol? e) [e] (seq? e) (mapcat named (rest e))))
-        at (mapcat #(if (vector? %) (second %) [%]) reads)]
-    (if (some checks? reads) axes (filterv (comp (set (mapcat named at)) first) axes))))
+  "The axes among `axes` that the reads name. All of them if a table is read, whose check is one of every point, or if
+  a place exists only because an axis that no read names is not empty. `over` are the axes of a fold within."
+  [state axes over reads]
+  (let [exists? (fn [axes] (every? (fn [r] (or (not (vector? r)) (= 3 (count r))
+                                              (every? true? (map (partial affine/within? (facts @state) (into axes over)) (second r) (:shape ((:values @state) (first r)))))))
+                                  reads))
+        named (fn named [e] (cond (symbol? e) [e] (seq? e) (mapcat named (rest e))))
+        at (mapcat #(if (vector? %) (second %) [%]) reads)
+        kept (filterv (comp (set (mapcat named at)) first) axes)]
+    (if (or (some checks? reads) (not (exists? kept))) axes kept)))
 
 (defn- reading
   "The step of an equation that gives what it reads."
@@ -668,7 +778,7 @@
   (let [{:keys [read reads] :as step} (equation-over state scope nil node)]
     {:read (cond (checks? read) (append-over state axes (reading state read) 'map "row" {})
                  read read
-                 :else (append-over state (named-in axes reads) step 'map "row" {}))}))
+                 :else (append-over state (named-in state axes [] reads) step 'map "row" {}))}))
 
 (defn- computed
   "What a name for the place that `node` gives stands for: that of an equation for each point of the axes, in which it is checked."
@@ -676,6 +786,26 @@
   (let [{:keys [read] :as step} (equation-over state (assoc scope :place? true) nil node)
         [x at] (append-over state axes (if read (reading state read) step) 'map "row" {})]
     {:index (list 'at x at) :place? (not (vector? read))}))
+
+(defn- inlined
+  "How the number that a method gives at each point of the axes is read there: its body is staged over them, as if it stood here."
+  [state {:keys [path axes] :as scope} {:keys [args form] ::calls/keys [call] ::nodes/keys [cast] :as node}]
+  (let [argument (fn [arg tag]
+                   (let [e (index state scope arg)]
+                     (cond (nil? e) (or (known state scope arg)
+                                        (if (array-type tag)
+                                          (do (decline! (empty? axes) :nested-array {:form (:form arg)}) {:id (expression state scope arg)})
+                                          (lifted state scope arg)))
+                           (total? state scope e) {:index e}
+                           :else (computed state scope arg))))
+        arguments (mapv argument args (:tags call))]
+    (called (checked/generic-site node nil) path
+            (fn [{:keys [program params body return-tag path check]}]
+              (vswap! state update :checks conj check)
+              (guard-call state node)
+              (let [{:keys [read]} (lifted state (assoc scope :program program :path path :names (zipmap (map :name params) arguments)) body)]
+                (decline! (= (ir/read-dtype (:values @state) read) (carriers return-tag) (carriers (or cast return-tag))) :conversion {:form form})
+                read)))))
 
 (defn- folded
   "An equation of a fold for each point of the axes around it. Returns how it is read there."
@@ -686,9 +816,10 @@
                  (decline! (= [] (:shape ((:values @state) id))) :seed {:form (:form seed)})
                  id))
         inner (within-axes state scope own)
+        over (subvec (:axes inner) (count axes))
         {:keys [dtype reads] :as step} (equation-over state inner carry body)]
-    (append-over state (named-in axes reads) step 'reduce "end"
-                 {:over (subvec (:axes inner) (count axes)) :order :left :identities [seed] :dtypes [dtype]})))
+    (append-over state (named-in state axes over reads) step 'reduce "end"
+                 {:over over :order :left :identities [seed] :dtypes [dtype]})))
 
 (defn- append-loops
   "The equations of a form that names its axes, outside of others. Returns its value."
@@ -708,10 +839,25 @@
 ;; A method
 ;; ================================================================
 
+(defn- positions?
+  "Whether a number is computed from a size or an element at a place, outside of the forms that name their axes."
+  [{{:keys [kind-of]} :program} node]
+  (some #(or (and (on-place? %) (some #{'long} (:tags (::calls/call %)))) (and (#{:local :invoke} (:op %)) (= 'long (:tag (kind-of %)))))
+        (tree-seq #(not= ::expansion/kept (:op %)) ast/children node)))
+
+(defn- append-number
+  "The equations of a number that is computed from sizes and elements. Returns its name."
+  [state scope node]
+  (let [{:keys [read]} (lifted state (assoc scope :axes []) node)]
+    (if (and (vector? read) (= [] (second read)))
+      (first read)
+      (first (append-over state [] (reading state read) 'map "row" {})))))
+
 (defn- expression
   "Append the equations of a value. Returns its name."
-  [state scope {:keys [op form] :as node}]
-  (case op
+  [state {:keys [program] :as scope} {:keys [op form] :as node}]
+  (case (if (and (#{:invoke :if ::nodes/convert} op) (carriers (:tag ((:kind-of program) node))) (positions? scope node)) ::number op)
+    ::number (append-number state scope node)
     :local (staged scope (:name node))
     ::expansion/kept (if-let [loops (iteration node)] (append-loops state scope loops) (append-region state scope node))
     :invoke (case (callee node)
@@ -785,9 +931,11 @@
                     :array-result)
         values (select-keys values (into inputs (mapcat #(nth % 2)) equations))
         {:keys [sizes values equations]} (symbolic same (concat (mapcat :sizes parameters) (map first derived)) values equations)
-        facts {:inputs inputs :values values :effects #{} :sizes sizes
-               :equations (zipmap (map second equations) (repeat {:effects #{} :aliases {}}))}
-        program (ir/validate! (list 'soac-program facts equations [result]))
+        described (ir/related {:inputs inputs :values values :effects #{} :sizes sizes
+                               :equations (zipmap (map second equations) (repeat {:effects #{} :aliases {}}))}
+                              (distinct (map (partial root same) (concat (mapcat :sizes parameters) (map first derived))))
+                              (ir/map-relations (partial root same) (facts @state)))
+        program (ir/validate! (list 'soac-program (cond-> described (empty? (:sizes described)) (assoc :sizes [])) equations [result]))
         guard! (fn [] (doseq [check checks] (check)))]
     (guard!)
     (cond-> {:guard! guard! :regions regions :program program :selected selected
@@ -818,8 +966,8 @@
   of the value to the declared result. Returns {:program :guard! :regions
   :selected} (and :region for one), or {:declined reason …} when the method is
   outside the staged fragment. :call says how a call of the method becomes one of the program: its :parameters
-  with their :sizes, the parameter that each input is from (:arguments), the sizes that are :derived from others, the pairs of sizes that are :assumed to be equal, since an axis
-  of one extent is the index of another dimension, those that are :equal by the meaning of an operation, and the :result. Where an assumption does not hold the program
+  with their :sizes, the parameter that each input is from (:arguments), the sizes that are :derived from others, the relations of sizes that are :assumed, since a place
+  has to exist, those that are :equal by the meaning of an operation, and the :result. Where an assumption does not hold the program
   is not the method. :selected is the checker's method per call site
   (see `selected`). Call :guard! before using the program as a live
   specialization; bind sizes with ir/bind-sizes or ir/infer-sizes. `source` is

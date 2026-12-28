@@ -1,7 +1,7 @@
 (ns raster.compiler.ir.axes-test
   "Equations over several axes: what they compute, against loops written here, what is
   refused, and what the passes make of them."
-  (:require [clojure.test :refer [deftest is]]
+  (:require [clojure.test :refer [deftest is testing]]
             [raster.compiler.ir.ordered :as ir]
             [raster.compiler.backend.kernel :as kernel]
             [raster.compiler.jvm :as jvm]
@@ -330,3 +330,78 @@
 
 (deftest random-programs
   (println "programs over several axes:" (check-random (range 150) 5)))
+
+(def ^:private inner
+  "The sum of the neighbours of each inner place."
+  (let [[tag facts & more] (program '[n m p q] '[u] '{u [n m] v [p q]}
+                                    '[[e [v] (map {:axes [[i p] [j q]]} [[u [i (+ j 1)]] [u [(+ i 2) (+ j 1)]] [u [(+ i 1) j]] [u [(+ i 1) (+ j 2)]]]
+                                                  (lambda [a b c d] (region [(let-value x :double (raster.numeric/+ a b)) (let-value y :double (raster.numeric/+ c d))]
+                                                                            [(raster.numeric/+ x y)])))]] '[v])]
+    (list* tag (assoc facts :where '[[= p (- n 2)] [= q (- m 2)]]) more)))
+
+(deftest relations-of-sizes
+  (let [u [1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0] want [{:shape [1 2] :data [24.0 28.0]}]
+        cut (fn [where] (let [[tag facts & more] inner] (list* tag (if where (assoc facts :where where) (dissoc facts :where)) more)))]
+    (is (= :range (reason #(ir/validate! (cut nil)))))
+    (is (= :range (reason #(ir/validate! (cut '[[= p (- n 2)]])))))
+    (is (some? (ir/validate! (cut '[[<= (+ p 2) n] [<= q (- m 2)]]))))
+    (doseq [where '[[] [[< p n]] [[<= p k]] [[<= 1 0]] [[<= p (* n m)]] [[<= p (* 4611686018427387904 n)]] [<= p n]]]
+      (is (#{:where :size} (reason #(ir/validate! (cut where)))) (pr-str where)))
+    (is (= want (ir/interpret inner [(ir/tensor [3 4] u) 1 2])))
+    (is (= :size (reason #(ir/interpret inner [(ir/tensor [3 4] u) 0 2]))))
+    (doseq [[route f] {:jvm (jvm/compile-program inner) :c (native/compile-program inner {})}
+            :let [run (fn [n m p q] (try (vec (f (double-array u) n m p q)) (catch clojure.lang.ExceptionInfo e (:reason (ex-data e)))))]]
+      (is (= [24.0 28.0] (run 3 4 1 2)) (str route))
+      (is (= :size (run 3 4 2 2) (run 3 4 1 1)) (str route)))
+    (is (= '[[= p (- n 2)] [= q (- m 2)]] (:where (second (forward/jvp inner))) (:where (second (fusion/fuse (simplify/simplify inner))))))))
+
+(deftest the-gradient-of-a-part-of-an-array
+  (let [part (fn [op] (let [[tag facts & more] (program '[n k] '[x w] '{x [k] w [n] s []}
+                                                        [['e '[s] (list 'reduce '{:axes [] :over [[i n]] :order :left :identities [-9.0] :dtypes [:double]} '[[x [i]] [w [i]]]
+                                                                        (list 'lambda '[r a b] (if op (list 'region '[(let-value p :double (raster.numeric/* a b))] ['(raster.numeric/+ r p)])
+                                                                                                   '(region [] [(raster.numeric/max r a)]))))]] '[s])]
+                        (list* tag (assoc facts :where '[[<= n k]]) more)))
+        x [2.0 5.0 3.0 7.0] w [1.0 -1.0 4.0]]
+    (doseq [[p dx] [[(part true) [1.0 -1.0 4.0 0.0]] [(part false) [0.0 1.0 0.0 0.0]]] :let [g (reverse/vjp p) args [x w 1.0]]]
+      (is (= dx (second (ir/interpret g args)) (second (ir/interpret (fusion/fuse (simplify/simplify g)) args))))
+      (is (= dx (vec (second ((jvm/compile-program g) (double-array x) (double-array w) 1.0)))))
+      (let [{:keys [backward]} (reverse/linearize p)] (is (= '[[<= n k]] (:where (second backward))))))))
+
+(deftest what-is-not-read-has-no-cotangent
+  (testing "an absent cotangent is not a zero that meets an infinite factor"
+    (let [[tag facts & more] (program '[n k] '[x w] '{x [k] w [k] y [k] s []}
+                                      '[[e [y] (map {:axes [[i k]]} [[x [i]] [w [i]]] (lambda [a b] (region [(let-value p :double (raster.numeric/* a b))] [p])))]
+                                        [f [s] (reduce {:axes [] :over [[i n]] :order :left :identities [0.0] :dtypes [:double]} [[y [i]]]
+                                                       (lambda [r a] (region [(let-value p :double (raster.numeric/+ r a))] [p])))]] '[s])
+          g (reverse/vjp (list* tag (assoc facts :where '[[<= n k]]) more) {:wrt '[x]}) x [1.0 1.0] w [2.0 ##Inf]]
+      (is (= [2.0 0.0] (second (ir/interpret g [x w 1.0 1])) (vec (second ((jvm/compile-program g) (double-array x) (double-array w) 1.0 1)))))))
+  (testing "added at places of a table"
+    (let [[tag facts & more] (program '[n k m] '[x t] '{x [k] t [:long [n]] y [m]}
+                                      '[[e [y] (scatter-add {:axes [[i n]] :to [(at t [i])]} [[x [i]]] (lambda [a] (region [] [a])))]] '[y])
+          g (reverse/vjp (list* tag (assoc facts :where '[[<= n k]]) more) {:wrt '[x]})]
+      (is (= [7.0 0.0] (second (ir/interpret g [[1.0 2.0] [1] [5.0 7.0]])))))))
+
+(deftest a-split-derivative-has-the-relations
+  (let [[tag facts & more] (program '[n] '[x] '{x [] y []} '[[e [y] (map {:axes []} [[x []]] (lambda [a] (region [(let-value b :double (raster.numeric/* a a))] [b])))]] '[y])
+        p (list* tag (assoc facts :where '[[<= 1 n]]) more) {:keys [forward]} (reverse/linearize p)]
+    (doseq [p [p forward]]
+      (is (= 4.0 (first (ir/interpret p [2.0 1]))))
+      (is (= :size (reason #(ir/interpret p [2.0 0])))))))
+
+(deftest positions-as-numbers
+  ;; Each element times a number made of its place, and the sum with that of its row.
+  (let [p (program '[n m] '[u] '{u [n m] v [n m] s [n]}
+                   '[[e [v] (map {:axes [[i n] [j m]]} [[u [i j]] i (+ j 1)]
+                                 (lambda [a b c] (region [(let-value d :double (convert {:from :long :to :double} b)) (let-value e :double (convert {:from :long :to :double} c))
+                                                         (let-value x :double (raster.numeric/* d e)) (let-value y :double (raster.numeric/* a x))] [y])))]
+                     [f [s] (reduce {:axes [[i n]] :over [[j m]] :order :left :identities [0.0] :dtypes [:double]} [[v [i j]] i]
+                                    (lambda [r a b] (region [(let-value x :double (convert {:from :long :to :double} b)) (let-value y :double (raster.numeric/+ a x)) (let-value z :double (raster.numeric/+ r y))] [z])))]] '[s])
+        u [1.0 2.0 3.0 4.0 5.0 6.0] want [0.0 (+ 4.0 10.0 18.0 3.0)]]
+    (doseq [p [p (fusion/fuse (simplify/simplify p))]]
+      (is (= [want] (ir/interpret p [(ir/tensor [2 3] u)])))
+      (is (= want (vec ((jvm/compile-program p) (double-array u) 2 3)) (vec ((native/compile-program p {}) (double-array u) 2 3)))))
+    (is (= [0.0 32.0] (second (ir/interpret (forward/jvp p) [(ir/tensor [2 3] u) (ir/tensor [2 3] [1.0 1.0 1.0 4.0 5.0 6.0])]))))
+    (let [g (reverse/vjp (program '[n] '[u] '{u [n] s []}
+                                  '[[e [s] (reduce {:axes [] :over [[j n]] :order :left :identities [0.0] :dtypes [:double]} [[u [j]] j]
+                                                   (lambda [r a b] (region [(let-value x :double (convert {:from :long :to :double} b)) (let-value y :double (raster.numeric/* a x)) (let-value z :double (raster.numeric/+ r y))] [z])))]] '[s]))]
+      (is (= [8.0 [0.0 2.0 4.0]] (ir/interpret g [[1.0 2.0 3.0] 2.0]) (update ((jvm/compile-program g) (double-array [1 2 3]) 2.0) 1 vec))))))

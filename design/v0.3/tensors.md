@@ -45,22 +45,31 @@ Built 2026-12-28 in `raster.tensor`, and staged for the JVM:
   the initial value first, and `sum` is the fold by `+` from 0.0. The last axis is the fastest, and the order is part of the result.
 * They are ordinary loops when nothing is compiled, so a method can be tried at the REPL before it is staged. The compiled method
   gives the same bits and has an error where the method has one, though not of the same kind. `tensor-stage-test` compares both for random methods.
+* `(aget-or a i j outside)` is the element, or the last argument where there is none: a fixed value outside of the border.
+* An axis is a `Long`, so a position or a size can be compared, be a place and be converted to a number.
+* A method that takes tensors and positions and gives a number can be called in a body, as the Laplacian of a plane at a place. It is staged where it is called.
 * A fold within the body is an equation over the axes that it reads. What is done with its result is another equation, and a value
   that a fold within the body uses is one too. So a sum that does not depend on `j` is computed once for all `j`.
 
-**Sizes.** A dimension is a size of the program, and so are a `Long` argument and a number computed from sizes, as an extent `(- n 1)`. In
-the product above, `l` runs to `(dim a 1)` and is an index of `b`. The program takes the two dimensions as equal, and the caller is
-told which pairs these are (`:assumed`). In the method itself a longer `b` is no error, so a call whose sizes differ
-runs the method without its compiled form. It is right but slow.
+**Sizes.** A dimension is a size of the program, and so are a `Long` argument and a number computed from sizes, as an extent `(- n 2)`. How
+sizes relate is a fact of the program, `:where`, in the form `[= m (- n 2)]` or `[<= n k]`. [`ir/affine`](../../modules/raster-compiler/src/raster/compiler/ir/affine.clj)
+proves with these facts that a place exists: `(aget u (+ i 2))` for `i` below `(- n 2)`.
+
+Where the proof fails, it says what the sizes have to satisfy for the place to exist. In the product above, `l` runs to `(dim a 1)` and is an index of `b`, so
+`(dim a 1)` may not be greater than `(dim b 0)`. `(aget xs 0)` needs one element. The program takes this as a fact and lists it under `:assumed`. A call
+checks each fact first. Where one does not hold, the uncompiled method runs, which has the error at the right place, or none if the place is never reached.
+A part of a longer array is therefore an ordinary case. Only a place that exists for no size declines, with `:range`.
+
+**Tests.** A test that the sizes decide is gone from the program: `(< i n)` for an axis below `n` is true. One that reads an array stays, as the place it reads may not exist. In the branch of any other test, the places are proved with
+the test as a fact, so `(if (== i 0) 0.0 (aget u (- i 1)))` stages. The array is still read at each point, with a number outside that no result shows. A loop without the test
+is a matter of the schedule.
 
 **Not staged yet, each with a reason:**
 
 | Reason | What it needs |
 |---|---|
-| a part of a longer array, `[i n]` with n below the dimension | runs uncompiled. The relation "not greater" as a fact of the program |
-| `:range` | a fixed place, `(aget xs 0)`, in an array that may be empty, and `(aget u (- i 1))` in the inner part of a plane, whose extent is `(- n 2)`: the proof has to know what a computed size is. Then `(get u [i j] 0.0)` for borders |
+| `if`, `mod`, `min` or `max` in an index | a bound or a remainder as an index expression (section 3). A periodic border is written with a branch for each side until then |
 | `:extent` | an extent that depends on an axis (section 3) |
-| `:operation` on positions | `(== i j)`, and a position or a size as a number, as in the mean of n values |
 | `:view` | another shape for a value that is not an argument. An array and views of it are inputs of the program, each with its own dimensions |
 | `:operation` on elements of an `(Array long)` | arithmetic on integers that are data. As a place, `(aget a (+ (aget at i) 1))`, it is there |
 | `:index` | integer arithmetic that may leave 64 bits, such as the product of three sizes, where the method has an error |
@@ -69,10 +78,24 @@ runs the method without its compiled form. It is right but slow.
 
 An element of a table that is used as a place has to be below 2^31. A larger one is an error, even if arithmetic would bring it back.
 
+**What 0.2 had for shapes.** It had five ways, each for a part, and what is worth keeping is taken from them:
+
+| 0.2 | What it showed | Here |
+|---|---|---|
+| sizes in types, `(Matrix 32 64)`, with a rule for each function (`register-shape-rule!`) | sizes belong to the type of a method. Rules by name are not kept: one was needed for each function, and it knew numbers only | the shape of a result follows from the definition, by staging it |
+| values in types of Typed Clojure, `(* 32 64)` as `(Val 2048)` (`tc-extensions`) | the checker can carry a size through arithmetic | arithmetic on sizes is part of the program, for sizes that are not known yet too |
+| `:dim-rule` of an operation, for buffers that are allocated once (`core/hoist`) | sizes of buffers follow from those of the arguments | each value has its shape in the program |
+| equalities between the sizes of arrays (`shape-equalities`) | relations are needed, not only sizes | `:where`, with `<=` and arithmetic, and a proof |
+| known sizes as constants (`pe/specialize-dimensions`) | a test that sizes decide should not be there | tests are decided from relations, and `bind-sizes` puts numbers in |
+
+One idea from it is open: a size with a name in a signature, `[a :- (Tensor T [m l]), b :- (Tensor T [l n])] :- (Tensor T [m n])`. It
+would say what is now assumed, be checked when the method is called, and give the names as numbers in the body.
+
 ### Dimensions
 
 An array may be longer than what is used of it, as a cache of keys and values is. So the extent of
-an axis may be smaller than the dimension it reads. The entry checks that it is not greater.
+an axis may be smaller than the dimension it reads. The entry checks that it is not greater. The gradient of such an
+array has its whole shape, with 0.0 in the part that is not read.
 
 A quantized matrix is a value with several buffers: codes `int8 [m b 32]` and scales `[m b]`. Its
 meaning is written as equations over them. No pass knows the format. This needs `int8` and
@@ -305,7 +328,7 @@ Forces between particles stay a small test.
    of the new equations. (Done.)
 2. Values with axes and equations with index maps: validator and interpreter (done, `ir/ordered`), plain loops on
    the JVM and in C (done, [compiler passes](compiler-passes.md#loops-over-several-axes)), staging (done for the JVM,
-   section 2). Next in it: positions as numbers and in comparisons, parts of longer arrays, inner parts of a plane.
+   section 2), with relations of sizes, positions as numbers and in tests, borders, parts of longer arrays and inner parts of a plane.
 3. Derivatives, then fusion as steps of a schedule.
 4. The checker. After it tiles, packing and instructions on the CPU, then CUDA. `candidates`, `measure`, `keep`.
 5. The diffusion ensemble with its gradient. It uses 2 to 4 and needs a loop over time.

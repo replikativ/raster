@@ -7,6 +7,7 @@
   (:require [raster.core :as core]
             [raster.types.promote :as promote]
             [raster.compiler.core.dispatch :as dispatch]
+            [raster.compiler.core.inference :as inf]
             [raster.compiler.core.literal-rule :as rule]
             [raster.compiler.core.method-entry :as me]
             [raster.compiler.core.resolved :as ir]
@@ -82,10 +83,10 @@
 
 (defn generic-site
   "The call of a generic at the method its node names, of the values `ids`. A
-  template stands for its specialization, where that is registered."
+  template stands for its specialization, which is made if there is none yet."
   [{f :fn ::calls/keys [call]} ids]
   (let [{:keys [definition tags]} call]
-    {:var (:var f) :entry (if (:tags definition) definition (dispatch/method-at (:var f) tags)) :arguments ids}))
+    {:var (:var f) :entry (if (:tags definition) definition (inf/exact-or-specialized-method (:var f) tags)) :arguments ids}))
 
 (defn- host-site
   "The call of a static member whose parameters and result have exactly the

@@ -2,7 +2,8 @@
   "Index maps of an ordered program for a backend: the place of an element in a flat array, the last axis
   fastest, and what has to be checked first. A backend gives the few operations and gets
   the same checks as every other one."
-  (:require [raster.compiler.ir.ordered :as ir]))
+  (:require [raster.compiler.ir.affine :as affine]
+            [raster.compiler.ir.ordered :as ir]))
 
 (defn magnitude
   "A bound of an index expression, or a decline if the expression or a part of it may leave the numbers of 64 bits."
@@ -22,6 +23,7 @@
   under which it exists if `outside?`. Without that they are checked. `backend` has
     :axes    of the equation,
     :values  of the program,
+    :where   of it, the relations of its sizes,
     :atom    of an axis, a size or an integer in an index expression, the expression of its number,
     :extent  of a dimension, the same: an axis may have the name of a size,
     :op      of + - or * and two expressions, the expression,
@@ -30,9 +32,9 @@
     :within  of two expressions, the condition 0 <= a < b,
     :small   of an expression, the condition that its magnitude is that of a place,
     :check   of a condition and the value that is wrong if it does not hold, no result."
-  [{:keys [axes values extent op bind within check] :as backend} x at outside?]
+  [{:keys [axes values where extent op bind within check] :as backend} x at outside?]
   (reduce (fn [{:keys [offset inside]} [e d]]
-            (let [known? (and (empty? (ir/tables e)) (ir/within? axes e d))
+            (let [known? (and (empty? (ir/tables e)) (affine/within? where axes e d))
                   c (cond-> (index backend e) (not known?) bind)
                   exists (when-not known? (within c (extent d)))]
               (when (and exists (not outside?)) (check exists (or (first (ir/tables e)) x)))

@@ -40,6 +40,13 @@
   [tag-or-class]
   (get @made tag-or-class))
 
+(defn without-elements
+  "A tensor of the class with this tag that has no elements, or nil if there is no such class."
+  [tag]
+  (when-let [{:keys [^Class class array rank]} (described tag)]
+    (let [data (case array doubles (double-array 0) floats (float-array 0) longs (long-array 0) ints (int-array 0) bytes (byte-array 0))]
+      (.newInstance ^java.lang.reflect.Constructor (first (.getConstructors class)) (object-array (cons data (repeat rank 0)))))))
+
 (defn annotation
   "[element rank] of the annotation `(Tensor element rank)`, or nil."
   [form]

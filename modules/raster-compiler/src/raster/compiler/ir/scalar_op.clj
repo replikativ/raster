@@ -35,6 +35,19 @@
   [op]
   (admitted #{:cmp} op))
 
+(defn comparison-key
+  "What an operator compares, as :lt or :eq, also one of the host such as clojure.core/<, or nil."
+  [op]
+  (when-let [key (and (qualified-symbol? op) (intrinsics/canonical op))]
+    (when (= :cmp (:kind (intrinsics/descriptor key))) key)))
+
+(defn generic-comparison
+  "The comparison of `raster.numeric` that says the same of two :long as the operator op, or nil."
+  [op]
+  (when-let [key (comparison-key op)]
+    (let [generic (symbol "raster.numeric" (:c (intrinsics/descriptor key)))]
+      (when (= key (:key (comparison generic))) generic))))
+
 (defn library-call?
   "Whether an operation costs a call of a mathematical function, and not an
   instruction or a few."

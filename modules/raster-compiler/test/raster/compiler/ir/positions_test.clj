@@ -80,9 +80,10 @@
                                                            (list q id results (list k attrs reads (list l params (list r (conj locals local) '[t])))))]
                                  outs))]
     (is (nil? (reason (list tag facts body outs))))
-    ;; No arithmetic, no conversion, no comparison with a number.
+    ;; No arithmetic, no conversion to a position, no comparison with a number.
     (is (= :operation-dtype (reason (region '(let-value t :long (raster.numeric/+ k p))))))
-    (is (= :carrier (reason (region '(let-value t :double (convert {:from :long :to :double} k))))))
+    (is (nil? (reason (region '(let-value t :double (convert {:from :long :to :double} k))))))
+    (is (some? (reason (region '(let-value t :long (convert {:from :double :to :long} w))))))
     (is (= :carrier (reason (region '(let-value t :double (select (raster.numeric/== k w) w w))))))
     (is (= :carrier (reason (region '(let-value t :double (select (raster.numeric/== k 0.0) w w))))))
     ;; A place is no value of the program, but a value may hold it.

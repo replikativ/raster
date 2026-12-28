@@ -233,21 +233,17 @@
   "The sizes of a staged method by name, for the arguments of a call, or nil if they are not as the program assumes
   (`:call` of `raster.compiler.passes.stage/stage`)."
   [{:keys [parameters derived assumed equal]} args]
-  (let [value (fn value [sizes e]
-                (cond (symbol? e) (sizes e)
-                      (seq? e) (apply (case (first e) + +' - -' * *') (map (partial value sizes) (rest e)))
-                      :else e))
-        given (fn [sizes [size n]] (if (and (<= 0 n) (< n ir/most-elements)) (assoc sizes size (long n)) (reduced nil)))
+  (let [given (fn [sizes [size n]] (if (and (<= 0 n) (< n ir/most-elements)) (assoc sizes size (long n)) (reduced nil)))
         found (mapcat (fn [{:keys [kind sizes]} x]
                         (map vector sizes (case kind :number [] :size [x] :array [(java.lang.reflect.Array/getLength x)] :tensor (.dimensions ^Tensor x))))
                       parameters args)
         sizes (when (= (count parameters) (count args)) (reduce given {} found))
-        sizes (reduce (fn [sizes [size e]] (if sizes (given sizes [size (value sizes e)]) (reduced nil))) sizes derived)]
-    (when (and sizes (every? (fn [[a b]] (= (value sizes a) (value sizes b))) (concat assumed equal))) sizes)))
+        sizes (reduce (fn [sizes [size e]] (if sizes (given sizes [size (ir/size-number sizes e)]) (reduced nil))) sizes derived)]
+    (when (and sizes (nil? (ir/broken-relation (concat assumed (map (partial into ['=]) equal)) sizes))) sizes)))
 
 (defn- as-method
   "The function `f` of the fused `program` of a staged method as that method, which takes and gives tensors.
-  A program assumes that some sizes are equal and that none is negative. Where they are not, the call is one of the
+  A program assumes relations of the sizes, and that none is negative. Where they are not, the call is one of the
   `method`, which says what is right there."
   [f method program {:keys [parameters arguments assumed result] :as call}]
   (let [given (ir/given-sizes program)
@@ -300,7 +296,7 @@
   method that the program was made from, the next call stages and compiles
   again. If the new definition is outside the staged fragment, the call runs
   the method as any caller does. So does a call whose sizes are not as the program assumes. `:assumed` in the result has the
-  pairs that have to be equal, by the names of the sizes in the program: `n1_0` is the axis 0 of the argument 1. `(:now result)` returns the map in use, with
+  relations that have to hold, as [<= n0_1 n1_0], by the names of the sizes in the program: `n1_0` is the axis 0 of the argument 1. `(:now result)` returns the map in use, with
   :declined in that case.
 
   The stager runs the TypedClojure checker, an optional dependency resolved on

@@ -206,9 +206,87 @@
 (deftest what-is-not-staged-says-why
   (is (= [:range :guarded-index :guarded-index :extent :nested-local :view :array-expression]
          (mapv (comp :declined declined) [#'shifted #'guarded #'guarded-by-name #'triangle #'carried #'flattened #'nested])))
-  (testing "integers whose arithmetic may be an error, and a place that may not exist"
-    (is (= [:index :extent :index :range :range :operation]
-           (mapv (comp :declined declined) [#'cubed #'narrowed #'cubed-unread #'first-place #'first-place-before #'data])))))
+  (testing "integers whose arithmetic may be an error"
+    (is (= [:index :extent :index :operation] (mapv (comp :declined declined) [#'cubed #'narrowed #'cubed-unread #'data])))))
+
+;; ================================================================
+;; Places that exist for some sizes, or where a test holds
+;; ================================================================
+
+(deftm inner (All [T] [u :- (Tensor T 2) k :- T] :- (Tensor T 2)
+                  (tabulate [i (- (dim u 0) 2) j (- (dim u 1) 2)]
+                    (let [c (aget u (+ i 1) (+ j 1))]
+                      (n/+ c (n/* k (n/- (n/+ (n/+ (aget u i (+ j 1)) (aget u (+ i 2) (+ j 1))) (n/+ (aget u (+ i 1) j) (aget u (+ i 1) (+ j 2)))) (n/* 4.0 c))))))))
+(deftm bordered (All [T] [u :- (Tensor T 2) k :- T] :- (Tensor T 2)
+                     (tabulate [i (dim u 0) j (dim u 1)]
+                       (if (and (< 0 i) (< i (- (dim u 0) 1)) (n/< 0 j) (not (= j (- (dim u 1) 1))))
+                         (n/* k (n/+ (aget u (- i 1) j) (aget u i (+ j 1))))
+                         (aget u i j)))))
+(deftm walled (All [T] [u :- (Tensor T 2) k :- T] :- (Tensor T 2)
+                   (tabulate [i (dim u 0) j (dim u 1)]
+                     (n/* k (n/+ (n/+ (t/aget-or u (- i 1) j k) (t/aget-or u (+ i 1) j 0.0)) (n/+ (t/aget-or u i (- j 1) 0.0) (t/aget-or u i (+ j 1) (aget u i j))))))))
+(deftm periodic (All [T] [u :- (Array T)] :- (Array T)
+                     (tabulate [i (arrays/alength u)] (n/- (if (= i 0) (aget u (- (arrays/alength u) 1)) (aget u (- i 1))) (aget u i)))))
+(deftm part-of-both (All [T] [u :- (Array T) w :- (Array T) n :- Long] :- T (sum [i n] (n/* (aget u i) (aget w (+ i 1))))))
+(deftm below-the-diagonal (All [T] [a :- (Tensor T 2)] :- (Tensor T 2)
+                               (tabulate [i (dim a 0) j (dim a 1)] (if (or (< i j) (not= i 2)) 0.0 (aget a i j)))))
+(deftm with-the-first (All [T] [u :- (Array T) n :- Long] :- (Array T)
+                           (tabulate [i n] (let [x (n/* 2.0 (aget u 0)) y (aget u (- n 1))] (sum [k 2] (n/+ (n/* x (aget u i)) y))))))
+(deftm distance (All [T] [xs :- (Tensor T 2) i :- Long j :- Long] :- T
+                     (sum [k (dim xs 1)] (let [d (n/- (aget xs i k) (aget xs j k))] (n/* d d)))))
+(deftm distances (All [T] [xs :- (Tensor T 2) w :- (Array T)] :- (Array T)
+                      (tabulate [i (dim xs 0)] (sum [j (dim xs 0)] (if (< j i) (n/* (aget w j) (distance xs i j)) 0.0)))))
+
+(deftest places-that-exist-for-some-sizes-or-where-a-test-holds
+  (doseq [dtype [:double :float] :let [k (aget (numbers dtype 1) 0) of-shape (partial numbers dtype)]]
+    (testing "the inner part of a plane is one equation, whose places need no check"
+      (is (= '[(+ i0 1) i1] (-> (agrees #'inner dtype [(of-shape 5 6) k] [(of-shape 2 2) k] [(of-shape 3 3) k] [(of-shape 1 4) k] [(of-shape 0 0) k])
+                                first (nth 3) (nth 2) (nth 3) second))))
+    (testing "tests of places"
+      (agrees #'bordered dtype [(of-shape 5 6) k] [(of-shape 2 2) k] [(of-shape 3 3) k] [(of-shape 1 4) k] [(of-shape 0 0) k])
+      (agrees #'walled dtype [(of-shape 5 6) k] [(of-shape 1 1) k] [(of-shape 0 3) k])
+      (agrees #'periodic dtype [(of-shape 5)] [(of-shape 1)] [(of-shape 0)])
+      (agrees #'below-the-diagonal dtype [(of-shape 5 4)] [(of-shape 0 0)]))
+    (testing "a part of a longer array"
+      (agrees #'part-of-both dtype [(of-shape 5) (of-shape 5) 4] [(of-shape 5) (of-shape 5) 5] [(of-shape 9) (of-shape 3) 0] [(of-shape 9) (of-shape 3) 2] [(of-shape 9) (of-shape 0) 0])
+      (is (= '[[<= n1 n0_0]] (:assumed (jvm/compile-staged #'part :dtype dtype)))))
+    (testing "a fixed place, which exists if there is any"
+      (agrees #'with-the-first dtype [(of-shape 5) 3] [(of-shape 5) 6] [(of-shape 0) 0] [(of-shape 3) 0]))
+    (testing "a method of places is an equation of its own"
+      (is (= 2 (count (filter #(= 'reduce (first (nth % 3))) (agrees #'distances dtype [(of-shape 4 3) (of-shape 4)] [(of-shape 4 0) (of-shape 6)] [(of-shape 4 3) (of-shape 3)]))))))))
+
+(deftm read-first (All [T] [u :- (Array T) n :- Long] :- (Array T) (tabulate [i n] (if (and (n/< (aget u i) 0.0) (< i 0)) 1.0 2.0))))
+(deftm read-never (All [T] [u :- (Array T) n :- Long] :- (Array T) (tabulate [i n] (if (and (< i 0) (n/< (aget u i) 0.0)) 1.0 2.0))))
+
+(deftest a-test-that-reads-has-its-errors
+  (doseq [m [#'read-first #'read-never]] (agrees m :double [(numbers :double 0) 1] [(numbers :double 2) 2] [(numbers :double 3) 2])))
+
+(deftest a-test-that-the-sizes-decide-is-gone
+  (let [[[_ _ _ [_ _ reads [_ _ [_ locals]]]]] (nth (:program (stage/stage #'walled {:dtype :double})) 2)]
+    (is (= '[(- i0 1) [a0 [(- i0 1) i1] 0.0] [a1 []]] reads) "of four comparisons one says something")
+    (is (= 1 (count locals)))))
+
+(deftest first-places-need-a-longer-array
+  (is (= '[[[<= 1 n0]] [[<= 1 n0]]] (mapv #(:assumed (jvm/compile-staged %)) [#'first-place #'first-place-before])))
+  (agrees #'first-place nil [(long-array 1)] [(long-array 0)]))
+
+(deftm square-sum [u :- (Array double)] :- Double (sum [i (arrays/alength u)] (n/* (aget u i) (aget u i))))
+(deftm mean [u :- (Array double)] :- Double (n// (sum [i (arrays/alength u)] (aget u i)) (double (arrays/alength u))))
+(deftm unit [n :- Long] :- (Tensor double 2) (tabulate [i n j n] (if (== i j) 1.0 0.0)))
+(deftm grid [n :- Long dx :- Double] :- (Array double) (tabulate [i n] (n/* dx (double (- i 1)))))
+(deftm narrow-grid [n :- Long dx :- Float] :- (Array float) (tabulate [i n] (n/* dx (n/to-float (+ 16777216 i)))))
+
+(deftm mean-of-squares [u :- (Array double)] :- Double (n// (square-sum (tabulate [i (arrays/alength u)] (n/+ 1.0 (aget u i)))) (double (arrays/alength u))))
+(deftm first-distance [xs :- (Tensor double 2)] :- Double (n/+ (distance xs 0 1) (square-sum (t/elements xs))))
+
+(deftest positions-and-sizes-are-numbers
+  (testing "beside a method of a whole array"
+    (agrees #'mean-of-squares nil [(numbers :double 5)] [(numbers :double 0)])
+    (agrees #'first-distance nil [(numbers :double 2 3)] [(numbers :double 1 3)] [(numbers :double 1 0)]))
+  (agrees #'mean nil [(numbers :double 5)] [(numbers :double 0)])
+  (agrees #'unit nil [4] [0] [-1])
+  (agrees #'grid nil [5 0.3] [0 0.3])
+  (agrees #'narrow-grid nil [5 (float 0.3)]))
 
 ;; ================================================================
 ;; Random methods
@@ -220,21 +298,32 @@
   (let [pick (fn [xs] (nth (vec xs) (.nextInt r (count xs))))
         chance (fn [percent] (< (.nextInt r 100) percent))
         named (let [k (atom 0)] (fn [prefix] (symbol (str prefix (swap! k inc)))))
-        extent (fn [] (if (chance 80) (pick '[(dim a 0) (dim a 1) (dim b 0) (arrays/alength xs) m]) (pick '[2 3 (- m 1) (* 1 m)])))]
+        extent (fn [] (if (chance 80) (pick '[(dim a 0) (dim a 1) (dim b 0) (arrays/alength xs) m]) (pick '[2 3 (- m 1) (* 1 m) (- (dim a 0) 1)])))]
     (letfn [(place [{:keys [axes places]}]
               (let [e (if (or (empty? axes) (chance 2)) (pick [0 1]) (pick axes))]
                 (cond (and (seq places) (chance 20)) (pick places) (chance 12) (list 'aget 'at e) (chance 1) (list '+ e 1) :else e)))
+            (shifted [{:keys [axes]}] (if (empty? axes) 0 (list (pick '[+ -]) (pick axes) (pick [1 1 2]))))
+            (test-of [{:keys [axes] :as scope}]
+              (let [side #(if (or (empty? axes) (chance 20)) (pick [0 1 'm '(dim a 0)]) (if (chance 25) (shifted scope) (pick axes)))
+                    one #(list (pick '[< <= > >= = not= == n/<]) (side) (side))]
+                (case (int (.nextInt r 6)) (0 1) (one) 2 (list 'and (one) (one)) 3 (list 'or (one) (one)) 4 (list 'not (one))
+                  5 (list* (pick '[and or]) (cond-> [(list 'n/< (element scope) 0.5) (one)] (chance 50) rseq)))))
             (element [{:keys [arrays] :as scope}]
-              (let [[x rank] (pick (seq arrays))] (list* 'aget x (repeatedly rank #(place scope)))))
+              (let [[x rank] (pick (seq arrays)) at (repeatedly rank #(place scope))]
+                (cond (chance 80) (list* 'aget x at)
+                      (chance 50) (concat (list* 't/aget-or x (map #(if (chance 60) (shifted scope) %) at)) [(pick '[c 0.5])])
+                      :else (let [at (vec (cons (shifted scope) (rest at)))]
+                              (list 'if (list* 'and (map (fn [k] (list '< -1 (at k) (list 'dim x k))) (range (if (chance 90) rank 1)))) (list* 'aget x at) 'c)))))
             (over [scope k]
               (let [names (vec (repeatedly k #(named "i")))] [(vec (mapcat (fn [i] [i (extent)]) names)) (update scope :axes into names)]))
             (number [scope depth]
               (if (or (zero? depth) (chance 25))
-                (cond (chance 70) (element scope) (and (seq (:numbers scope)) (chance 80)) (pick (:numbers scope)) :else (pick '[c 0.5 -0.0]))
+                (cond (chance 70) (element scope) (and (seq (:numbers scope)) (chance 80)) (pick (:numbers scope)) (and (seq (:axes scope)) (chance 40)) (list 'double (if (chance 50) (shifted scope) (pick (:axes scope))))
+                      :else (pick '[c 0.5 -0.0]))
                 (let [part #(number % (dec depth))]
                   (case (int (.nextInt r 7))
                     (0 1) (list (pick '[n/+ n/* n/- n/max]) (part scope) (part scope))
-                    2 (list 'if (list 'n/< (part scope) (part scope)) (part scope) (part scope))
+                    2 (list 'if (if (chance 50) (test-of scope) (list 'n/< (part scope) (part scope))) (part scope) (part scope))
                     (3 4) (let [[axes inner] (over scope (pick [1 1 2]))] (list 'sum axes (part inner)))
                     5 (let [[axes inner] (over scope 1) x (named "carry")]
                         (list 'fold [x (pick '[1.0 c])] axes (list 'n/+ (list 'n/* 0.5 x) (part (cond-> inner (chance 40) (update :numbers conj x))))))

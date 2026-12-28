@@ -8,7 +8,7 @@
   A tensor is a Java array of numbers with its dimensions, the last axis fastest. `(tensor xs [n m])`
   makes one without a copy and `elements` gives the array back, so what is written to the array is seen in the
   tensor. The number of axes, 1 to 16, is part of the type. One with a single axis is the array itself.
-  `raster.arrays/aget` takes an index for each axis, each within its dimension."
+  `raster.arrays/aget` takes an index for each axis, each within its dimension, and `aget-or` also what to give outside."
   (:refer-clojure :exclude [aget alength])
   (:require [raster.arrays :refer [aget alength]]
             [raster.core :refer [deftm]]
@@ -82,8 +82,12 @@
          (~'All [~'T] [~'a :- ~type] ~fields))
        (deftm raster.arrays/aget
          (~'All [~'T] [~'a :- ~type ~@(longs indices)] :- ~'T
-                (clojure.core/aget (~'.-data ~'a) (int (flat ~fields ~indices))))))))
-
+                (clojure.core/aget (~'.-data ~'a) (int (flat ~fields ~indices)))))
+       (deftm ~'aget-or "The element at these indices, or the number after them where there is none."
+         (~'All [~'T] [~'a :- ~type ~@(longs indices) ~'otherwise :- ~'T] :- ~'T
+                (if (and ~@(mapcat (fn [i n] [`(<= 0 ~i) `(< ~i ~n)]) indices (map-indexed (fn [k _] `(dim ~'a ~k)) fields)))
+                  (aget ~'a ~@indices)
+                  ~'otherwise))))))
 
 (deftm of (All [T] [xs :- (Array T), n0 :- Long] :- (Array T)
             (do (check-size (alength xs) [n0]) xs)))
@@ -91,6 +95,8 @@
 (deftm dim (All [T] [a :- (Array T), axis :- Long] :- Long
              (if (== axis 0) (alength a) (check-index axis 1))))
 (deftm shape (All [T] [a :- (Array T)] [(alength a)]))
+(deftm aget-or (All [T] [a :- (Array T), i :- Long, otherwise :- T] :- T
+                 (if (and (<= 0 i) (< i (alength a))) (aget a i) otherwise)))
 (methods-for 2)
 (methods-for 3)
 (methods-for 4)

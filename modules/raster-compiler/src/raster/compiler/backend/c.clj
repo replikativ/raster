@@ -68,7 +68,7 @@
   [{:keys [program]} dialect parameters wrong [_ _ results [kind {:keys [axes over identities dtypes order to] :as attrs} reads f] :as eq]]
   (let [{:keys [lines line bind]} (kernel/writer)
         w {:lines lines :line line :bind bind}
-        [_ {:keys [destinations values]}] program
+        [_ {:keys [destinations values where]}] program
         c-name (into {} (map (juxt :name identity)) parameters)
         at (fn [x i] (let [{:keys [c-name kind]} (c-name (get destinations x x))]
                        (if (= :scalar kind) c-name (str c-name "[" (or i 0) "]"))))
@@ -81,7 +81,7 @@
         held (into {} (map-indexed (fn [j x] [x (str "h" j)]))
                    (distinct (concat (map first (filter ir/rank-zero? reads)) (filter symbol? identities))))
         scalar #(if (symbol? %) (held %) (kernel/literal dialect %))
-        backend {:axes all :values values :atom number :extent extent
+        backend {:axes all :values values :where where :atom number :extent extent
                  :op (fn [op a b] (str "(" a " " op " " b ")"))
                  :bind (partial bind :long)
                  :load (fn [x offset] (bind (dtype x) (at x offset)))

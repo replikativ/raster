@@ -5,6 +5,7 @@
   run. What a call does when a step of it fails, or beside another thread, is
   tested on a provider that computes nothing and writes down what it is asked."
   (:require [clojure.test :refer [deftest is]]
+            [raster.compiler.ir.axes-test :as axes]
             [raster.compiler.ir.carriers-test :as carriers]
             [raster.compiler.ir.ordered :as ir]
             [raster.compiler.ir.positions-test :as positions]
@@ -152,6 +153,16 @@
             (is (not (device/release! used))))
           (is (= 3 (alength ^floats (device/fetch z))))
           (is (device/release! z)))))))
+
+(deftest relations-of-sizes-are-checked
+  (on-device {:width 8 :limit 4}
+    (fn [gpu]
+      (let [[tag facts & more] (axes/program '[k n] '[x w] '{x [k] w [n] y [n]}
+                                                  '[[e [y] (map {:axes [[i n]]} [[x [i]] [w [i]]] (lambda [a b] (region [(let-value c :double (raster.numeric/* a b))] [c])))]] '[y])
+            f (load! gpu (list* tag (assoc facts :where '[[<= n k]]) more) schedule/default-permissions)
+            on #(device/put gpu (double-array %))]
+        (is (= [2.0 6.0] (vec (device/fetch (f (on [1 2 9]) (on [2 3]))))))
+        (is (= '{:reason :size :size [<= n k]} (refusal f (on [1]) (on [2 3]))))))))
 
 (deftest what-is-no-program-of-a-device
   (on-device {:width 8 :limit 4}

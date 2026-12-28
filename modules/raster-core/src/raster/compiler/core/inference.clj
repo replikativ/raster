@@ -386,8 +386,7 @@ stable physical-leaf order on every backend."}
                               float   (float 0.0)
                               long    0
                               int     (int 0)
-                              ;; For user-defined types, try to find a constructor
-                              nil))
+                              (tensor-class/without-elements tag)))
                           arg-tags)]
       (when (every? some? fake-args)
         (try

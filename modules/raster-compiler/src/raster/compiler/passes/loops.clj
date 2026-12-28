@@ -147,9 +147,9 @@
 (defn- index-backend
   "The operations of `places/place` in forms of 64 bits, whose bindings and checks go to the volatile `out`.
   `number` gives the form of an axis or a size, and `extent` that of a dimension."
-  [values axes env number extent out]
+  [{:keys [values where]} axes env number extent out]
   (let [bind (fn [prefix tag form] (let [s (stamp (gensym prefix) tag)] (vswap! out conj s form) s))]
-    {:axes axes :values values
+    {:axes axes :values values :where where
      :atom number :extent extent
      :op (fn [op a b] (list ('{+ clojure.core/unchecked-add - clojure.core/unchecked-subtract * clojure.core/unchecked-multiply} op) a b))
      :bind (partial bind "e" 'long)
@@ -165,7 +165,7 @@
 (defn- equation
   "Append the bindings of one equation to `out` and return `env` with its
   results bound."
-  [{:keys [values sizes destinations]} out env [_ _ results [kind {:keys [axes over identities order to] :as attrs} reads lambda] :as eq]]
+  [{:keys [values sizes destinations] :as facts} out env [_ _ results [kind {:keys [axes over identities order to] :as attrs} reads lambda] :as eq]]
   (let [dtypes (vec (:dtypes attrs))
         k (count dtypes)
         all (ir/axes-of attrs)
@@ -205,9 +205,9 @@
         offset (fn [body x at]
                  (if (and (= 1 (count at)) (indices (first at)))
                    (indices (first at))
-                   (list 'clojure.core/unchecked-int (:offset (places/place (index-backend values all env number extent body) x at false)))))
+                   (list 'clojure.core/unchecked-int (:offset (places/place (index-backend facts all env number extent body) x at false)))))
         operand (fn [body r d]
-                  (let [backend (index-backend values all env number extent body)
+                  (let [backend (index-backend facts all env number extent body)
                         x (when (vector? r) (first r))
                         bind (fn [form] (let [s (stamp (gensym "x") (scalar-tags d))] (vswap! body conj s form) s))]
                     (cond (ir/rank-zero? r) (env x)
@@ -297,8 +297,8 @@
   "Each size parameter is the length of the first input with that one axis, read
   where it is used, as the route's own loops read it, or a number that the caller gives (`given`). Every other input of
   that size, and each concrete extent, is checked before any loop, and so is that every value
-  of several axes has as many elements as a Java array may."
-  [out values inputs given env]
+  of several axes has as many elements as a Java array may, and the relations `where` of the sizes."
+  [out values where inputs given env]
   (let [check! (fn [form] (vswap! out conj (gensym "_size") form))
         length (fn [id] (list 'clojure.core/long (list 'clojure.core/alength (env id))))
         given (into {} (map (fn [[size x]]
@@ -317,7 +317,14 @@
                       (do (check! (size-check d (get sizes d d) (length id) (filterv some? [(get first-input d) id])))
                           acc))))
                 {:sizes given :first-input {}} inputs)
+        number (fn number [e] (cond (integer? e) (long e)
+                                    (symbol? e) (sizes e)
+                                    :else (reduce (partial list ('{+ clojure.core/unchecked-add - clojure.core/unchecked-subtract * clojure.core/unchecked-multiply} (first e)))
+                                                  (map number (rest e)))))
         wide (filter #(next (:shape (values %))) (keys values))]
+    (doseq [[op a b :as relation] where]
+      (check! (list 'if (list ('{<= clojure.core/<= = clojure.core/==} op) (number a) (number b)) nil
+                    (refusal "The sizes are not as the program needs them" :reason :size :size (list 'quote relation)))))
     (doseq [shape (distinct (map #(:shape (values %)) wide))]
       (check! (list 'if (list 'clojure.core/< (elements-form sizes shape) ir/most-elements) nil
                     (refusal "More elements than an array may have" :reason :size :size (list 'quote shape)))))
@@ -357,7 +364,7 @@
   when the row is an output; see `alias-guards` for the entry check.
   Each iteration reads its elements before any store of that lane."
   [program]
-  (let [[_ {:keys [inputs values destinations]} body outputs] (ir/validate! program)
+  (let [[_ {:keys [inputs values destinations where]} body outputs] (ir/validate! program)
         destinations (or destinations {})]
     (try
       (decline! (or (empty? destinations) (not-any? ir/checks-index? body)) {:declined :checked-write})
@@ -365,9 +372,9 @@
             arguments (zipmap inputs (mapv (comp gensym prefix) inputs))
             given (mapv (fn [size] [size (stamp (gensym (prefix size)) 'long)]) (ir/given-sizes program))
             out (volatile! [])
-            {:keys [sizes]} (bind-sizes out values inputs given arguments)
+            {:keys [sizes]} (bind-sizes out values where inputs given arguments)
             _ (alias-guards out values destinations inputs arguments)
-            env (reduce (partial equation {:values values :sizes sizes :destinations destinations} out)
+            env (reduce (partial equation {:values values :where where :sizes sizes :destinations destinations} out)
                         arguments body)
             result (if (= 1 (count outputs))
                      (env (first outputs))

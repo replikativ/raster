@@ -33,6 +33,8 @@
     (are [form] (= :size (reason (fn [] form)))
       (tensor xs [2 2]) (tensor xs [5]) (tensor xs [-2 -3]) (tensor xs [4294967296 4294967296]))
     (are [i j] (thrown? IndexOutOfBoundsException (aget a i j)) 2 0, 0 3, -1 0, 0 -1)
+    (are [i j x] (= x (t/aget-or a i j 7.0)) 1 2 0.0, 2 0 7.0, 0 3 7.0, -1 0 7.0, 0 -1 7.0)
+    (is (= [0.0 7.0 7.0] (map #(t/aget-or xs % 7.0) [5 6 -1])))
     (is (thrown? IndexOutOfBoundsException (dim a 2)))
     (is (thrown? IndexOutOfBoundsException (dim xs 1)))
     (doseq [form '[(raster.tensor/tensor xs dims) (raster.tensor/tabulate [i 2] 0.0) (raster.tensor/sum [i 2] 0.0)]]

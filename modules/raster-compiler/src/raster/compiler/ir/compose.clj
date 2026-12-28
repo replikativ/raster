@@ -77,9 +77,11 @@
          values (merge (update-keys (update-vals (:values qf) #(update % :shape (partial mapv rename))) rename)
                        (:values pf))
          body (mapv resized (into pbody (map moved) qbody))
+         where (into (ir/map-relations dim (:where pf)) (ir/map-relations (comp dim rename) (:where qf)))
+         _ (doseq [r where :when (not-any? symbol? (tree-seq coll? seq (rest r)))] (decline! (nil? (ir/broken-relation [r] {})) :size {:sizes r}))
          facts {:inputs (into (:inputs pf) (comp (remove wiring) (map rename)) (:inputs qf))
                 :values (shaped values) :effects #{}
                 :sizes (vec (distinct (filter symbol? (map dim (concat (:sizes pf) (map rename (:sizes qf)))))))
                 :equations (zipmap (map second body) (repeat {:effects #{} :aliases {}}))}]
-     (with-meta (ir/validate! (list tag facts body (into (vec kept) (map rename) qouts)))
+     (with-meta (ir/validate! (list tag (cond-> facts (seq where) (assoc :where where)) body (into (vec kept) (map rename) qouts)))
        {:renamed renamed}))))
