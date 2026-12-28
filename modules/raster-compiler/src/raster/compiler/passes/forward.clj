@@ -5,11 +5,10 @@
   (:require [raster.compiler.ir.ordered :as ir]
             [raster.compiler.passes.derivative :as derivative]))
 
-(defn- lift-region [types result-dtypes lambda carry-count array-count index]
+(defn- lift-region [types result-dtypes lambda carry-count]
   ;; Rebind the entire lexical scope. Never derive a name from a user name.
   (let [counter (volatile! -1)
-        fresh (fn [] (loop [] (let [id (symbol (str "s" (vswap! counter inc)))]
-                                (if (= index id) (recur) id))))
+        fresh (fn [] (symbol (str "s" (vswap! counter inc))))
         locals (volatile! [])
         ;; Every local has the carrier of the binding it differentiates.
         bind (fn [dtype op & args]
@@ -40,13 +39,12 @@
         pairs (mapv (fn [dtype] (if (ir/floating dtype) [(fresh) (fresh)] [(fresh) nil])) types)
         flatten-ports (fn [xs] (into (mapv first xs) (keep second) xs))
         carries (flatten-ports (take carry-count pairs))
-        [elements captures] (split-at array-count (drop carry-count pairs))
-        parameters (into (into carries (flatten-ports elements)) (flatten-ports captures))
+        parameters (into carries (flatten-ports (drop carry-count pairs)))
         values (mapv (fn [[x dx] dtype] [x (when (ir/floating dtype) (or dx (zero dtype)))])
                      (ir/region lambda types pairs algebra) result-dtypes)
         outputs (into (flatten-ports (take carry-count values))
                       (flatten-ports (drop carry-count values)))]
-    [carries (list 'lambda parameters (list 'region @locals outputs))]))
+    (list 'lambda parameters (list 'region @locals outputs))))
 
 (defn jvp [program]
   (let [[_ {:keys [inputs values] :as facts} body outs] (ir/validate! program)
@@ -60,22 +58,27 @@
         spare (volatile! (remove (set (keys (:equations facts))) (drop (count tangent) available)))
         fresh (fn [] (let [id (first @spare)] (vswap! spare rest) id))
         both (fn [ids] (into ids (keep tangent) ids))
-        lift-region-op (fn [[_ id results [kind attrs arrays captures lambda] :as eq]]
-               (let [n (count (:accumulators attrs))
-                     [accs f] (lift-region (ir/parameter-dtypes values eq) (mapv (comp :dtype values) results) lambda n (count arrays) (:index attrs))
+        tangent-read (fn [r]
+                       (when (vector? r)
+                         (let [[x at outside] r]
+                           (when-let [t (tangent x)] (cond-> [t at] outside (conj (ir/literal (ir/literal-dtype outside) 0)))))))
+        lift (fn [[_ id results [kind attrs reads lambda] :as eq]]
+               (let [n (count (:identities attrs))
+                     f (lift-region (ir/parameter-dtypes values eq) (mapv (comp :dtype values) results) lambda n)
                      zero #(if (symbol? %) (tangent %) (ir/literal (ir/literal-dtype %) 0))
                      moving (filter ir/floating (:dtypes attrs))
                      attributes (cond-> attrs
-                                  (pos? n) (assoc :accumulators accs)
                                   (pos? n) (update :identities into (keep (fn [[d x]] (when (ir/floating d) (zero x)))) (map vector (:dtypes attrs) (:identities attrs)))
-                                  (pos? n) (update :dtypes into moving))]
-                 (list '= id (into (both (subvec results 0 n)) (both (subvec results n)))
-                       (list kind attributes (both arrays) (both captures) f))))
-        lift (fn [[_ _ results [kind attrs [x indices]] :as eq]]
-               (if (ir/indexed-op? kind)
-                 [eq (list '= (fresh) (mapv tangent results)
-                           (list kind attrs [(tangent x) indices] []))]
-                 [(lift-region-op eq)]))
+                                  (pos? n) (update :dtypes into moving))
+                     reads (into reads (keep tangent-read) reads)]
+                 (if (= 'scatter-add kind)
+                   ;; It is linear in what it adds. One equation has one result.
+                   (let [[_ params [_ locals [_ dv]]] f
+                         used (set (filter symbol? (tree-seq sequential? seq [locals dv])))
+                         ports (filter (comp used first) (map vector params reads))]
+                     [eq (list '= (fresh) (mapv tangent results)
+                               (list kind attrs (mapv second ports) (list 'lambda (mapv first ports) (list 'region locals [dv]))))])
+                   [(list '= id (into (both (subvec results 0 n)) (both (subvec results n))) (list kind attributes reads f))])))
         equations (into [] (mapcat lift) body)
         ;; Transformation evidence from a prior optimizer belongs to its
         ;; original equations. Publish only facts justified by this pass.

@@ -19,9 +19,8 @@
            :values {'r0 array 'start scalar 'unused array 'u scalar 'v scalar 'z array}
            :equations {'step {:effects #{} :aliases {}}}}
           [(list '= 'step '[u v z]
-                 (list 'scan {:index 'i :extent n :order order :accumulators '[a b]
-                              :identities '[start 0.25] :dtypes [:double :double]}
-                       '[r0 r0] []
+                 (list 'scan {:axes [] :over [['i n]] :order order :identities '[start 0.25] :dtypes [:double :double]}
+                       '[[r0 [i]] [r0 [i]]]
                        '(lambda [a b x y]
                           (region [(let-value t :double (raster.numeric/* a x))]
                                   [(raster.numeric/+ t b) (raster.numeric/+ a y) t]))))]
@@ -69,19 +68,19 @@
     (is (< (abs (- (dot weights jvp) (dot direction pull))) 1e-10))))
 
 (deftest scan-validation
-  (let [[op facts [[eq id outs [scan attrs arrays captures f]]] outputs] (recurrence 3 :left)]
+  (let [[op facts [[eq id outs [scan attrs reads f]]] outputs] (recurrence 3 :left)]
     (doseq [bad [(assoc attrs :identities '[r0 0.5]) (assoc attrs :order :tree)
                  (assoc attrs :identities '[u 0.0]) (assoc attrs :identities '[unknown 0.0])]]
       (is (thrown? Exception
-                   (ir/validate! (list op facts [(list eq id outs (list scan bad arrays captures f))]
+                   (ir/validate! (list op facts [(list eq id outs (list scan bad reads f))]
                                        outputs)))))))
 
 (deftest exact-row-reuse
-  (let [[tag facts [[eq id results [kind attrs arrays captures [l params [region locals _]]]]] outputs]
+  (let [[tag facts [[eq id results [kind attrs reads [l params [region locals _]]]]] outputs]
         (recurrence 3 :left)
         source (list tag facts
                      [(list eq id results
-                            (list kind attrs arrays captures
+                            (list kind attrs reads
                                   (list l params (list region locals '[(raster.numeric/+ t b) a a]))))]
                      outputs)
         pull (r/vjp source)
@@ -94,9 +93,9 @@
            (dot dir (drop 4 (ir/interpret pull (into args seeds))))))))
 
 (deftest dead-nonlinear-carry
-  (let [[tag facts [m [_ id results [_ attrs arrays]]] _] (fixture/example 3)
+  (let [[tag facts [m [_ id results [_ attrs reads]]] _] (fixture/example 3)
         eq (list '= id results
-                 (list 'reduce attrs arrays []
+                 (list 'reduce attrs reads
                        '(lambda [a b x] (region [] [(raster.numeric/+ a x)
                                                     (raster.numeric/* b x)]))))
         p (list tag facts [m eq] '[total])
@@ -106,13 +105,12 @@
 
 (defn product-history [order expose-final? mapped?]
   (let [v (fixture/tensor [2]) s (fixture/tensor [])
-        inputs (if mapped? '[z] '[x])
+        reads (if mapped? '[[z [i]]] '[[x [i]]])
         factor (if mapped? 'x '(raster.numeric/* x x))
         body (list 'lambda '[t x] (list 'region [] [(list 'raster.numeric/* 't factor) 't]))
         eq (list '= 'step '[final y]
-                 (list 'scan {:index 'i :extent 2 :order order :accumulators '[t]
-                              :identities '[start] :dtypes [:double]} inputs [] body))
-        square '(= square [z] (map {:index i :extent 2} [x] []
+                 (list 'scan {:axes [] :over '[[i 2]] :order order :identities '[start] :dtypes [:double]} reads body))
+        square '(= square [z] (map {:axes [[i 2]]} [[x [i]]]
                                     (lambda [x] (region [] [(raster.numeric/* x x)]))))
         equations (if mapped? [square eq] [eq])]
     (list 'soac-program
@@ -139,9 +137,8 @@
            :values {'obs array 'rate scalar 'bias scalar 'total scalar 'ys array}
            :equations {'step {:effects #{} :aliases {}}}}
           [(list '= 'step '[total ys]
-                 (list 'scan {:index 'i :extent n :order order :accumulators '[a]
-                              :identities '[bias] :dtypes [:double]}
-                       '[obs] '[rate bias rate]
+                 (list 'scan {:axes [] :over [['i n]] :order order :identities '[bias] :dtypes [:double]}
+                       '[[obs [i]] [rate []] [bias []] [rate []]]
                        '(lambda [a x r b r2]
                           (region [(let-value u :double (raster.numeric/+ x b))]
                                   [(raster.numeric/+ (raster.numeric/* a r) u)
@@ -180,7 +177,7 @@
           p (list 'soac-program
                   {:inputs '[x scale] :values {'x a 'scale s 'y a} :effects #{}
                    :equations {'m {:effects #{} :aliases {}}}}
-                  [(list '= 'm '[y] (list 'map {:index 'i :extent n} '[x] '[scale]
+                  [(list '= 'm '[y] (list 'map {:axes [['i n]]} '[[x [i]] [scale []]]
                                           '(lambda [x s] (region [] [(raster.numeric/* x s)]))))]
                   '[y])
           d (r/vjp p {:wrt '[scale]})
@@ -193,8 +190,8 @@
           {:inputs '[theta group] :effects #{}
            :values {'theta a 'group (assoc b :dtype :long) 'rows b 'sums a}
            :equations (zipmap '[pick sum] (repeat {:effects #{} :aliases {}}))}
-          '[(= pick [rows] (gather {:groups 4} [theta group] []))
-            (= sum [sums] (scatter-add {:groups 4} [rows group] []))]
+          [(list '= 'pick '[rows] (list 'map {:axes [['i n]]} '[[theta [(at group [i])]]] '(lambda [u] (region [] [u]))))
+           (list '= 'sum '[sums] (list 'scatter-add {:axes [['i n]] :to '[(at group [i])]} '[[rows [i]]] '(lambda [u] (region [] [u]))))]
           '[rows sums])))
 
 (deftest indexed-linear-transpose
@@ -224,7 +221,7 @@
                   (assoc :inputs '[raw coef group]
                          :equations (zipmap '[scale pick] (repeat {:effects #{} :aliases {}}))))
         p (list tag facts
-                ['(= scale [theta] (map {:index i :extent 4} [raw coef] []
+                ['(= scale [theta] (map {:axes [[i 4]]} [[raw [i]] [coef [i]]]
                                         (lambda [a b] (region [] [(raster.numeric/* a b)]))))
                  pick]
                 '[rows])
@@ -277,9 +274,9 @@
                 {:inputs '[x] :effects #{}
                  :values (zipmap '[x y z] (repeat (fixture/tensor [])))
                  :equations (zipmap '[a b] (repeat {:effects #{} :aliases {}}))}
-                '[(= a [y] (scalar {:index i :extent 1} [x] []
+                '[(= a [y] (map {:axes []} [[x []]]
                                    (lambda [u] (region [] [(raster.numeric/+ u u)]))))
-                  (= b [z] (scalar {:index i :extent 1} [y] []
+                  (= b [z] (map {:axes []} [[y []]]
                                    (lambda [v] (region [] [(raster.numeric/* v v)]))))]
                 '[y y z])
         b (r/linearize p)]
@@ -315,14 +312,12 @@
 (defn- extremum
   "The greatest or least element of x, from `start` or a number."
   [{:keys [op order carry-first? initial]}]
-  (let [reduce? (= :left order)]
-    (list 'soac-program
-          {:inputs '[x start] :sizes '[n] :effects #{} :equations '{e {:effects #{} :aliases {}}}
-           :values {'x (fixture/tensor '[n]) 'start (fixture/tensor []) 'm (fixture/tensor [])}}
-          [(list '= 'e '[m] (list (if reduce? 'reduce 'scan)
-                                  {:index 'i :extent 'n :order order :accumulators '[a] :identities [initial] :dtypes [:double]}
-                                  '[x] [] (list 'lambda '[a u] (list 'region [] [(if carry-first? (list op 'a 'u) (list op 'u 'a))]))))]
-          '[m])))
+  (list 'soac-program
+        {:inputs '[x start] :sizes '[n] :effects #{} :equations '{e {:effects #{} :aliases {}}}
+         :values {'x (fixture/tensor '[n]) 'start (fixture/tensor []) 'm (fixture/tensor [])}}
+        [(list '= 'e '[m] (list 'reduce {:axes [] :over '[[i n]] :order order :identities [initial] :dtypes [:double]}
+                                '[[x [i]]] (list 'lambda '[a u] (list 'region [] [(if carry-first? (list op 'a 'u) (list op 'u 'a))]))))]
+        '[m]))
 
 (defn- origin
   "Where the fold has its result from: an index, or :start. A step takes its first
@@ -368,7 +363,7 @@
   ;; m * m * start for the greatest element m of x, from start.
   (let [[tag facts body] (extremum {:op 'raster.numeric/max :order :left :carry-first? true :initial 'start})
         p (list tag (-> facts (assoc-in [:values 'y] (fixture/tensor [])) (assoc-in [:equations 's] {:effects #{} :aliases {}}))
-                (conj body '(= s [y] (scalar {:index i :extent 1} [m start] []
+                (conj body '(= s [y] (map {:axes []} [[m []] [start []]]
                                              (lambda [m c] (region [(let-value t :double (raster.numeric/* m m))]
                                                                    [(raster.numeric/* t c)])))))
                 '[y])

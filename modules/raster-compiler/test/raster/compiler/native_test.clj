@@ -113,7 +113,7 @@
 (deftest a-size-is-checked-before-an-alias
   (let [value {:kind :tensor :dtype :double :shape [3] :effects #{} :representation {:kind :plain}}
         p (ir/place (list 'soac-program {:inputs '[x y] :effects #{} :equations '{e {:effects #{} :aliases {}}} :values (zipmap '[x y a] (repeat value))}
-                          '[(= e [a] (map {:index i :extent 3} [x y] [] (lambda [u v] (region [] [(raster.numeric/+ u v)]))))] '[a])
+                          '[(= e [a] (map {:axes [[i 3]]} [[x [i]] [y [i]]] (lambda [u v] (region [] [(raster.numeric/+ u v)]))))] '[a])
                     'a 'x)
         short (double-array 2) long (double-array 3)]
     (doseq [f (cond-> [(jvm/compile-program p)] @compiler? (conj (compiled p {})))]
@@ -168,7 +168,7 @@
     (when @compiler?
       (let [p (many 65) args (lt/arguments p 2 false)]
         (is (= (ir/interpret p args) (map vec (apply (compiled p {}) (lt/native p args))))))))
-  (let [total (program [['e '[s] 'reduce (fold :left '[c] [0.0]) '[x] [] '[c u] '[(+ c u)]]] '[s])]
+  (let [total (program [['e '[s] 'reduce (fold :left [0.0]) '[x] [] '[c u] '[(+ c u)]]] '[s])]
     (is (= :width (:declined (native/compile-program total {:permissions #{:reassociate} :cut {:width 1048576 :limit 1}}))))
     (doseq [cut [{:width 2 :limit 2 :rounds 1.5} {:width 0 :limit 1} {:width 4}]]
       (is (= :cut (:reason (refusal native/compile-program total {:permissions #{:reassociate} :cut cut})))))))

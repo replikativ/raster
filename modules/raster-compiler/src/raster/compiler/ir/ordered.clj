@@ -1,12 +1,32 @@
 (ns raster.compiler.ir.ordered
-  "FP32 and FP64 fragment of TypedSOAC. Pointwise regions and bidirectional scans.
-  Immutable tensors with explicit rank-zero captures, no alias promises or implicit effect roots.
-  The one effect is a declared write: a row placed in an input array (`:destinations`, `place`).
-  A region calls operations admitted by `raster.compiler.ir.scalar-op` at one carrier; only
-  `(convert {:from f :to t} x)` changes the carrier of a value.
-  A `:long` is a position. A region compares, chooses and carries it, and does no arithmetic on it.
-  A value of the representation `{:kind :index}` is the array 0, 1, 2, … of its shape. It is no
-  input, result or output, and has no storage: a loop that reads it reads the place it is at."
+  "Array programs (V2): equations over named axes, in FP32 and FP64.
+
+    (= id [results] (kind attrs [reads] (lambda [parameters] region)))
+
+  `:axes` of the attributes are mapped and `:over` is folded, each [[axis extent] …], the last axis fastest:
+
+    map          one row of results for each point of the axes
+    reduce       the fold of all points of `:over`, for each point of the axes
+    scan         the same over one axis, with a row for each of its points after the accumulators
+    scatter-add  adds each number to the place `:to` of zeros, in the order of the axes
+
+  A read is an element of a value with an index expression for each of its axes, or an index
+  expression alone, which is a position:
+
+    [x [i l]]           the element. It is proved that it exists
+    [x [(+ i 1)] 0.0]   a number instead of an element that does not exist
+    [x []]              a number
+    i                   the place on the axis i, a :long
+
+  An index expression is an axis, a size that no axis hides, an integer, (+ e…), (- a b), (* e…) with one factor that is no number,
+  or (at table [e…]), an element of a value of positions, which is checked when the equation is computed.
+  The parameters of a region are the accumulators and then the reads.
+
+  Values are immutable, without alias promises or implicit effect roots. The one effect is a declared
+  write: a row placed in an input array (`:destinations`, `place`). A region calls operations admitted by
+  `raster.compiler.ir.scalar-op` at one carrier; only `(convert {:from f :to t} x)` changes the
+  carrier of a value. A `:long` is a position. A region compares, chooses and carries it, and does no
+  arithmetic on it."
   (:require [pattern.nanopass.dialect :as dialect :refer [def-dialect]]
             [raster.compiler.ir.scalar-op :as scalar-op]))
 
@@ -48,8 +68,25 @@
   [{:keys [to]} x]
   (case to :double (double x) :float (unchecked-float x)))
 
+(defn index-expression? [e]
+  (or (integer? e) (symbol? e)
+      (and (seq? e)
+           (let [[op & args] e]
+             (case op
+               at (let [[table at & more] args] (and (symbol? table) (vector? at) (nil? more) (every? index-expression? at)))
+               (+ *) (and (seq args) (every? index-expression? args))
+               - (and (= 2 (count args)) (every? index-expression? args))
+               false)))))
+
+(defn read? [r]
+  (if (vector? r)
+    (let [[x at outside] r]
+      (and (<= 2 (count r) 3) (symbol? x) (vector? at) (every? index-expression? at)
+           (or (= 2 (count r)) (literal? outside))))
+    (index-expression? r)))
+
 (def-dialect OrderedSOAC
-  (terminals [sym symbol?] [m map?] [z literal?])
+  (terminals [sym symbol?] [m map?] [z literal?] [e read?])
   (Scalar [s :enforce]
           ?sym ?z
           (select ?s:flag ?s:yes ?s:no)
@@ -59,12 +96,10 @@
   (Region [r :enforce] (region [(?:* d)] [(?:+ s)]))
   (Lambda [l :enforce] (lambda [(?:* ?sym:parameter)] ?r))
   (Operation [o :enforce]
-             (gather ?m [?sym:data ?sym:indices] [])
-             (scatter-add ?m [?sym:data ?sym:indices] [])
-             (scalar ?m [(?:* ?sym:array)] [] ?l)
-             (scan ?m [(?:* ?sym:array)] [(?:* ?sym:capture)] ?l)
-             (map ?m [(?:* ?sym:array)] [(?:* ?sym:capture)] ?l)
-             (reduce ?m [(?:* ?sym:array)] [(?:* ?sym:capture)] ?l))
+             (map ?m [(?:* ?e:read)] ?l)
+             (reduce ?m [(?:* ?e:read)] ?l)
+             (scan ?m [(?:* ?e:read)] ?l)
+             (scatter-add ?m [(?:* ?e:read)] ?l))
   (Equation [q :enforce] (= ?sym [(?:+ ?sym:result)] ?o))
   (Program [p :enforce] (soac-program ?m [(?:* q)] [(?:* ?sym:output)]))
   (entry Program))
@@ -101,25 +136,95 @@
 (defn- tensor? [declared {:keys [kind dtype shape effects representation logical-layout] :as value}]
   (and (= :tensor kind) (vector? shape)
        (or (floating dtype) (= :long dtype))
-       (<= (count shape) 1) (every? #(dimension? declared %) shape)
+       (every? #(dimension? declared %) shape)
        (= #{} effects) (nil? logical-layout)
-       (or (= {:kind :plain} representation)
-           (and (= {:kind :index} representation) (= :long dtype) (= 1 (count shape))))
+       (= {:kind :plain} representation)
        (every? #(nil? (get value %)) [:memory-space :placement :sharding :ownership])
        (or (nil? (:attributes value)) (= {} (:attributes value)))))
 
-(defn index-value? [value] (= {:kind :index} (:representation value)))
+;; Index expressions
 
-(defn index-values
-  "Those of `values`, {name value}, that are positions of a loop."
-  [values]
-  (into {} (filter (comp index-value? val)) values))
+(defn tables
+  "The values that an index expression reads."
+  [e]
+  (cond (not (seq? e)) []
+        (= 'at (first e)) (cons (second e) (mapcat tables (nth e 2)))
+        :else (mapcat tables (rest e))))
+
+(defn map-index
+  "The index expression with `value` applied to the tables in it, and `other` to the axes and sizes."
+  [value other e]
+  (cond (symbol? e) (other e)
+        (integer? e) e
+        (= 'at (first e)) (let [[at x es] e] (list at (value x) (mapv (partial map-index value other) es)))
+        :else (cons (first e) (map (partial map-index value other) (rest e)))))
+
+(defn read-values
+  "The values that a read needs: what it reads, and tables."
+  [r]
+  (if (vector? r) (cons (first r) (mapcat tables (second r))) (tables r)))
+
+(defn- linear
+  "An index expression without tables as {name factor, 1 constant}, or nil."
+  [e]
+  (cond (integer? e) {1 e}
+        (symbol? e) {e 1}
+        :else (let [[op & args] e
+                    parts (when-not (= 'at op) (map linear args))
+                    scaled (fn [k m] (update-vals m #(* k %)))
+                    number (fn [m] (when (every? #{1} (keys m)) (get m 1 0)))]
+                (when (and (seq parts) (every? some? parts))
+                  (case op
+                    + (apply merge-with + parts)
+                    - (merge-with + (first parts) (scaled -1 (second parts)))
+                    * (reduce (fn [a b] (cond (nil? a) nil (number a) (scaled (number a) b) (number b) (scaled (number b) a))) parts))))))
+
+(defn- no-less
+  "Whether a linear expression over sizes is never negative, where those of `full` are 1 or more."
+  [form full]
+  (let [sizes (dissoc form 1)]
+    (and (every? (comp nat-int? val) sizes)
+         (<= 0 (reduce + (get form 1 0) (map (fn [[s k]] (if (full s) k 0)) sizes))))))
+
+(defn within?
+  "Whether an index expression without tables is a place on an axis of extent `d`
+  at every point of `axes`. At a point no axis is empty."
+  [axes e d]
+  (or (some (fn [[i n]] (and (= i e) (= n d))) axes)
+      (when-let [form (linear e)]
+        (let [extent (into {} axes)
+              full (set (filter symbol? (vals extent)))
+              ;; The least value of the expression times `sign`.
+              least (fn [sign]
+                      (reduce (fn [m [x k]]
+                                (let [k (* sign k)]
+                                  (merge-with + m (if-let [n (extent x)]
+                                                    (if (neg? k) (merge-with + {1 (- k)} (if (integer? n) {1 (* k n)} {n k})) {})
+                                                    {x k}))))
+                              {} form))]
+          (and (no-less (least 1) full)
+               (no-less (merge-with + (least -1) (if (integer? d) {1 (dec d)} {d 1 1 -1})) full))))))
+
+;; Equations
+
+(defn axes-of
+  "All axes of an equation, the last one fastest."
+  [{:keys [axes over]}]
+  (into (vec axes) over))
+
+(defn result-shapes
+  "The shapes of `k` results of a map or a fold."
+  [kind {:keys [axes over identities]} k]
+  (let [mapped (mapv second axes)]
+    (into (vec (repeat (if (= 'scan kind) (count identities) k) mapped))
+          (when (= 'scan kind) (repeat (- k (count identities)) (into mapped (map second) over))))))
+
+(defn read-dtype [values r] (if (vector? r) (:dtype (values (first r))) :long))
 
 (defn parameter-dtypes
-  "Carriers of a lambda's parameters: carries (the fold's :dtypes), then
-  elements and captures at the dtype of the operand each stands for."
-  [values [_ _ _ [_ attrs arrays captures]]]
-  (into (vec (:dtypes attrs)) (map (comp :dtype values)) (concat arrays captures)))
+  "Carriers of a lambda's parameters: those of the accumulators, then of the reads."
+  [values [_ _ _ [_ attrs reads]]]
+  (into (vec (:dtypes attrs)) (map (partial read-dtype values)) reads))
 
 (defn term-dtype
   "The carrier of a region term, given those of the names in it."
@@ -133,9 +238,9 @@
   "Every operand of an operation, both arms of a select and every literal
   have the carrier of the value they produce. A flag is an atom of any
   carrier, or a comparison of two terms of one."
-  [[_ params [_ locals results]] index in out id]
+  [[_ params [_ locals results]] in out id]
   (require! (and (= (count in) (count params)) (= (count out) (count results))
-                 (unique? (conj params index))) :arity id)
+                 (unique? params)) :arity id)
   (letfn [(check! [types x d]
             (cond (symbol? x) (do (require! (contains? types x) :unbound [id x])
                                   (require! (= d (types x)) :carrier [id x]))
@@ -164,7 +269,7 @@
                         (require! (and (floating d) (scalar-op/accepts? op d)) :operation-dtype [id op])
                         (doseq [a args] (check! types a d)))))))]
     (let [types (reduce (fn [types [_ name d expr]]
-                          (require! (and (not (types name)) (not= name index)) :shadow [id name])
+                          (require! (not (types name)) :shadow [id name])
                           (check! types expr d)
                           (assoc types name d))
                         (zipmap params in) locals)]
@@ -172,34 +277,46 @@
 
 (defn operands
   "All value references of a checked equation, including dynamic fold seeds."
-  [[_ _ _ [_ attrs arrays captures]]]
-  (concat arrays captures (filter symbol? (:identities attrs))))
+  [[_ _ _ [_ attrs reads]]]
+  (concat (mapcat read-values reads) (filter symbol? (:identities attrs)) (mapcat tables (:to attrs))))
 
 (defn differentiable-inputs [{:keys [inputs values]}]
   (filterv #(floating (:dtype (values %))) inputs))
 
-(defn indexed-op? [op] (boolean (#{'gather 'scatter-add} op)))
+(defn line
+  "The extent of an equation over one axis that reads elements at its place there, numbers and the
+  place itself, and :none for one over no axis that reads numbers. Else nil."
+  [[_ _ _ [kind attrs reads]]]
+  (let [[[i n] & more :as axes] (axes-of attrs)]
+    (when (and (not= 'scatter-add kind) (nil? more) (or (= 'map kind) (empty? (:axes attrs)))
+               (every? #(if (vector? %) (contains? #{[[]] [[i]]} (subvec % 1)) (= i %)) reads))
+      (if (seq axes) n :none))))
 
-(defn- check-indexed! [declared values bound [_ id results [kind attrs [x indices]]]]
-  (let [groups (:groups attrs)
-        rows (:shape (values indices))
-        [from to] (if (= 'gather kind) [[groups] rows] [rows [groups]])]
-    (require! (and (= #{:groups} (set (keys attrs))) (dimension? declared groups)
-                   (= 1 (count results)) (bound indices) (= :long (:dtype (values indices))) (= 1 (count rows))
-                   (bound x) (#{:float :double} (:dtype (values x)))
-                   (same-shape? from (:shape (values x))) (same-shape? to (:shape (values (first results)))))
-              :indexed id)
-    (require! (= (:dtype (values x)) (:dtype (values (first results)))) :carrier id)))
+(defn element?
+  "Whether a read of a `line` is that of an element."
+  [r]
+  (and (vector? r) (= 1 (count (second r)))))
+
+(defn rank-zero? "Whether a read is that of a number." [r] (and (vector? r) (= [] (second r))))
+
+(defn at-i
+  "The read of a `line` whose axis is called i."
+  [r]
+  (cond (not (vector? r)) 'i (element? r) [(first r) '[i]] :else r))
+
+(defn line-attrs
+  "The attributes of a `line` over the axis i, for a fold with its :order, :identities and :dtypes."
+  ([extent] {:axes (if (= :none extent) [] [['i extent]])})
+  ([extent fold] (assoc (select-keys fold [:order :identities :dtypes]) :axes [] :over [['i extent]])))
 
 (defn- check-destinations!
   "`:destinations` {result input}: the array row `result` of a `map` or
   `scan` equation is placed in the program input `input` of its dtype and
-  shape. An iteration of either reads only its own lane of each array
-  operand, before its stores. The old contents may be read by earlier
+  shape. The equation itself reads of that input only the element at the point
+  that it computes, before it stores. The old contents may be read by earlier
   equations and by the writer; the input is neither shared with another
   result nor a program output. Returns the declared writes per equation,
-  `#{[:write input]}`. Captures and seeds are rank zero, so neither can be
-  a destination."
+  `#{[:write input]}`."
   [{:keys [destinations inputs values]} body outputs]
   (letfn [(refuse! [ok rule at]
             (when-not ok
@@ -211,7 +328,7 @@
     (reduce-kv
      (fn [writes result input]
        (let [j (first (keep-indexed (fn [j [_ _ results]] (when (some #{result} results) j)) body))
-             [_ id results [kind attrs]] (when j (body j))
+             [_ id results [kind attrs reads]] (when j (body j))
              at [result input]
              {:keys [dtype shape]} (values result)]
          (refuse! (and j (#{'map 'scan} kind)
@@ -219,77 +336,95 @@
          (refuse! (some #{input} inputs) :input at)
          (refuse! (and (seq shape) (= dtype (:dtype (values input)))
                        (same-shape? shape (:shape (values input)))) :type at)
+         (refuse! (every? (fn [r] (or (= r [input (mapv first (axes-of attrs))]) (not-any? #{input} (read-values r)))) reads) :lane at)
          (refuse! (not-any? #{input} outputs) :output at)
          (refuse! (not-any? #(some #{input} (operands %)) (subvec body (inc j))) :later-read at)
          (update writes id (fnil conj #{}) [:write input])))
      {} (or destinations {}))))
 
-(defn- check-equation! [writes {:keys [values equations] :as facts} bound
-                         [_ id results [kind attrs arrays captures lambda] :as eq]]
-  (let [{:keys [index extent accumulators identities dtypes order]} attrs
+(defn- check-index!
+  "Every name of the expression is one of its scope, and every table has positions."
+  [{:keys [values sizes]} bound axes e id]
+  (let [scope (into (set sizes) (map first) axes)]
+    (letfn [(check [e]
+              (cond (symbol? e) (require! (scope e) :index [id e])
+                    (seq? e) (if (= 'at (first e))
+                               (let [[_ table at] e {:keys [dtype shape]} (values table)]
+                                 (require! (and (bound table) (= :long dtype) (= (count shape) (count at))) :index [id table])
+                                 (doseq [[e d] (map vector at shape)] (check e) (require! (or (seq (tables e)) (within? axes e d)) :range [id table])))
+                               (do (run! check (rest e))
+                                   (require! (or (not= '* (first e)) (seq (tables e)) (linear e)) :index [id e])))))]
+      (check e))))
+
+(defn- check-place!
+  "The expressions `at` are a place in a value of `shape`, by proof, by the check of a
+  table or because the read says what is outside."
+  [facts bound axes at shape outside? id x]
+  (require! (= (count at) (count shape)) :operand [id x])
+  (doseq [[e d] (map vector at shape)]
+    (check-index! facts bound axes e id)
+    (require! (or outside? (seq (tables e)) (within? axes e d)) :range [id x])))
+
+(defn- check-equation! [writes {:keys [values equations sizes] :as facts} bound
+                        [_ id results [kind attrs reads lambda] :as eq]]
+  (let [{:keys [axes over identities dtypes order to]} attrs
         fold? (#{'reduce 'scan} kind)
-        scalar? (= 'scalar kind)
-        n (if (and fold? (vector? accumulators)) (count accumulators) 0)
-        shape (if scalar? [] [extent])
-        declared (set (:sizes facts))
-        facts (equations id)
+        n (if (and fold? (vector? identities)) (count identities) 0)
+        declared (set sizes)
+        all (when (every? vector? [axes (or over [])]) (axes-of attrs))
+        {:keys [effects aliases]} (equations id)
         out (mapv (comp :dtype values) results)]
-    (require! (and (= (get writes id #{}) (:effects facts)) (= {} (:aliases facts))) :effect id)
+    (require! (and (= (get writes id #{}) effects) (= {} aliases)) :effect id)
     (require! (and (unique? results) (not-any? bound results) (every? some? out)) :duplicate id)
-    (if (indexed-op? kind)
-      (check-indexed! declared values bound eq)
-      (do
-        (require! (and (symbol? index) (dimension? declared extent)
-                       (every? #{:index :extent :attributes :accumulators :identities :dtypes :order}
-                               (keys attrs))
-                       (or (nil? (:attributes attrs))
-                           (= {:stable-array-captures [] :pointwise-storage-inputs []} (:attributes attrs))))
-                  :domain id)
-        (when scalar? (require! (= 1 extent) :domain id))
-        (if fold?
-          (require! (and (pos? n) (if (= 'reduce kind)
-                                    (and (= :left order) (= n (count results)))
-                                    (and (#{:left :right} order) (<= n (count results))))
-                         (vector? accumulators)
-                         (= accumulators (vec (take n (second lambda))))
-                         (vector? identities) (= n (count identities))
-                         (every? #(or (literal? %) (and (symbol? %) (bound %) (= [] (:shape (values %)))))
-                                 identities)
-                         (vector? dtypes) (= n (count dtypes))) :fold id)
-          (require! (every? #{:index :extent :attributes} (keys attrs)) :map id))
-        (require! (every? #(and (bound %) (same-shape? shape (:shape (values %)))) arrays) :operand id)
-        (require! (every? #(same-shape? (if (< % n) [] shape) (:shape (values (results %))))
-                          (range (count results))) :shape id)
-        (require! (every? #(and (bound %) (= [] (:shape (values %)))) captures) :capture id)
-        (when fold?
-          (require! (and (= dtypes (subvec out 0 n))
-                         (every? (fn [[d x]] (if (symbol? x) (= d (:dtype (values x))) (literal-of? d x)))
-                                 (map vector dtypes identities))) :carrier id))
-        (check-region! lambda index (parameter-dtypes values eq) out id)))
+    (require! (and (= (set (keys attrs)) (case kind map #{:axes} scatter-add #{:axes :to} #{:axes :over :identities :dtypes :order}))
+                   (vector? all)
+                   (every? #(and (vector? %) (= 2 (count %)) (symbol? (first %)) (dimension? declared (second %))) all)
+                   (unique? (map first all)))
+              :domain id)
+    (when fold?
+      (require! (and (pos? n) (#{:left :right} order) (vector? dtypes) (= n (count dtypes))
+                     (if (= 'scan kind) (and (= 1 (count over)) (< n (count results))) (= n (count results)))
+                     (every? #(or (literal? %) (and (symbol? %) (bound %) (= [] (:shape (values %))))) identities)) :fold id)
+      (require! (and (= dtypes (subvec out 0 n))
+                     (every? (fn [[d x]] (if (symbol? x) (= d (:dtype (values x))) (literal-of? d x)))
+                             (map vector dtypes identities))) :carrier id))
+    (doseq [r reads]
+      (if (vector? r)
+        (let [[x at outside] r]
+          (require! (bound x) :operand [id x])
+          (check-place! facts bound all at (:shape (values x)) (some? outside) id x)
+          (require! (or (nil? outside) (literal-of? (:dtype (values x)) outside)) :carrier [id x]))
+        (check-index! facts bound all r id)))
+    (if (= 'scatter-add kind)
+      (let [[y & more] results {:keys [dtype shape]} (values y)]
+        (require! (and (nil? more) (vector? to) (every? index-expression? to) (floating dtype)) :scatter id)
+        (check-place! facts bound all to shape false id y))
+      (require! (every? true? (map #(same-shape? %1 (:shape (values %2))) (result-shapes kind attrs (count results)) results)) :shape id))
+    (check-region! lambda (parameter-dtypes values eq) out id)
     (into bound results)))
 
 (defn- check-sizes!
   "Size parameters are fresh program-level names. One that no input shape
   mentions is free: the caller supplies it (see `free-sizes`). A region is a
-  scope of its own that reads no size, so its index, parameters and locals may
+  scope of its own that reads no size, so its parameters and locals may
   have the name of one."
   [{:keys [values equations inputs] :as facts} body]
   (let [sizes (get facts :sizes [])
         declared (if (coll? sizes) (set sizes) #{})
         dims (concat (mapcat #(when (sequential? (:shape %)) (:shape %)) (vals values))
-                     (mapcat (fn [[_ _ _ [_ attrs]]] [(:extent attrs) (:groups attrs)]) body))
+                     (mapcat (fn [[_ _ _ [_ attrs]]] (keep #(when (vector? %) (second %)) (axes-of attrs))) body))
         names (concat (keys values) (keys equations) inputs (map second body))]
     (require! (and (vector? sizes) (every? symbol? sizes) (unique? sizes)
                    (not-any? declared names)
                    (every? #(dimension? declared %) (filter symbol? dims))) :size :program)))
 
 (defn- names
-  "The names a program binds: inputs, sizes, equation ids, results, and
-  the index, parameters and locals of each lambda."
+  "The names a program binds: inputs, sizes, equation ids, results, axes, and
+  the parameters and locals of each lambda."
   [[_ {:keys [inputs sizes]} body]]
   (concat inputs (when (sequential? sizes) sizes)
-          (mapcat (fn [[_ id results [_ attrs _ _ [_ params [_ locals]]]]]
-                    (concat [id] results (when (contains? attrs :index) [(:index attrs)])
+          (mapcat (fn [[_ id results [_ {:keys [axes over]} _ [_ params [_ locals]]]]]
+                    (concat [id] results (filter symbol? (mapcat #(when (sequential? %) (map first (filter vector? %))) [axes over]))
                             params (map second locals)))
                   body)))
 
@@ -309,11 +444,9 @@
                    (unique? ids) (= (set ids) (set (keys equations)))) :facts :program)
     (let [writes (check-destinations! facts body outs)
           _ (require! (= (reduce into #{} (vals writes)) effects) :facts :program)
-          positions (keys (index-values values))
-          _ (require! (and (every? simple-symbol? positions) (not-any? (set positions) inputs)) :index :program)
-          bound (reduce (partial check-equation! writes facts) (into (set inputs) positions) body)]
+          bound (reduce (partial check-equation! writes facts) (set inputs) body)]
       (require! (= bound (set (keys values))) :values :program)
-      (require! (and (seq outs) (every? #(and (bound %) (not (index-value? (values %)))) outs)) :outputs :program))
+      (require! (and (seq outs) (every? bound outs)) :outputs :program))
     program))
 
 (defn place
@@ -334,9 +467,9 @@
   "Check numeric literals in executable positions of validated equations.
   A backend restriction can use this without constraining interpretation."
   [[_ _ body]]
-  (every? (fn [[_ _ _ [_ attrs _ _ lambda]]]
+  (every? (fn [[_ _ _ [_ attrs reads lambda]]]
             (every? #(or (not (real-literal? %)) (Double/isFinite %))
-                    (tree-seq sequential? seq [(:identities attrs) lambda])))
+                    (tree-seq sequential? seq [(:identities attrs) reads lambda])))
           body))
 
 (defn select-value [flag yes no] (if (zero? flag) no yes))
@@ -373,45 +506,118 @@
                         (zipmap params args) locals)]
         (mapv #(term env %) results)))))
 
-(defn- execute [algebra values env [_ _ results [kind attrs arrays captures lambda] :as eq]]
-  (let [{:keys [extent identities order]} attrs
+(defn- elements [shape] (reduce *' shape))
+
+(defn data
+  "The elements of an interpreter value in a vector, the last axis fastest."
+  [x]
+  (cond (map? x) (:data x) (vector? x) x :else [x]))
+
+(defn tensor
+  "The interpreter value of elements in this order: a number, a vector, or for
+  more axes {:shape :data}."
+  [shape xs]
+  (case (count shape) 0 (nth xs 0) 1 (vec xs) {:shape (vec shape) :data (vec xs)}))
+
+(defn- shape-of [x] (cond (map? x) (:shape x) (vector? x) [(count x)] :else []))
+
+(defn- place-in
+  "The place of the indices `at` among the elements of a value of `shape`, or nil outside."
+  [shape at]
+  (reduce (fn [p [d i]] (if (< -1 i d) (+ (* p d) i) (reduced nil))) 0 (map vector shape at)))
+
+(defn- indexer
+  "The function of a point that an index expression is. `slot` has the place of each axis in a point."
+  [shapes env slot e]
+  (cond (integer? e) (constantly e)
+        (symbol? e) (let [k (slot e)] (fn [p] (nth p k)))
+        :else
+        (let [[op & args] e]
+          (if (= 'at op)
+            (let [[table at] args at (mapv (partial indexer shapes env slot) at) shape (shapes table) xs (data (env table))]
+              (fn [p] (let [k (place-in shape (map #(% p) at))] (require! k :index table) (nth xs k))))
+            (let [fs (mapv (partial indexer shapes env slot) args) f ({'+ + '- - '* *} op)]
+              (fn [p] (reduce f (map #(% p) fs))))))))
+
+(defn- reader [shapes env slot r]
+  (if (vector? r)
+    (let [[x at outside] r shape (shapes x) xs (data (env x)) at (mapv (partial indexer shapes env slot) at)
+          tables (mapcat tables (second r))]
+      (fn [p]
+        (let [k (place-in shape (map #(% p) at))]
+          (cond k (nth xs k)
+                (some? outside) outside
+                :else (require! false :index (or (first tables) x))))))
+    (indexer shapes env slot r)))
+
+(defn- points
+  "The points of the axes in order, the last one fastest."
+  [axes]
+  (reduce (fn [ps [_ n]] (for [p ps i (range n)] (conj p i))) [[]] axes))
+
+(defn- execute [algebra values env [_ _ results [kind {:keys [axes over identities order to] :as attrs} reads lambda] :as eq]]
+  (let [shapes (update-vals values :shape)
+        slot (zipmap (map first (axes-of attrs)) (range))
         dtypes (parameter-dtypes values eq)
-        sources (mapv env arrays)
-        constants (mapv env captures)]
+        fetch (mapv (partial reader shapes env slot) reads)
+        row (fn [carry p] (region lambda dtypes (into carry (map #(% p)) fetch) algebra))
+        columns (fn [rows n] (mapv (fn [j] (mapv #(nth % j) rows)) (range n)))
+        k (count identities)
+        put (fn [env names columns] (into env (map (fn [x xs] [x (tensor (shapes x) xs)]) names columns)))
+        steps (points over)
+        steps (if (= :right order) (reverse steps) steps)
+        initial (mapv #(if (symbol? %) (env %) %) identities)]
     (case kind
-      (gather scatter-add)
-      (let [[data indices] sources
-            groups (:groups attrs)
-            dtype (:dtype (values (first results)))
-            zero ((get algebra :constant identity) (literal dtype 0))]
-        (require! (every? #(< -1 % groups) indices) :index (second arrays))
-        (assoc env (first results)
-               (if (= kind 'gather)
-                 (mapv data indices)
-                 (reduce-kv (fn [v i g] (update v g #((:apply algebra) scalar-op/accumulation [% (data i)] dtype)))
-                            (vec (repeat groups zero)) indices))))
-      scalar (into env (zipmap results (region lambda dtypes sources algebra)))
-      (let [initial (mapv #(if (symbol? %) (env %) %) identities)
-            k (count initial)
-            indices (if (= :right order) (range (dec extent) -1 -1) (range extent))
-            blank (vec (repeat extent nil))
-            step (fn [[carry rows] i]
-                   (let [args (into carry (map #(% i)) sources)
-                         row (region lambda dtypes (into args constants) algebra)]
-                     [(subvec row 0 k)
-                      (mapv #(assoc %1 i %2) rows (subvec row k))]))
-            [final rows] (reduce step [initial (vec (repeat (- (count results) k) blank))] indices)]
-        (into env (zipmap results (into (vec final) rows)))))))
+      map (put env results (columns (mapv (partial row []) (points axes)) (count results)))
+      scatter-add
+      (let [[y] results {:keys [dtype shape]} (values y)
+            zero ((get algebra :constant identity) (literal dtype 0))
+            at (mapv (partial indexer shapes env slot) to)]
+        (put env results
+             [(reduce (fn [xs p]
+                        (let [place (place-in shape (map #(% p) at))]
+                          (require! place :index (or (first (mapcat tables to)) y))
+                          (update xs place #((:apply algebra) scalar-op/accumulation [% (first (row [] p))] dtype))))
+                      (vec (repeat (elements shape) zero)) (points axes))]))
+      (let [runs (mapv (fn [p]
+                         (reduce (fn [[carry rows] q] (let [out (row carry (into p q))] [(subvec out 0 k) (conj rows (subvec out k))]))
+                                 [initial []] steps))
+                       (points axes))
+            rows (mapcat (fn [[_ rows]] (if (= :right order) (rseq rows) rows)) runs)]
+        (-> env
+            (put (take k results) (columns (map first runs) k))
+            (put (drop k results) (columns rows (- (count results) k))))))))
 
 (defn check-arguments!
   ([inputs shapes args] (check-arguments! :double inputs shapes args))
   ([dtype inputs shapes args]
-   (let [valid? (partial matches? dtype)]
-     (require! (and (= (count inputs) (count shapes) (count args))
-                    (every? (fn [[shape xs]]
-                              (if (empty? shape) (valid? xs)
-                                  (and (vector? xs) (= [(count xs)] shape) (every? valid? xs))))
-                            (map vector shapes args))) :arguments :program))))
+   (require! (and (= (count inputs) (count shapes) (count args))
+                  (every? (fn [[shape x]]
+                            (and (if (next shape) (map? x) (= (vector? x) (= 1 (count shape))))
+                                 (= shape (shape-of x)) (= (elements shape) (count (data x)))
+                                 (every? (partial matches? dtype) (data x))))
+                          (map vector shapes args))) :arguments :program)))
+
+(defn map-names
+  "The equation with `value` applied to the names of values in it, and `size` to those of sizes. An
+  axis that has the name of a size hides it in index expressions. So one is renamed if it would hide
+  a size that was another before."
+  [value size [q id results [kind {:keys [axes over] :as attrs} reads lambda]]]
+  (let [axis? (set (map first (concat axes over)))
+        index-names (fn index-names [e] (cond (symbol? e) [e] (integer? e) [] (= 'at (first e)) (mapcat index-names (nth e 2)) :else (mapcat index-names (rest e))))
+        sizes (into #{} (comp (mapcat index-names) (remove axis?) (map size)) (concat (mapcat #(if (vector? %) (second %) [%]) reads) (:to attrs)))
+        axis (reduce (fn [names i] (assoc names i (first (remove (some-fn sizes (set (vals names)) (disj axis? i)) (cons i (map #(symbol (str i "_" %)) (range)))))))
+                     {} axis?)
+        index (partial map-index value #(if (axis? %) (axis %) (size %)))
+        domain (partial mapv (fn [[i n]] [(axis i) (size n)]))]
+    (list q id (mapv value results)
+          (list kind
+                (cond-> (update attrs :axes domain)
+                  over (update :over domain)
+                  (:to attrs) (update :to (partial mapv index))
+                  (:identities attrs) (update :identities (partial mapv #(if (symbol? %) (value %) %))))
+                (mapv (fn [r] (if (vector? r) (let [[x at & outside] r] (into [(value x) (mapv index at)] outside)) (index r))) reads)
+                lambda))))
 
 (defn bind-sizes
   "Replace every size parameter by its non-negative integer in `binding`."
@@ -419,15 +625,12 @@
   (validate! program)
   (require! (and (map? binding) (= (set (keys binding)) (set (sizes program)))
                  (every? nat-int? (vals binding))) :size :program)
-  (let [dim #(get binding % %)
-        attrs (fn [a] (reduce #(if (contains? %1 %2) (update %1 %2 dim) %1) a [:extent :groups]))]
+  (let [dim #(get binding % %)]
     (validate!
      (list tag
            (-> facts (dissoc :sizes)
                (update :values update-vals #(update % :shape (partial mapv dim))))
-           (mapv (fn [[q id results [kind a & more]]]
-                   (list q id results (apply list kind (attrs a) more)))
-                 body)
+           (mapv (partial map-names identity dim) body)
            outputs))))
 
 (defn free-sizes
@@ -441,7 +644,7 @@
   one value, that is no index of a JVM array; else nil. Ask it of the program as
   given: a rewrite can remove the equation and with it the failure."
   [[_ {:keys [values]} body]]
-  (when-let [extent (->> (concat (map (fn [[_ _ _ [_ attrs]]] (:extent attrs)) body)
+  (when-let [extent (->> (concat (mapcat (fn [[_ _ _ [_ attrs]]] (map second (axes-of attrs))) body)
                                  (map #(reduce *' (filter integer? (:shape %))) (vals values)))
                          (some #(when (and (integer? %) (< Integer/MAX_VALUE %)) %)))]
     {:declined :extent :extent extent}))
@@ -457,12 +660,15 @@
      (require! (and (map? given) (every? declared (keys given)) (every? nat-int? (vals given)))
                :size :program)
      (let [binding (reduce (fn [binding [id arg]]
-                             (let [[d] (:shape (values id))]
-                               (if (declared d)
-                                 (do (require! (vector? arg) :arguments id)
-                                     (require! (= (count arg) (get binding d (count arg))) :size d)
-                                     (assoc binding d (count arg)))
-                                 binding)))
+                             (let [shape (:shape (values id)) found (shape-of arg)]
+                               (if-not (some declared shape)
+                                 binding
+                                 (do (require! (= (count shape) (count found)) :arguments id)
+                                     (reduce (fn [binding [d n]]
+                                               (if (declared d)
+                                                 (do (require! (= n (get binding d n)) :size d) (assoc binding d n))
+                                                 binding))
+                                             binding (map vector shape found))))))
                            given (map vector inputs args))]
        (doseq [d (sizes program)] (require! (contains? binding d) :size d))
        binding))))
@@ -473,15 +679,13 @@
   [[_ {:keys [inputs values]} :as program] args]
   (let [sizes (infer-sizes program args)]
     (doseq [[id arg] (map vector inputs args)
-            :let [{:keys [dtype shape]} (values id) shape (mapv #(get sizes % %) shape)]]
-      (if (= dtype :long)
-        (require! (if (empty? shape) (int? arg) (and (vector? arg) (= shape [(count arg)]) (every? int? arg))) :index id)
-        (check-arguments! dtype [id] [shape] [arg])))
+            :let [{:keys [dtype shape]} (values id)]]
+      (check-arguments! dtype [id] [(mapv #(get sizes % %) shape)] [arg]))
     sizes))
 
 (defn interpret
-  "Arrays are vectors. Scans emit final scalars and rows at original indices.
-  A symbolic program is bound to the argument lengths first."
+  "The outputs for interpreter values (`tensor`). A symbolic program is bound to
+  the shapes of the arguments first."
   ([program args] (interpret program args nil))
   ([program args algebra]
    (let [program (validate! program)
@@ -489,6 +693,6 @@
          [_ {:keys [inputs values]} body outputs] (if (concrete? program) program (bind-sizes program sizes))
          algebra (or algebra {:apply (fn [op args dtype] (scalar-op/apply-op op dtype args))})]
      (mapv (reduce (partial execute algebra values)
-                   (into (update-vals (index-values values) #(vec (range (first (:shape %))))) (zipmap inputs args))
+                   (zipmap inputs args)
                    body)
            outputs))))

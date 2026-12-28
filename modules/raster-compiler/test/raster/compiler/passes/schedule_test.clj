@@ -35,10 +35,10 @@
   (let [pick (fn [xs] (nth xs (.nextInt r (count xs))))]
     (update (vec p) 2
             (partial mapv
-                     (fn [[_ id results [kind attrs arrays captures [_ params [_ locals outs]]] :as eq]]
+                     (fn [[_ id results [kind attrs reads [_ params [_ locals outs]]] :as eq]]
                        (if (or (not ('#{scan reduce} kind)) (< (.nextDouble r) 0.1))
                          eq
-                         (let [k (count (:accumulators attrs)) others (subvec params k)
+                         (let [k (count (:identities attrs)) others (subvec params k)
                                free (fn [] (walk/postwalk #(if (some #{%} (take k params)) (pick others) %) (pick outs)))
                                shape (fn [c]
                                        (let [step (fn [] (if (.nextBoolean r) (list 'raster.numeric/+ c (free)) (list 'raster.numeric/* (free) c)))
@@ -48,7 +48,7 @@
                                outs (into (mapv shape (take k params))
                                           (map (fn [_] (if (.nextBoolean r) (free) (list 'raster.numeric/- (pick (vec (take k params))) (free)))))
                                           (drop k outs))]
-                           (list '= id results (list kind attrs arrays captures
+                           (list '= id results (list kind attrs reads
                                                      (list 'lambda params (list 'region locals outs)))))))))))
 
 (defn random-programs [seed]
@@ -69,7 +69,7 @@
     (list 'soac-program
           {:inputs '[x] :sizes '[n] :effects #{} :equations '{e {:effects #{} :aliases {}}}
            :values (zipmap (conj ys 'x) (repeat {:kind :tensor :dtype dtype :shape '[n] :effects #{} :representation {:kind :plain}}))}
-          [(list '= 'e ys (list 'map (over 'n) '[x] [] (list 'lambda '[u] (list 'region [] terms))))]
+          [(list '= 'e ys (list 'map '{:axes [[i n]]} '[[x [i]]] (list 'lambda '[u] (list 'region [] terms))))]
           ys)))
 
 (defn library-algebra
@@ -82,7 +82,7 @@
                           value {:kind :tensor :dtype dtype :shape [] :effects #{} :representation {:kind :plain}}]
                       (load (list 'soac-program {:inputs xs :effects #{} :values (zipmap (conj xs 'y) (repeat value))
                                                  :equations '{e {:effects #{} :aliases {}}}}
-                                  [(list '= 'e '[y] (list 'scalar {:index 'i :extent 1} xs []
+                                  [(list '= 'e '[y] (list 'map {:axes []} (mapv #(vector % []) xs)
                                                           (list 'lambda xs (list 'region [] [(apply list op xs)]))))]
                                   '[y])))))
         known (atom {})
@@ -126,14 +126,14 @@
     {:operations (one '(raster.math/sqrt u) '(raster.numeric/min u v) '(raster.numeric/max u v) '(raster.numeric/abs u)
                       '(raster.math/copysign u v) '(raster.math/floor u) '(raster.math/sin u) '(raster.math/pow u v))
      ;; Every next carry is computed from the old ones.
-     :exchange (program [['e '[s t] 'reduce (fold :left '[a b] '[1.0 start]) '[x] [] '[a b u] '[b a]]] '[s t])
-     :exchange-scan (program [['e '[s t w] 'scan (fold :right '[a b] '[1.0 start]) '[x] [] '[a b u] '[(+ b u) a (- a b)]]] '[s t w])
+     :exchange (program [['e '[s t] 'reduce (fold :left '[1.0 start]) '[x] [] '[a b u] '[b a]]] '[s t])
+     :exchange-scan (program [['e '[s t w] 'scan (fold :right '[1.0 start]) '[x] [] '[a b u] '[(+ b u) a (- a b)]]] '[s t w])
      :literals (one ##Inf ##-Inf ##NaN -0.0 '(- u ##Inf) '(* u 4.9e-324))
      ;; The names of the pass and of the program are two sets.
-     :names (program [['e '[s] 'reduce (fold :left '[c] [0.0]) '[x] [] '[c e0] '[(raster.numeric/max c (+ (* e0 e0) e0))]]] '[s])
+     :names (program [['e '[s] 'reduce (fold :left [0.0]) '[x] [] '[c e0] '[(raster.numeric/max c (+ (* e0 e0) e0))]]] '[s])
      :inputs-only (program [] '[x start start y])
      :placed (ir/place (program [['e '[a] 'map (over 'n) '[x] [] '[u] '[(+ u u)]]
-                                 ['f '[b s] 'scan (fold :left '[c] [0.0]) '[a y] [] '[c u v] '[(raster.numeric/max c u) (- c v)]]]
+                                 ['f '[b s] 'scan (fold :left [0.0]) '[a y] [] '[c u v] '[(raster.numeric/max c u) (- c v)]]]
                                 '[b a a]) 'a 'x)}))
 
 (def ^:private prime 65521)
@@ -166,7 +166,7 @@
 (deftest what-the-interpreter-admits
   (let [p (list 'soac-program {:inputs '[x] :effects #{} :equations '{e {:effects #{} :aliases {}}}
                                :values (zipmap '[x y] (repeat {:kind :tensor :dtype :double :shape [2] :effects #{} :representation {:kind :plain}}))}
-                '[(= e [y] (map {:index i :extent 2} [x] [] (lambda [u] (region [] [u]))))] '[y])]
+                '[(= e [y] (map {:axes [[i 2]]} [[x [i]]] (lambda [u] (region [] [u]))))] '[y])]
     (doseq [[x reason] [[[1.0 2.0] nil] [[1.0 2.0 3.0] :arguments] [[1 2] :arguments] [1.0 :arguments]]
             f [#(ir/interpret p [x]) #(schedule/interpret (schedule/schedule p #{}) [x] {:width 2 :limit 2} nil)]]
       (is (= reason (try (f) nil (catch clojure.lang.ExceptionInfo e (:declined (ex-data e))))) (pr-str x)))))
@@ -192,7 +192,7 @@
   "The decision for a fold of x over the carry c, whose next value is `term`."
   ([term] (decision term #{}))
   ([term permitted]
-   (let [p (program [['e '[s] 'reduce (fold :left '[c] [0.5]) '[x y] [] '[c u v] [term]]] '[s])
+   (let [p (program [['e '[s] 'reduce (fold :left [0.5]) '[x y] [] '[c u v] [term]]] '[s])
          s (schedule/schedule p permitted)]
      (doseq [k [0 1 2 9 30] cut cuts] (is (same-in-field? p permitted k cut) (pr-str term k cut)))
      (let [[{:keys [launches reason]}] (:decisions s)] (or reason launches)))))

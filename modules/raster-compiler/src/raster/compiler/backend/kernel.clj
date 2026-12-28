@@ -127,14 +127,14 @@
 (defn- parameters
   "The parameters of a launch in order: a buffer once per storage, then scalar
   inputs by value, then what the caller computes from the size."
-  [{:keys [program values]} {:keys [kind arrays captures rows finals slots starts identities]}]
+  [{:keys [program values]} {:keys [kind reads rows finals slots starts identities]}]
   (let [[_ {:keys [inputs destinations] facts :values}] program
         by-value? #(and (some #{%} inputs) (empty? (:shape (facts %))))
-        scalars (filter symbol? (concat captures identities))
+        scalars (concat (map first (filter ir/rank-zero? reads)) (filter symbol? identities))
         place #(get destinations % %)
         [slots-read slots-written starts-read starts-written]
         (case kind :blocks [[] slots [] []] :combine [slots [] [] starts] :rows [[] [] starts []] [[] [] [] []])
-        reads (concat (map place (remove (comp ir/index-value? values) arrays)) (remove by-value? scalars) slots-read starts-read)
+        reads (concat (map (comp place first) (filter ir/element? reads)) (remove by-value? scalars) slots-read starts-read)
         writes (concat finals (map place rows) slots-written starts-written)
         read? (set reads) written? (set writes)]
     (vec (concat
@@ -148,7 +148,7 @@
 
 (defn- body
   [{:keys [program values]} width dialect parameters
-   {:keys [kind order arrays captures step rows finals identities dtypes slots starts carries strided?] f :region}]
+   {:keys [kind order reads step rows finals identities dtypes slots starts carries strided?] f :region}]
   (let [{:keys [lines line bind] :as w} (writer)
         {:keys [group item shared barrier]} dialect
         {:keys [destinations]} (second program)
@@ -156,12 +156,12 @@
         at (fn [x i] (let [{:keys [c-name kind]} (c-name (get destinations x x))]
                        (if (= :scalar kind) c-name (str c-name "[" i "]"))))
         scalar #(if (symbol? %) (at % 0) (literal dialect %))
-        types (mapv (comp :dtype values) (concat arrays captures))
+        types (mapv (partial ir/read-dtype values) reads)
         index (fn [p] (if (= :right order) (str "n - 1 - (" p ")") p))
         open (fn [& xs] (apply line (concat xs [" {"]))) close #(line "}")
         emit (partial emit-region dialect w)
         ;; The operands of the element i.
-        operands (fn [] (into (mapv #(bind (:dtype (values %)) (if (ir/index-value? (values %)) "i" (at % "i"))) arrays) (map scalar) captures))
+        operands (fn [] (mapv (fn [r d] (if (ir/rank-zero? r) (scalar (first r)) (bind d (if (vector? r) (at (first r) "i") "i")))) reads types))
         store (fn [names xs i] (doseq [[x v] (map vector names xs)] (line (at x i) " = " v ";")))
         define (fn [prefix dtypes xs] (mapv (fn [j d x] (let [v (str prefix j)] (line (name d) " " v " = " x ";") v)) (range) dtypes xs))
         ;; All at once: an x may be the old value of another name.

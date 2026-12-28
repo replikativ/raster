@@ -11,8 +11,6 @@
             [raster.compiler.passes.reverse-test :as rt]
             [raster.compiler.passes.fusion :as fusion]
             [raster.compiler.passes.fusion-test :as st]
-            [raster.compiler.passes.workgroup :as wg]
-            [raster.compiler.passes.workgroup-test :as wt]
             [raster.compiler.storage :as storage]))
 
 (def ^:private n 13)
@@ -22,11 +20,10 @@
   position of a concrete program."
   ([p] (abstract p n 'n))
   ([[tag facts body outs] from sym]
-   (let [dim #(if (= from %) sym %)
-         attrs (fn [a] (reduce #(if (contains? %1 %2) (update %1 %2 dim) %1) a [:extent :groups]))]
+   (let [dim #(if (= from %) sym %)]
      (list tag
            (-> facts (assoc :sizes [sym]) (update :values update-vals #(update % :shape (partial mapv dim))))
-           (mapv (fn [[q id rs [k a & more]]] (list q id rs (apply list k (attrs a) more))) body)
+           (mapv (partial ir/map-names identity dim) body)
            outs))))
 
 (defn- reason [thunk]
@@ -44,7 +41,6 @@
    :chain-right #(#'st/chain % :right :right 'start '[b a])
    :chain-reduce #(#'st/chain % :left :reduce 0.5 '[b])
    :product cpt/product
-   :prefix #(wt/prefix % :right)
    :mixed c/mixed})
 
 (def bindings [0 1 2 3 7])
@@ -73,7 +69,7 @@
         p (list 'soac-program
                 {:inputs '[c] :effects #{} :sizes '[m]
                  :values {'c s 'y v} :equations {'e {:effects #{} :aliases {}}}}
-                '[(= e [y] (map {:index i :extent m} [] [c]
+                '[(= e [y] (map {:axes [[i m]]} [[c []]]
                                 (lambda [c] (region [] [c]))))]
                 '[y])]
     (is (= '[m] (ir/free-sizes p)))
@@ -84,20 +80,19 @@
     (is (= [[2.0 2.0 2.0]] (ir/interpret (ir/bind-sizes p {'m 3}) [2.0]))))
   ;; Operands of one map with different size parameters.
   (let [[tag facts body outs] (abstract (o/quotients :double n))]
-    (is (= :operand (:declined (reason #(ir/validate!
+    (is (= :range (:declined (reason #(ir/validate!
                                          (list tag (-> facts (assoc :sizes '[n k])
                                                        (assoc-in [:values 'y :shape] '[k]))
                                                body outs)))))))
-  ;; Indexed operations: :groups must equal the indexed extent.
+  ;; What a table gives has the extent of the axis it is a place on, and a result that of its axes.
   (let [[tag facts body outs] (abstract (abstract (#'rt/indexed-program 5) 4 'g) 5 'n)
         facts (assoc facts :sizes '[g n])
-        groups (fn [i g]
-                 (update (vec body) i (fn [[q id rs op]]
-                                        (list q id rs (apply list (assoc-in (vec op) [1 :groups] g))))))]
+        over (fn [i n]
+               (update (vec body) i (fn [[q id rs op]]
+                                      (list q id rs (apply list (assoc-in (vec op) [1 :axes] [['i n]]))))))]
     (is (ir/validate! (list tag facts body outs)))
-    (doseq [i [0 1]]
-      (is (= :indexed (:declined (reason #(ir/validate! (list tag facts (groups i 'n) outs))))))
-      (is (= :indexed (:declined (reason #(ir/validate! (list tag facts (groups i 4) outs)))))))))
+    (doseq [[i n expected] [[0 'g :range] [0 5 :range] [1 'g :range] [1 5 :range]]]
+      (is (= expected (:declined (reason #(ir/validate! (list tag facts (over i n) outs)))))))))
 
 (deftest binding-and-inference
   (let [s (abstract (o/quotients :double n))]
@@ -161,9 +156,8 @@
                     {:inputs '[x] :effects #{} :values {'x (o/tensor [m]) 'total (o/tensor [])}
                      :equations {'e {:effects #{} :aliases {}}}}
                     [(list '= 'e '[total]
-                           (list 'reduce {:index 'i :extent m :order :left :identities [0.0]
-                                          :dtypes [:double] :accumulators '[a]}
-                                 '[x] [] '(lambda [a x] (region [] [(raster.numeric/+ a x)]))))]
+                           (list 'reduce {:axes [] :over [['i m]] :order :left :identities [0.0] :dtypes [:double]}
+                                 '[[x [i]]] '(lambda [a x] (region [] [(raster.numeric/+ a x)]))))]
                     '[total]))]
     (is (= ['n] (ir/sizes (r/vjp (abstract (sum n))))))
     (is (empty? (:borrowed (r/linearize (sum 3)))))
@@ -181,12 +175,6 @@
     (doseq [k [1 7 65]]
       (is (= (cp/plan (r/vjp (cpt/product k)) 4096) (cp/plan (ir/bind-sizes s {'n k}) 4096)))
       (is (= (cp/regions (r/vjp (cpt/product k))) (cp/regions (ir/bind-sizes s {'n k}))))))
-  (let [s (abstract (wt/prefix n :left))]
-    (is (= :symbolic-extent (:declined (reason #(wg/plan s :reassociate 4)))))
-    (is (= :symbolic-extent (:declined (reason #(wg/candidates s :reassociate {:max-work-group-size 64} 1 4096)))))
-    (doseq [k [0 5 33]]
-      (is (= (wg/multi-group-plan (wt/prefix k :left) :reassociate 4)
-             (wg/multi-group-plan (ir/bind-sizes s {'n k}) :reassociate 4)))))
   ;; Storage plans read element counts, never a size parameter.
   (let [args [[] [0] [1] [0] [2 3]] roots [4 3] material [1 3 4]
         sizes '[4 n 4 n 4]

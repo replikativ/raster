@@ -279,7 +279,7 @@
       (do (vswap! state #(-> % (update :checks into (:checks step)) (update :selected into (:selected step))))
           operand)
       (do (append state step {out (tensor dtype [])}
-                  (list '= (symbol (str "e" i)) [out] (list 'scalar {:index 'i :extent 1} ports [] lambda)))
+                  (list '= (symbol (str "e" i)) [out] (list 'map {:axes []} (mapv (fn [x] [x []]) ports) lambda)))
           ;; Over numbers alone it is a number, that of the interpreter.
           (when (every? some? known)
             (vswap! state assoc-in [:literals out]
@@ -388,11 +388,11 @@
         row (symbol (str "row" i))
         final (symbol (str "end" i))
         results (case kind :map [row] :reduce [final] :scan [final row])
-        attrs (cond-> {:index 'i :extent extent}
-                carry (assoc :identities [init] :accumulators [(first (second lambda))] :order :left :dtypes [dtype]))]
+        attrs (if carry (ir/line-attrs extent {:identities [init] :order :left :dtypes [dtype]}) (ir/line-attrs extent))
+        reads (into (mapv (fn [x] [x '[i]]) ports) (map (fn [x] [x []])) scalars)]
     (vswap! state assoc :same same)
     (append state step (zipmap results (map #(tensor dtype %) (case kind :map [[extent]] :reduce [[]] :scan [[] [extent]])))
-            (list '= (symbol (str "e" i)) results (list (symbol (name kind)) attrs ports scalars lambda)))
+            (list '= (symbol (str "e" i)) results (list (symbol (name kind)) attrs reads lambda)))
     (peek results)))
 
 ;; ================================================================
@@ -433,9 +433,7 @@
         values (update-vals values #(update % :shape (partial mapv r)))]
     {:sizes (vec (distinct (mapcat #(:shape (values %)) inputs)))
      :values values
-     :equations (mapv (fn [[q id results [kind attrs & more]]]
-                        (list q id results (apply list kind (update attrs :extent r) more)))
-                      equations)}))
+     :equations (mapv (partial ir/map-names identity r) equations)}))
 
 (defn- stage* [source]
   (let [{:keys [tags return-tag program params body check]} (method source)

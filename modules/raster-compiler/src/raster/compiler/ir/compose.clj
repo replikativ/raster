@@ -26,7 +26,7 @@
   (let [{:keys [shape dtype]} (get-in facts [:values input])]
     (decline! (and (some #{input} (:inputs facts)) (= [] shape)) :input {:input input})
     (let [id (get (fresh (used program) '[fixed]) 'fixed)
-          equation (list '= id [input] (list 'scalar {:index 'i :extent 1} [] []
+          equation (list '= id [input] (list 'map {:axes []} []
                                              (list 'lambda [] (list 'region [] [(ir/literal dtype x)]))))]
       (ir/validate!
        (list tag (-> facts
@@ -72,15 +72,8 @@
                         [a (rename b)]))
          dim #(if (contains? sizes %) (root same %) %)
          shaped (fn [values] (update-vals values #(update % :shape (partial mapv dim))))
-         extents (fn [attrs] (reduce #(if (contains? %1 %2) (update %1 %2 dim) %1) attrs [:extent :groups]))
-         resized (fn [[eq id results [kind attrs & more]]]
-                   (list eq id results (list* kind (extents attrs) more)))
-         ;; Parameters and locals of a lambda are names of its own scope.
-         moved (fn [[eq id results [kind attrs arrays captures & lambda]]]
-                 (list eq (rename id) (mapv rename results)
-                       (list* kind (cond-> (reduce #(if (contains? %1 %2) (update %1 %2 rename) %1) attrs [:extent :groups])
-                                     (:identities attrs) (update :identities (partial mapv rename)))
-                              (mapv rename arrays) (mapv rename captures) lambda)))
+         resized (partial ir/map-names identity dim)
+         moved (fn [eq] (let [[tag id & more] (ir/map-names rename rename eq)] (list* tag (rename id) more)))
          values (merge (update-keys (update-vals (:values qf) #(update % :shape (partial mapv rename))) rename)
                        (:values pf))
          body (mapv resized (into pbody (map moved) qbody))

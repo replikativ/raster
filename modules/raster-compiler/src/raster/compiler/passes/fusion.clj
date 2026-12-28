@@ -14,23 +14,26 @@
   with a map or a scan. A group of maps has no order until an ordered
   member joins. Initial carries must be available before the loop starts,
   including when the domain is empty. A consumer that writes an input
-  does not move above a group that reads the input's old contents."
+  does not move above a group that reads the input's old contents. Only
+  equations over one axis that read at their place (`ir/line`) are composed."
   [body destinations]
   (reduce-kv
-   (fn [{:keys [owners orders] :as plan} i [_ id results [kind attrs arrays captures]]]
-     (let [source (reduce max -1 (keep owners arrays))
-           [_ _ _ [producer domain]] (get body source)
+   (fn [{:keys [owners orders] :as plan} i [_ id results [_ attrs reads] :as eq]]
+     (let [latest #(reduce max -1 (keep owners %))
+           source (latest (mapcat ir/read-values (remove ir/rank-zero? reads)))
+           [_ _ _ [producer] :as from] (get body source)
            order (get orders source)
            written (set (keep destinations results))
            overtaken? (fn [j] (let [[_ _ ids :as eq] (body j)]
                                 (and (< source (owners (first ids))) (some written (ir/operands eq)))))
            reason (cond
-                    (not (#{'map 'scan} producer)) :no-producer
-                    (not (#{'map 'scan 'reduce} kind)) :consumer
-                    (not (ir/same-dimension? (:extent attrs) (:extent domain))) :extent
+                    (or (nil? from) (not (#{'map 'scan} producer)) (= :none (ir/line from))) :no-producer
+                    (= :none (ir/line eq)) :consumer
+                    (not (and (ir/line eq) (ir/line from))) :index-map
+                    (not (ir/same-dimension? (ir/line eq) (ir/line from))) :extent
                     (and order (:order attrs) (not= (:order attrs) order)) :direction
                     (some #(>= (get owners % -1) source) (:identities attrs)) :initial-state
-                    (some #(>= (get owners % -1) source) captures) :capture
+                    (>= (latest (map first (filter ir/rank-zero? reads))) source) :capture
                     (some overtaken? (range (inc source) i)) :destination
                     :else :compose)
            anchor (if (= :compose reason) source i)]
@@ -44,9 +47,9 @@
 (defn- boundary
   "Outputs, placed rows and values read outside their group stay arrays."
   [body outputs owners destinations]
-  (reduce (fn [visible [_ _ results [_ _ arrays]]]
+  (reduce (fn [visible [_ _ results :as eq]]
             (let [anchor (owners (first results))]
-              (into visible (remove #(= anchor (owners %))) arrays)))
+              (into visible (remove #(= anchor (owners %))) (ir/operands eq))))
           (into (set outputs) (keys destinations)) body))
 
 (defn- compose
@@ -54,17 +57,14 @@
   names. All transition results read the incoming tuple. Row uses refer
   to the producer's computed expression, never to its next iteration.
   The kind follows from the result: no carries, a map; carries and no
-  visible row, a reduce (only a left one, as the validator admits);
-  otherwise a scan. Nil when nothing of the group is visible."
+  visible row, a reduce; otherwise a scan. Nil when nothing of the group is visible."
   [values members visible order]
-  (let [[_ id _ [_ domain]] (first members)
-        results (mapcat #(nth % 2) members)
-        internal (set results)
-        arrays (vec (distinct (remove internal (mapcat #(nth (last %) 2) members))))
-        captures (vec (distinct (mapcat #(nth (last %) 3) members)))
-        ports (into arrays captures)
+  (let [[_ id] (first members)
+        internal (set (mapcat #(nth % 2) members))
+        reads-of (fn [[_ _ _ [_ _ reads]]] (map ir/at-i reads))
+        reads (vec (distinct (remove #(and (vector? %) (internal (first %))) (mapcat reads-of members))))
         fresh (let [n (volatile! -1)] (fn [] (symbol (str "s" (vswap! n inc)))))
-        params (mapv (fn [_] (fresh)) ports)
+        params (mapv (fn [_] (fresh)) reads)
         locals (volatile! [])
         bind (fn [dtype op & args]
                (let [x (fresh)]
@@ -74,28 +74,28 @@
                  :compare (fn [op args _] (apply list op args))
                  :convert (fn [attrs x] (bind (:to attrs) 'convert attrs x))
                  :apply (fn [op args dtype] (apply bind dtype op args))}
-        step (fn [state [_ _ ids [_ attrs inputs scalars lambda] :as member]]
+        step (fn [state [_ _ ids [_ attrs _ lambda] :as member]]
                (let [init (:identities attrs)
                      k (count init)
                      carries (mapv (fn [_] (fresh)) init)
-                     args (into carries (map (:env state)) (into inputs scalars))
+                     args (into carries (map (:env state)) (reads-of member))
                      row (ir/region lambda (ir/parameter-dtypes values member) args algebra)]
                  (-> state
-                     (update :env into (zipmap ids row))
+                     (update :env into (map (fn [x v] [[x '[i]] v]) ids row))
                      (update :initial into init)
                      (update :dtypes into (:dtypes attrs))
                      (update :accs into carries)
                      (update :final into (take k ids))
                      (update :rows into (filter visible) (drop k ids)))))
         {:keys [env initial dtypes accs final rows]}
-        (reduce step {:env (zipmap ports params) :initial [] :dtypes [] :accs [] :final [] :rows []} members)
+        (reduce step {:env (zipmap reads params) :initial [] :dtypes [] :accs [] :final [] :rows []} members)
         ids (into final rows)
-        kind (cond (empty? accs) 'map (and (empty? rows) (= :left order)) 'reduce :else 'scan)
-        attrs (cond-> {:index 'i :extent (:extent domain)}
-                (seq accs) (assoc :order order :accumulators accs :identities initial :dtypes dtypes))
-        lambda (list 'lambda (into accs params) (list 'region @locals (mapv env ids)))]
+        kind (cond (empty? accs) 'map (empty? rows) 'reduce :else 'scan)
+        extent (ir/line (first members))
+        attrs (if (seq accs) (ir/line-attrs extent {:order order :identities initial :dtypes dtypes}) (ir/line-attrs extent))
+        lambda (list 'lambda (into accs params) (list 'region @locals (mapv #(env [% '[i]]) ids)))]
     (when (seq ids)
-      (list '= id ids (list kind attrs arrays captures lambda)))))
+      (list '= id ids (list kind attrs reads lambda)))))
 
 (defn- rewrite [[tag facts body outputs :as program] {:keys [owners orders groups decisions]}]
   (let [destinations (get facts :destinations {})
@@ -107,7 +107,7 @@
                    (let [[_ _ ids [kind attrs]] (body i)
                          rows (drop (count (:identities attrs)) ids)]
                      (or (next group)
-                         (and (= 'scan kind) (seq rows) (not-any? visible rows)))))
+                         (and (= 'scan kind) (not-any? visible rows)))))
         writes (fn [ids] (into #{} (keep #(some->> (destinations %) (vector :write))) ids))
         fused (keep (fn [[i group]]
                       (if (rewrite? i group)
@@ -116,11 +116,10 @@
                         [(body i) (get-in facts [:equations (second (body i))])]))
                     groups)
         retained (into (set (:inputs facts)) (mapcat #(nth (first %) 2)) fused)
-        positions (select-keys (ir/index-values (:values facts)) (mapcat (comp ir/operands first) fused))
         removed (vec (remove retained (mapcat #(nth % 2) body)))
         next-facts (assoc facts
                           :equations (into {} (map (fn [[eq f]] [(second eq) f])) fused)
-                          :values (into positions (select-keys (:values facts) retained)))]
+                          :values (select-keys (:values facts) retained))]
     {:program (if (and (empty? removed) (= (count body) (count fused))) program
                   (ir/validate! (list tag next-facts (mapv first fused) outputs)))
      :decisions decisions :removed removed}))
@@ -138,7 +137,7 @@
 (defn inspect
   "The fused program, a decision {:id :anchor :reason} per equation
   (`:compose`, or why it starts its own group: `:no-producer`, `:consumer`,
-  `:extent`, `:direction`, `:initial-state`, `:capture`, `:destination`
+  `:extent`, `:index-map` for one that is no `ir/line`, `:direction`, `:initial-state`, `:capture`, `:destination`
   when a group between reads the old contents of an input the consumer
   writes) and the values no
   longer materialized."

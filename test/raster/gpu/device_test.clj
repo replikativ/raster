@@ -174,7 +174,7 @@
   ;; Four folds in double at width 1024 take 32 KB of the 48 KB of a group.
   (on-device {:width 1024 :limit 1}
     (fn [gpu]
-      (let [p (program [['e '[a b c d] 'reduce (fold :left '[p q r s] [0.0 0.0 0.0 0.0]) '[x] [] '[p q r s u]
+      (let [p (program [['e '[a b c d] 'reduce (fold :left [0.0 0.0 0.0 0.0]) '[x] [] '[p q r s u]
                          '[(raster.numeric/max p u) (raster.numeric/max q (+ u 1.0)) (raster.numeric/max r (+ u 2.0)) (raster.numeric/max s (+ u 3.0))]]]
                        '[a b c d])
             f (load! gpu p #{})]
@@ -182,7 +182,7 @@
   (on-device {:width 1024 :limit 1}
     (fn [gpu]
       (let [n 7 names (fn [s] (mapv #(symbol (str s %)) (range n)))
-            p (program [['e (names "a") 'reduce (fold :left (names "p") (vec (repeat n 0.0))) '[x] [] (conj (names "p") 'u)
+            p (program [['e (names "a") 'reduce (fold :left (vec (repeat n 0.0))) '[x] [] (conj (names "p") 'u)
                          (mapv #(list 'raster.numeric/max % 'u) (names "p"))]]
                        (names "a"))]
         (is (= {:declined :width :width 1024 :shared-bytes (* n 8 1024) :shared-local-memory 49152} (device/load gpu p {}))))))
@@ -215,7 +215,7 @@
 (defn- of-x-and-y [[tag facts & more]]
   (list* tag (-> facts (assoc :inputs '[x y] :sizes '[n]) (update :values dissoc 'z 'start 'idx)) more))
 (def ^:private doubled (of-x-and-y (program [['e '[a] 'map (over 'n) '[x] [] '[u] '[(+ u u)]]] '[a x])))
-(def ^:private in-place (ir/place (of-x-and-y (program [['e '[a s] 'scan (fold :left '[c] [0.0]) '[x y] [] '[c u v] '[(raster.numeric/max c u) (- u v)]]] '[a s])) 's 'x))
+(def ^:private in-place (ir/place (of-x-and-y (program [['e '[a s] 'scan (fold :left [0.0]) '[x y] [] '[c u v] '[(raster.numeric/max c u) (- u v)]]] '[a s])) 's 'x))
 
 (deftest a-step-that-fails-leaves-nothing-behind
   (let [{:keys [provider fail events]} (fake) cut {:width 8 :limit 4}]

@@ -82,7 +82,7 @@
            :tests [raster.compiler.ir.scalar-op-test]}
           {:owner :c1/ordered-ir
            :sources [raster.compiler.ir.ordered]
-           :tests [raster.compiler.ir.ordered-test raster.compiler.ir.positions-test raster.compiler.ir.sizes-test
+           :tests [raster.compiler.ir.ordered-test raster.compiler.ir.axes-test raster.compiler.ir.positions-test raster.compiler.ir.sizes-test
                    raster.compiler.ir.carriers-test raster.compiler.ir.destinations-test]}
           {:owner :c1/composition
            :sources [raster.compiler.ir.compose]
@@ -125,9 +125,6 @@
           {:owner :c1/checkpoint
            :sources [raster.compiler.passes.checkpoint]
            :tests [raster.compiler.passes.checkpoint-test]}
-          {:owner :c1/workgroup
-           :sources [raster.compiler.passes.workgroup]
-           :tests [raster.compiler.passes.workgroup-test]}
           {:owner :c2/scalar-ir
            :sources [raster.compiler.ir.scalar-dialects raster.compiler.ir.semantic-fingerprint
                      raster.compiler.core.scalar-conversion]

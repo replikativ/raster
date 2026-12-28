@@ -16,17 +16,17 @@
 (def ^:private scaled
   "z = x * c over n, and s, the sum of x."
   (program '[n] '{x [n] c [] z [n] s []} '[x c]
-           '[(= e0 [z] (map {:index i :extent n} [x] [c] (lambda [x c] (region [] [(raster.numeric/* x c)]))))
-             (= e1 [s] (reduce {:index i :extent n :identities [0.0] :dtypes [:double] :accumulators [a] :order :left} [x] []
+           '[(= e0 [z] (map {:axes [[i n]]} [[x [i]] [c []]] (lambda [x c] (region [] [(raster.numeric/* x c)]))))
+             (= e1 [s] (reduce {:axes [] :over [[i n]] :identities [0.0] :dtypes [:double] :order :left} [[x [i]]]
                                (lambda [a x] (region [] [(raster.numeric/+ a x)]))))]
            '[z s]))
 
 (def ^:private folded
   "t = c + the sum of x - y, from the start c. Its names are those of `scaled`."
   (program '[n m] '{x [n] y [n] z [m] c [] s [] e1 [m]} '[x y z c]
-           '[(= e0 [s] (reduce {:index i :extent n :identities [c] :dtypes [:double] :accumulators [a] :order :left} [x y] []
+           '[(= e0 [s] (reduce {:axes [] :over [[i n]] :identities [c] :dtypes [:double] :order :left} [[x [i]] [y [i]]]
                                (lambda [a x y] (region [(let-value d :double (raster.numeric/- x y))] [(raster.numeric/+ a d)]))))
-             (= z0 [e1] (map {:index i :extent m} [z] [s] (lambda [z s] (region [] [(raster.numeric/* z s)]))))]
+             (= z0 [e1] (map {:axes [[i m]]} [[z [i]] [s []]] (lambda [z s] (region [] [(raster.numeric/* z s)]))))]
            '[s e1]))
 
 (defn- reason [f] (try (f) nil (catch clojure.lang.ExceptionInfo e (:declined (ex-data e)))))

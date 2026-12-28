@@ -23,9 +23,9 @@
   ;; oracle still works at zero factors and never divides by the primal.
   (let [random (java.util.Random. 109)]
     (doseq [n (range 9)]
-      (let [[tag facts [m [_ id results [_ attrs arrays]]] outputs] (fixtures/example n)
+      (let [[tag facts [m [_ id results [_ attrs reads]]] outputs] (fixtures/example n)
             eq (list '= id results
-                     (list 'reduce (assoc attrs :identities [1.0 0.0]) arrays []
+                     (list 'reduce (assoc attrs :identities [1.0 0.0]) reads
                            '(lambda [a b x] (region [] [(raster.numeric/* a x) a]))))
             d (forward/jvp (list tag facts [m eq] outputs))]
         (dotimes [_ 8]

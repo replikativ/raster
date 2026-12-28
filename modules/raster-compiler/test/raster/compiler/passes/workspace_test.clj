@@ -49,15 +49,15 @@
     (is (= #{:outputs :outside} (set (for [plan plans [k change] {:outputs pop :outside #(disj % (first %))} :when (seq (plan k))] (reason (update plan k change))))))))
 
 (deftest a-cut-is-that-of-the-module
-  (let [s (schedule/schedule (program [['e '[s] 'reduce (fold :left '[c] [0.0]) '[x] [] '[c u] '[(raster.numeric/max c u)]]] '[s]) #{})]
+  (let [s (schedule/schedule (program [['e '[s] 'reduce (fold :left [0.0]) '[x] [] '[c u] '[(raster.numeric/max c u)]]] '[s]) #{})]
     (is (= {:reason :width :value [2 4]}
            (try (workspace/plan s (kernel/module s :cuda-c 2) {'n 3 'm 3} {:width 4 :limit 2}) nil
                 (catch clojure.lang.ExceptionInfo e (ex-data e)))))))
 
 (deftest the-caller-reads-last
   ;; Two numbers for the caller, which no launch reads.
-  (let [p (program [['e '[s] 'reduce (fold :left '[c] [0.0]) '[x] [] '[c u] '[(raster.numeric/max c u)]]
-                       ['f '[t] 'reduce (fold :left '[c] [0.0]) '[y] [] '[c u] '[(raster.numeric/max c u)]]]
+  (let [p (program [['e '[s] 'reduce (fold :left [0.0]) '[x] [] '[c u] '[(raster.numeric/max c u)]]
+                       ['f '[t] 'reduce (fold :left [0.0]) '[y] [] '[c u] '[(raster.numeric/max c u)]]]
                       '[s t])
         plan (planned p #{} 100)]
     (is (nil? (reason plan)))

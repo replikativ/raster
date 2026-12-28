@@ -81,7 +81,7 @@
 
 (def ^:private seeds
   (let [p (@#'ft/program
-           '[[e0 [a] reduce {:index i :extent n :order :left :accumulators [r] :dtypes [:double] :identities [2.0]}
+           '[[e0 [a] reduce {:extent n :order :left :dtypes [:double] :identities [2.0]}
               [x] [] [r x] [(* r x)]]] '[a])]
     [{:finding 13 :claim "the derivative of `(* 2.0 x)` at infinity, computed by a fold"
       :run #(ir/interpret (forward/jvp p) [[##Inf] [0.0] [0.0] 0.0 [0] [1.0] [0.0] [0.0] 0.0])

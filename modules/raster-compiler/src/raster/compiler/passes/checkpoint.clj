@@ -1,5 +1,5 @@
 (ns raster.compiler.passes.checkpoint
-  "Uniform segmentation for two pure ordered scans sharing a private history."
+  "Uniform segmentation for an ordered scan and a fold that share a private history."
   (:require [raster.compiler.ir.ordered :as ir]))
 
 (defn- smallest [n carry-bytes row-bytes]
@@ -13,12 +13,12 @@
       (if (zero? q) best (recur (inc (quot (dec n) q)) best)))))
 
 (defn- eligible [[_ {:keys [values]} body outputs]]
-  (let [[[_ _ ids [op a]] [_ _ _ [back b arrays]]] body
-        n (:extent a)
+  (let [[[_ _ ids [op a] :as forward] [_ _ _ [back b reads] :as backward]] body
+        n (ir/line forward) arrays (map first (filter ir/element? reads))
         k (count (:identities a))
         rows (vec (distinct (filter (set (drop k ids)) arrays)))]
-    (when (and (= 2 (count body)) (= 'scan op back)
-                 (pos-int? n) (= n (:extent b)) (not= (:order a) (:order b))
+    (when (and (= 2 (count body)) (= 'scan op) (#{'scan 'reduce} back)
+                 (pos-int? n) (= n (ir/line backward)) (not= (:order a) (:order b))
                  (every? #(#{:float :double} (:dtype %)) (vals values))
                  (seq rows) (not-any? (set outputs) rows))
       {:extent n :rows rows :order (:order a) :carries k
@@ -45,8 +45,8 @@
                                    :else :scan-pair)}))
 
 (defn regions
-  "Partition checked SSA into single equations and closed adjacent scan
-  pairs. Preserve every externally read result. No motion across equations.
+  "Partition checked SSA into single equations and closed pairs of a
+  scan and the fold after it. Preserve every externally read result. No motion across equations.
   Segment sizes need numbers: bind size parameters first."
   [program]
   (when-not (ir/concrete? program)
@@ -78,8 +78,8 @@
                        {:program sub :ids ids})))))]
     (loop [i 0 acc []]
       (if (= i (count body)) acc
-        (let [scan? #(= 'scan (first (last (get body %))))
-              region (when (and (scan? i) (scan? (inc i))) (pair i))]
+        (let [kind #(first (last (get body %)))
+              region (when (and (= 'scan (kind i)) (#{'scan 'reduce} (kind (inc i)))) (pair i))]
           (if region
             (recur (+ i 2) (conj acc region))
             (recur (inc i) (conj acc {:equation (body i)}))))))))

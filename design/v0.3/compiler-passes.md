@@ -30,6 +30,11 @@ runner independent of those imports and supply the target at emission.
 
 ## Inspecting the schedule
 
+The files `joint_*.clj`, `workgroup_probe.clj`, `ordered_probe.clj` and `opencl_training.clj` are experiments of
+the first weeks, on the program language of that time and with its workgroup planner. They run at commit
+`c660725a` and are not carried on. What replaces them is `passes/schedule` with its backends
+(see below) and [the design for tensors](tensors.md).
+
 The [inspection entry point](joint_schedule.clj) accepts a V2 program.
 For a derivative, run the AD pass before inspection. The ordered branch
 runs scan fusion and physical planning. The cooperative branch analyzes
@@ -148,31 +153,39 @@ at distance two. This measures no generated code. See the script for reproductio
 ### Ordered TypedSOAC and differentiation
 
 The standalone [Pattern dialect and interpreter](../../modules/raster-compiler/src/raster/compiler/ir/ordered.clj)
-own the first V2 fragment. Program facts name immutable FP64 scalars and vectors with
-concrete extents and discrete rank-one Long index inputs. The validator checks ordered SSA bindings, region scope,
-plain tensors, effect and alias declarations, arity and shapes. Regions
-contain binary FP64 addition and multiplication, double literals, parameter
-references, ordered scalar locals and a pure scalar select. There is no method lookup in this IR. The frontend
+own the programs V2. Program facts name immutable values, each with a carrier and a shape of integers and sizes.
+The validator checks the order of the bindings, the scope of regions and index expressions, effects,
+aliases, carriers, arity and shapes. A region contains the operations of `ir/scalar-op`, literals, references to its
+parameters, locals and a pure select. There is no method lookup in this IR. The frontend
 must already have resolved the numerical operations.
 
-* A map computes one row of a tuple per index. A scalar region computes
-  one tuple of rank-zero values. This keeps a scalar seed distinct from
-  an array of length one, even when both occupy one backend slot.
-* Maps, reductions and scans declare immutable scalar captures in their
-  fourth field. Lambda arguments are incoming carries, row elements and
-  captured scalars, in that order. Every capture must be an earlier
-  rank-zero value. A consumer of a scan's terminal value cannot fuse
-  into that scan. A captured parameter needs no per-row checkpoint.
-* `(gather {:groups g} [values group] [])` reads a length-g vector at
-  each runtime index. `scatter-add` is its transpose. It initializes
-  all g destinations to positive zero and accumulates in increasing
-  source-index order. Only values are differentiable. Indices are an array of
-  positions, an input or the result of an equation, in [0,g). One out of range
-  is refused, also when nobody reads the result: simplification keeps the first
-  equation that reads by these indices. The interpreter supports empty domains.
-  During transposition of a gather, a second scatter counts present
-  contributions. This distinguishes an unused group from a group that
+* An equation is `(= id [results] (kind attrs [reads] (lambda [parameters] region)))`. Its axes have names and
+  extents, `:axes` those that are mapped and `:over` those that are folded, the last one fastest. The
+  matrix product is
+
+  ```clojure
+  (= e [c] (reduce {:axes [[i n] [j m]] :over [[l k]] :order :left :identities [0.0] :dtypes [:double]}
+                   [[a [i l]] [b [l j]]]
+                   (lambda [r x y] (region [(let-value p :double (raster.numeric/* x y))]
+                                           [(raster.numeric/+ r p)]))))
+  ```
+* A read `[x [i (+ j 1)]]` has an index expression for each axis of the value x: an axis, a size, an integer, a sum, a
+  difference, a product with one factor that is no number, or `(at table [e])`, an element of a value of positions.
+  The validator proves that the element exists. `[x [(- i 1)] 0.0]` says instead what is outside. What a table gives is
+  checked when the program runs. `[x []]` is a number, and an index expression alone is a position.
+* The parameters of a region are the carries and then the reads. A consumer of the final value of a fold cannot be
+  fused into that fold.
+* `map` gives a row of results for each point of its axes. Over no axis it computes numbers. `reduce` gives the fold
+  for each point of `:axes`. `scan` folds over one axis and gives a row for each step besides.
+  `scatter-add` adds each number to the place `:to` of zeros, in the order of its axes.
+* What reads through a table checks every index, also when nobody reads the result: simplification keeps the first
+  equation that reads by it. The transpose of such a read is a `scatter-add`, and a second one counts
+  the contributions. This distinguishes an element that nobody read from one that
   received an explicit zero, even before a nonfinite product.
+* The interpreter, simplification, the forward pass and composition take every program. Fusion leaves an equation alone
+  that is not over one axis at its own place (`ir/line`, reason `:index-map`), the reverse pass takes those and
+  copies through tables, and the schedule and the loops of the JVM decline (`:rank`, `:lowering`).
+  [The design](tensors.md) has the order in which they follow.
 * The flag of a `select` is a number, where zero means the last operand, or a
   comparison of two terms of one carrier: `(select (raster.numeric/< x y) a b)`.
   A comparison is no value: no name, row or port holds one. Its operands can
@@ -182,10 +195,6 @@ must already have resolved the numerical operations.
   comparison with a number of another carrier. Equations give positions to later
   ones, and a program takes and gives them. A position has no derivative: it
   has no tangent, and an output that is one takes no seed.
-* A value of the representation `{:kind :index}` is the array 0, 1, 2, … of its
-  shape. A loop that has it among its arrays reads the place it is at. It has no
-  equation and no storage and is neither input nor output, so a pass treats it as
-  any array and only the last step of each backend knows it.
 * A reduce with `:order :left` visits indices in increasing order. Each
   transition reads the same incoming tuple, then replaces all carries
   together. On an empty domain it returns its initial tuple unchanged.
@@ -752,7 +761,7 @@ The explorer reports that refusal with the scheduling pass.
 
 ### Cooperative trees
 
-The [workgroup planner](../../modules/raster-compiler/src/raster/compiler/passes/workgroup.clj)
+The workgroup planner of these experiments (`passes/workgroup` at commit `c660725a`)
 separates structural eligibility from numerical consent. The caller must
 explicitly supply `:reassociate` at each invocation. The reference executor
 otherwise runs the ordered V2 program. No proposed plan can grant itself

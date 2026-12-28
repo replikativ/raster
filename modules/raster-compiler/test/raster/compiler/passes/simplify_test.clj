@@ -25,18 +25,18 @@
 (defn- shape
   "Each equation as [results kind number of locals], and the outputs."
   [[_ _ body outputs]]
-  [(mapv (fn [[_ _ results [kind _ _ _ [_ _ [_ locals]]]]] [results kind (count locals)]) body) outputs])
+  [(mapv (fn [[_ _ results [kind _ _ [_ _ [_ locals]]]]] [results kind (count locals)]) body) outputs])
 
 (deftest a-carry-that-stays-is-its-initial-value
   (is (= '[[[[w] map 1]] [w]]
-         (shape (simplified (program [['e '[s w] 'scan (fold :left '[a] [0.5]) '[x] [] '[a u] '[a (+ a u)]]] '[w])))))
+         (shape (simplified (program [['e '[s w] 'scan (fold :left [0.5]) '[x] [] '[a u] '[a (+ a u)]]] '[w])))))
   ;; b stays because a does.
   (is (= '[[[[w] map 1]] [start w]]
-         (shape (simplified (program [['e '[s t w] 'scan (fold :left '[a b] '[start start]) '[x] '[start]
+         (shape (simplified (program [['e '[s t w] 'scan (fold :left '[start start]) '[x] '[start]
                                        '[a b u c] '[c (select 1.0 a u) (+ b u)]]] '[t w])))))
   ;; 0.0 and -0.0 are two numbers.
   (is (= '[[[[s] reduce 0]] [s]]
-         (shape (simplified (program [['e '[s] 'reduce (fold :left '[a] [0.0]) '[x] [] '[a u] '[-0.0]]] '[s]))))))
+         (shape (simplified (program [['e '[s] 'reduce (fold :left [0.0]) '[x] [] '[a u] '[-0.0]]] '[s]))))))
 
 (deftest what-is-known-is-put-in
   (is (= '[[[[b] map 1]] [b]]
@@ -44,20 +44,20 @@
                                       ['e1 '[b] 'map (over 'n) '[a x y] [] '[f u v] '[(select f (+ u v) (* u v))]]]
                                      '[b])))))
   ;; A literal that is an output has an equation.
-  (is (= '[[[[s] scalar 0]] [s s]]
-         (shape (simplified (program [['e '[s] 'reduce (fold :left '[a] [0.5]) '[x] [] '[a u] '[a]]] '[s s]))))))
+  (is (= '[[[[s] map 0]] [s s]]
+         (shape (simplified (program [['e '[s] 'reduce (fold :left [0.5]) '[x] [] '[a u] '[a]]] '[s s]))))))
 
 (deftest what-nobody-reads-goes
   (is (= '[[[[t] reduce 1]] [t]]
          (shape (simplified (program [['e0 '[a] 'map (over 'n) '[y] [] '[u] '[(* u u)]]
-                                      ['e1 '[s t w] 'scan (fold :left '[a b] [0.0 0.0]) '[x a] []
+                                      ['e1 '[s t w] 'scan (fold :left [0.0 0.0]) '[x a] []
                                        '[a b u v] '[(+ a v) (+ b u) (* a u)]]]
                                      '[t])))))
   ;; A carry that another one reads is needed, and so is what is written.
   (is (= '[[[[s t] reduce 2]] [t]]
-         (shape (simplified (program [['e '[s t] 'reduce (fold :left '[a b] [0.0 0.0]) '[x] []
+         (shape (simplified (program [['e '[s t] 'reduce (fold :left [0.0 0.0]) '[x] []
                                        '[a b u] '[(+ a u) (+ a b)]]] '[t])))))
   (is (= '[[[[w] map 1] [[s] reduce 1]] [s]]
          (shape (simplified (ir/place (program [['e0 '[w] 'map (over 'n) '[x] [] '[u] '[(* u u)]]
-                                                ['e1 '[s] 'reduce (fold :left '[a] [0.0]) '[x] [] '[a u] '[(+ a u)]]]
+                                                ['e1 '[s] 'reduce (fold :left [0.0]) '[x] [] '[a u] '[(+ a u)]]]
                                                '[s]) 'w 'y))))))

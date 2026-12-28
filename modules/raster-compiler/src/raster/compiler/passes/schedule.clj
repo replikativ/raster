@@ -53,7 +53,7 @@
   carry and, for each result, its atom, the transition of one carry, or
   :dependent."
   [values eq]
-  (let [[_ _ _ [_ {:keys [identities]} _ _ [_ params :as f]]] eq
+  (let [[_ _ _ [_ {:keys [identities]} _ [_ params :as f]]] eq
         k (count identities)
         locals (volatile! [])
         names (remove (set params) (map #(symbol (str "e" %)) (range)))
@@ -100,9 +100,9 @@
                             :select choose})]
     {:locals @locals :results results :params (subvec params k)}))
 
-(defn- sequential [[_ id results [_ {:keys [extent order identities dtypes]} arrays captures f]] reason]
+(defn- sequential [[_ id results [_ {:keys [order identities dtypes]} reads f] :as eq] reason]
   (let [k (count identities)]
-    {:kind :sequential :equation id :extent extent :order order :arrays arrays :captures captures :region f
+    {:kind :sequential :equation id :extent (ir/line eq) :order order :reads (mapv ir/at-i reads) :region f
      :identities identities :dtypes dtypes :finals (subvec results 0 k) :rows (subvec results k) :reason reason}))
 
 (def permissions
@@ -123,8 +123,9 @@
 
 (defn- parallel-fold
   "The launches of a fold whose steps compose, or a keyword that says why not."
-  [values permitted [_ id results [_ attrs arrays captures f] :as eq]]
-  (let [{:keys [extent order identities dtypes]} attrs
+  [values permitted [_ id results [_ attrs reads f] :as eq]]
+  (let [{:keys [order identities dtypes]} attrs
+        extent (ir/line eq) reads (mapv ir/at-i reads)
         k (count identities)
         {:keys [locals params] outs :results} (analyze values eq)
         steps (subvec outs 0 k)
@@ -139,29 +140,30 @@
             rules (mapv laws steps dtypes)
             slots (vec (for [[j {:keys [state]}] (map-indexed vector rules) s (range (count state))] [:block id j s]))
             starts (if scan? (mapv #(vector :start id %) (range k)) [])
-            common {:equation id :extent extent :order order :arrays [] :captures [] :rows [] :dtypes dtypes
+            common {:equation id :extent extent :order order :reads [] :rows [] :dtypes dtypes
                     :slots slots :starts starts
                     :carries (mapv (fn [{:keys [state compose apply]} dtype]
                                      {:compose compose :apply apply :dtype dtype :width (count state)})
                                    rules dtypes)}
             element #(list 'lambda params (list 'region locals (into (into [] (mapcat :state) rules) %)))]
-        (cond-> [(assoc common :kind :blocks :arrays arrays :captures captures :rows (if scan? [] rows)
+        (cond-> [(assoc common :kind :blocks :reads reads :rows (if scan? [] rows)
                         :region (element (if scan? [] (subvec outs k)))
                         ;; Each work-item may reduce its own elements when no step
                         ;; depends on its place. Otherwise the group reduces round by round.
                         :strided? (and (not scan?) (every? #{:step :masked} (map :kind steps)) (lawful? :commutative)))
                  (assoc common :kind :combine :identities identities :finals (subvec results 0 k))]
-          scan? (conj (assoc common :kind :rows :arrays arrays :captures captures :rows rows
+          scan? (conj (assoc common :kind :rows :reads reads :rows rows
                              :region (element []) :step f)))))))
 
-(defn- launches [values permitted [_ id results [kind attrs arrays captures f] :as eq]]
-  (decline! (not (ir/indexed-op? kind)) {:declined :lowering :kind kind})
-  (case kind
-    scalar [{:kind :sequential :equation id :extent 1 :order :left :arrays [] :captures arrays :region f
-             :identities [] :dtypes [] :finals [] :rows results}]
-    map [{:kind :map :equation id :extent (:extent attrs) :arrays arrays :captures captures :region f :rows results}]
-    (let [planned (parallel-fold values permitted eq)]
-      (if (keyword? planned) [(sequential eq planned)] planned))))
+(defn- launches [values permitted [_ id results [kind _ reads f] :as eq]]
+  (let [extent (ir/line eq)]
+    (decline! extent {:declined :lowering :kind kind})
+    (cond
+      (= :none extent) [{:kind :sequential :equation id :extent 1 :order :left :reads reads :region f
+                         :identities [] :dtypes [] :finals [] :rows results}]
+      (= 'map kind) [{:kind :map :equation id :extent extent :reads (mapv ir/at-i reads) :region f :rows results}]
+      :else (let [planned (parallel-fold values permitted eq)]
+              (if (keyword? planned) [(sequential eq planned)] planned)))))
 
 (defn schedule
   "The device schedule of a valid program, or a decline as data. `permitted` is a
@@ -176,13 +178,14 @@
   (check-permissions permitted)
   (let [[_ {:keys [values]} body] (ir/validate! program)]
     (try
+      (decline! (every? #(> 2 (count (:shape %))) (vals values)) {:declined :rank})
       (decline! (empty? (ir/free-sizes program)) {:declined :free-size :sizes (ir/free-sizes program)})
       (let [each (mapv (partial launches values permitted) body)
             temporaries (for [{:keys [slots starts extent dtypes]} (apply concat each) [_ _ j :as x] (concat slots starts)]
                           [x {:dtype (dtypes j) :elements [:blocks extent]}])]
         {:program program :permissions permitted
          :launches (into [] cat each)
-         :values (into (into {} (map (fn [[id {:keys [dtype shape representation]}]] [id {:dtype dtype :elements (get shape 0 1) :representation representation}])) values)
+         :values (into (into {} (map (fn [[id {:keys [dtype shape]}]] [id {:dtype dtype :elements (get shape 0 1)}])) values)
                        temporaries)
          :decisions (mapv (fn [[l :as ls]] (cond-> {:equation (:equation l) :launches (mapv :kind ls)}
                                              (:reason l) (assoc :reason (:reason l))))
@@ -227,12 +230,12 @@
 (defn- run
   "The values with the results of one launch. `cut` is the `:width` and `:limit`."
   [values algebra cut size env
-   {:keys [kind extent order arrays captures region step rows finals identities dtypes slots starts carries strided?]}]
+   {:keys [kind extent order reads region step rows finals identities dtypes slots starts carries strided?]}]
   (let [n (size extent)
         {:keys [block] groups :blocks} (blocks n cut)
-        types (mapv (comp :dtype values) (concat arrays captures))
+        types (mapv (partial ir/read-dtype values) reads)
         at (fn [p] (let [i (if (= :right order) (- n 1 p) p)]
-                     (into (mapv #(nth (env %) i) arrays) (map env) captures)))
+                     (mapv (fn [r] (cond (ir/element? r) (nth (env (first r)) i) (ir/rank-zero? r) (env (first r)) :else i)) reads)))
         compose (fn [a b] (per-carry carries (fn [c a b] (evaluate algebra (:compose c) (:dtype c) (into (vec a) b))) a b))
         applied (fn [xs a]
                   (let [xs (volatile! xs)]
@@ -308,6 +311,5 @@
         sizes (ir/bind-arguments program args)
         size #(get sizes % %)
         algebra (or algebra {:apply (fn [op args dtype] (scalar-op/apply-op op dtype args))})
-        positions (update-vals (ir/index-values values) #(vec (range (size (first (:shape %))))))
-        env (reduce (partial run values algebra cut size) (into positions (zipmap inputs args)) launches)]
+        env (reduce (partial run values algebra cut size) (zipmap inputs args) launches)]
     (mapv env outputs)))

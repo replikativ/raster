@@ -63,7 +63,7 @@
   "The lines of one launch over the units `from` to `to`: elements of a map,
   positions of a loop, groups of a fold."
   [{:keys [program values]} width dialect parameters
-   {:keys [kind order arrays captures step rows finals identities dtypes slots starts carries strided?] f :region}]
+   {:keys [kind order reads step rows finals identities dtypes slots starts carries strided?] f :region}]
   (let [{:keys [lines line bind] :as w} (kernel/writer)
         {:keys [destinations]} (second program)
         c-name (into {} (map (juxt :name identity)) parameters)
@@ -71,12 +71,12 @@
                        (if (= :scalar kind) c-name (str c-name "[" i "]"))))
         open (fn [& xs] (apply line (concat xs [" {"]))) close #(line "}")
         ;; Numbers are read once: a load inside of a loop would hinder the compiler.
-        held (into {} (map-indexed (fn [i x] [x (str "h" i)])) (distinct (filter symbol? (concat captures identities))))
+        held (into {} (map-indexed (fn [i x] [x (str "h" i)])) (distinct (concat (map first (filter ir/rank-zero? reads)) (filter symbol? identities))))
         scalar #(if (symbol? %) (held %) (kernel/literal dialect %))
-        types (mapv (comp :dtype values) (concat arrays captures))
+        types (mapv (partial ir/read-dtype values) reads)
         index (fn [p] (if (= :right order) (str "n - 1 - (" p ")") p))
         emit (partial kernel/emit-region dialect w)
-        operands (fn [] (into (mapv #(bind (:dtype (values %)) (if (ir/index-value? (values %)) "i" (at % "i"))) arrays) (map scalar) captures))
+        operands (fn [] (mapv (fn [r d] (if (ir/rank-zero? r) (scalar (first r)) (bind d (if (vector? r) (at (first r) "i") "i")))) reads types))
         store (fn [names xs i] (doseq [[x v] (map vector names xs)] (line (at x i) " = " v ";")))
         define (fn [prefix dtypes xs] (mapv (fn [j d x] (let [v (str prefix j)] (line (name d) " " v " = " x ";") v)) (range) dtypes xs))
         ;; All at once: an x may be the old value of another name.

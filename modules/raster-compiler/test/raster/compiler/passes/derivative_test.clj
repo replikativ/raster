@@ -38,7 +38,7 @@
         p (list 'soac-program
                 {:inputs '[x y] :effects #{} :values {'x v 'y v 'z v}
                  :equations {'a {:effects #{} :aliases {}}}}
-                ['(= a [z] (map {:index i :extent 2} [x y] []
+                ['(= a [z] (map {:axes [[i 2]]} [[x [i]] [y [i]]]
                                 (lambda [x y] (region [] [(raster.numeric/- x y)]))))]
                 '[z])
         [_ dx dy] (ir/interpret (r/vjp p) [[1.0 2.0] [3.0 4.0] [0.0 -0.0]])
@@ -60,7 +60,7 @@
   (let [v (fixture/tensor [n])]
     (list 'soac-program
           {:inputs '[x y] :effects #{} :values {'x v 'y v 'z v} :equations {'a {:effects #{} :aliases {}}}}
-          [(list '= 'a '[z] (list 'map {:index 'i :extent n} '[x y] [] (list 'lambda '[x y] (list 'region [] [term]))))]
+          [(list '= 'a '[z] (list 'map {:axes [['i n]]} '[[x [i]] [y [i]]] (list 'lambda '[x y] (list 'region [] [term]))))]
           '[z])))
 
 (deftest exponential-and-logarithm

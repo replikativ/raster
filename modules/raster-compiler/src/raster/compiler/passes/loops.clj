@@ -136,9 +136,10 @@
 (defn- equation
   "Append the bindings of one equation to `out` and return `env` with its
   results bound."
-  [{:keys [values sizes destinations]} out env [_ _ results [kind attrs arrays captures lambda] :as eq]]
-  (decline! (not (ir/indexed-op? kind)) {:declined :lowering :kind kind})
-  (let [{:keys [extent identities dtypes order]} attrs
+  [{:keys [values sizes destinations]} out env [_ _ results [kind attrs reads lambda] :as eq]]
+  (decline! (ir/line eq) {:declined :lowering :kind kind})
+  (let [{:keys [identities dtypes order]} attrs
+        extent (ir/line eq)
         dtypes (vec dtypes)
         k (count dtypes)
         param-dtypes (ir/parameter-dtypes values eq)
@@ -146,9 +147,9 @@
         bind! (fn [id form]
                 (let [s (stamp (gensym (prefix id)) (tag-of (values id)))]
                   (vswap! out conj s form) s))]
-    (if (= 'scalar kind)
+    (if (= :none extent)
       (into env (map vector results
-                     (region out lambda param-dtypes (mapv env (concat arrays captures)) out-dtypes)))
+                     (region out lambda param-dtypes (mapv (comp env first) reads) out-dtypes)))
       (let [rows (subvec results k)
             ;; A placed row is its input array: the loop stores into it.
             row-syms (mapv #(if-let [d (destinations %)]
@@ -166,12 +167,14 @@
                                  [d s])))
             slots (vec (rest (reductions (fn [seen d] (update seen d (fnil inc -1))) {} (rest dtypes))))
             body (volatile! [])
-            elements (mapv (fn [a d]
-                             (let [s (stamp (gensym "x") (scalar-tags d))]
-                               (vswap! body conj s (if (ir/index-value? (values a)) (cast-to :long i) (list 'clojure.core/aget (env a) i))) s))
-                           arrays (subvec param-dtypes k))
-            outs (region body lambda param-dtypes
-                         (-> carries (into elements) (into (map env) captures)) out-dtypes)
+            operands (mapv (fn [r d]
+                             (if (ir/rank-zero? r)
+                               (env (first r))
+                               (let [s (stamp (gensym "x") (scalar-tags d))]
+                                 (vswap! body conj s (if (vector? r) (list 'clojure.core/aget (env (first r)) i) (cast-to :long i)))
+                                 s)))
+                           reads (subvec param-dtypes k))
+            outs (region body lambda param-dtypes (into carries operands) out-dtypes)
             right? (= :right order)
             step (list (if right? 'clojure.core/unchecked-dec-int 'clojure.core/unchecked-inc-int) i)
             stores (map (fn [row x d] (list 'clojure.core/aset row i (cast-to d x)))
@@ -251,8 +254,8 @@
 (defn lower
   "Lower a valid ordered program to a :sequential form for the JVM route.
   Returns {:form :parameters :param-env :return-tag :dtype}, or {:declined
-  …}: `:free-size` for a size no input fixes, `:lowering` for an equation
-  kind this pass does not lower (gather, scatter-add), `:method` for an
+  …}: `:rank` for a value of several axes, `:free-size` for a size no input fixes, `:lowering` for an equation
+  this pass does not lower (over several axes or through a table), `:method` for an
   operation without its exact method. The form takes the program inputs as
   parameters in order. One output is returned as itself (a primitive
   scalar or array), several as a persistent vector. A row placed in an
@@ -263,6 +266,7 @@
   (let [[_ {:keys [inputs values destinations]} body outputs] (ir/validate! program)
         destinations (or destinations {})]
     (try
+      (decline! (every? #(> 2 (count (:shape %))) (vals values)) {:declined :rank})
       (decline! (empty? (ir/free-sizes program))
                 {:declined :free-size :sizes (ir/free-sizes program)})
       (let [inputs (mapv #(with-meta % nil) inputs)

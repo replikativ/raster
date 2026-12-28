@@ -92,7 +92,7 @@
             :let [program (transform (symbolic make))
                   result (jvm/compile-program program)]]
       (cond
-        (some #(and (seq? %) (ir/indexed-op? (first %))) (tree-seq coll? seq (nth program 2)))
+        (not-every? ir/line (nth program 2))
         (is (= :lowering (:declined result)) (pr-str label pass))
         (seq (ir/free-sizes program))
         (is (= {:declined :free-size :sizes (ir/free-sizes program)} result) (pr-str label pass))
@@ -137,9 +137,8 @@
         {:inputs '[start] :effects #{} :sizes [] :values (zipmap '[start y] (repeat (o/tensor [])))
          :equations {'m {:effects #{} :aliases {}}}}
         [(list '= 'm '[y]
-               (list 'reduce {:index 'k :extent n :order :left :accumulators '[a]
-                              :identities '[start] :dtypes [:double]}
-                     [] [] '(lambda [a] (region [] [a]))))]
+               (list 'reduce {:axes [] :over [['k n]] :order :left :identities '[start] :dtypes [:double]}
+                     [] '(lambda [a] (region [] [a]))))]
         '[y]))
 
 (defn- beside-dead-maps
@@ -147,7 +146,7 @@
   [n]
   (let [[tag facts body outputs] (counted 1)
         constant (fn [id row from]
-                   (list '= id [row] (list 'map {:index 'k :extent n} from []
+                   (list '= id [row] (list 'map {:axes [['k n]]} (mapv #(vector % '[k]) from)
                                            (list 'lambda from '(region [] [1.0])))))]
     (list tag (-> facts
                   (update :values into (zipmap '[u v] (repeat (o/tensor [n]))))
@@ -170,11 +169,11 @@
     (is (= {:reason :size :size 2 :lengths [2 3] :inputs '[x]}
            (try (compiled (double-array 3) (double-array 2)) nil
                 (catch clojure.lang.ExceptionInfo e (ex-data e))))))
-  (is (= {:declined :lowering :kind 'gather} (jvm/compile-program (#'rt/indexed-program 3))))
+  (is (= {:declined :lowering :kind 'map} (jvm/compile-program (#'rt/indexed-program 3))))
   (let [free (list 'soac-program
                    {:inputs '[c] :effects #{} :sizes '[m]
                     :values {'c (o/tensor []) 'y (o/tensor '[m])} :equations {'e {:effects #{} :aliases {}}}}
-                   '[(= e [y] (map {:index i :extent m} [] [c] (lambda [c] (region [] [c]))))]
+                   '[(= e [y] (map {:axes [[i m]]} [[c []]] (lambda [c] (region [] [c]))))]
                    '[y])]
     (is (= {:declined :free-size :sizes '[m]} (jvm/compile-program free))))
   (is (thrown? clojure.lang.ExceptionInfo (jvm/compile-program '(soac-program {} [] [])))))
@@ -212,7 +211,7 @@
   '[raster.compiler.ir.ordered raster.compiler.ir.scalar-op raster.compiler.passes.stage
     raster.compiler.passes.loops raster.compiler.passes.forward raster.compiler.passes.reverse
     raster.compiler.passes.derivative raster.compiler.passes.fusion
-    raster.compiler.passes.checkpoint raster.compiler.passes.workgroup])
+    raster.compiler.passes.checkpoint])
 
 (def ^:private exceptions
   "Requires against R2's direction, as [from to], each with its reason."

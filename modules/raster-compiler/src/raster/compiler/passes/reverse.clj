@@ -154,22 +154,31 @@
      :active-params (set (keep-indexed #(when (contains? adjoints %2) %1) params))
      :lambda (list 'lambda (into arguments (map params reads)) (list 'region (vec kept) (mapv reread outputs)))}))
 
-(defn- save-carries [[_ id results [_ attrs arrays captures [_ params [_ locals row]]] :as eq] ports ids]
+(defn- save-carries [[_ id results [_ attrs reads [_ params [_ locals row]]] :as eq] ports ids]
   (if (empty? ports) eq
       (list '= id (into results ids)
-            (list 'scan attrs arrays captures
+            (list 'scan attrs reads
                   (list 'lambda params (list 'region locals (into row (map params ports))))))))
+
+(defn- element [x] [x '[i]])
+(defn- number [x] [x []])
+
+(defn- everywhere
+  "The attributes of a map over a value of this shape, and the function that gives the read of a value there."
+  [shape]
+  (let [axes (if (= 1 (count shape)) '[i] (mapv #(symbol (str "i" %)) (range (count shape))))]
+    [{:axes (mapv vector axes shape)} (fn [x] [x axes])]))
 
 (defn- pointwise [emit! [shape dtype :as port] a b]
   (let [args (into a b)
         params (names "x" (count args))
+        [attrs at] (everywhere shape)
         outputs (if (seq args)
                   (add-bars dtype (fn [_ op & xs] (apply list op xs))
                             (take (count a) params) (drop (count a) params))
                   [(zero dtype)])]
     (emit! (repeat (count outputs) port)
-           (list (if (seq shape) 'map 'scalar) {:index 'i :extent (or (first shape) 1)}
-                 args [] (list 'lambda params (list 'region [] outputs))))))
+           (list 'map attrs (mapv at args) (list 'lambda params (list 'region [] outputs))))))
 
 (defn- initial-bar [dtype guarded? bar]
   (if guarded?
@@ -179,12 +188,12 @@
 (defn- choice-fold
   "What a fold of one choice between its carry and an element is, or nil:
   the :op, the array :from, the :carrier and whether the carry is its first operand."
-  [values [_ _ results [_ {:keys [identities dtypes]} arrays _ [_ params [_ locals [out]]]] :as eq]]
-  (when (and (= 1 (count identities) (count results)))
+  [[_ _ results [_ {:keys [identities dtypes]} reads [_ params [_ locals [out]]]] :as eq]]
+  (when (and (= 1 (count identities) (count results)) (ir/line eq))
     (let [expr (if (symbol? out) (some (fn [[_ x _ expr]] (when (= x out) expr)) locals) out)
           [op & operands] (when (seq? expr) expr)
           carry (first params)
-          from (zipmap (subvec params 1 (inc (count arrays))) arrays)]
+          from (into {} (map (fn [p r] (when (ir/element? r) [p (first r)])) (rest params) reads))]
       (when (and op (derivative/choice? op))
         (when-let [x (some from operands)]
           (when (some #{carry} operands)
@@ -197,7 +206,7 @@
   the last one if the element stands before the carry. A traversal that meets
   this one last lets the position be written over: the fold is a choice too, of
   a step that reads no carry."
-  [{:keys [extent order identities]} {:keys [from carrier carry-first?]} result positions]
+  [extent {:keys [order identities]} {:keys [from carrier carry-first?]} result]
   (let [locals (volatile! [])
         bind (fn [dtype op & args]
                (let [id (symbol (str "v" (count @locals)))]
@@ -207,15 +216,32 @@
         given? (fn [x] (derivative/nan-or context x (list 'raster.numeric/== x 'm)))
         [initial] identities
         dynamic (if (symbol? initial) [initial] [])
-        element (bind carrier 'select (given? 'x) (one carrier) (zero carrier))
+        gave (bind carrier 'select (given? 'x) (one carrier) (zero carrier))
         hit (if carry-first?
-              (bind carrier 'select (given? (if (symbol? initial) 'x0 initial)) (zero carrier) element)
-              element)
+              (bind carrier 'select (given? (if (symbol? initial) 'x0 initial)) (zero carrier) gave)
+              gave)
         next (bind :long 'select hit 'i 'p)]
-    (list 'scan {:index 'k :extent extent :accumulators '[p] :identities [-1] :dtypes [:long]
-                 :order (if carry-first? (if (= :left order) :right :left) order)}
-          [from positions] (into [result] dynamic)
+    (list 'reduce (ir/line-attrs extent {:identities [-1] :dtypes [:long]
+                                         :order (if carry-first? (if (= :left order) :right :left) order)})
+          (into [(element from) 'i] (map number) (into [result] dynamic))
           (list 'lambda (into '[p x i m] (when (seq dynamic) '[x0])) (list 'region @locals [next])))))
+
+(defn- indexed
+  "What an equation is that only copies elements it reads through tables, or only adds numbers at places
+  that one gives: {:form :gather or :scatter-add, :n extent, :parts [[result x table] …]}, or nil."
+  [[_ _ ids [kind {:keys [axes over to]} reads [_ params [_ locals results]]]]]
+  (let [[[i n] & others] axes
+        through (fn [at] (let [[e & more] at] (when (and (nil? more) (seq? e) (= 'at (first e)) (= [i] (nth e 2))) (second e))))
+        read-of (zipmap params reads)]
+    (when (and i (nil? others) (empty? over) (empty? locals))
+      (if (= 'scatter-add kind)
+        (let [[r] reads]
+          (when (and (= [params results] [results params]) (= [i] (second r)) (through to))
+            {:form :scatter-add :n n :parts [[(first ids) (first r) (through to)]]}))
+        (let [parts (map (fn [y p] (let [[x at outside :as r] (read-of p)]
+                                     (when (and (vector? r) (nil? outside) (through at)) [y x (through at)])))
+                         ids results)]
+          (when (every? some? parts) {:form :gather :n n :parts (vec parts)}))))))
 
 (defn- influenced
   "Conservative equation-level activity. Passive operands may still be
@@ -242,14 +268,6 @@
                    (vswap! types assoc id {:kind :tensor :dtype d :shape dims
                                            :effects #{} :representation {:kind :plain}})
                    id))
-        ;; One value of the positions of a loop per extent.
-        positions (let [known (volatile! {})]
-                    (fn [extent]
-                      (or (@known extent)
-                          (let [id (value! [[extent] :long])]
-                            (vswap! types assoc-in [id :representation] {:kind :index})
-                            (vswap! known assoc extent id)
-                            id))))
         numbers (filterv (comp ir/floating dtype) outs)
         seeds (mapv (comp value! port) numbers)
         reverse-body (volatile! [])
@@ -268,64 +286,70 @@
         bar (fn [x [v flag :as dx]]
               (cond (nil? dx) (first (pointwise emit! (port x) [] []))
                     (nil? flag) v
-                    :else (first (emit! [(port x)]
-                                        (list (if (seq (shape x)) 'map 'scalar) {:index 'i :extent (or (first (shape x)) 1)} dx []
-                                              (list 'lambda '[x0 x1] (list 'region [] [(list 'select 'x1 'x0 (zero (dtype x)))])))))))]
+                    :else (let [[attrs at] (everywhere (shape x))]
+                            (first (emit! [(port x)]
+                                          (list 'map attrs (mapv at dx)
+                                                (list 'lambda '[x0 x1] (list 'region [] [(list 'select 'x1 'x0 (zero (dtype x)))]))))))))]
     (doseq [[x seed] (map vector numbers seeds)] (add! x [seed]))
-    (letfn [(transpose [[_ _ results [kind attrs arrays captures f] :as equation]]
+    (letfn [(transpose [[_ id results [kind attrs reads f] :as equation]]
               (cond
                 (not (some @bars results)) equation
-                (ir/indexed-op? kind)
-                (let [[x indices] arrays
-                      gather? (= kind 'gather)
-                      [y] results
-                      [dy mask] (cond-> (@bars y) gather? (assoc 0 (bar y (@bars y))))
-                      opposite (if gather? 'scatter-add 'gather)
-                      apply-op (fn [v] (first (emit! [(port x)] (list opposite attrs [v indices] []))))
-                      ;; Count contributions separately. Unvisited groups
-                      ;; have no adjoint, including before a nonfinite product.
-                      presence (or mask
-                                   (when gather?
-                                     (first (emit! [[(shape indices) (dtype x)]]
-                                                   (list 'map {:index 'i :extent (first (shape indices))}
-                                                         [] [] (list 'lambda [] (list 'region [] [(one (dtype x))])))))))]
-                  (add! x (mapv apply-op (cond-> [dy] presence (conj presence))))
+                (indexed equation)
+                (let [{:keys [form n parts]} (indexed equation)
+                      gather? (= :gather form)]
+                  (doseq [[y x table] (rseq parts) :when (@bars y)]
+                    (let [[dy mask] (cond-> (@bars y) gather? (assoc 0 (bar y (@bars y))))
+                          through [(list 'at table '[i])]
+                          apply-op (fn [v]
+                                     (first (emit! [(port x)]
+                                                   (if gather?
+                                                     (list 'scatter-add {:axes [['i n]] :to through} [(element v)] '(lambda [x] (region [] [x])))
+                                                     (list 'map {:axes [['i n]]} [[v through]] '(lambda [x] (region [] [x])))))))
+                          ;; Count contributions separately. Unvisited groups
+                          ;; have no adjoint, including before a nonfinite product.
+                          presence (or mask
+                                       (when gather?
+                                         (first (emit! [[[n] (dtype x)]]
+                                                       (list 'map {:axes [['i n]]} [] (list 'lambda [] (list 'region [] [(one (dtype x))])))))))]
+                      (add! x (mapv apply-op (cond-> [dy] presence (conj presence))))))
                   equation)
-                (choice-fold values equation)
-                (let [{:keys [from carrier] :as choice} (choice-fold values equation)
-                      {:keys [extent] [initial] :identities} attrs
+                (not (ir/line equation))
+                (throw (ex-info "The derivative of an equation over several axes" {:declined :index-map :at id}))
+                (choice-fold equation)
+                (let [{:keys [from carrier] :as choice} (choice-fold equation)
+                      extent (ir/line equation)
+                      [initial] (:identities attrs)
                       [m] results
                       bar (@bars m)
-                      place (positions extent)
-                      [p] (emit! [[[] :long]] (chosen attrs choice m place))
+                      [p] (emit! [[[] :long]] (chosen extent attrs choice m))
                       ;; The cotangent of the result, present where `test` holds.
-                      scalars (into [p] bar)
+                      scalars (mapv number (into [p] bar))
                       part (fn [test] (list 'region [] ['d0 (list 'select test (if (next bar) 'd1 (one carrier)) (zero carrier))]))
                       params (into '[p] (names "d" (count bar)))]
                   (when (active from)
                     (add! from (emit! (repeat 2 (port from))
-                                      (list 'map {:index 'k :extent extent} [place] scalars
+                                      (list 'map (ir/line-attrs extent) (into ['i] scalars)
                                             (list 'lambda (into '[i] params) (part '(raster.numeric/== i p)))))))
                   (when (active initial)
                     (add! initial (emit! (repeat 2 (port initial))
-                                         (list 'scalar {:index 'k :extent 1} scalars []
-                                               (list 'lambda params (part '(raster.numeric/< p 0)))))))
+                                         (list 'map {:axes []} scalars (list 'lambda params (part '(raster.numeric/< p 0)))))))
                   equation)
                 :else
-                (let [{:keys [extent identities order]} attrs
+                (let [{:keys [identities order]} attrs
+                      extent (ir/line equation)
                       k (count identities)
                       live (set (keep-indexed #(when (@bars %2) %1) results))
                       optional (set (filter #(= 2 (count (@bars (results %)))) live))
-                      operands (vec (concat identities arrays captures))
-                      split (+ k (count arrays))
-                      requested (fn [lo hi] (filterv #(active (operands %)) (range lo hi)))
-                      elements (requested k split)
-                      scalars (requested split (count operands))
+                      operands (into (vec identities) (map #(if (vector? %) (first %) ::position)) reads)
+                      requested (fn [here?] (filterv #(and (active (operands %)) (here? (reads (- % k)))) (range k (count operands))))
+                      ;; Over no axis each number is read once, as an element is.
+                      elements (requested (if (= :none extent) any? ir/element?))
+                      scalars (requested (if (= :none extent) (constantly false) ir/rank-zero?))
                       carriers (ir/parameter-dtypes values equation)
-                      {:keys [ports reads rows accumulators lambda row-seeds active-params guarded?]}
+                      {:keys [ports rows accumulators lambda row-seeds active-params guarded?] pulled :reads}
                       (pull-region carriers f k live optional elements scalars)
                       stride (if guarded? 2 1)
-                      saved (vec (take-while #(< % k) reads))
+                      saved (vec (take-while #(< % k) pulled))
                       ;; An existing scan row may already expose the exact
                       ;; incoming carry. Reuse only that lexical reference.
                       [_ params [_ _ row]] f
@@ -338,18 +362,18 @@
                                     (mapcat #(vector (nothing (carriers %)) (zero (carriers %)))) scalars)
                       initial-dtypes (into (vec (mapcat #(repeat stride (dtype %)) (take k results)))
                                            (mapcat #(repeat stride (carriers %))) scalars)
-                      [read constants] (split-with #(< % split) (drop (count saved) reads))
-                      sources (vec (concat (mapcat #(@bars (results %)) row-seeds) (map results rows)
-                                           tape (map operands read)))
-                      op (if (seq initial) 'scan kind)
-                      attrs (cond-> {:index 'i :extent extent}
-                              (seq initial) (assoc :order (if (= order :left) :right :left)
-                                                   :identities initial :accumulators accumulators
-                                                   :dtypes initial-dtypes))
+                      here (if (= :none extent) number element)
+                      sources (-> (mapv here (concat (mapcat #(@bars (results %)) row-seeds) (map results rows) tape))
+                                  (into (map #(ir/at-i (reads (- % k)))) (drop (count saved) pulled)))
                       ports-out (concat (map #(vector [] %) initial-dtypes)
                                         (mapcat #(repeat stride (port (operands %))) elements))
                       gradients (when (seq ports-out)
-                                  (emit! ports-out (list op attrs sources (mapv operands constants) lambda)))]
+                                  (emit! ports-out
+                                         (if (empty? initial)
+                                           (list 'map (ir/line-attrs extent) sources lambda)
+                                           (list (if (seq elements) 'scan 'reduce)
+                                                 (ir/line-attrs extent {:order (if (= order :left) :right :left) :identities initial :dtypes initial-dtypes})
+                                                 sources lambda))))]
                   (doseq [[i dx] (map vector ports (partition stride gradients))
                           :when (or (active-params i) (and (< i k) (live i)))]
                     (add! (operands i) (vec dx)))
@@ -383,8 +407,7 @@
   ;; partition input fixes is a free size, supplied by the caller.
   (let [ids (into inputs (mapcat #(nth % 2)) body)
         values (select-keys (:values facts) ids)
-        values (into values (select-keys (ir/index-values (:values facts)) (mapcat ir/operands body)))
-        used (set (concat (mapcat :shape (vals values)) (map #(:extent (second (last %))) body)))
+        used (set (concat (mapcat :shape (vals values)) (mapcat (fn [[_ _ _ [_ attrs]]] (map second (ir/axes-of attrs))) body)))
         sizes (filterv used (:sizes facts))]
     (ir/validate!
      (list 'soac-program

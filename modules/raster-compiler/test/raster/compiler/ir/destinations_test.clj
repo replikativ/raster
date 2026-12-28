@@ -14,7 +14,7 @@
             [raster.compiler.passes.loops-test :as lt]
             [raster.compiler.passes.reverse :as r]
             [raster.compiler.passes.stage :as stage]
-            [raster.compiler.passes.workgroup :as workgroup]))
+))
 
 ;; Programs over inputs x y [n], z [m], start [], idx [n] (long), from the
 ;; fusion tests' builder: [id results kind attrs arrays captures params outs].
@@ -26,11 +26,11 @@
   (try (f) nil (catch clojure.lang.ExceptionInfo e (ex-data e))))
 
 (def ^:private kinds
-  (program [['e0 '[s0 r] 'scan (fold :left '[a] [0.0]) '[x] [] '[a x] '[(+ a x) (* a x)]]
-            ['e1 '[s1] 'reduce (fold :left '[a] [0.0]) '[x] [] '[a x] '[(+ a x)]]
+  (program [['e0 '[s0 r] 'scan (fold :left [0.0]) '[x] [] '[a x] '[(+ a x) (* a x)]]
+            ['e1 '[s1] 'reduce (fold :left [0.0]) '[x] [] '[a x] '[(+ a x)]]
             ['e2 '[g] 'scalar (over 1) '[start] [] '[v] '[(* v v)]]
-            ['e3 '[p] 'gather {:groups 'n} '[x idx] [] nil nil]
-            ['e4 '[q] 'scatter-add {:groups 'n} '[x idx] [] nil nil]
+            ['e3 '[p] 'gather (over 'n) '[x idx] [] nil nil]
+            ['e4 '[q] 'scatter-add (over 'n) '[x idx] [] nil nil]
             ['e6 '[v] 'map (over 'n) '[y] [] '[y] '[(+ y y)]]
             ['e5 '[u] 'map (over 'n) '[x] [] '[x] '[(* x x)]]]
            '[s0 r s1 g p q u v x]))
@@ -43,8 +43,9 @@
     (is (= '{u y} (:destinations (second placed))))
     (is (= #{'[:write y]} (:effects (second placed)) (get-in (second placed) '[:equations e5 :effects])))
     (is (= '{r z} (:destinations (second (ir/place (ir/bind-sizes kinds '{n 3 m 3}) 'r 'z)))))
-    (doseq [result '[s0 s1 g p q y]]
+    (doseq [result '[s0 s1 q y]]
       (is (= {:declined :destination :rule :kind} (rule #(ir/place kinds result 'y))) (str result)))
+    (is (= {:declined :destination :rule :type} (rule #(ir/place kinds 'g 'y))) "a number")
     (is (= {:declined :destination :rule :input} (rule #(ir/place kinds 'u 'p))))
     (doseq [input '[z start idx]]
       (is (= {:declined :destination :rule :type} (rule #(ir/place kinds 'u input))) (str input)))
@@ -83,12 +84,12 @@
                      'w 'y)
    ;; s folds the old contents of y, fused or not.
    :old-contents #(ir/place (program [['e0 '[t] 'map (over 'n) '[x] [] '[x] '[(* x x)]]
-                                      ['e1 '[s] 'reduce (fold :left '[a] [0.0]) '[y] [] '[a y] '[(+ a y)]]
+                                      ['e1 '[s] 'reduce (fold :left [0.0]) '[y] [] '[a y] '[(+ a y)]]
                                       ['e2 '[w] 'map (over 'n) '[t y] [] '[t y] '[(+ t y)]]] '[w s])
                             'w 'y)
    ;; w is read as the new value and is not an output.
    :new-value #(ir/place (program [['e0 '[w] 'map (over 'n) '[x y] [] '[x y] '[(* x y)]]
-                                   ['e1 '[s] 'reduce (fold :left '[a] [0.5]) '[w] [] '[a w] '[(+ a w)]]
+                                   ['e1 '[s] 'reduce (fold :left [0.5]) '[w] [] '[a w] '[(+ a w)]]
                                    ['e2 '[v] 'map (over 'n) '[w x] [] '[w x] '[(+ w x)]]] '[s v])
                          'w 'y)})
 
@@ -143,7 +144,7 @@
    :read-by-the-writer-float #(staged-axpy :float)
    :read-before (placed :old-contents)
    :read-after #(ir/place (program [['e0 '[w] 'map (over 'n) '[x y] [] '[x y] '[(* x y)]]
-                                    ['e1 '[s] 'reduce (fold :left '[a] [0.0]) '[x] [] '[a x] '[(+ a x)]]] '[w s])
+                                    ['e1 '[s] 'reduce (fold :left [0.0]) '[x] [] '[a x] '[(+ a x)]]] '[w s])
                           'w 'y)
    ;; Codex, 2026-12-21: fusion moved the read of y into the writing loop,
    ;; and the fused program accepted the call.
@@ -156,7 +157,7 @@
    ;; fused program refused a call the unfused one accepted.
    :read-moved-after-the-writer
    #(ir/place (program [['e0 '[t] 'map (over 'n) '[x] [] '[x] '[(* x x)]]
-                        ['e1 '[s] 'reduce (fold :left '[a] [0.0]) '[y] [] '[a y] '[(+ a y)]]
+                        ['e1 '[s] 'reduce (fold :left [0.0]) '[y] [] '[a y] '[(+ a y)]]
                         ['e2 '[w] 'map (over 'n) '[t] [] '[t] '[(+ t t)]]] '[s w])
               'w 'x)
    :never-read #(ir/place (program [['e0 '[w] 'map (over 'n) '[x] [] '[x] '[(* x x)]]] '[w]) 'w 'x)})
@@ -193,5 +194,4 @@
     (is (= {:declined :destination} (refusal #(r/vjp p))))
     (is (= {:declined :destination} (refusal #(r/linearize p))))
     (is (= {:kind :declined :reason :destination} (checkpoint/plan bound 1024)))
-    (is (= {:declined :destination} (refusal #(checkpoint/regions bound))))
-    (is (= {:declined :destination} (refusal #(workgroup/plan bound :reassociate 4))))))
+    (is (= {:declined :destination} (refusal #(checkpoint/regions bound))))))

@@ -45,7 +45,7 @@
         params (-> accs (into (named "p" (count arrays))) (into (named "c" (count captures))))
         attrs (if (= 'map kind)
                 (over extent)
-                (assoc (fold (if (= 'scan kind) (pick r [:left :right]) :left) accs
+                (assoc (fold (pick r [:left :right])
                              (mapv (fn [_] (if (chance r 0.3) (pick r scalars) (pick r [0.0 0.5]))) accs))
                        :extent extent))
         rows (if (= 'reduce kind) [] (named (str "v" i "_") (some-of r 0.3)))
@@ -65,7 +65,7 @@
   equation reads. Neither has another placement."
   [[_ {:keys [inputs values destinations]} body outputs] row input]
   (let [[[_ _ _ [kind]] & later] (drop-while (fn [[_ _ results]] (not-any? #{row} results)) body)
-        reads (fn [[_ _ _ [_ attrs arrays captures]]] (concat arrays captures (:identities attrs)))]
+        reads (fn [[_ _ _ [_ attrs reads]]] (concat (map first reads) (:identities attrs)))]
     (boolean (and ('#{map scan} kind)
                   (= 1 (count (:shape (values row))))
                   (some #{input} inputs)
@@ -133,12 +133,12 @@
   (let [carrier (if (= :float (:dtype (values 'start))) unchecked-float double)
         extents (into {} (map (fn [id x] [(first (:shape (values id))) (when (vector? x) (count x))]) inputs args))]
     (reduce
-     (fn [env [_ _ results [_ {:keys [extent order identities]} arrays captures [_ params [_ _ terms]]]]]
+     (fn [env [_ _ results [_ {:keys [axes over order identities]} reads [_ params [_ _ terms]]]]]
        (let [k (count identities)
-             lanes (cond-> (range (extents extent)) (= :right order) reverse)
+             lanes (cond-> (range (extents (second (first (concat axes over))))) (= :right order) reverse)
              [carry rows]
              (reduce (fn [[carry rows] lane]
-                       (let [local (zipmap params (concat carry (map #(nth (env %) lane) arrays) (map env captures)))
+                       (let [local (zipmap params (concat carry (map (fn [[x at]] (if (= [] at) (env x) (nth (env x) lane))) reads)))
                              out (mapv #(evaluate carrier local %) terms)]
                          [(subvec out 0 k) (conj rows (subvec out k))]))
                      [(mapv #(get env % %) identities) []] lanes)
@@ -288,11 +288,11 @@
      (-> (program [['e0 '[a b] 'map (over 'n) '[x x y] [] '[u v w] '[(+ u v) (* u w)]]] '[a b])
          (ir/place 'a 'x) (ir/place 'b 'y))
      :right-scan
-     (program [['e0 '[s a] 'scan (fold :right '[r] [0.5]) '[x] [] '[r u] '[(- u r) r]]] '[a s])
+     (program [['e0 '[s a] 'scan (fold :right [0.5]) '[x] [] '[r u] '[(- u r) r]]] '[a s])
      ;; y is read by the fold between the producer of t and its writer.
      :write-after-a-read
      (ir/place (program [['e0 '[t] 'map (over 'n) '[x] [] '[u] '[(* u u)]]
-                         ['e1 '[s] 'reduce (fold :left '[r] [0.0]) '[y] [] '[r v] '[(- v r)]]
+                         ['e1 '[s] 'reduce (fold :left [0.0]) '[y] [] '[r v] '[(- v r)]]
                          ['e2 '[w] 'map (over 'n) '[t] [] '[v] '[(+ v v)]]] '[w s])
                'w 'y)}))
 

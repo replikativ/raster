@@ -10,9 +10,8 @@
           {:inputs '[x init] :values {'x v 'init s 'total s}
            :effects #{} :equations {'e {:effects #{} :aliases {}}}}
           [(list '= 'e '[total]
-                 (list 'scan {:extent n :index 'i :order :left :identities '[init]
-                              :accumulators '[a] :dtypes [:double]}
-                       '[x] [] '(lambda [a x] (region [] [(raster.numeric/* a x)]))))]
+                 (list 'reduce {:axes [] :over [['i n]] :order :left :identities '[init] :dtypes [:double]}
+                       '[[x [i]]] '(lambda [a x] (region [] [(raster.numeric/* a x)]))))]
           '[total])))
 
 (deftest capacity

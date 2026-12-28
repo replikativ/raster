@@ -1,6 +1,8 @@
 # Tensors, axes and schedules
 
-Draft of 2026-12-28 for review. No pass uses it. The equations of section 3 run in a small interpreter,
+Draft of 2026-12-28 for review. Equations with axes and index maps are those of `ir/ordered` since the same day, without
+extents that depend on axes, remainders, `:skip`, `search` and loops, and with `scatter-add` alone of the scatters. The rest is a design.
+All of section 3 runs in a small interpreter,
 [tensor_probe.clj](tensor_probe.clj), with the programs of section 8 in
 [tensor_examples.clj](tensor_examples.clj). Derivatives in them are written by hand, and schedules (sections 6 and 7)
 are on paper only. The one measurement is marked. This replaces the row "Rank 2 and contraction, with BLAS as
@@ -9,8 +11,8 @@ becomes one candidate among schedules.
 
 ## 1. What changes
 
-Today a value of V2 has at most one axis, a size is the length of an array, and
-fusion decides what is computed together before the schedule sees the program.
+Before, a value of V2 had at most one axis, a size was the length of an array, and
+fusion decided what is computed together before the schedule saw the program.
 
 * A value has a shape of any number of axes, and a layout that says where an element lies.
 * An operation runs over named axes, and reads each array through an index map.
@@ -239,7 +241,8 @@ Forces between particles stay a small test.
 
 1. The permission as a set, the report, and this design with its programs written out against a small interpreter
    of the new equations. (Done.)
-2. Values with axes and `map`, `reduce` with index maps: staging, interpreter, plain loops on the JVM and in C.
+2. Values with axes and equations with index maps: validator and interpreter (done, `ir/ordered`), plain loops on
+   the JVM and in C, staging.
 3. Derivatives, then fusion as steps of a schedule.
 4. The checker. After it tiles, packing and instructions on the CPU, then CUDA. `candidates`, `measure`, `keep`.
 5. The diffusion ensemble with its gradient. It uses 2 to 4 and needs a loop over time.

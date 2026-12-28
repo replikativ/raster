@@ -8,8 +8,7 @@
             [raster.compiler.passes.checkpoint :as cp]
             [raster.compiler.passes.forward :as f]
             [raster.compiler.passes.reverse :as r]
-            [raster.compiler.passes.fusion :as fusion]
-            [raster.compiler.passes.workgroup :as wg]))
+            [raster.compiler.passes.fusion :as fusion]))
 
 (defn- value [dtype shape] (assoc (o/tensor shape) :dtype dtype))
 (def ^:private widen '{:from :float :to :double})
@@ -22,8 +21,7 @@
         {:inputs '[x] :effects #{} :values {'x (value :float [n]) 's (value :double [])}
          :equations {'e {:effects #{} :aliases {}}}}
         [(list '= 'e '[s]
-               (list 'reduce {:index 'i :extent n :order :left :identities [0.0]
-                              :dtypes [:double] :accumulators '[a]} '[x] []
+               (list 'reduce {:axes [] :over [['i n]] :order :left :identities [0.0] :dtypes [:double]} '[[x [i]]]
                      (list 'lambda '[a x]
                            (list 'region [(list 'let-value 'w :double (list 'convert widen 'x))]
                                  '[(raster.numeric/+ a (raster.numeric/* w w))]))))]
@@ -40,26 +38,24 @@
                   'h (value :float [n]) 'g (value :double [n])}
          :equations (zipmap '[e0 e1 e2 e3] (repeat {:effects #{} :aliases {}}))}
         [(list '= 'e0 '[u]
-               (list 'map {:index 'i :extent n} '[x y] '[c]
+               (list 'map {:axes [['i n]]} '[[x [i]] [y [i]] [c []]]
                      (list 'lambda '[x y c]
                            (list 'region [(list 'let-value 'p :double '(raster.numeric/* y c))
                                           (list 'let-value 'q :float (list 'convert round 'p))]
                                  '[(raster.numeric/* q x)]))))
          (list '= 'e1 '[s]
-               (list 'reduce {:index 'i :extent n :order :left :identities [0.25]
-                              :dtypes [:double] :accumulators '[a]} '[x u] []
+               (list 'reduce {:axes [] :over [['i n]] :order :left :identities [0.25] :dtypes [:double]} '[[x [i]] [u [i]]]
                      (list 'lambda '[a x u]
                            (list 'region [(list 'let-value 'w :double (list 'convert widen 'x))
                                           (list 'let-value 'z :double (list 'convert widen 'u))]
                                  '[(raster.numeric/+ a (raster.numeric/* w z))]))))
          (list '= 'e2 '[t h]
-               (list 'scan {:index 'i :extent n :order :right :identities [(float 0.5)]
-                            :dtypes [:float] :accumulators '[b]} '[u y] []
+               (list 'scan {:axes [] :over [['i n]] :order :right :identities [(float 0.5)] :dtypes [:float]} '[[u [i]] [y [i]]]
                      '(lambda [b u y]
                         (region [(let-value m :float (raster.numeric/* b u))]
                                 [(select y m (raster.numeric/+ b u)) m]))))
          (list '= 'e3 '[g]
-               (list 'map {:index 'i :extent n} '[h] []
+               (list 'map {:axes [['i n]]} '[[h [i]]]
                      (list 'lambda '[h] (list 'region [] [(list 'convert widen 'h)]))))]
         '[u s t h g]))
 
@@ -84,7 +80,7 @@
 
 (deftest carrier-refusals
   (let [[tag facts [eq] outs] (fold 2)
-        region (fn [f] (list tag facts [(apply list (assoc (vec eq) 3 (apply list (assoc (vec (nth eq 3)) 4 f))))] outs))
+        region (fn [f] (list tag facts [(apply list (assoc (vec eq) 3 (apply list (assoc (vec (nth eq 3)) 3 f))))] outs))
         body #(region (list 'lambda '[a x] (list 'region % '[(raster.numeric/+ a w)])))]
     (is (nil? (reason (fold 2))))
     (doseq [p [(region '(lambda [a x] (region [] [(raster.numeric/+ a x)])))
@@ -143,31 +139,19 @@
     (let [seeds [(mapv float (range 5)) 1.0 (float 1) (mapv float (range 5)) (mapv double (range 5))]]
       (is (= (bits (ir/interpret (r/vjp p) (into args seeds)))
              (bits (ir/interpret (fusion/fuse (r/vjp p)) (into args seeds)))))))
-  ;; Workgroup trees are FP64: a float input or a conversion inside a region is refused.
-  (is (= :domain (:reason (wg/plan (fold 4) :reassociate 4))))
-  (let [[tag facts [eq] outs] (fold 4)
-        lambda (list 'lambda '[a x]
-                     (list 'region [(list 'let-value 'q :float (list 'convert round 'x))
-                                    (list 'let-value 'w :double (list 'convert widen 'q))]
-                           '[(raster.numeric/+ a w)]))
-        p (list tag (assoc-in facts [:values 'x :dtype] :double)
-                [(apply list (assoc (vec eq) 3 (apply list (assoc (vec (nth eq 3)) 4 lambda))))] outs)]
-    (is (= :mixed-carrier (:reason (wg/plan p :reassociate 4)))))
   ;; A checkpoint holds the double carry (8 bytes), a block the float rows (4 each).
   (let [n 64
         p (list 'soac-program
                 {:inputs '[x] :effects #{} :equations (zipmap '[e0 e1] (repeat {:effects #{} :aliases {}}))
                  :values {'x (value :float [n]) 'e (value :double []) 'r (value :float [n]) 'k (value :float [])}}
                 [(list '= 'e0 '[e r]
-                       (list 'scan {:index 'i :extent n :order :left :identities [1.0] :dtypes [:double]
-                                    :accumulators '[a]} '[x] []
+                       (list 'scan {:axes [] :over [['i n]] :order :left :identities [1.0] :dtypes [:double]} '[[x [i]]]
                              (list 'lambda '[a x]
                                    (list 'region [(list 'let-value 'w :double (list 'convert widen 'x))
                                                   (list 'let-value 'b :double '(raster.numeric/* a w))]
                                          ['b (list 'convert round 'b)]))))
                  (list '= 'e1 '[k]
-                       (list 'scan {:index 'i :extent n :order :right :identities [(float 0)] :dtypes [:float]
-                                    :accumulators '[c]} '[r] []
+                       (list 'reduce {:axes [] :over [['i n]] :order :right :identities [(float 0)] :dtypes [:float]} '[[r [i]]]
                              '(lambda [c r] (region [] [(raster.numeric/+ c r)]))))]
                 '[e k])
         {:keys [kind block checkpoints array-bytes full-bytes]} (cp/plan p 4096)]
@@ -176,7 +160,7 @@
     (is (= (+ (* 8 checkpoints) (* 4 block)) array-bytes))))
 
 (defn- with-lambda [[tag facts [eq] outs] l]
-  (list tag facts [(apply list (assoc (vec eq) 3 (apply list (assoc (vec (nth eq 3)) 4 l))))] outs))
+  (list tag facts [(apply list (assoc (vec eq) 3 (apply list (assoc (vec (nth eq 3)) 3 l))))] outs))
 
 (defn- with-identity [[tag facts [eq] outs] x]
   (list tag facts [(apply list (assoc (vec eq) 3 (apply list (assoc-in (vec (nth eq 3)) [1 :identities] [x]))))] outs))
@@ -223,7 +207,7 @@
         {:inputs '[x y c] :effects #{}
          :values {'x (value :double [n]) 'y (value :double [n]) 'c (value :float []) 'z (value :float [n])}
          :equations {'e {:effects #{} :aliases {}}}}
-        [(list '= 'e '[z] (list 'map {:index 'i :extent n} '[x y] '[c]
+        [(list '= 'e '[z] (list 'map {:axes [['i n]]} '[[x [i]] [y [i]] [c []]]
                                 (list 'lambda '[x y c] (list 'region [] [(list 'select flag 'c (float 2.0))]))))]
         '[z]))
 
@@ -243,9 +227,8 @@
   (is (= :unbound (reason (chosen 4 '(raster.numeric/< x q)))))
   ;; A comparison is a flag, not a value.
   (is (= :operation (reason (chosen 4 '(raster.numeric/+ c (raster.numeric/< c c))))))
-  (let [[tag facts [[eq id results [kind attrs arrays captures]]] outs] (fold 4)
+  (let [[tag facts [[eq id results [kind attrs reads]]] outs] (fold 4)
         positive '(lambda [a x] (region [] [(raster.numeric/+ a (select (raster.numeric/< 0.0 x) x 0.0))]))
         p (list tag (assoc-in facts [:values 'x :dtype] :double)
-                [(list eq id results (list kind attrs arrays captures positive))] outs)]
-    (is (= [4.0] (ir/interpret p [[1.0 -2.0 ##NaN 3.0]])))
-    (is (= :conditional (:reason (wg/plan p :reassociate 4))))))
+                [(list eq id results (list kind attrs reads positive))] outs)]
+    (is (= [4.0] (ir/interpret p [[1.0 -2.0 ##NaN 3.0]])))))

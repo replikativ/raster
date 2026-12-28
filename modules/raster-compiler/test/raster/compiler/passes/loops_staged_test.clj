@@ -163,7 +163,7 @@
     (println "allocated bytes per call: chain" short long "two-maps" maps)
     (is (= {:kinds '[reduce] :arrays [] :reasons [:no-producer :compose]} (shape chain)))
     (is (= {:kinds '[map] :arrays '[row1] :reasons [:no-producer :compose]} (shape two-maps)))
-    (is (= '[reduce scalar] (:kinds (shape (jvm/compile-staged #'par/norm :dtype :double)))))
+    (is (= '[reduce map] (:kinds (shape (jvm/compile-staged #'par/norm :dtype :double)))))
     (is (< short 256))
     (is (< long 256))
     (is (< 32784 maps (+ 32784 256)))))

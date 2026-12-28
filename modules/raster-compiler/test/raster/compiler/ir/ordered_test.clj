@@ -12,13 +12,11 @@
          :values {'t0 (tensor [n]) 'y (tensor [n]) 'total (tensor []) 'prior (tensor [])}
          :equations (zipmap '[a b] (repeat {:effects #{} :aliases {}}))}
         [(list '= 'a '[y]
-               (list 'map {:index 's0 :extent n} '[t0] []
+               (list 'map {:axes [['s0 n]]} '[[t0 [s0]]]
                      '(lambda [x] (region [(let-value sq :double (raster.numeric/* x x))]
                                           [(raster.numeric/+ sq x)]))))
          (list '= 'b '[total prior]
-               (list 'reduce {:index 'i :extent n :order :left
-                              :identities [0.0 -0.0] :dtypes [:double :double]
-                              :accumulators '[a b]} '[y] []
+               (list 'reduce {:axes [] :over [['i n]] :order :left :identities [0.0 -0.0] :dtypes [:double :double]} '[[y [i]]]
                      '(lambda [a b x] (region [] [(raster.numeric/+ a x) a]))))]
         '[y total prior]))
 
@@ -34,7 +32,7 @@
            :values (into {in t} (map #(vector % t)) rows)
            :equations (zipmap ids (repeat {:effects #{} :aliases {}}))}
           (mapv (fn [id row from e]
-                  (list '= id [row] (list 'map {:index 'k :extent n} [from] []
+                  (list '= id [row] (list 'map {:axes [['k n]]} [[from '[k]]]
                                           (list 'lambda '[a] (list 'region [] [e])))))
                 ids rows (cons in rows) expressions)
           outputs)))
@@ -57,7 +55,7 @@
         replace-op (fn [i f]
                      (let [[op id ids operation] (body i)]
                        (list tag facts (assoc body i (list op id ids (apply list (f (vec operation))))) outs)))
-        region #(replace-op 0 (fn [op] (assoc op 4 %)))]
+        region #(replace-op 0 (fn [op] (assoc op 3 %)))]
     (doseq [[expected p]
             [[:facts (with-facts (assoc facts :effects #{:io}))]
              [:facts (with-facts (assoc-in facts [:values 'y :ownership] :borrowed))]
@@ -68,9 +66,10 @@
              [:operand (list tag facts [fold eq] outs)]
              [:outputs (list tag facts body '[missing])]
              [:fold (replace-op 1 #(assoc-in % [1 :order] :tree))]
-             [:fold (replace-op 1 #(assoc-in % [1 :accumulators] '[b a]))]
              [:domain (replace-op 1 #(assoc-in % [1 :algebra] [{}]))]
-             [:capture (replace-op 0 #(assoc % 3 '[t0]))]
+             [:operand (replace-op 0 #(assoc % 2 '[[t0 []]]))]
+             [:range (replace-op 0 #(assoc % 2 '[[t0 [(+ s0 1)]]]))]
+             [:index (replace-op 0 #(assoc % 2 '[[t0 [k]]]))]
              [:grammar (region '(lambda [x] (region [] [((raster.numeric/+ x x) x)])))]
              [:operation (region '(lambda [x] (region [] [(clojure.core/+ x x)])))]
              [:operation (region '(lambda [x] (region [] [(clojure.core/str x x)])))]
@@ -94,7 +93,7 @@
         program (fn [tag v]
                   (list 'soac-program facts
                         [(list '= 'a '[y]
-                               (list 'map {:index 'i :extent 1} '[x] []
+                               (list 'map {:axes [['i 1]]} '[[x [i]]]
                                      (list 'lambda '[x]
                                            (list 'region
                                                  [(list 'let-value 'z tag (list 'raster.numeric/+ 'x v))]
@@ -116,13 +115,12 @@
           {:inputs '[x y] :effects #{} :values {'x v 'y v 'q v 'r s}
            :equations (zipmap '[a b] (repeat {:effects #{} :aliases {}}))}
           [(list '= 'a '[q]
-                 (list 'map {:index 'i :extent n} '[x y] []
+                 (list 'map {:axes [['i n]]} '[[x [i]] [y [i]]]
                        (list 'lambda '[x y]
                              (list 'region [(list 'let-value 'd dtype '(raster.numeric/- x y))]
                                    '[(raster.numeric// d y)]))))
            (list '= 'b '[r]
-                 (list 'reduce {:index 'i :extent n :order :left :identities [(ir/literal dtype 1)]
-                                :dtypes [dtype] :accumulators '[a]} '[q] []
+                 (list 'reduce {:axes [] :over [['i n]] :order :left :identities [(ir/literal dtype 1)] :dtypes [dtype]} '[[q [i]]]
                        '(lambda [a q] (region [] [(raster.numeric/- (raster.numeric// a q) q)]))))]
           '[q r])))
 
@@ -147,7 +145,7 @@
   (list 'soac-program
         {:inputs '[x] :effects #{} :values {'x (tensor [n]) 'y (tensor [n])}
          :equations {'a {:effects #{} :aliases {}}}}
-        [(list '= 'a '[y] (list 'map {:index 'i :extent n} '[x] []
+        [(list '= 'a '[y] (list 'map {:axes [['i n]]} '[[x [i]]]
                                 '(lambda [x] (region [] [(raster.numeric/sqrt x)]))))]
         '[y]))
 

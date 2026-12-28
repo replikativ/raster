@@ -229,7 +229,7 @@
                          {:inputs '[x] :effects #{} :equations '{e {:effects #{} :aliases {}}}
                           :values {'x {:kind :tensor :shape [2] :dtype :float :effects #{} :representation {:kind :plain}}
                                    'y {:kind :tensor :shape [2] :dtype :double :effects #{} :representation {:kind :plain}}}}
-                         '[(= e [y] (map {:index i :extent 2} [x] []
+                         '[(= e [y] (map {:axes [[i 2]]} [[x [i]]]
                                          (lambda [x] (region [] [(raster.numeric/to-double x)]))))]
                          '[y]))))))
 

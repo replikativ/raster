@@ -32,64 +32,73 @@
 
 (defn- names-in [x] (filter symbol? (tree-seq seq? seq x)))
 
+(defn- resolved
+  "A read, or the atom that it is known to be. A read that checks an index or that
+  says what is outside stays."
+  [known r]
+  (if (vector? r)
+    (let [[x at & outside] r v (known x)]
+      (cond (or (nil? v) outside (some (comp seq ir/tables) at)) r
+            (symbol? v) [v []]
+            :else v))
+    r))
+
 (defn- forward
   "The equation with what is known put in, and what is known of its results.
   `known` maps a value to the literal or the scalar that each of its elements is."
-  [values {:keys [known] :as state} [tag id results [kind attrs arrays captures lambda] :as eq]]
-  (if (ir/indexed-op? kind)
-    (update state :body conj eq)
-    (let [resolve #(if (symbol? %) (known % %) %)
-          identities (mapv resolve (:identities attrs))
-          k (count identities)
-          dtypes (ir/parameter-dtypes values eq)
-          scalar? (= 'scalar kind)
-          ;; Every operand but an array that stands as it is, is one atom.
-          operands (mapv resolve (into arrays captures))
-          element? (if scalar? #{} (into #{} (filter (set arrays)) operands))
-          step (fn [fixed]
-                 (let [n (volatile! -1)
-                       fresh #(symbol (str "s" (vswap! n inc)))
-                       carries (mapv (fn [i] (when-not (contains? fixed i) (fresh))) (range k))
-                       atoms (into (vec (vals fixed)) operands)
-                       ports (vec (concat (filter element? (distinct atoms)) (remove element? (filter symbol? (distinct atoms)))))
-                       param (zipmap ports (repeatedly fresh))
-                       at #(if (symbol? %) (param %) %)
-                       args (into (mapv (fn [i c] (or c (at (fixed i)))) (range) carries) (map at) operands)
-                       [locals outs] (inline-region lambda dtypes args fresh)
-                       still (for [i (range k) :when (carries i)
-                                   :let [x (outs i) init (identities i)]
-                                   :when (or (= x (carries i)) (if (symbol? init) (and (param init) (= x (param init))) (same? x init)))]
-                               [i init])]
-                   (if (seq still)
-                     (recur (into fixed still))
-                     {:fixed fixed :carries carries :ports ports :param param :locals locals :outs outs})))
-          {:keys [fixed carries ports param locals outs]} (step (sorted-map))
-          moving (filterv carries (range k))
-          operand (into {} (for [p ports :when (not (element? p))] [(param p) p]))
-          facts (into {} (for [[i r] (map-indexed vector results)
-                               :let [x (outs i)
-                                     v (cond (contains? fixed i) (fixed i)
-                                             (< i k) nil
-                                             (ir/literal? x) x
-                                             :else (operand x))]
-                               :when (some? v)]
-                           [r v]))
-          ;; A number that is known has no equation; a row keeps its own.
-          kept (into moving (remove #(and scalar? (facts (results %)))) (range k (count results)))
-          pick #(mapv % kept)]
-      (-> state
-          (update :known into facts)
-          (update :body conj
-                  (when (seq kept)
-                    (list tag id (pick results)
-                          (list (cond scalar? kind (empty? moving) 'map :else 'scan)
-                                (cond-> {:index 'i :extent (:extent attrs)}
-                                  (seq moving) (assoc :order (:order attrs) :accumulators (mapv carries moving)
-                                                      :identities (mapv identities moving) :dtypes (mapv (vec (:dtypes attrs)) moving)))
-                                (if scalar? ports (filterv element? ports))
-                                (if scalar? [] (vec (remove element? ports)))
-                                (list 'lambda (into (mapv carries moving) (map param) ports)
-                                      (list 'region locals (pick outs)))))))))))
+  [values {:keys [known] :as state} [tag id results [kind attrs reads lambda] :as eq]]
+  (let [identities (mapv #(if (symbol? %) (known % %) %) (:identities attrs))
+        k (count identities)
+        dtypes (ir/parameter-dtypes values eq)
+        ;; Every operand but an array that stands as it is, is one atom.
+        operands (mapv (partial resolved known) reads)
+        as-read #(if (symbol? %) [% []] %)
+        ;; A fold for each point of other axes gives a row of a carry, which has no equation of its own.
+        number? #(= [] (:shape (values %)))
+        step (fn [fixed]
+               (let [n (volatile! -1)
+                     fresh #(symbol (str "s" (vswap! n inc)))
+                     carries (mapv (fn [i] (when-not (contains? fixed i) (fresh))) (range k))
+                     atoms (into (mapv as-read (vals fixed)) operands)
+                     ports (vec (sort-by ir/rank-zero? (filter #(or (vector? %) (not (ir/literal? %))) (distinct atoms))))
+                     param (zipmap ports (repeatedly fresh))
+                     at #(param % %)
+                     args (into (mapv (fn [i c] (or c (at (as-read (fixed i))))) (range) carries) (map at) operands)
+                     [locals outs] (inline-region lambda dtypes args fresh)
+                     still (for [i (range k) :when (and (carries i) (number? (results i)))
+                                 :let [x (outs i) init (identities i)]
+                                 :when (or (= x (carries i)) (if (symbol? init) (and (param [init []]) (= x (param [init []]))) (same? x init)))]
+                             [i init])]
+                 (if (seq still)
+                   (recur (into fixed still))
+                   {:fixed fixed :carries carries :ports ports :param param :locals locals :outs outs})))
+        {:keys [fixed carries ports param locals outs]} (step (sorted-map))
+        moving (filterv carries (range k))
+        operand (into {} (for [p ports :when (ir/rank-zero? p)] [(param p) (first p)]))
+        facts (into {} (for [[i r] (map-indexed vector results)
+                             :let [x (outs i)
+                                   v (cond (= 'scatter-add kind) nil
+                                           (contains? fixed i) (fixed i)
+                                           (< i k) nil
+                                           (ir/literal? x) x
+                                           :else (operand x))]
+                             :when (some? v)]
+                         [r v]))
+        ;; A number that is known has no equation; a row keeps its own.
+        kept (into moving (remove #(let [r (results %)] (and (number? r) (facts r)))) (range k (count results)))
+        pick #(mapv % kept)]
+    (-> state
+        (update :known into facts)
+        (update :body conj
+                (when (seq kept)
+                  (list tag id (pick results)
+                        (list (if (or (seq moving) (= 'scatter-add kind)) kind 'map)
+                              (cond (seq moving) (assoc attrs :identities (mapv identities moving) :dtypes (mapv (vec (:dtypes attrs)) moving))
+                                    (seq fixed) {:axes (ir/axes-of attrs)}
+                                    :else attrs)
+                              ports
+                              (list 'lambda (into (mapv carries moving) (map param) ports)
+                                    (list 'region locals (pick outs))))))))))
 
 (defn- slice
   "The locals that the terms `xs` need, and every name they read."
@@ -98,46 +107,63 @@
             (if (needed x) [(into needed (names-in expr)) (cons local kept)] [needed kept]))
           [(into #{} (mapcat names-in) xs) ()] (rseq locals)))
 
+(defn- checks
+  "The places in an equation that a table gives and that are checked when it is
+  computed: each index expression with its scope and the extent of its axis."
+  [values [_ _ [result] [_ {:keys [to] :as attrs} reads]]]
+  (let [axes (ir/axes-of attrs)
+        ;; The axes by their places, as their names are the equation's own.
+        named (into {} (map-indexed (fn [i [a]] [a i])) axes)
+        scope (mapv second axes)]
+    (letfn [(of [e] (cond (not (seq? e)) []
+                          (= 'at (first e)) (let [[_ table at] e] (places table at))
+                          :else (mapcat of (rest e))))
+            (places [x at]
+              (concat (mapcat of at)
+                      (for [[e d] (map vector at (:shape (values x))) :when (seq (ir/tables e))]
+                        [scope (ir/map-index identity #(get named % %) e) d])))]
+      {:reads (mapv #(set (if (vector? %) (when (= 2 (count %)) (places (first %) (second %))) (of %))) reads)
+       :to (set (when to (places result to)))})))
+
 (defn- checking
-  "The equations that are the first to read an array by its indices. One of them
-  refuses an index that is out of range, also when nobody reads what it gives."
-  [body]
-  (:ids (reduce (fn [{:keys [seen] :as state} [_ id _ [kind {:keys [groups]} [_ indices]]]]
-                  (if (and (ir/indexed-op? kind) (not (seen [indices groups])))
-                    (-> state (update :seen conj [indices groups]) (update :ids conj id))
-                    state))
-                {:seen #{} :ids #{}} body)))
+  "What each equation is the first to check: the numbers of its reads and :to.
+  It refuses an index that is out of range, also when nobody reads what it gives."
+  [values body]
+  (:first (reduce (fn [state [_ id :as eq]]
+                    (let [{:keys [reads to]} (checks values eq)]
+                      (reduce (fn [{:keys [seen] :as state} [k found]]
+                                (if (every? seen found) state
+                                    (-> state (update :seen into found) (update-in [:first id] (fnil conj #{}) k))))
+                              state (conj (vec (map-indexed vector reads)) [:to to]))))
+                  {:seen #{} :first {}} body)))
 
 (defn- backward
   "The equation without the results, carries and operands that nobody reads."
-  [checks {:keys [needed] :as state} [tag id results [kind attrs arrays captures lambda] :as eq]]
-  (cond
-    (and (not-any? needed results) (not (checks id))) state
-    (ir/indexed-op? kind) (-> state (update :body conj eq) (update :needed into (ir/operands eq)))
-    :else
-    (let [k (count (:identities attrs))
-          [_ params [_ locals outs]] lambda
-          ;; A carry is read by its own next value alone, or by more.
-          live (loop [live (set (filter (comp needed results) (range (count results))))]
-                 (let [[used] (slice locals (map outs live))
-                       more (into live (filter #(used (params %))) (range k))]
-                   (if (= live more) live (recur more))))
-          [used locals] (slice locals (map outs live))
-          kept (vec (sort live)), moving (filterv #(< % k) kept)
-          split (+ k (count arrays))
-          ports (fn [ids lo] (keep-indexed (fn [i x] (when (used (params (+ lo i))) [x (params (+ lo i))])) ids))
-          elements (ports arrays k), scalars (ports captures split)
-          pick #(mapv (vec %) moving)
-          rows? (< (count moving) (count kept))
-          attrs (if (seq moving)
-                  (merge attrs {:accumulators (pick params) :identities (pick (:identities attrs)) :dtypes (pick (:dtypes attrs))})
-                  (dissoc attrs :accumulators :identities :dtypes :order))
-          eq (list tag id (mapv results kept)
-                   (list (cond (= 'scalar kind) kind (empty? moving) 'map (and (not rows?) (= :left (:order attrs))) 'reduce :else 'scan)
-                         attrs (mapv first elements) (mapv first scalars)
-                         (list 'lambda (-> (pick params) (into (map second) elements) (into (map second) scalars))
-                               (list 'region (vec locals) (mapv outs kept)))))]
-      (-> state (update :body conj eq) (update :needed into (ir/operands eq))))))
+  [first-checks {:keys [needed] :as state} [tag id results [kind attrs reads lambda] :as eq]]
+  (let [checked (get first-checks id #{})]
+    (if (and (not-any? needed results) (empty? checked))
+      state
+      (let [k (count (:identities attrs))
+            [_ params [_ locals outs]] lambda
+            wanted (set (filter (comp needed results) (range (count results))))
+            ;; A carry is read by its own next value alone, or by more.
+            live (loop [live (if (seq wanted) wanted #{(dec (count results))})]
+                   (let [[used] (slice locals (map outs live))
+                         more (into live (filter #(used (params %))) (range k))]
+                     (if (= live more) live (recur more))))
+            [used locals] (slice locals (map outs live))
+            kept (vec (sort live)), moving (filterv #(< % k) kept)
+            ports (keep-indexed (fn [i r] (let [p (params (+ k i))] (when (or (used p) (checked i)) [r p]))) reads)
+            pick #(mapv (vec %) moving)
+            attrs (cond (seq moving) (merge attrs {:identities (pick (:identities attrs)) :dtypes (pick (:dtypes attrs))})
+                        (pos? k) {:axes (ir/axes-of attrs)}
+                        :else attrs)
+            eq (list tag id (mapv results kept)
+                     (list (cond (zero? k) kind (empty? moving) 'map (< (count moving) (count kept)) 'scan :else 'reduce)
+                           attrs (mapv first ports)
+                           (list 'lambda (into (pick params) (map second) ports)
+                                 (list 'region (vec locals) (mapv outs kept)))))]
+        (-> state (update :body conj eq) (update :needed into (ir/operands eq)))))))
 
 (defn simplify
   "The program with the same inputs and as many outputs, each with its value. An
@@ -152,14 +178,13 @@
         taken (into (set (keys values)) (concat sizes (keep second body)))
         ids (remove taken (map #(symbol (str "constant" %)) (range)))
         body (into (vec (remove nil? body))
-                   (map (fn [id x] (list '= id [x] (list 'scalar {:index 'i :extent 1} [] []
+                   (map (fn [id x] (list '= id [x] (list 'map {:axes []} []
                                                          (list 'lambda [] (list 'region [] [(known x)])))))
                         ids literals))
-        {:keys [body]} (reduce (partial backward (checking body)) {:needed (into (set outputs) (keys destinations)) :body ()} (rseq body))
+        {:keys [body]} (reduce (partial backward (checking values body)) {:needed (into (set outputs) (keys destinations)) :body ()} (rseq body))
         writes (fn [results] (into #{} (keep #(some->> (get destinations %) (vector :write))) results))]
     (ir/validate!
      (list tag (assoc facts
-                      :values (into (select-keys values (into (set inputs) (mapcat #(nth % 2)) body))
-                                    (select-keys (ir/index-values values) (mapcat ir/operands body)))
+                      :values (select-keys values (into (set inputs) (mapcat #(nth % 2)) body))
                       :equations (into {} (map (fn [[_ id results]] [id {:effects (writes results) :aliases {}}])) body))
            (vec body) outputs))))
