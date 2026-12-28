@@ -155,10 +155,12 @@
           scan? (conj (assoc common :kind :rows :reads reads :rows rows
                              :region (element []) :step f)))))))
 
-(defn- launches [values permitted [_ id results [kind _ reads f] :as eq]]
+(defn- launches [values permitted [_ id results [kind attrs reads f] :as eq]]
   (let [extent (ir/line eq)]
-    (decline! extent {:declined :lowering :kind kind})
     (cond
+      ;; Over several axes, or with places of its own: loops in the order of the source.
+      (nil? extent) (let [[[_ units] :as axes] (ir/axes-of attrs)]
+                      [{:kind :nest :equation id :extent (or units 1) :axes (mapv second axes) :source eq}])
       (= :none extent) [{:kind :sequential :equation id :extent 1 :order :left :reads reads :region f
                          :identities [] :dtypes [] :finals [] :rows results}]
       (= 'map kind) [{:kind :map :equation id :extent extent :reads (mapv ir/at-i reads) :region f :rows results}]
@@ -169,8 +171,8 @@
   "The device schedule of a valid program, or a decline as data. `permitted` is a
   set of `permissions`. Returns {:program :permissions :launches :values :decisions}.
   Launches read and write names of `:values`: the values of the program and
-  the temporaries, each {:dtype :elements}. `:elements` is an integer, a size
-  of the program, or [:blocks extent] (`blocks`). `:decisions` has the kinds
+  the temporaries, each {:dtype :elements}. `:elements` is a vector of dimensions
+  or [:blocks extent] (`blocks`). A launch `:nest` is a whole equation, its `:source`. `:decisions` has the kinds
   of the launches of each equation, and the reason of a sequential fold:
   `:order` when it lacks the permission, `:carry-dependence` when its steps
   do not compose."
@@ -178,14 +180,12 @@
   (check-permissions permitted)
   (let [[_ {:keys [values]} body] (ir/validate! program)]
     (try
-      (decline! (every? #(> 2 (count (:shape %))) (vals values)) {:declined :rank})
-      (decline! (empty? (ir/free-sizes program)) {:declined :free-size :sizes (ir/free-sizes program)})
       (let [each (mapv (partial launches values permitted) body)
             temporaries (for [{:keys [slots starts extent dtypes]} (apply concat each) [_ _ j :as x] (concat slots starts)]
                           [x {:dtype (dtypes j) :elements [:blocks extent]}])]
         {:program program :permissions permitted
          :launches (into [] cat each)
-         :values (into (into {} (map (fn [[id {:keys [dtype shape]}]] [id {:dtype dtype :elements (get shape 0 1)}])) values)
+         :values (into (into {} (map (fn [[id {:keys [dtype shape]}]] [id {:dtype dtype :elements shape}])) values)
                        temporaries)
          :decisions (mapv (fn [[l :as ls]] (cond-> {:equation (:equation l) :launches (mapv :kind ls)}
                                              (:reason l) (assoc :reason (:reason l))))
@@ -311,5 +311,11 @@
         sizes (ir/bind-arguments program args)
         size #(get sizes % %)
         algebra (or algebra {:apply (fn [op args dtype] (scalar-op/apply-op op dtype args))})
-        env (reduce (partial run values algebra cut size) (zipmap inputs args) launches)]
+        [_ {bound :values} equations] (if (seq sizes) (ir/bind-sizes program sizes) program)
+        source (into {} (map (juxt second identity)) equations)
+        env (reduce (fn [env {:keys [kind equation] :as launch}]
+                      (if (= :nest kind)
+                        (ir/execute algebra bound env (source equation))
+                        (run values algebra cut size env launch)))
+                    (zipmap inputs args) launches)]
     (mapv env outputs)))

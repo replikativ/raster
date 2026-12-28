@@ -36,26 +36,29 @@
     (if (= :float dtype) (unchecked-float x) x)))
 
 (defn arguments
-  "Interpreter arguments (vectors) for a program at extent k. No two
+  "Interpreter arguments (vectors) for a program at extent k, which is also each free size. No two
   inputs have related contents."
-  [[_ {:keys [inputs values]}] k adversarial?]
-  (vec (map-indexed
-        (fn [input id]
-          (let [{:keys [dtype shape]} (values id)]
-            (cond (empty? shape) (element dtype adversarial? input 0)
-                  (= :long dtype) (vec (repeat k 0))
-                  :else (let [m (if (symbol? (first shape)) k (first shape))]
-                          (mapv #(element dtype adversarial? input %) (range m))))))
-        inputs)))
+  [[_ {:keys [inputs values]} :as p] k adversarial?]
+  (into (vec (map-indexed
+              (fn [input id]
+                (let [{:keys [dtype shape]} (values id)]
+                  (cond (empty? shape) (element dtype adversarial? input 0)
+                        (= :long dtype) (vec (repeat k 0))
+                        :else (let [m (if (symbol? (first shape)) k (first shape))]
+                                (mapv #(element dtype adversarial? input %) (range m))))))
+              inputs))
+        (repeat (count (ir/free-sizes p)) k)))
 
 (defn native
   "The arguments as the compiled function takes them."
-  [[_ {:keys [inputs values]}] args]
-  (mapv (fn [id x]
-          (if (vector? x)
-            (case (:dtype (values id)) :double (double-array x) :float (float-array x) :long (long-array x))
-            x))
-        inputs args))
+  [[_ {:keys [inputs values]} :as p] args]
+  (let [free (ir/free-sizes p) sizes (when (seq (ir/given-sizes p)) (ir/infer-sizes p (take (count inputs) args) (zipmap free (drop (count inputs) args))))]
+    (into (mapv (fn [id x]
+                  (if (number? x)
+                    x
+                    (let [xs (ir/data x)] (case (:dtype (values id)) :double (double-array xs) :float (float-array xs) :long (long-array xs)))))
+                inputs args)
+          (map sizes) (ir/given-sizes p))))
 
 (defn number-bits
   "Carrier and bits of a number. A NaN is any NaN of its carrier: the JVM
@@ -91,16 +94,10 @@
             :when (not (and (= label :roots) (not= pass :primal)))
             :let [program (transform (symbolic make))
                   result (jvm/compile-program program)]]
-      (cond
-        (not-every? ir/line (nth program 2))
-        (is (= :lowering (:declined result)) (pr-str label pass))
-        (seq (ir/free-sizes program))
-        (is (= {:declined :free-size :sizes (ir/free-sizes program)} result) (pr-str label pass))
-        :else
-        (do (vswap! compiled inc)
-            (is (fn? result) (pr-str label pass result))
-            (doseq [k [0 1 2 7] adversarial? [false true]]
-              (is (equal-to-interpreter? program result k adversarial?) (pr-str label pass k adversarial?))))))
+      (vswap! compiled inc)
+      (is (fn? result) (pr-str label pass result))
+      (doseq [k [0 1 2 7] adversarial? [false true]]
+        (is (equal-to-interpreter? program result k adversarial?) (pr-str label pass k adversarial?))))
     (is (<= 30 @compiled))))
 
 (deftest fused-equals-unfused
@@ -169,13 +166,16 @@
     (is (= {:reason :size :size 2 :lengths [2 3] :inputs '[x]}
            (try (compiled (double-array 3) (double-array 2)) nil
                 (catch clojure.lang.ExceptionInfo e (ex-data e))))))
-  (is (= {:declined :lowering :kind 'map} (jvm/compile-program (#'rt/indexed-program 3))))
+  (is (= {:reason :index :value 'group}
+         (try ((jvm/compile-program (#'rt/indexed-program 3)) (double-array 4) (long-array [0 4 1])) nil
+              (catch clojure.lang.ExceptionInfo e (ex-data e)))))
   (let [free (list 'soac-program
                    {:inputs '[c] :effects #{} :sizes '[m]
                     :values {'c (o/tensor []) 'y (o/tensor '[m])} :equations {'e {:effects #{} :aliases {}}}}
                    '[(= e [y] (map {:axes [[i m]]} [[c []]] (lambda [c] (region [] [c]))))]
                    '[y])]
-    (is (= {:declined :free-size :sizes '[m]} (jvm/compile-program free))))
+    ;; The caller gives a size that no array has.
+    (is (= [2.0 2.0 2.0] (vec ((jvm/compile-program free) 2.0 3)))))
   (is (thrown? clojure.lang.ExceptionInfo (jvm/compile-program '(soac-program {} [] [])))))
 
 (defn- loaded-in-fresh-jvm [lib]

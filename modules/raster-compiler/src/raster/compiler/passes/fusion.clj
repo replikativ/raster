@@ -107,7 +107,7 @@
                    (let [[_ _ ids [kind attrs]] (body i)
                          rows (drop (count (:identities attrs)) ids)]
                      (or (next group)
-                         (and (= 'scan kind) (not-any? visible rows)))))
+                         (and (= 'scan kind) (ir/line (body i)) (not-any? visible rows)))))
         writes (fn [ids] (into #{} (keep #(some->> (destinations %) (vector :write))) ids))
         fused (keep (fn [[i group]]
                       (if (rewrite? i group)

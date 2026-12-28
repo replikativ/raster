@@ -127,15 +127,18 @@
 (defn- parameters
   "The parameters of a launch in order: a buffer once per storage, then scalar
   inputs by value, then what the caller computes from the size."
-  [{:keys [program values]} {:keys [kind reads rows finals slots starts identities]}]
+  [{:keys [program values]} {:keys [kind reads rows finals slots starts identities source]}]
   (let [[_ {:keys [inputs destinations] facts :values}] program
         by-value? #(and (some #{%} inputs) (empty? (:shape (facts %))))
-        scalars (concat (map first (filter ir/rank-zero? reads)) (filter symbol? identities))
         place #(get destinations % %)
+        scalars (if source
+                  (filter #(empty? (:shape (facts %))) (ir/operands source))
+                  (concat (map first (filter ir/rank-zero? reads)) (filter symbol? identities)))
         [slots-read slots-written starts-read starts-written]
         (case kind :blocks [[] slots [] []] :combine [slots [] [] starts] :rows [[] [] starts []] [[] [] [] []])
-        reads (concat (map (comp place first) (filter ir/element? reads)) (remove by-value? scalars) slots-read starts-read)
-        writes (concat finals (map place rows) slots-written starts-written)
+        reads (concat (map place (if source (filter #(seq (:shape (facts %))) (ir/operands source)) (map first (filter ir/element? reads))))
+                      (remove by-value? scalars) slots-read starts-read)
+        writes (concat finals (map place (if source (nth source 2) rows)) slots-written starts-written)
         read? (set reads) written? (set writes)]
     (vec (concat
           (map-indexed (fn [i x] {:name x :c-name (str "b" i) :dtype (:dtype (values x))
@@ -144,7 +147,9 @@
           (map-indexed (fn [i x] {:name x :c-name (str "s" i) :dtype (:dtype (values x)) :kind :scalar})
                        (distinct (filter by-value? scalars)))
           (map (fn [x] {:name x :c-name (name x) :dtype :long :kind :scalar})
-               (case kind :map [:n] :sequential [:n] :combine [:blocks] [:n :chunk]))))))
+               (case kind (:map :sequential) [:n] :combine [:blocks] :nest [] [:n :chunk]))
+          (when source
+            (map-indexed (fn [i size] {:name [:size size] :c-name (str "n" i) :dtype :long :kind :scalar}) (ir/sizes program)))))))
 
 (defn- body
   [{:keys [program values]} width dialect parameters
@@ -277,9 +282,9 @@
   "What is known of the kernels of a schedule for work-groups of `width` before
   they have a text: one per launch, in order, as `module` describes them."
   [{:keys [launches values] :as schedule} width]
-  (mapv (fn [i {:keys [kind equation extent slots] :as launch}]
-          (let [one? (= :sequential kind)]
-            {:name (str "k" i) :kind kind :equation equation :extent extent
+  (mapv (fn [i {:keys [kind equation extent slots axes] :as launch}]
+          (let [one? (#{:sequential :nest} kind)]
+            {:name (str "k" i) :kind kind :equation equation :extent extent :axes (or axes [extent])
              :width (if one? 1 width) :parameters (parameters schedule launch)
              :shared-bytes (if one? 0 (* width (transduce (map #(ir/element-bytes (:dtype (values %)))) + slots)))}))
         (range) launches))
@@ -288,17 +293,22 @@
   "The kernels of a schedule for a target of `dialects` and work-groups of
   `width`, or a decline as data: {:target :width :source :kernels :functions}, the
   last as `with-functions` has it. There is
-  one kernel per launch, in order: {:name :kind :equation :extent :width
-  :shared-bytes :parameters}. The arrays in shared memory are declared in the
+  one kernel per launch, in order: {:name :kind :equation :extent :axes :width
+  :shared-bytes :parameters}, with the extents of all its axes. The arrays in shared memory are declared in the
   source, and `:shared-bytes` says what they take. A parameter has the :name of one of the
-  schedule's values, or :n, :chunk or :blocks for a number that `sizes` gives."
-  [{:keys [launches permissions] :as schedule} target width]
+  schedule's values, or :n, :chunk or :blocks for a number that `sizes` gives.
+  A program with values of several axes or with loops over such is declined."
+  [{:keys [launches permissions program] :as schedule} target width]
   (let [{:keys [prelude numbers kernel buffer inline] :as dialect} (with-functions (dialects target) permissions)
         signature (fn [{:keys [c-name dtype kind]}]
                     (str (when (= :input kind) "const ")
                          (if (= :scalar kind) (str (name dtype) " ") (buffer (name dtype)))
                          c-name))]
     (try
+      (when-let [declined (cond (some :source launches) {:declined :nest :equations (keep #(when (:source %) (:equation %)) launches)}
+                                (some #(next (:shape %)) (vals (:values (second program)))) {:declined :rank}
+                                (seq (ir/given-sizes program)) {:declined :free-size :sizes (ir/given-sizes program)})]
+        (throw (ex-info "Not for a device" declined)))
       (let [kernels (kernels schedule width)
             text (str/join "\n" (for [[{:keys [name parameters]} launch] (map vector kernels launches)]
                                   (str kernel name "(" (str/join ", " (map signature parameters)) ") {\n"
@@ -317,5 +327,5 @@
   `schedule/blocks`, with the width of the module. No launch is needed when `:groups` is 0."
   [{:keys [kind width]} n cut]
   (let [{:keys [chunk blocks]} (schedule/blocks n cut)]
-    {:groups (case kind :map (cond-> (quot n width) (pos? (rem n width)) inc) (:sequential :combine) 1 blocks)
+    {:groups (case kind :map (cond-> (quot n width) (pos? (rem n width)) inc) (:sequential :combine :nest) 1 blocks)
      :numbers {:n n :chunk chunk :blocks blocks}}))

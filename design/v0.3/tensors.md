@@ -242,7 +242,7 @@ Forces between particles stay a small test.
 1. The permission as a set, the report, and this design with its programs written out against a small interpreter
    of the new equations. (Done.)
 2. Values with axes and equations with index maps: validator and interpreter (done, `ir/ordered`), plain loops on
-   the JVM and in C, staging.
+   the JVM and in C (done, [compiler passes](compiler-passes.md#loops-over-several-axes)), staging.
 3. Derivatives, then fusion as steps of a schedule.
 4. The checker. After it tiles, packing and instructions on the CPU, then CUDA. `candidates`, `measure`, `keep`.
 5. The diffusion ensemble with its gradient. It uses 2 to 4 and needs a loop over time.

@@ -204,7 +204,8 @@
 
 (defn compile-program
   "Compile a valid ordered program (V2) to a JVM function of its inputs, in
-  order: primitive arrays for tensors, primitive scalars for rank zero.
+  order: primitive arrays for tensors, the last axis fastest, and primitive scalars for
+  rank zero. The sizes of `ir/given-sizes` follow as numbers.
   The program is simplified (`raster.compiler.passes.simplify`) and fused
   (`raster.compiler.passes.fusion`) first. Sizes are
   read from the array lengths on each call; a length that breaks a
@@ -235,7 +236,10 @@
         method (declining #(method-var f-var dtype))
         compile! (fn []
                    (let [{:keys [program guard! declined] :as staged} (stage method)]
-                     (if-let [refused (if declined staged (ir/declined-extent program))]
+                     (if-let [refused (cond declined staged
+                                            ;; The arrays of a method have to give every size.
+                                            (seq (ir/given-sizes program)) {:declined :free-size :sizes (ir/given-sizes program)}
+                                            :else (ir/declined-extent program))]
                        refused
                        (let [{fused :program :as fusion} (fusion/inspect (simplify/simplify program))
                              compiled (compile-fused fused)]

@@ -172,7 +172,9 @@ must already have resolved the numerical operations.
 * A read `[x [i (+ j 1)]]` has an index expression for each axis of the value x: an axis, a size, an integer, a sum, a
   difference, a product with one factor that is no number, or `(at table [e])`, an element of a value of positions.
   The validator proves that the element exists. `[x [(- i 1)] 0.0]` says instead what is outside. What a table gives is
-  checked when the program runs. `[x []]` is a number, and an index expression alone is a position.
+  checked when the program runs, against the axis and against 2^31, so that no sum of places leaves the numbers of
+  64 bits. The second check holds also where the read says what is outside.
+  `[x []]` is a number, and an index expression alone is a position.
 * The parameters of a region are the carries and then the reads. A consumer of the final value of a fold cannot be
   fused into that fold.
 * `map` gives a row of results for each point of its axes. Over no axis it computes numbers. `reduce` gives the fold
@@ -184,7 +186,8 @@ must already have resolved the numerical operations.
   received an explicit zero, even before a nonfinite product.
 * The interpreter, simplification, the forward pass and composition take every program. Fusion leaves an equation alone
   that is not over one axis at its own place (`ir/line`, reason `:index-map`), the reverse pass takes those and
-  copies through tables, and the schedule and the loops of the JVM decline (`:rank`, `:lowering`).
+  copies through tables. The JVM and C compute each other equation in loops of its own (below), and CUDA declines
+  it (`:nest`, `:rank`, `:free-size`).
   [The design](tensors.md) has the order in which they follow.
 * The flag of a `select` is a number, where zero means the last operand, or a
   comparison of two terms of one carrier: `(select (raster.numeric/< x y) a b)`.
@@ -538,6 +541,27 @@ the JVM. A call costs about 0.3 µs, and to compile a program takes about 0.7 s,
 the JVM stays the better choice for small arrays and at the REPL. The Vector API is
 the next step for the JVM: in a trial it computed `exp` in 2.9 ns, C in 1.9 ns and
 `Math/exp` in 7.1 ns, with the same functions and the same numbers.
+
+### Loops over several axes
+
+An equation over several axes, or one that reads elsewhere than at its own place, is one nest of loops in the order of the
+program: `:axes` outside, `:over` inside, on the JVM (`passes/loops`) and in C (a launch `:nest`, one call for a
+range of the first axis). Nothing is exchanged, cut into tiles or fused yet. For a product
+of two 340 × 340 matrices of `float` the JVM takes 53 ms and C 34 ms, as a loop written by hand in that order.
+
+* A value of several axes is a flat Java array, the last axis fastest. [`ir/places`](../../modules/raster-compiler/src/raster/compiler/ir/places.clj)
+  lowers index maps for both backends, so that they check the same places.
+* A flat array does not tell its shape. The sizes that are the length of no input with one axis
+  (`ir/given-sizes`) therefore follow the inputs as `long` arguments, and the call checks that they give the length
+  of each array (`{:reason :size}`). Element counts are computed without overflow.
+* A table with a place that does not exist ends the call with `{:reason :index :value table}`. A program that writes an
+  input and checks a table is declined (`:checked-write`), as the input could be half written by then. A
+  check of all tables before the first write would lift this.
+* An index expression that may leave the numbers of 64 bits, for the largest extents, is declined (`:index`).
+* A staged method does not have such sizes until the source form gives arrays their shapes, and is declined (`:free-size`).
+
+`axes-test` compares the interpreter, simplification, the JVM and C bit for bit on products, stencils, tables and
+random programs of up to three equations, with empty axes and with tables that leave the range.
 
 ### Bounded checkpoint replay
 

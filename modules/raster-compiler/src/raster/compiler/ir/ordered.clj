@@ -32,6 +32,8 @@
 
 (defn real-literal? [x] (or (double? x) (instance? Float x)))
 
+(def most-elements "No Java array has as many elements, and no axis is as long." 2147483648)
+
 (def floating "The carriers of numbers." #{:float :double})
 
 (defn literal? "A number or a position." [x] (or (real-literal? x) (instance? Long x)))
@@ -190,7 +192,7 @@
   "Whether an index expression without tables is a place on an axis of extent `d`
   at every point of `axes`. At a point no axis is empty."
   [axes e d]
-  (or (some (fn [[i n]] (and (= i e) (= n d))) axes)
+  (or (some (fn [[i n]] (or (= 0 n) (and (= i e) (= n d)))) axes)
       (when-let [form (linear e)]
         (let [extent (into {} axes)
               full (set (filter symbol? (vals extent)))
@@ -377,7 +379,7 @@
     (require! (and (= (get writes id #{}) effects) (= {} aliases)) :effect id)
     (require! (and (unique? results) (not-any? bound results) (every? some? out)) :duplicate id)
     (require! (and (= (set (keys attrs)) (case kind map #{:axes} scatter-add #{:axes :to} #{:axes :over :identities :dtypes :order}))
-                   (vector? all)
+                   (vector? all) (or (not fold?) (seq over))
                    (every? #(and (vector? %) (= 2 (count %)) (symbol? (first %)) (dimension? declared (second %))) all)
                    (unique? (map first all)))
               :domain id)
@@ -397,7 +399,7 @@
         (check-index! facts bound all r id)))
     (if (= 'scatter-add kind)
       (let [[y & more] results {:keys [dtype shape]} (values y)]
-        (require! (and (nil? more) (vector? to) (every? index-expression? to) (floating dtype)) :scatter id)
+        (require! (and (nil? more) (vector? to) (seq to) (every? index-expression? to) (floating dtype)) :scatter id)
         (check-place! facts bound all to shape false id y))
       (require! (every? true? (map #(same-shape? %1 (:shape (values %2))) (result-shapes kind attrs (count results)) results)) :shape id))
     (check-region! lambda (parameter-dtypes values eq) out id)
@@ -535,7 +537,9 @@
         (let [[op & args] e]
           (if (= 'at op)
             (let [[table at] args at (mapv (partial indexer shapes env slot) at) shape (shapes table) xs (data (env table))]
-              (fn [p] (let [k (place-in shape (map #(% p) at))] (require! k :index table) (nth xs k))))
+              (fn [p] (let [k (place-in shape (map #(% p) at)) v (when k (nth xs k))]
+                        (require! (and k (< (- most-elements) v most-elements)) :index table)
+                        v)))
             (let [fs (mapv (partial indexer shapes env slot) args) f ({'+ + '- - '* *} op)]
               (fn [p] (reduce f (map #(% p) fs))))))))
 
@@ -555,7 +559,9 @@
   [axes]
   (reduce (fn [ps [_ n]] (for [p ps i (range n)] (conj p i))) [[]] axes))
 
-(defn- execute [algebra values env [_ _ results [kind {:keys [axes over identities order to] :as attrs} reads lambda] :as eq]]
+(defn execute
+  "`env` with the results of one equation. The shapes of `values` have no size."
+  [algebra values env [_ _ results [kind {:keys [axes over identities order to] :as attrs} reads lambda] :as eq]]
   (let [shapes (update-vals values :shape)
         slot (zipmap (map first (axes-of attrs)) (range))
         dtypes (parameter-dtypes values eq)
@@ -639,6 +645,22 @@
   [[_ {:keys [inputs values]} :as program]]
   (filterv (complement (set (mapcat #(:shape (values %)) inputs))) (sizes program)))
 
+(defn given-sizes
+  "The sizes that a caller of flat arrays gives as numbers, in the order of declaration:
+  those that are the length of no input with one axis."
+  [[_ {:keys [inputs values]} :as program]]
+  (filterv (complement (into #{} (comp (map #(:shape (values %))) (remove next) cat) inputs)) (sizes program)))
+
+(defn elements
+  "The number of elements for dimensions below `most-elements`, or that number if there are as many or more."
+  [dimensions]
+  (reduce (fn [p d] (min most-elements (* p d))) 1 dimensions))
+
+(defn checks-index?
+  "Whether an equation reads or writes at a place that a table gives."
+  [[_ _ _ [_ {:keys [to]} reads]]]
+  (boolean (some seq (concat (map tables to) (map #(if (vector? %) (mapcat tables (second %)) (tables %)) reads)))))
+
 (defn declined-extent
   "The decline of a program with a constant extent, or a number of elements of
   one value, that is no index of a JVM array; else nil. Ask it of the program as
@@ -675,9 +697,12 @@
 
 (defn bind-arguments
   "The sizes of a valid program from interpreter arguments, each of which has
-  to be of the carrier and the length of its input."
+  to be of the carrier and the length of its input. The free sizes follow the inputs."
   [[_ {:keys [inputs values]} :as program] args]
-  (let [sizes (infer-sizes program args)]
+  (let [[args given] (split-at (count inputs) args)
+        free (free-sizes program)
+        _ (require! (<= (count given) (count free)) :arguments :program)
+        sizes (infer-sizes program args (zipmap free given))]
     (doseq [[id arg] (map vector inputs args)
             :let [{:keys [dtype shape]} (values id)]]
       (check-arguments! dtype [id] [(mapv #(get sizes % %) shape)] [arg]))

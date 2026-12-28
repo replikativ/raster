@@ -4,7 +4,7 @@
     (native/compile-program program {:permissions #{:reassociate :target-functions}})
 
   gives a function that takes and returns what that of `jvm/compile-program`
-  does, with its rules for sizes and for arrays that are written. An array of
+  does, with its rules for sizes, for indices from a table and for arrays that are written. An array of
   another class is refused, and a number is converted to the carrier of its
   input, as a primitive parameter would be. It computes
   the schedule of the devices (`raster.compiler.backend.c`). Nothing loads this
@@ -77,7 +77,7 @@
                 ;; The library is there as long as the function is.
                 handle (.downcallHandle (Linker/nativeLinker)
                                         (.orElseThrow (.find (SymbolLookup/libraryLookup ^Path library (Arena/ofAuto)) "run"))
-                                        (FunctionDescriptor/ofVoid (into-array MemoryLayout arguments))
+                                        (FunctionDescriptor/of long (into-array MemoryLayout arguments))
                                         (into-array Linker$Option [(Linker$Option/critical true)]))]
             (MethodHandleProxies/asInterfaceInstance
              Function (-> ^MethodHandle handle
@@ -108,52 +108,65 @@
     (if (seq shape) x (ir/literal dtype x))))
 
 (defn- sizes-of
-  "The sizes of a program from the lengths of its arrays, every one of which is checked."
-  [facts arrays lengths]
-  (first
-   (reduce (fn [[sizes from] [id n]]
-             (let [[d] (:shape (facts id)) expected (if (symbol? d) (get sizes d n) d)]
-               (when-not (= expected n)
-                 (refuse! "Array length differs from the program size"
-                          {:reason :size :size d :lengths [expected n] :inputs (filterv some? [(from d) id])}))
-               [(cond-> sizes (symbol? d) (assoc d n)) (cond-> from (symbol? d) (update d #(or % id)))]))
-           [{} {}] (map vector arrays lengths))))
+  "The sizes of a program from the lengths of its arrays and those that are `given`. Every length is checked."
+  [facts arrays lengths given]
+  (doseq [[d n] given]
+    (when-not (< -1 n ir/most-elements) (refuse! "Not a size" {:reason :size :size d :given n})))
+  (let [wide? #(next (:shape (facts %)))
+        check! (fn [size expected n inputs]
+                 (when-not (= expected n)
+                   (refuse! "Array length differs from the program size" {:reason :size :size size :lengths [expected n] :inputs inputs})))
+        [sizes] (reduce (fn [[sizes from] [id n]]
+                          (let [[d] (:shape (facts id))]
+                            (check! d (if (symbol? d) (get sizes d n) d) n (filterv some? [(from d) id]))
+                            [(cond-> sizes (symbol? d) (assoc d n)) (cond-> from (symbol? d) (update d #(or % id)))]))
+                        [given {}] (remove (comp wide? first) (map vector arrays lengths)))
+        elements (fn [shape] (ir/elements (map #(get sizes % %) shape)))]
+    (doseq [shape (distinct (map :shape (vals facts)))]
+      (when-not (< (elements shape) ir/most-elements) (refuse! "More elements than an array may have" {:reason :size :size shape})))
+    (doseq [[id n] (map vector arrays lengths) :when (wide? id) :let [{:keys [shape]} (facts id)]]
+      (check! shape (elements shape) n [id]))
+    sizes))
 
-(defrecord ^:private Frame [^long/1 lengths ^objects new ^long workspace table offsets ^objects calls])
+(defrecord ^:private Frame [^long/1 lengths ^long/1 given ^objects new ^long workspace table offsets ^objects calls])
 
 (defn- frame
-  "What a call needs to know of the lengths of its arrays: the lengths of the
+  "What a call needs to know of the lengths of its arrays and the given sizes: the lengths of the
   arrays that it makes, the bytes of the workspace, the table that `run` reads,
   the places of the outputs that are numbers, and the calls of `run`, each [only from to]."
-  [{:keys [kernels inside] :as module} {:keys [program] :as schedule} {:keys [width] :as cut} sizes lengths]
+  [{:keys [kernels inside] :as module} {:keys [program] :as schedule} {:keys [width] :as cut} sizes lengths given]
   (let [[_ {facts :values} _ outputs] program
         {:keys [offsets workspace] own :outputs} (workspace/plan schedule module sizes cut)
         size #(get sizes % %)
         numbers (mapv (fn [{:keys [extent] :as k}] (:numbers (kernel/sizes k (size extent) cut))) kernels)
-        parts (fn [only {:keys [kind]} {:keys [n chunk blocks]}]
+        ;; The elements that one unit of the first axis takes, and all.
+        inner (fn [{:keys [axes]}] (ir/elements (map size (rest axes))))
+        work (reduce + (map (fn [k {:keys [n]}] (* n (inner k))) kernels numbers))
+        parts (fn [only {:keys [kind] :as k} {:keys [n chunk blocks]}]
                 (let [[units step] (case kind
-                                     (:map :sequential) [n step-elements]
+                                     (:map :sequential :nest) [n (max 1 (quot step-elements (max 1 (inner k))))]
                                      :combine [blocks (max 1 blocks)]
                                      [blocks (max 1 (quot step-elements (* width chunk)))])]
                   ;; A loop without elements still gives its initial values.
                   (for [from (range 0 (max 1 units) step)] [only from (min units (+ from step))])))]
-    (->Frame (long-array lengths)
-             (object-array (map #(size (first (:shape (facts %)))) own))
+    (->Frame (long-array lengths) (long-array given)
+             (object-array (map #(ir/elements (map size (:shape (facts %)))) own))
              workspace
-             (on-heap (long-array (concat (map #(get offsets % 0) inside) (mapcat (juxt :n :chunk :blocks) numbers))))
+             (on-heap (long-array (concat (map #(get offsets % 0) inside) (mapcat (juxt :n :chunk :blocks) numbers) (map size (ir/sizes program)))))
              (mapv offsets outputs)
              (object-array (map #(mapv long %)
-                                (if (<= (transduce (map :n) + numbers) step-elements)
+                                (if (<= work step-elements)
                                   [[-1 0 0]]
                                   (mapcat parts (range) kernels numbers)))))))
 
 (defn- function
   "The Clojure function of a compiled module. `run` takes the arrays, the
   numbers, the workspace, the table and what to compute, so a call is an array of these."
-  [{:keys [program] :as schedule} {:keys [arrays numbers] :as module} ^Function run cut]
+  [{:keys [program] :as schedule} {:keys [arrays numbers checked] :as module} ^Function run cut]
   (let [[_ {:keys [inputs destinations] facts :values} _ outputs] program
         place (zipmap (concat arrays numbers) (range))
-        arity (count inputs)
+        asked (ir/given-sizes program) asked# (count asked) inputs# (count inputs)
+        arity (+ inputs# asked#)
         places (int-array (map place inputs))
         checks (object-array (map (fn [id] #(argument id (facts id) %)) inputs))
         given (filterv #(seq (:shape (facts %))) inputs)
@@ -163,19 +176,20 @@
         results (mapv (fn [x] (or (place (get destinations x x)) (:dtype (facts x)))) outputs)
         frames (atom {})
         latest (volatile! nil)
-        same? (fn [^Frame f ^objects values]
+        same? (fn [^Frame f ^objects values ^long/1 numbers]
                 (let [^long/1 lengths (.-lengths f)]
-                  (loop [i 0] (cond (= i given#) true
-                                    (= (aget lengths i) (java.lang.reflect.Array/getLength (aget values i))) (recur (inc i))
-                                    :else false))))
-        frame-of (fn [^objects values]
+                  (and (loop [i 0] (cond (= i given#) true
+                                         (= (aget lengths i) (java.lang.reflect.Array/getLength (aget values i))) (recur (inc i))
+                                         :else false))
+                       (java.util.Arrays/equals ^long/1 (.-given f) numbers))))
+        frame-of (fn [^objects values ^long/1 numbers]
                    (let [f @latest]
-                     (if (and f (same? f values))
+                     (if (and f (same? f values numbers))
                        f
                        (let [lengths (mapv #(java.lang.reflect.Array/getLength %) (take given# values))
-                             sizes (sizes-of facts given lengths)]
+                             sizes (sizes-of facts given lengths (zipmap asked numbers))]
                          (vreset! latest (or (@frames sizes)
-                                             (get (swap! frames assoc sizes (frame module schedule cut sizes lengths)) sizes)))))))
+                                             (get (swap! frames assoc sizes (frame module schedule cut sizes lengths numbers)) sizes)))))))
         ;; Workspaces that no call uses: one for each call that ran beside others.
         rooms (ConcurrentLinkedDeque.)
         room (fn [^long bytes]
@@ -184,10 +198,15 @@
     (fn [& args]
       (let [xs (object-array args)
             _ (when-not (= arity (alength xs))
-                (refuse! "Wrong number of arguments" {:reason :arity :inputs inputs :arguments (alength xs)}))
+                (refuse! "Wrong number of arguments" {:reason :arity :inputs (into inputs asked) :arguments (alength xs)}))
             values (object-array all#)
-            _ (dotimes [i arity] (aset values (aget places i) ((aget checks i) (aget xs i))))
-            ^Frame f (frame-of values)
+            _ (dotimes [i inputs#] (aset values (aget places i) ((aget checks i) (aget xs i))))
+            numbers (long-array asked#)
+            _ (dotimes [i asked#]
+                (let [x (aget xs (+ i inputs#))]
+                  (when-not (int? x) (refuse! "Not a size" {:reason :argument :input (nth asked i) :class (class x)}))
+                  (aset numbers i (long x))))
+            ^Frame f (frame-of values numbers)
             _ (doseq [[d x destination input] guarded :when (identical? (aget values d) (aget values x))]
                 (refuse! "A destination is the same array as another input" {:reason :alias :destination destination :input input}))
             _ (dotimes [i (alength makers)]
@@ -204,7 +223,8 @@
                 (aset call (+ all# 2) only)
                 (aset call (+ all# 3) from)
                 (aset call (+ all# 4) to)
-                (.apply run call)))
+                (let [wrong (long (.apply run call))]
+                  (when-not (zero? wrong) (refuse! "An index is out of range" {:reason :index :value (nth checked (dec wrong))})))))
             (let [offsets (.-offsets f)
                   result (fn [i]
                            (let [r (nth results i)]

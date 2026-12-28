@@ -9,6 +9,8 @@
             [raster.compiler.backend.intrinsics :as intrinsics]
             [raster.compiler.backend.kernel :as kernel]
             [raster.compiler.ir.ordered :as ir]
+            [raster.compiler.ir.places :as places]
+            [raster.compiler.ir.scalar-op :as scalar-op]
             [raster.compiler.passes.schedule :refer [per-carry]]
             [raster.compiler.passes.workspace :as workspace]))
 
@@ -58,6 +60,87 @@
      :step (list 'lambda (into (subvec params 0 k) crossing) (list 'region (vec after) finals))
      :crossing (mapv dtype crossing) :rows (mapv #(- % k) ahead-rows) :rest (mapv #(- % k) rest-rows)
      :worth? (boolean (seq before))}))
+
+(defn- nest
+  "The lines of a launch of a whole equation: its loops in the order of its axes, over the
+  units `from` to `to` of the first one. A place that a table gives is checked before it is used. The function returns the
+  number that `wrong` has for a value when an index from it, or for it, is out of range."
+  [{:keys [program]} dialect parameters wrong [_ _ results [kind {:keys [axes over identities dtypes order to] :as attrs} reads f] :as eq]]
+  (let [{:keys [lines line bind]} (kernel/writer)
+        w {:lines lines :line line :bind bind}
+        [_ {:keys [destinations values]}] program
+        c-name (into {} (map (juxt :name identity)) parameters)
+        at (fn [x i] (let [{:keys [c-name kind]} (c-name (get destinations x x))]
+                       (if (= :scalar kind) c-name (str c-name "[" (or i 0) "]"))))
+        dtype (comp :dtype values)
+        all (ir/axes-of attrs)
+        index (into {} (map-indexed (fn [j [i]] [i (str "i" j)])) all)
+        ;; A dimension is a size, also where an axis has its name.
+        extent (fn [x] (if (integer? x) (str x "L") (:c-name (c-name [:size x]))))
+        number (fn [x] (or (index x) (extent x)))
+        held (into {} (map-indexed (fn [j x] [x (str "h" j)]))
+                   (distinct (concat (map first (filter ir/rank-zero? reads)) (filter symbol? identities))))
+        scalar #(if (symbol? %) (held %) (kernel/literal dialect %))
+        backend {:axes all :values values :atom number :extent extent
+                 :op (fn [op a b] (str "(" a " " op " " b ")"))
+                 :bind (partial bind :long)
+                 :load (fn [x offset] (bind (dtype x) (at x offset)))
+                 :within (fn [a b] (str "0 <= " a " && " a " < " b))
+                 :small (fn [a] (str "-" ir/most-elements "L < " a " && " a " < " ir/most-elements "L"))
+                 :check (fn [condition x] (line "if (!(" condition ")) return " (wrong x) ";"))}
+        offset (fn [x at] (:offset (places/place backend x at false)))
+        types (ir/parameter-dtypes values eq)
+        k (count identities)
+        operand (fn [r d]
+                  (cond (ir/rank-zero? r) (scalar (first r))
+                        (not (vector? r)) (bind d (places/index backend r))
+                        (= 2 (count r)) (bind d (at (first r) (offset (first r) (second r))))
+                        :else (let [{:keys [offset inside]} (places/place backend (first r) (second r) true)]
+                                (bind d (if (seq inside)
+                                          (str "(" (str/join " && " inside) ") ? " (at (first r) offset) " : " (kernel/literal dialect (nth r 2)))
+                                          (at (first r) offset))))))
+        point (fn [carries] (kernel/emit-region dialect w f types (into (vec carries) (mapv operand reads (subvec types k)))))
+        store (fn [ids xs axes] (doseq [[y x] (map vector ids xs)] (line (at y (offset y (mapv first axes))) " = " x ";")))
+        open (fn [& xs] (apply line (concat xs [" {"])))
+        ;; The loops over `axes` around what `inside` writes. The first axis of all is cut into units.
+        around (fn [axes right? inside]
+                 (doseq [[i n] axes :let [c (index i) n (extent n)]]
+                   (cond (= i (ffirst all)) (do (open "for (long p = from; p < to; ++p)")
+                                                (line "const long " c " = " (if right? (str n " - 1 - p") "p") ";"))
+                         right? (open "for (long " c " = " n " - 1; " c " >= 0; --" c ")")
+                         :else (open "for (long " c " = 0; " c " < " n "; ++" c ")")))
+                 (inside)
+                 (doseq [_ axes] (line "}")))
+        carries (mapv #(str "c" %) (range k))
+        fold (fn [start]
+               (doseq [[c d x] (map vector carries dtypes start)] (line (name d) " " c " = " x ";"))
+               (around over (= :right order)
+                       (fn []
+                         (let [out (point carries)]
+                           (store (subvec results k) (subvec out k) all)
+                           ;; All at once: an x may be the old value of another name.
+                           (doseq [[c x] (mapv vector carries (mapv bind dtypes (subvec out 0 k)))] (line c " = " x ";"))))))]
+    (doseq [[x h] held] (line "const " (name (dtype x)) " " h " = " (at x 0) ";"))
+    (case kind
+      map (if (seq all)
+            (around all false #(store results (point []) all))
+            (store results (point []) []))
+      scatter-add
+      (let [[y] results d (dtype y)]
+        (line "if (from == 0) for (long i = 0; i < " (str/join " * " (map extent (:shape (values y)))) "; ++i) " (at y "i") " = 0;")
+        (around all false
+                (fn []
+                  (let [[x] (point []) place (bind :long (offset y to))]
+                    (line (at y place) " = "
+                          (first (kernel/emit-region dialect w (list 'lambda '[a b] (list 'region [] [(list scalar-op/accumulation 'a 'b)])) [d d] [(at y place) x]))
+                          ";")))))
+      (if (seq axes)
+        (around axes false (fn [] (fold (map scalar identities)) (store (subvec results 0 k) carries axes)))
+        ;; A part that is not the first goes on where the last one stopped.
+        (do (fold (map (fn [x y] (str "from ? " (at y 0) " : " (scalar x))) identities results))
+            (store (subvec results 0 k) carries []))))
+    (line "return 0;")
+    @lines))
 
 (defn- body
   "The lines of one launch over the units `from` to `to`: elements of a map,
@@ -220,25 +303,33 @@
   the :kernels and :functions of `kernel/module`, one `static` function for each kernel, and one function
   that a caller sees:
 
-    void run(<arrays>, <numbers>, char* w, const long* a, long only, long from, long to)
+    long run(<arrays>, <numbers>, char* w, const long* a, long only, long from, long to)
 
   It runs all launches in order, or the launch `only` over the units `from` to
   `to`. :arrays and :numbers are the values that the caller gives, in this order.
   Every other value is in the workspace w, from the byte that `a` has for its
   place in :inside. After these places, `a` has :n, :chunk and :blocks of each
-  kernel."
+  kernel, and then the sizes of the program. The result is 0, or i + 1 when an index that the value i of :checked gives, or that
+  is one for it, is out of range. Then nothing is known of what was written, so a program that writes an input and checks an
+  index is declined."
   [{:keys [launches program values permissions] :as schedule} width]
   (try
-    (let [[_ {:keys [inputs] facts :values}] program
+    (let [[_ {:keys [inputs destinations] facts :values} equations] program
+          _ (when (and (seq destinations) (some ir/checks-index? equations))
+              (throw (ex-info "A check after a write" {:declined :checked-write})))
+          checked (vec (sort (keys facts)))
+          wrong (zipmap checked (rest (range)))
+          size-names (zipmap (ir/sizes program) (range))
           dialect (kernel/with-functions dialect permissions)
           kernels (kernel/kernels schedule width)
           array? #(seq (:shape (facts %)))
           arrays (into (filterv array? inputs) (workspace/own-outputs program))
           numbers (filterv (complement array?) inputs)
           given (into {} (map-indexed (fn [i x] [x (str "p" i)])) (concat arrays numbers))
-          inside (into [] (comp (mapcat :parameters) (map :name) (remove #(or (given %) (keyword? %))) (distinct)) kernels)
+          inside (into [] (comp (mapcat :parameters) (map :name) (remove #(or (given %) (keyword? %) (and (vector? %) (= :size (first %))))) (distinct)) kernels)
           place (zipmap inside (range))
           a (fn [i j] (str "a[" (+ (count inside) (* 3 i) j) "]"))
+          size-place (fn [s] (str "a[" (+ (count inside) (* 3 (count kernels)) (size-names s)) "]"))
           pointer #(str (name (:dtype (values %))) "*")
           signature (fn [{:keys [c-name dtype kind]}]
                       (str (when (= :input kind) "const ") (name dtype) (if (= :scalar kind) " " "* restrict ") c-name))
@@ -246,24 +337,29 @@
                  (str name "("
                       (str/join ", " (concat (for [{x :name} parameters]
                                                (or (given x) (some->> ({:n 0 :chunk 1 :blocks 2} x) (a i))
+                                                   (when (and (vector? x) (= :size (first x))) (size-place (second x)))
                                                    (str "(" (pointer x) ")(w + a[" (place x) "])")))
                                              [from to]))
                       ");"))
-          units (fn [i kind] (a i (if (#{:map :sequential} kind) 0 2)))
+          units (fn [i kind] (a i (if (#{:map :sequential :nest} kind) 0 2)))
+          run-one (fn [i {:keys [kind] :as k} from to]
+                    (if (= :nest kind) (str "{ const long e = " (call i k from to) " if (e) return e; }") (call i k from to)))
           texts (mapv (fn [{:keys [name parameters]} launch]
-                        (str "static __attribute__((noinline)) void " name "("
+                        (str "static __attribute__((noinline)) " (if (:source launch) "long " "void ") name "("
                              (str/join ", " (concat (map signature parameters) ["long from" "long to"])) ") {\n"
-                             (str/join "\n" (body schedule width dialect parameters launch)) "\n}\n"))
+                             (str/join "\n" (if-let [eq (:source launch)]
+                                              (nest schedule dialect parameters wrong eq)
+                                              (body schedule width dialect parameters launch))) "\n}\n"))
                       kernels launches)]
-      {:target :c :width width :kernels kernels :functions (kernel/called dialect) :arrays arrays :numbers numbers :inside inside
+      {:target :c :width width :kernels kernels :functions (kernel/called dialect) :arrays arrays :numbers numbers :inside inside :checked checked
        :source (str @prelude "\n" (str/join "\n" texts)
-                    "\nvoid run(" (str/join ", " (concat (for [x arrays] (str (pointer x) " " (given x)))
+                    "\nlong run(" (str/join ", " (concat (for [x arrays] (str (pointer x) " " (given x)))
                                                          (for [x numbers] (str (name (:dtype (values x))) " " (given x)))
                                                          ["char* w" "const long* a" "long only" "long from" "long to"])) ") {\n"
                     "switch (only) {\n"
-                    (str/join (for [[i k] (map-indexed vector kernels)] (str "case " i ": " (call i k "from" "to") " return;\n")))
+                    (str/join (for [[i k] (map-indexed vector kernels)] (str "case " i ": " (run-one i k "from" "to") " return 0;\n")))
                     "}\n"
-                    (str/join "\n" (for [[i {:keys [kind] :as k}] (map-indexed vector kernels)] (call i k "0" (units i kind))))
-                    "\n}\n")})
+                    (str/join "\n" (for [[i {:keys [kind] :as k}] (map-indexed vector kernels)] (run-one i k "0" (units i kind))))
+                    "\nreturn 0;\n}\n")})
     (catch clojure.lang.ExceptionInfo e
       (if (:declined (ex-data e)) (ex-data e) (throw e)))))

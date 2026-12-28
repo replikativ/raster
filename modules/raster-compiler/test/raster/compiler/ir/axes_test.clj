@@ -3,9 +3,12 @@
   refused, and what the passes make of them."
   (:require [clojure.test :refer [deftest is]]
             [raster.compiler.ir.ordered :as ir]
+            [raster.compiler.backend.kernel :as kernel]
             [raster.compiler.jvm :as jvm]
+            [raster.compiler.native :as native]
             [raster.compiler.passes.forward :as forward]
             [raster.compiler.passes.fusion :as fusion]
+            [raster.compiler.passes.loops-test :as lt]
             [raster.compiler.passes.reverse :as reverse]
             [raster.compiler.passes.schedule :as schedule]
             [raster.compiler.passes.simplify :as simplify]))
@@ -133,12 +136,197 @@
 (deftest a-table-that-leaves-the-range
   (let [x (matrix [2 3] (wave 0))]
     (doseq [at [[0 2] [-1 0]] p [binned (simplify/simplify binned)]]
-      (is (= :index (reason #(ir/interpret p [x at])))))))
+      (is (= :index (reason #(ir/interpret p [x at]))))))
+  ;; What a read says is outside is not for the tables in its place, also if nobody reads what it gives.
+  (let [p (program '[n] '[x t] '{x [n] t [:long [n]] y [n]}
+                   '[[e [y] (map {:axes [[i n]]} [[x [i]] [x [(at t [(at t [0])])] 0.5]] (lambda [a b] (region [] [a])))]] '[y])]
+    (doseq [p [p (simplify/simplify p)]]
+      (is (= [[1.0 2.0]] (ir/interpret p [[1.0 2.0] [1 7]])))
+      (doseq [at [[-1 0] [7 0] [1 ir/most-elements]]]
+        (is (= :index (reason #(ir/interpret p [[1.0 2.0] at]))))))))
 
 (deftest what-is-not-there-yet
   ;; No pass takes them for equations over one axis.
   (doseq [[label [p]] cases]
     (is (= :index-map (reason #(reverse/vjp p))) (pr-str label))
-    (is (= {:declined :rank} (jvm/compile-program p) (schedule/schedule p #{})) (pr-str label))
+    (is (= :nest (:declined (kernel/module (schedule/schedule p #{}) :cuda-c 4))) (pr-str label))
     (is (every? #{:no-producer :index-map} (map :reason (:decisions (fusion/inspect p)))) (pr-str label))
     (is (= p (fusion/fuse p)))))
+
+;; The compiled programs.
+
+(def ^:private routes
+  "Functions that compile a program: for the JVM, and as C where the machine has a compiler."
+  {:jvm jvm/compile-program
+   :native #(let [f (native/compile-program % {:cut {:width 4 :limit 2}})] (when-not (= :compiler (:declined f)) f))})
+
+(defn- found [f p args] (let [y (apply f (lt/native p args))] (lt/bits (map #(if (number? %) [%] (vec %)) (if (= 1 (count (last p))) [y] y)))))
+(defn- wanted [p args] (lt/bits (map ir/data (ir/interpret p args))))
+
+(deftest compiled
+  (doseq [[label [p arguments]] cases [route compile!] routes :let [f (compile! p)] :when f]
+    (is (fn? f) (pr-str label route f))
+    (doseq [extents extents :let [args (apply arguments extents)]]
+      (is (= (wanted p args) (found f p args)) (pr-str label route extents))))
+  ;; A long computation is cut along its first axis.
+  (with-redefs-fn {#'native/step-elements 7}
+    (fn []
+      (doseq [[label [p arguments]] cases :let [f ((:native routes) p)] :when f extents extents :let [args (apply arguments extents)]]
+        (is (= (wanted p args) (found f p args)) (pr-str label extents))))))
+
+(deftest what-a-call-refuses
+  (doseq [[route compile!] routes
+          :let [f (compile! product) g (compile! binned) data (fn [f & args] (try (apply f args) nil (catch clojure.lang.ExceptionInfo e (ex-data e))))
+                a (fn [n] (double-array n))]
+          :when f]
+    ;; n m k are 2 3 4, and no array has one of them as its length.
+    (is (= '[n m k] (ir/given-sizes product)))
+    (is (nil? (data f (a 8) (a 12) 0.5 2 3 4)) route)
+    (is (= '{:reason :size :size [n k] :lengths [8 9] :inputs [a]} (data f (a 9) (a 12) 0.5 2 3 4)) route)
+    (is (= '{:reason :size :size m :given -1} (data f (a 8) (a 12) 0.5 2 -1 4)) route)
+    (is (= '{:reason :size :size k :given 2147483648} (data f (a 8) (a 12) 0.5 2 3 2147483648)) route)
+    (is (= '{:reason :size :size [n k]} (data f (a 0) (a 0) 0.5 65536 0 65536)) route)
+    ;; The table of `binned` gives m. Its elements are places among g.
+    (is (= '[n g] (ir/given-sizes binned)))
+    (is (nil? (data g (a 6) (long-array [2 0]) 2 3)) route)
+    (doseq [at [[3 0] [0 -1] [0 Long/MAX_VALUE]]]
+      (is (= '{:reason :index :value at} (data g (a 6) (long-array at) 2 3)) route))))
+
+(def ^:private placed
+  "A row of the first input over two axes, and one through a table."
+  (fn [r] (ir/place (program '[n m] '[u t] '{u [n m] t [:long [m]] v [n m]}
+                             [['e '[v] (list 'map '{:axes [[i n] [j m]]} [r] '(lambda [a] (region [] [(raster.numeric/* 2.0 a)])))]] '[v])
+                    'v 'u)))
+
+(deftest written-in-place
+  (is (= :lane (:rule (try (placed '[u [i (- j 1)] 0.0]) (catch clojure.lang.ExceptionInfo e (ex-data e))))))
+  (doseq [[route compile!] routes :let [f (compile! (placed '[u [i j]]))] :when f :let [u (double-array (range 6)) t (long-array 3)]]
+    (is (identical? u (f u t 2)))
+    (is (= [0.0 2.0 4.0 6.0 8.0 10.0] (vec u))))
+  ;; The check of an index would come after a write.
+  (let [p (ir/place (program '[n m] '[u x t] '{u [n m] x [n m] t [:long [m]] v [n m]}
+                             '[[e [v] (map {:axes [[i n] [j m]]} [[x [i (at t [j])]]] (lambda [a] (region [] [a])))]] '[v])
+                    'v 'u)]
+    (doseq [[_ compile!] routes :let [f (compile! p)] :when f] (is (= {:declined :checked-write} f)))))
+
+(deftest what-is-easily-lost
+  (let [agree (fn [p args]
+                (let [outcome (fn [f] (try (f) (catch clojure.lang.ExceptionInfo e (or (:declined (ex-data e)) (:reason (ex-data e))))))
+                      want (outcome #(wanted p args))]
+                  (doseq [[route compile!] routes :let [f (compile! p)] :when f] (is (= want (outcome #(found f p args))) (pr-str route)))
+                  want))]
+    ;; An axis with the name of a size, whose loop needs the size.
+    (is (= (lt/bits [[2 2]]) (agree (program '[n] '[t] '{t [:long [n]] y [:long [2]]}
+                                              '[[e [y] (reduce {:axes [[n 2]] :over [[j n]] :order :left :identities [-1] :dtypes [:long]} [j] (lambda [c x] (region [] [x])))]] '[y])
+                                    [[0 0 0]])))
+    ;; The check of an equation whose value is known, and one like that of another place.
+    (is (= :index (agree (program '[] '[t] '{t [:long [1]] s [] y [2]}
+                                  '[[e [s] (map {:axes []} [(at t [0])] (lambda [p] (region [] [7.0])))]
+                                    [f [y] (map {:axes [[i 2]]} [[s []]] (lambda [a] (region [] [a])))]] '[y])
+                         [[ir/most-elements]])))
+    (is (= :index (agree (program '[] '[t] '{t [:long [2]] y [:long [2]] z [:long [2]]}
+                                  '[[e [y] (map {:axes [[i 2]]} [(at t [0])] (lambda [p] (region [] [p])))]
+                                    [f [z] (map {:axes [[i 2]]} [(at t [i])] (lambda [p] (region [] [p])))]] '[y])
+                         [[0 ir/most-elements]])))
+    ;; Two numbers outside that differ in their sign.
+    (is (= (lt/bits [[0.0] [-0.0]]) (agree (program '[] '[x] '{x [1] y [1] z [1]}
+                                                     '[[e [y z] (map {:axes [[i 1]]} [[x [-1] 0.0] [x [-1] -0.0]] (lambda [a b] (region [] [a b])))]] '[y z])
+                                           [[1.0]])))))
+
+;; Random programs of a few equations over a [n m], b [m n], x [n], a table t [n], start, the sizes, of which q is
+;; the length of no input, and what earlier equations gave.
+
+(defn- pick [^java.util.Random r xs] (nth (vec xs) (.nextInt r (count xs))))
+(defn- shuffle-by [r xs] (let [l (java.util.ArrayList. ^java.util.Collection xs)] (java.util.Collections/shuffle l r) (vec l)))
+(defn- likely? [^java.util.Random r p] (< (.nextDouble r) p))
+
+(defn- random-index [r tables axes depth]
+  (let [atoms (concat axes axes '[n m q 0 1 2]) more #(random-index r tables axes (dec depth))]
+    (if (or (zero? depth) (likely? r 0.55))
+      (pick r atoms)
+      (case (long (.nextInt ^java.util.Random r 4))
+        0 (list '+ (more) (more)) 1 (list '- (more) (more)) 2 (list '* (pick r [2 3 -1]) (more))
+        3 (let [[t [_ shape]] (pick r tables)] (list 'at t (vec (repeatedly (count shape) more))))))))
+
+(defn- random-equation
+  "Equation number `e` over the values `known`, {name [dtype shape]}, as [id results operation], and its results like `known`."
+  [^java.util.Random r e known number-dtype]
+  (let [names (pick r '[[i j k] [i j k] [n j m]]) extents (into {} (map (fn [i] [i (pick r '[n m n m q 2])])) names)
+        kind (pick r '[map map reduce reduce scan scatter-add])
+        dtype (if (and (not= 'scatter-add kind) (likely? r 0.25)) :long number-dtype)
+        number (fn [x] (if (= :long dtype) (long x) (ir/literal dtype x)))
+        tables (filterv (fn [[_ [d shape]]] (and (= :long d) (seq shape))) known)
+        [mapped folded] (split-at (.nextInt r 3) (take (+ 1 (.nextInt r 3)) (shuffle-by r names)))
+        [mapped folded] (case kind map [(if (likely? r 0.15) [] (concat mapped folded)) []] scatter-add [(concat mapped folded) []] scan [mapped (take 1 folded)] [mapped folded])
+        all (concat mapped folded) shape (partial mapv extents)
+        read-of (fn []
+                  (if (likely? r 0.2)
+                    (random-index r tables all 2)
+                    (let [[x [d shape]] (pick r (vec known)) place (vec (repeatedly (count shape) #(random-index r tables all 2)))]
+                      (if (and (seq shape) (not= :long d) (.nextBoolean r))
+                        [x place (ir/literal d (pick r [0.5 0.0 -0.0]))]
+                        [x place]))))
+        reads (vec (repeatedly (inc (.nextInt r 3)) read-of))
+        params (mapv #(symbol (str "p" %)) (range (count reads)))
+        carries (if (#{'reduce 'scan} kind) (vec (take (inc (.nextInt r 2)) '[c0 c1])) [])
+        carrier (into (zipmap carries (repeat dtype)) (map (fn [p read] [p (if (vector? read) (first (known (first read))) :long)]) params reads))
+        of (fn [d] (filterv #(= d (carrier %)) (concat carries params)))
+        flag (fn [term d] (if-let [ps (and (likely? r 0.5) (seq (of :long)))] (list 'raster.numeric/< (pick r ps) (pick r (concat ps [1]))) (list 'raster.numeric/< (term d) (term d))))
+        term (fn term [d]
+               (cond (or (zero? d) (likely? r 0.2)) (if-let [xs (and (likely? r 0.9) (seq (of dtype)))] (pick r xs) (number (pick r [0 7 -1])))
+                     (or (= :long dtype) (likely? r 0.25)) (list 'select (flag term (dec d)) (term (dec d)) (term (dec d)))
+                     :else (list (pick r '[raster.numeric/+ raster.numeric/* raster.numeric/-]) (term (dec d)) (term (dec d)))))
+        ends (mapv #(symbol (str "s" e "_" %)) (range (count carries)))
+        rows (mapv #(symbol (str "r" e "_" %)) (range (case kind reduce 0 map (inc (.nextInt r 2)) 1)))
+        starts (into [(number 0) (number 1.5)] (keep (fn [[x [d shape]]] (when (and (= d dtype) (= [] shape)) x))) known)
+        to [(pick r '[m q])]
+        attrs (cond-> {:axes (mapv (juxt identity extents) mapped)}
+                (seq carries) (assoc :over (mapv (juxt identity extents) folded) :order (pick r [:left :right]) :dtypes (mapv (constantly dtype) carries)
+                                     :identities (mapv (fn [_] (pick r starts)) carries))
+                (= 'scatter-add kind) (assoc :to [(random-index r tables all 1)]))
+        results (into ends rows)]
+    [[(symbol (str "e" e)) results (list kind attrs reads (list 'lambda (into carries params) (list 'region [] (vec (repeatedly (count results) #(term 2))))))]
+     (into {} (concat (map (fn [x] [x [dtype (shape mapped)]]) ends)
+                      (map (fn [x] [x [dtype (if (= 'scatter-add kind) to (shape all))]]) rows)))]))
+
+(defn- random-program
+  "A valid program, or nil if no equation was found."
+  [seed]
+  (let [r (java.util.Random. seed) dtype (pick r [:float :double])
+        inputs {'a [dtype '[n m]] 'b [dtype '[m n]] 'x [dtype '[n]] 't '[:long [n]] 'start [dtype []]}
+        valid (fn [known equations outputs]
+                (try (ir/validate! (program '[n m q] '[a b x t start] known equations outputs))
+                     (catch clojure.lang.ExceptionInfo e (when-not (:declined (ex-data e)) (throw e)))))
+        [known equations] (reduce (fn [[known equations] e]
+                                    (or (first (for [_ (range 30) :let [[eq results] (random-equation r e known dtype) state [(merge known results) (conj equations eq)]]
+                                                     :when (apply valid (conj state (second eq)))]
+                                                 state))
+                                        [known equations]))
+                                  [inputs []] (range (inc (.nextInt r 3))))]
+    (when (seq equations)
+      (let [results (mapcat second equations)
+            outputs (vec (distinct (cons (pick r (second (peek equations))) (filter (fn [_] (likely? r 0.3)) results))))]
+        (valid known equations outputs)))))
+
+(defn check-random
+  "The interpreter, the passes and the compiled programs agree on the programs of these seeds. C gets one in
+  `every`, as its compiler takes most of the time."
+  [seeds every]
+  (let [counts (volatile! {})]
+    (doseq [seed seeds :let [p (random-program seed)] :when p
+            :let [equations (nth p 2) simple (simplify/simplify p) fused (fusion/fuse simple)
+                  compiled (for [[route compile!] routes :when (or (= :jvm route) (zero? (mod seed every))) :let [f (compile! p)] :when f] [route f])]]
+      (doseq [[n m q] [[3 2 2] [2 3 4] [0 2 1] [1 1 0]]
+              :let [r (java.util.Random. seed) dtype (:dtype ((:values (second p)) 'start)) number (fn [_] (ir/literal dtype (* 0.25 (- (.nextInt r 9) 4))))
+                    args [(matrix [n m] (fn [_ _] (number 0))) (matrix [m n] (fn [_ _] (number 0))) (mapv number (range n))
+                          (mapv (fn [_] (- (.nextInt r (+ n 2)) (if (likely? r 0.1) 1 0))) (range n)) (number 0) q]
+                    outcome (fn [f] (try (f) (catch clojure.lang.ExceptionInfo e (if (= :index (or (:declined (ex-data e)) (:reason (ex-data e)))) :index (throw e)))))
+                    want (outcome #(wanted p args))]]
+        (doseq [k (if (= :index want) [:refused] (cons (count equations) (map (fn [[_ _ _ [kind]]] kind) equations)))] (vswap! counts update k (fnil inc 0)))
+        (doseq [[pass p] {:simplify simple :fuse fused}] (is (= want (outcome #(wanted p args))) (pr-str seed pass n m q)))
+        (doseq [[route f] compiled]
+          (is (= want (if (fn? f) (outcome #(found f p args)) f)) (pr-str seed route n m q)))))
+    @counts))
+
+(deftest random-programs
+  (println "programs over several axes:" (check-random (range 150) 5)))

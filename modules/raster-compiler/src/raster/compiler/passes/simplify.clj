@@ -43,6 +43,14 @@
             :else v))
     r))
 
+(defn- read-key
+  "What two reads share when they give the same element: the numbers outside may differ in their sign alone."
+  [r]
+  (if (and (vector? r) (= 3 (count r))) (update r 2 str) r))
+
+(defn- without-repeats [reads]
+  (second (reduce (fn [[seen kept] r] (let [k (read-key r)] (if (seen k) [seen kept] [(conj seen k) (conj kept r)]))) [#{} []] reads)))
+
 (defn- forward
   "The equation with what is known put in, and what is known of its results.
   `known` maps a value to the literal or the scalar that each of its elements is."
@@ -60,9 +68,9 @@
                      fresh #(symbol (str "s" (vswap! n inc)))
                      carries (mapv (fn [i] (when-not (contains? fixed i) (fresh))) (range k))
                      atoms (into (mapv as-read (vals fixed)) operands)
-                     ports (vec (sort-by ir/rank-zero? (filter #(or (vector? %) (not (ir/literal? %))) (distinct atoms))))
-                     param (zipmap ports (repeatedly fresh))
-                     at #(param % %)
+                     ports (vec (sort-by ir/rank-zero? (filter #(or (vector? %) (not (ir/literal? %))) (without-repeats atoms))))
+                     param (comp (zipmap (map read-key ports) (repeatedly fresh)) read-key)
+                     at #(or (param %) %)
                      args (into (mapv (fn [i c] (or c (at (as-read (fixed i))))) (range) carries) (map at) operands)
                      [locals outs] (inline-region lambda dtypes args fresh)
                      still (for [i (range k) :when (and (carries i) (number? (results i)))
@@ -85,12 +93,20 @@
                              :when (some? v)]
                          [r v]))
         ;; A number that is known has no equation; a row keeps its own.
-        kept (into moving (remove #(let [r (results %)] (and (number? r) (facts r)))) (range k (count results)))
+        ;; One that checks an index stays for that, as a fold of what it began with if all its carries are fixed.
+        rows (range k (count results))
+        left (into moving (remove #(let [r (results %)] (and (number? r) (facts r)))) rows)
+        for-checks? (and (empty? left) (ir/checks-index? eq))
+        kept (if for-checks? (vec rows) left)
         pick #(mapv % kept)]
     (-> state
         (update :known into facts)
         (update :body conj
-                (when (seq kept)
+                (cond
+                  (and for-checks? (pos? k))
+                  (let [names (mapv #(symbol (str "s" %)) (range (+ k (count ports)))) carries (subvec names 0 k)]
+                    (list tag id results (list kind (assoc attrs :identities identities) ports (list 'lambda names (list 'region [] carries)))))
+                  (seq kept)
                   (list tag id (pick results)
                         (list (if (or (seq moving) (= 'scatter-add kind)) kind 'map)
                               (cond (seq moving) (assoc attrs :identities (mapv identities moving) :dtypes (mapv (vec (:dtypes attrs)) moving))
@@ -108,21 +124,24 @@
           [(into #{} (mapcat names-in) xs) ()] (rseq locals)))
 
 (defn- checks
-  "The places in an equation that a table gives and that are checked when it is
-  computed: each index expression with its scope and the extent of its axis."
+  "What a table gives in an equation and what is checked of it when it is computed: each index
+  expression with its scope and the extent of its axis, and each number of a table, which has to
+  have the size of a place (:small) also where a read says what is outside."
   [values [_ _ [result] [_ {:keys [to] :as attrs} reads]]]
   (let [axes (ir/axes-of attrs)
         ;; The axes by their places, as their names are the equation's own.
-        named (into {} (map-indexed (fn [i [a]] [a i])) axes)
+        named (into {} (map-indexed (fn [i [a]] [a [i]])) axes)
         scope (mapv second axes)]
-    (letfn [(of [e] (cond (not (seq? e)) []
-                          (= 'at (first e)) (let [[_ table at] e] (places table at))
+    (letfn [(check [e what] [scope (ir/map-index identity #(get named % %) e) what])
+            (of [e] (cond (not (seq? e)) []
+                          (= 'at (first e)) (let [[_ table at] e] (cons (check e :small) (places table at)))
                           :else (mapcat of (rest e))))
             (places [x at]
               (concat (mapcat of at)
-                      (for [[e d] (map vector at (:shape (values x))) :when (seq (ir/tables e))]
-                        [scope (ir/map-index identity #(get named % %) e) d])))]
-      {:reads (mapv #(set (if (vector? %) (when (= 2 (count %)) (places (first %) (second %))) (of %))) reads)
+                      (for [[e d] (map vector at (:shape (values x))) :when (seq (ir/tables e))] (check e d))))]
+      {:reads (mapv #(set (cond (not (vector? %)) (of %)
+                                (= 3 (count %)) (mapcat of (second %))
+                                :else (places (first %) (second %)))) reads)
        :to (set (when to (places result to)))})))
 
 (defn- checking
@@ -174,7 +193,8 @@
         ;; A literal that is an output has to be computed by an equation.
         array? #(seq (:shape (values %)))
         outputs (mapv #(if (or (array? %) (not (symbol? (known % %)))) % (known % %)) outputs)
-        literals (distinct (filter #(and (known %) (not (array? %))) outputs))
+        made (into #{} (mapcat #(nth % 2)) body)
+        literals (distinct (filter #(and (known %) (not (array? %)) (not (made %))) outputs))
         taken (into (set (keys values)) (concat sizes (keep second body)))
         ids (remove taken (map #(symbol (str "constant" %)) (range)))
         body (into (vec (remove nil? body))
