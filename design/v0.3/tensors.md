@@ -242,7 +242,8 @@ A schedule is a list of steps over the equations:
 | `[:combine l :tree]` | grouping of a fold, with permission |
 | `[:use instruction …]`, `[:library :gemm …]` | an implementation for a part |
 
-Fusion becomes the choice of `:inline` and `:together`. What fusion checks today becomes the
+Fusion becomes the choice of `:inline` and `:together`. Where `:inline` saves an array and computes nothing twice, it is always done, on the
+program ([a map in its only reader](compiler-passes.md#a-map-in-its-only-reader)). As a step of a schedule it is for the other cases. What fusion checks today becomes the
 rule for when these are legal. The compiler has a default schedule for each target, so nobody has to write one.
 
 **Instructions are data**, as in Exo: a text for the target, and a region that says what it computes. For
@@ -263,6 +264,30 @@ trusts neither the pass nor the person that wrote it:
 **At the REPL.** `candidates` lists the schedules that pass the checker, `measure` runs them and compares their
 results, and `keep` stores the choice with the program, the sizes, the device and the
 permissions it holds for. The choice is data, so a person or an agent can change one step and ask again.
+
+### One tree of loops
+
+Proposed, not built. The steps above need one form that they produce and every backend prints. Today `passes/loops` and `backend/c` each write the loops of an
+equation themselves, in one fixed order. The form is a tree of loops, with the computations of the equations as leaves:
+
+```clojure
+;; c[i j] = the sum over l of a[i l] * b[l j], and then d[i j] = f(c[i j])
+[:for i n
+ [:row c [m] 0.0]                          ; instead of an array [n m]
+ [:for l k [:for j m [:step product]]]     ; j runs inside of l, each c[j] still adds up in the order of l
+ [:for j m [:point f]]]
+```
+
+* **Sharing.** Equations share a loop if every value that goes from one to the other is read at the place of that loop where it was written. Such a value needs
+  only the dimensions of the loops inside: a number, a row or a tile. This is the `:epilogue` of `par/contract`, and it follows from the index maps.
+* **Order.** Mapped axes may go anywhere, also inside of a folded one. A carry then becomes a row, one number for each point of the inner axes. The folded axes keep their order, so
+  no bit changes, and the inner loop can use instructions for several numbers without a permission.
+* **Tiles, packing and groups of a device** are further nodes of the same tree: an axis in two parts, a copy with an index map of its own, a loop that work-items run.
+* **What is legal** is said once, about the tree: a value is written before it is read, each point is computed once, and each fold sees its steps in order. The checker of this
+  section reads the tree, and not the way in which it was found. A small interpreter runs a tree, so that it can be compared with the interpreter of the equations.
+
+The backends keep what is theirs: how a number, a loop and a load are written. The default shares the outer loops where this
+saves an array, and puts a mapped axis that reads neighbours in memory inside.
 
 ### Rewrites across a graph of equations
 
@@ -346,7 +371,7 @@ Forces between particles stay a small test.
 2. Values with axes and equations with index maps: validator and interpreter (done, `ir/ordered`), plain loops on
    the JVM and in C (done, [compiler passes](compiler-passes.md#loops-over-several-axes)), staging (done for the JVM,
    section 2), with relations of sizes, positions as numbers and in tests, borders, parts of longer arrays and inner parts of a plane.
-3. Derivatives (done, section 5), then fusion as steps of a schedule.
+3. Derivatives (done, section 5), then fusion: a map in its only reader (done), and loops that equations share, as steps of a schedule.
 4. The checker. After it tiles, packing and instructions on the CPU, then CUDA. `candidates`, `measure`, `keep`.
 5. The diffusion ensemble with its gradient. It uses 2 to 4 and needs a loop over time.
 6. `int8`, BLAS as a candidate, tables with several axes, segments, the model of firms.

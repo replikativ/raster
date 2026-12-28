@@ -203,11 +203,11 @@
    [(program [sum-xy ['e1 '[t u] 'scan (fold :right [0.5]) '[a] [] '[c a] '[(* c a) (+ c a)]]
               ['e2 '[s] 'reduce (fold :left [0.0]) '[u] [] '[r u] '[(+ r u)]]] '[s t])
     [:no-producer :compose :direction] '[scan reduce] '[a]]
-   ;; What reads through a table neither joins nor is joined in this step.
+   ;; What a map reads through a table goes into the only reader of the map, whose equation still reads at another place than its own.
    :gather
    [(program [sum-xy ['e1 '[p] 'gather (over 'n) '[a idx] [] nil nil]
               ['e2 '[b] 'map (over 'n) '[p] [] '[p] '[(* p p)]]] '[b])
-    [:no-producer :index-map :index-map] '[map map map] '[]]})
+    [:no-producer :index-map] '[map map] '[p]]})
 
 (deftest map-producers
   (doseq [[label [p reasons kinds removed]] cases

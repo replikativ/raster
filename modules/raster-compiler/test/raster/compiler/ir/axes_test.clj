@@ -372,6 +372,38 @@
           (is (= want (if (fn? f) (outcome #(found f g given)) f)) (pr-str seed route n m q)))))
     @counts))
 
+(deftest maps-in-their-only-reader
+  (let [square '(map {:axes [[i n] [j m]]} [[x [i j]]] (lambda [a] (region [] [(raster.numeric/* a a)])))
+        same '(lambda [a] (region [] [a]))
+        run (fn [reader & [{:keys [first-one more outputs values where] :or {first-one square outputs '[z]}}]]
+              (let [[tag facts & rest] (program '[n m k] '[x t] (merge '{x [n m] t [n] y [n m] z [n m]} values)
+                                                (into [['e '[y] first-one] ['f '[z] reader]] more) outputs)
+                    p (list* tag (cond-> (assoc-in facts [:values 't :dtype] :long) where (assoc :where where)) rest)
+                    {fused :program inlined :inlined} (fusion/inspect p)
+                    x (ir/tensor [3 2] [1.0 2.0 3.0 4.0 5.0 6.0])]
+                (is (= (wanted p [x [2 0 1] 2]) (wanted fused [x [2 0 1] 2])))
+                (doseq [[route compile!] routes :let [f (compile! p)] :when f] (is (= (wanted p [x [2 0 1] 2]) (found f p [x [2 0 1] 2])) (pr-str route)))
+                [(mapv (juxt :id :into) inlined) (mapv (fn [[_ _ _ [_ _ reads]]] (mapv #(if (vector? %) (second %) %) reads)) (nth fused 2))]))
+        with-reads (fn [& reads] (list 'map '{:axes [[i n] [j m]]} (vec reads) (if (next reads) '(lambda [a b] (region [] [(raster.numeric/- a b)])) same)))
+        over (fn [axes over read] (list 'reduce {:axes axes :over over :order :left :identities [0.0] :dtypes [:double]} [read] '(lambda [r a] (region [] [(raster.numeric/+ r a)]))))]
+    (testing "at its place, at another one, and with a number outside"
+      (is (= '[[[e f]] [[[i j]]]] (run (with-reads '[y [i j]]))))
+      (is (= '[[[e f]] [[[(+ i 1) j] (+ i 1) n]]] (run (with-reads '[y [(+ i 1) j] 7.0]))))
+      (is (= '[[[e f]] [[[j i]]]] (run '(map {:axes [[i m] [j n]]} [[y [j i]]] (lambda [a] (region [] [a]))) {:values '{z [m n]}}))))
+    (testing "two reads at one place are one, but two places compute the elements twice"
+      (is (= '[[e f]] (first (run (with-reads '[y [i j]] '[y [i j]])))))
+      (is (= [] (first (run (with-reads '[y [i j]] '[y [(- i 1) j] 0.0]))))))
+    (testing "in a fold, but not in one that reads an element again for each of its points"
+      (is (= '[[[e f]] [[[l j]]]] (run (over '[[j m]] '[[l n]] '[y [l j]]) {:values '{z [m]}})))
+      (is (= [] (first (run (over '[[i n] [j m]] '[[l k]] '[y [i j]]))))))
+    (testing "what others read stays"
+      (is (= [] (first (run (with-reads '[y [i j]]) {:outputs '[y z]}))))
+      (is (= [] (first (run (with-reads '[y [i j]]) {:more [['g '[w] (with-reads '[y [i j]])]] :values '{w [n m]} :outputs '[z w]})))))
+    (testing "no index of a table is left out"
+      (let [first-one '(map {:axes [[i n] [j m]]} [[x [(at t [i]) j]]] (lambda [a] (region [] [a])))]
+        (is (= '[[e f]] (first (run (with-reads '[y [i j]]) {:first-one first-one}))))
+        (is (= [] (first (run '(map {:axes [[j m]]} [[y [0 j] 0.0]] (lambda [a] (region [] [a]))) {:first-one first-one :values '{z [m]}}))))))))
+
 (defn- steps
   "What the pullback of a program does for x, before its flags are applied: the kind, axes and folded axes of each equation that reads the seed."
   [p x]

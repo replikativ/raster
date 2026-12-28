@@ -15,6 +15,7 @@
   (:require [clojure.walk :as walk]
             [raster.compiler.ir.affine :as affine]
             [raster.compiler.ir.ordered :as ir]
+            [raster.compiler.ir.rewrite :refer [builder inside? moved reachable slice]]
             [raster.compiler.ir.scalar-op :as scalar-op]
             [raster.compiler.passes.derivative :as derivative]))
 
@@ -26,15 +27,6 @@
 (defn nothing "The neutral element of +, also for -0." [dtype] (ir/literal dtype -0.0))
 
 (def either "The flag of a sum: one of its parts is present." 'raster.numeric/max)
-
-(defn slice
-  "Keep only bindings reaching the requested results, in evaluation order."
-  [locals results]
-  (reduce (fn [[needed kept] [_ id _ [_ & args] :as binding]]
-            (if (needed id)
-              [(into needed (tree-seq seq? seq args)) (conj kept binding)]
-              [needed kept]))
-          [(set results) ()] (rseq locals)))
 
 (defn add-bars
   "The sum of two cotangents, each [value] when present, or [value flag] otherwise. Parts under one flag are absent together, and
@@ -135,24 +127,6 @@
   (let [[needed kept] (slice locals terms)]
     (into [] (filter (every-pred simple-symbol? (complement (into #{'select 'convert} (map second) kept)))) needed)))
 
-;; A region that is written. `read!` gives the name of a read and `bind` that of an operation, the same one for the same thing.
-
-(defn- exact "A form that equals another one if they are the same to the bit: 0.0 and -0.0 are equal numbers." [form]
-  (walk/postwalk #(if (float? %) [(class %) (str %)] %) form))
-
-(defn- builder []
-  (let [reads (volatile! []) locals (volatile! []) found (volatile! {})
-        named (fn [to prefix k make]
-                (let [k (exact k)]
-                  (or (@found k)
-                      (let [id (symbol (str prefix (count @to)))] (vswap! to conj (make id)) (vswap! found assoc k id) id))))]
-    {:read! (fn [r] (if (integer? r) (long r) (named reads "a" [:read r] (fn [id] [r id]))))
-     :bind (fn [dtype op & args] (let [expr (apply list op args)] (named locals "v" [dtype expr] (fn [id] (list 'let-value id dtype expr)))))
-     :finish (fn [carries terms]
-               ;; What gives the terms may still write.
-               (let [terms (vec terms) [needed kept] (slice @locals terms) used (filterv (comp needed second) @reads)]
-                 [(mapv first used) (list 'lambda (into (vec carries) (map second) used) (list 'region (vec kept) terms))]))}))
-
 (defn- write
   "Terms of a pullback in the region of a builder. `source` gives the read that a name from outside stands for, unless `given` has a
   name of the region for it."
@@ -202,23 +176,6 @@
             (let [found {x (affine/solved form x t)} in (partial affine/substituted found)]
               (recur (mapv #(update % 2 in) others) (merge (update-vals point in) found) (conj told [t n]) equal))
             :else nil))))))
-
-(defn- moved
-  "The read at the place that `point` gives, {axis expression}."
-  [point r]
-  (let [move (fn [e] (let [e (ir/map-index identity #(get point % %) e)] (if-let [form (affine/linear e)] (affine/expression form) e)))]
-    (if (vector? r) (assoc r 1 (mapv move (second r))) (move r))))
-
-(defn- inside? [values where axes [x at]]
-  (every? true? (map (fn [e d] (and (empty? (ir/tables e)) (affine/within? where axes e d))) at (:shape (values x)))))
-
-(defn- reachable
-  "The read as one that can be done at every point of these axes, not only at those of the equation: with a number outside where the place may not exist. nil if
-  it needs a table, as nothing is known of what that has at another point."
-  [values where axes r]
-  (cond (some (comp seq ir/tables) (if (vector? r) (second r) [r])) nil
-        (or (not (vector? r)) (= 3 (count r)) (inside? values where axes r)) r
-        :else (conj r (ir/literal (:dtype (values (first r))) 0))))
 
 ;; ================================================================
 ;; An equation

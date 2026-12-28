@@ -184,8 +184,8 @@ must already have resolved the numerical operations.
   equation that reads by it. The transpose of such a read is a `scatter-add`, and a second one counts
   the contributions. This distinguishes an element that nobody read from one that
   received an explicit zero, even before a nonfinite product.
-* The interpreter, simplification, the forward pass and composition take every program. Fusion leaves an equation alone
-  that is not over one axis at its own place (`ir/line`, reason `:index-map`). The reverse pass takes them too, but for two
+* The interpreter, simplification, the forward pass and composition take every program. Fusion puts a map into its only reader over any axes, and composes further only
+  equations over one axis that read at their own place (`ir/line`, else the reason `:index-map`). The reverse pass takes them too, but for two
   cases (below). The JVM and C compute each other equation in loops of its own, and CUDA declines
   it (`:nest`, `:rank`, `:free-size`).
   [The design](tensors.md) has the order in which they follow.
@@ -322,6 +322,23 @@ Differentiate first and simplify then. Simplifying makes two uses of one capture
 scalar one, and the pullback adds up the contributions of each use separately. So the
 order of additions in a gradient changes when the program is simplified before, although
 its own results do not.
+
+### A map in its only reader
+
+A map gives each element by a region without effects, so `y[e]` is that region at the place `e`. The
+[fusion pass](../../modules/raster-compiler/src/raster/compiler/passes/fusion.clj) first puts each map where it is read, if this saves the array and computes
+nothing twice:
+
+* one equation reads the values of the map, at one place, and nobody else does: no output, no initial value, no index of a table;
+* the place is another one at each point of the reader, so `y[i]` in a fold over i and l stays an array;
+* a table that the map reads by keeps all its checks: the reader goes over the same axes.
+
+The place may be any index expression. Where it may not exist, the reader has said what is outside, and a `select` by the place chooses between that number and the
+element. `fusion/inspect` has these maps under `:inlined`. The gradient of the diffusion step, a chain of maps, becomes one stencil, and a stencil
+with a border written with four calls of a helper goes from five equations to one, its gradient from 19 to 10.
+
+What this leaves are equations that share loops without being one equation, as a product and a function of its result. That belongs to the
+[schedule](tensors.md#6-schedules).
 
 ### Composing scan consumers
 

@@ -278,7 +278,7 @@
                          (if (:declined compiled)
                            compiled
                            (do (world/ask method :guard #(guard!))
-                               {:fn (as-method compiled method fused call) :assumed (:assumed call) :program fused :fusion (select-keys fusion [:decisions :removed])}))))))
+                               {:fn (as-method compiled method fused call) :assumed (:assumed call) :program fused :fusion (select-keys fusion [:inlined :decisions :removed])}))))))
         {:keys [declined] :as compiled} (if (:declined method) method (declining compile!))]
     (if-not declined
       compiled
@@ -289,7 +289,7 @@
 (defn compile-staged
   "Stage the deftm Var `f-var` (`raster.compiler.passes.stage/stage`), simplify,
   fuse and compile the program. Returns {:fn :program :assumed :fusion :now}: the function, the
-  fused program and the :decisions and :removed of `fusion/inspect`; or the
+  fused program and the :inlined, :decisions and :removed of `fusion/inspect`; or the
   decline of staging or lowering as data.
 
   :fn is live (`raster.compiler.core.live`): after a change of a definition or a

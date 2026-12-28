@@ -12,9 +12,10 @@
   `raster.compiler.passes.transpose`. Here is the equation over one axis, or none, that reads at its own place."
   (:require [clojure.walk :as walk]
             [raster.compiler.ir.ordered :as ir]
+            [raster.compiler.ir.rewrite :refer [slice]]
             [raster.compiler.passes.derivative :as derivative]
             [raster.compiler.passes.transpose :as transpose
-             :refer [active-results add-bars either known-rows names nothing one opened read-flag save-carries slice transpose-binding zero]]))
+             :refer [active-results add-bars either known-rows names nothing one opened read-flag save-carries transpose-binding zero]]))
 
 (defn- varying?
   "An unchanged set of live carries after one step is a fixed point
