@@ -13,8 +13,8 @@
 
 (defn- planned
   "The plan, with what `verify!` needs beside it as metadata."
-  [p permission n]
-  (let [s (schedule/schedule p permission) m (kernel/module s :cuda-c 8)]
+  [p permissions n]
+  (let [s (schedule/schedule p permissions) m (kernel/module s :cuda-c 8)]
     (with-meta (workspace/plan s m {'n n 'm n} cut) {:for [s m {'n n 'm n} cut]})))
 
 (defn- reason [plan]
@@ -24,14 +24,14 @@
   ;; `plan` verifies what it returns. Places are shared where that is possible.
   (let [shared (volatile! 0)]
     (dotimes [seed 80]
-      (doseq [p (st/random-programs seed) permission [nil :reassociate] n [0 1 100]
-              :let [{:keys [offsets workspace bytes]} (planned p permission n)]]
+      (doseq [p (st/random-programs seed) permissions st/permission-sets n [0 1 100]
+              :let [{:keys [offsets workspace bytes]} (planned p permissions n)]]
         (is (every? (fn [[x at]] (<= (+ at (bytes x)) workspace)) offsets))
         (when (< workspace (reduce + (map bytes (keys offsets)))) (vswap! shared inc))))
     (is (<= 5 @shared) (pr-str @shared))))
 
 (deftest a-wrong-plan-is-found
-  (let [plans (for [seed (range 40) p (st/random-programs seed)] (planned p :reassociate 100))
+  (let [plans (for [seed (range 40) p (st/random-programs seed)] (planned p #{:reassociate :target-functions} 100))
         without (fn [xs i] (into (subvec xs 0 i) (subvec xs (inc i))))
         moved (frequencies (for [{:keys [offsets] :as plan} plans [x at] offsets [_ other] offsets :when (not= at other)]
                              (reason (assoc-in plan [:offsets x] other))))]
@@ -49,7 +49,7 @@
     (is (= #{:outputs :outside} (set (for [plan plans [k change] {:outputs pop :outside #(disj % (first %))} :when (seq (plan k))] (reason (update plan k change))))))))
 
 (deftest a-cut-is-that-of-the-module
-  (let [s (schedule/schedule (program [['e '[s] 'reduce (fold :left '[c] [0.0]) '[x] [] '[c u] '[(raster.numeric/max c u)]]] '[s]) nil)]
+  (let [s (schedule/schedule (program [['e '[s] 'reduce (fold :left '[c] [0.0]) '[x] [] '[c u] '[(raster.numeric/max c u)]]] '[s]) #{})]
     (is (= {:reason :width :value [2 4]}
            (try (workspace/plan s (kernel/module s :cuda-c 2) {'n 3 'm 3} {:width 4 :limit 2}) nil
                 (catch clojure.lang.ExceptionInfo e (ex-data e)))))))
@@ -59,6 +59,6 @@
   (let [p (program [['e '[s] 'reduce (fold :left '[c] [0.0]) '[x] [] '[c u] '[(raster.numeric/max c u)]]
                        ['f '[t] 'reduce (fold :left '[c] [0.0]) '[y] [] '[c u] '[(raster.numeric/max c u)]]]
                       '[s t])
-        plan (planned p nil 100)]
+        plan (planned p #{} 100)]
     (is (nil? (reason plan)))
     (is (= :lost (reason (assoc-in plan [:offsets 't] (get-in plan [:offsets 's])))))))

@@ -1,4 +1,4 @@
-"""The coefficients of exp and log in raster/compiler/backend/cpu.h: polynomials
+"""The coefficients of exp and log in raster/compiler/backend/functions.h: polynomials
 through the Chebyshev nodes of the reduced range, computed with 70 digits."""
 from decimal import Decimal as D, getcontext
 getcontext().prec=70

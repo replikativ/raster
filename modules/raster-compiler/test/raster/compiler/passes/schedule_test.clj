@@ -17,10 +17,14 @@
 (def ^:private over @#'ft/over)
 (def ^:private fold @#'ft/fold)
 
+(def permission-sets
+  "Folds as they are written, and in groups."
+  [schedule/default-permissions (conj schedule/default-permissions :reassociate)])
+
 (def ^:private cuts [{:width 4 :limit 3} {:width 1 :limit 2} {:width 8 :limit 1}])
 
 (defn with-max
-  "The program with `max` for `+`, whose folds need no permission."
+  "The program with `max` for `+`, whose folds need no permissions."
   [p]
   (walk/postwalk #(if (= 'raster.numeric/+ %) 'raster.numeric/max %) p))
 
@@ -57,6 +61,16 @@
   "The program with every row that is placed in an input among its outputs."
   [[tag {:keys [destinations] :as facts} body outputs]]
   (list tag facts body (vec (distinct (concat outputs (keys destinations))))))
+
+(defn map-program
+  "The program that gives, for an array x, one array for each term over u."
+  [terms dtype]
+  (let [ys (mapv #(symbol (str "y" %)) (range (count terms)))]
+    (list 'soac-program
+          {:inputs '[x] :sizes '[n] :effects #{} :equations '{e {:effects #{} :aliases {}}}
+           :values (zipmap (conj ys 'x) (repeat {:kind :tensor :dtype dtype :shape '[n] :effects #{} :representation {:kind :plain}}))}
+          [(list '= 'e ys (list 'map (over 'n) '[x] [] (list 'lambda '[u] (list 'region [] terms))))]
+          ys)))
 
 (defn library-algebra
   "An algebra whose mathematical functions are those of a target. `load` gives
@@ -145,28 +159,28 @@
                 raster.numeric// (number (+ (* 3.0 a) (* 5.0 b)) dtype)
                 raster.numeric/max (max a b)))}))
 
-(defn- same-in-field? [p permission k cut]
+(defn- same-in-field? [p permissions k cut]
   (let [p (in-field p) args (in-field (lt/arguments p k false))]
-    (= (ir/interpret p args field) (schedule/interpret (schedule/schedule p permission) args cut field))))
+    (= (ir/interpret p args field) (schedule/interpret (schedule/schedule p permissions) args cut field))))
 
 (deftest what-the-interpreter-admits
   (let [p (list 'soac-program {:inputs '[x] :effects #{} :equations '{e {:effects #{} :aliases {}}}
                                :values (zipmap '[x y] (repeat {:kind :tensor :dtype :double :shape [2] :effects #{} :representation {:kind :plain}}))}
                 '[(= e [y] (map {:index i :extent 2} [x] [] (lambda [u] (region [] [u]))))] '[y])]
     (doseq [[x reason] [[[1.0 2.0] nil] [[1.0 2.0 3.0] :arguments] [[1 2] :arguments] [1.0 :arguments]]
-            f [#(ir/interpret p [x]) #(schedule/interpret (schedule/schedule p nil) [x] {:width 2 :limit 2} nil)]]
+            f [#(ir/interpret p [x]) #(schedule/interpret (schedule/schedule p #{}) [x] {:width 2 :limit 2} nil)]]
       (is (= reason (try (f) nil (catch clojure.lang.ExceptionInfo e (:declined (ex-data e))))) (pr-str x)))))
 
 (deftest one-result-however-it-is-cut
   (let [kinds (volatile! {})]
     (dotimes [seed 80]
-      (doseq [p (random-programs seed) permission [nil :reassociate]
-              :let [{:keys [decisions] :as s} (schedule/schedule p permission)]]
+      (doseq [p (random-programs seed) permissions permission-sets
+              :let [{:keys [decisions] :as s} (schedule/schedule p permissions)]]
         (vswap! kinds (partial merge-with +)
-                (frequencies (for [{:keys [launches reason]} decisions] [permission (or reason (last launches))])))
+                (frequencies (for [{:keys [launches reason]} decisions] [(permissions :reassociate) (or reason (last launches))])))
         (doseq [k [0 1 3 23] cut cuts]
-          (if permission
-            (is (same-in-field? p permission k cut) (pr-str seed k cut))
+          (if (permissions :reassociate)
+            (is (same-in-field? p permissions k cut) (pr-str seed k cut))
             (doseq [adversarial? [false true] :let [args (lt/arguments p k adversarial?)]]
               (is (= (lt/bits (ir/interpret p args)) (lt/bits (schedule/interpret s args cut nil)))
                   (pr-str seed k cut adversarial?)))))))
@@ -176,11 +190,11 @@
 
 (defn- decision
   "The decision for a fold of x over the carry c, whose next value is `term`."
-  ([term] (decision term nil))
-  ([term permission]
+  ([term] (decision term #{}))
+  ([term permitted]
    (let [p (program [['e '[s] 'reduce (fold :left '[c] [0.5]) '[x y] [] '[c u v] [term]]] '[s])
-         s (schedule/schedule p permission)]
-     (doseq [k [0 1 2 9 30] cut cuts] (is (same-in-field? p permission k cut) (pr-str term k cut)))
+         s (schedule/schedule p permitted)]
+     (doseq [k [0 1 2 9 30] cut cuts] (is (same-in-field? p permitted k cut) (pr-str term k cut)))
      (let [[{:keys [launches reason]}] (:decisions s)] (or reason launches)))))
 
 (def ^:private greatest '(raster.numeric/max c u))
@@ -194,7 +208,7 @@
     (is (= [:blocks :combine] (decision term)) (pr-str term)))
   (doseq [term '[(+ c u) (+ (* u v) c) (+ (+ c u) v) (* c u) (select u (+ c v) c) (select u (* c v) v)]]
     (is (= :order (decision term)) (pr-str term))
-    (is (= [:blocks :combine] (decision term :reassociate)) (pr-str term)))
+    (is (= [:blocks :combine] (decision term #{:reassociate})) (pr-str term)))
   (doseq [term ['(- c u) '(* (+ c u) v) '(+ c c) '(select c c u) '(select (< c u) c u)
                 (list 'select 'u greatest '(+ c v))]]
-    (is (= :carry-dependence (decision term) (decision term :reassociate)) (pr-str term))))
+    (is (= :carry-dependence (decision term) (decision term #{:reassociate})) (pr-str term))))

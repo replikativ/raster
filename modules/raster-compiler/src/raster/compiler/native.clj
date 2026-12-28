@@ -1,7 +1,7 @@
 (ns raster.compiler.native
   "Ordered programs compiled for the CPU by the C compiler of the machine.
 
-    (native/compile-program program {:permission :reassociate})
+    (native/compile-program program {:permissions #{:reassociate :target-functions}})
 
   gives a function that takes and returns what that of `jvm/compile-program`
   does, with its rules for sizes and for arrays that are written. An array of
@@ -221,15 +221,16 @@
 (defn compile-program
   "The function of a valid ordered program, compiled for every size, or the
   decline of a pass as data, or `:compiler` when the machine has no C compiler
-  (`cc`, or the one that RASTER_CC names). `permission` is that of
+  (`cc`, or the one that RASTER_CC names). `permissions` is that of
   `schedule/schedule`, and `cut` is that of `schedule/blocks`, on which
-  the numbers depend when a permission was used. The metadata has the
-  :schedule with its :decisions, and the :source."
-  [program {:keys [permission cut] :or {cut schedule/default-cut}}]
+  the numbers depend when a fold was grouped by permission. The metadata has the
+  :schedule with its :decisions, the :functions that are called
+  (`kernel/with-functions`), and the :source."
+  [program {:keys [permissions cut] :or {permissions schedule/default-permissions cut schedule/default-cut}}]
   (let [{:keys [width] :as cut} (schedule/check-cut cut)
         and-then (fn [x f] (if (:declined x) x (f x)))
         schedule (or (ir/declined-extent (ir/validate! program))
-                     (schedule/schedule (fusion/fuse (simplify/simplify program)) permission))
+                     (schedule/schedule (fusion/fuse (simplify/simplify program)) permissions))
         module (and-then schedule #(c/module % width))
         slots (and-then module #(+ (* 3 (+ 2 (count (:arrays %)))) (* 2 (+ 3 (count (:numbers %))))))
         run (cond (map? slots) slots
@@ -237,4 +238,4 @@
                   :else (entry module (:values schedule)))]
     (if (:declined run)
       run
-      (with-meta (function schedule module run cut) {:schedule schedule :source (:source module)}))))
+      (with-meta (function schedule module run cut) {:schedule schedule :functions (:functions module) :source (:source module)}))))

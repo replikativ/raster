@@ -10,7 +10,7 @@
   combines the blocks in order from the initial value, and rows that read a
   carry follow in a third launch (`transition` lists the steps that compose).
   Composing steps of an operation that rounds changes the result, so it needs
-  the permission `:reassociate`; `max` and a choice between values do not. Any
+  the permission `:reassociate` (`permissions`); `max` and a choice between values do not. Any
   other fold runs as it is written, on one work-item, and `:decisions` says why."
   (:require [raster.compiler.ir.ordered :as ir]
             [raster.compiler.ir.scalar-op :as scalar-op]))
@@ -105,9 +105,25 @@
     {:kind :sequential :equation id :extent extent :order order :arrays arrays :captures captures :region f
      :identities identities :dtypes dtypes :finals (subvec results 0 k) :rows (subvec results k) :reason reason}))
 
+(def permissions
+  "What the numbers of a program may differ in from those of the source, if the
+  caller allows it:
+    :reassociate       a fold may be grouped in another way,
+    :target-functions  a mathematical function may be that of the target."
+  #{:reassociate :target-functions})
+
+(def default-permissions
+  "Those of a caller who names none. Without `:target-functions` a program is
+  declined on a target that has no function with the numbers of the source."
+  #{:target-functions})
+
+(defn- check-permissions [xs]
+  (when-not (and (set? xs) (every? permissions xs))
+    (throw (ex-info "Not a set of permissions" {:reason :permissions :permissions xs :known permissions}))))
+
 (defn- parallel-fold
   "The launches of a fold whose steps compose, or a keyword that says why not."
-  [values permission [_ id results [_ attrs arrays captures f] :as eq]]
+  [values permitted [_ id results [_ attrs arrays captures f] :as eq]]
   (let [{:keys [extent order identities dtypes]} attrs
         k (count identities)
         {:keys [locals params] outs :results} (analyze values eq)
@@ -117,7 +133,7 @@
     (cond
       (not-every? true? (map-indexed (fn [j s] (and (map? s) (= j (:carry s)) (not= :same (:kind s)))) steps))
       :carry-dependence
-      (not (or (lawful? :exact) (= :reassociate permission))) :order
+      (not (or (lawful? :exact) (permitted :reassociate))) :order
       :else
       (let [scan? (not-every? atom? (subvec outs k))
             rules (mapv laws steps dtypes)
@@ -138,32 +154,33 @@
           scan? (conj (assoc common :kind :rows :arrays arrays :captures captures :rows rows
                              :region (element []) :step f)))))))
 
-(defn- launches [values permission [_ id results [kind attrs arrays captures f] :as eq]]
+(defn- launches [values permitted [_ id results [kind attrs arrays captures f] :as eq]]
   (decline! (not (ir/indexed-op? kind)) {:declined :lowering :kind kind})
   (case kind
     scalar [{:kind :sequential :equation id :extent 1 :order :left :arrays [] :captures arrays :region f
              :identities [] :dtypes [] :finals [] :rows results}]
     map [{:kind :map :equation id :extent (:extent attrs) :arrays arrays :captures captures :region f :rows results}]
-    (let [planned (parallel-fold values permission eq)]
+    (let [planned (parallel-fold values permitted eq)]
       (if (keyword? planned) [(sequential eq planned)] planned))))
 
 (defn schedule
-  "The device schedule of a valid program, or a decline as data. `permission`
-  is `:reassociate` or nil. Returns {:program :launches :values :decisions}.
+  "The device schedule of a valid program, or a decline as data. `permitted` is a
+  set of `permissions`. Returns {:program :permissions :launches :values :decisions}.
   Launches read and write names of `:values`: the values of the program and
   the temporaries, each {:dtype :elements}. `:elements` is an integer, a size
   of the program, or [:blocks extent] (`blocks`). `:decisions` has the kinds
   of the launches of each equation, and the reason of a sequential fold:
   `:order` when it lacks the permission, `:carry-dependence` when its steps
   do not compose."
-  [program permission]
+  [program permitted]
+  (check-permissions permitted)
   (let [[_ {:keys [values]} body] (ir/validate! program)]
     (try
       (decline! (empty? (ir/free-sizes program)) {:declined :free-size :sizes (ir/free-sizes program)})
-      (let [each (mapv (partial launches values permission) body)
+      (let [each (mapv (partial launches values permitted) body)
             temporaries (for [{:keys [slots starts extent dtypes]} (apply concat each) [_ _ j :as x] (concat slots starts)]
                           [x {:dtype (dtypes j) :elements [:blocks extent]}])]
-        {:program program
+        {:program program :permissions permitted
          :launches (into [] cat each)
          :values (into (into {} (map (fn [[id {:keys [dtype shape representation]}]] [id {:dtype dtype :elements (get shape 0 1) :representation representation}])) values)
                        temporaries)

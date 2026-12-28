@@ -115,7 +115,7 @@
   ;; Without a C compiler the program is declined, and there is nothing to compare.
   (let [host (fn [y] (mapv #(if (number? %) % (vec %)) y))]
     (doseq [dtype [:float :double]
-            :let [p (step dtype) f (native/compile-program p {}) g (native/compile-program p {:permission :reassociate})
+            :let [p (step dtype) f (native/compile-program p {}) g (native/compile-program p {:permissions #{:reassociate :target-functions}})
                   j (jvm/compile-program p) number (partial ir/literal dtype)
                   array #((case dtype :float float-array :double double-array) %)]
             :when (fn? f)
@@ -126,7 +126,7 @@
       (when (= :float dtype) (is (= (run j) (run f))))
       (is (every? #(< (abs %) 1e-5) (cons (- loss loss2) (map - y y2)))))
     ;; One function serves several threads, with other sizes in each call.
-    (let [f (native/compile-program (step :float) {:permission :reassociate})
+    (let [f (native/compile-program (step :float) {:permissions #{:reassociate :target-functions}})
           call (fn [k] (let [n (+ 100 (* 777 k))] (host (f (float-array (map #(mod (* k %) 7) (range n))) (float-array n (/ 1.0 n)) 0.1))))]
       (when (fn? f)
         (let [want (mapv call (range 8))]

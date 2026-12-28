@@ -521,8 +521,8 @@ the program specifies independent indexed streams.
 every target: the correctly rounded one in the carrier of the operation, with
 nothing contracted and subnormals kept. Two things are the target's own:
 
-* **Mathematical functions, for now.** `exp`, `log`, `sin`, `pow` and the others come
-  from the target and have its documented error, for CUDA up to 2 ulp for `exp`
+* **Mathematical functions, with the permission `:target-functions`.** `exp`, `log`, `sin`,
+  `pow` and the others then come from the target and have its documented error, for CUDA up to 2 ulp for `exp`
   in `float`. Whether a result is a NaN, an infinity or a zero, and its sign, are those
   of the source: a target whose function differs there, as C's `pow(1, NaN)`, gets
   a correction. The tests compare this at special arguments, not at each border where a
@@ -530,23 +530,32 @@ nothing contracted and subnormals kept. Two things are the target's own:
 
   Decided 2026-12-28, as in Klara: the default will be the same numbers on every
   target, those of `StrictMath` rounded to the carrier, by the fastest code that
-  gives them. The target's own functions will need a permission of their own beside
-  `:reassociate`, and the report will say for each function which one was used and
-  why. The order: the permission and the report; a fast version for GPUs, in
+  gives them. The permission and the report are there, for CUDA and for native code. Until the default
+  changes, a caller who names no permissions gives `#{:target-functions}`. With an explicit set
+  without it, a target calls the functions of Raster, and a program that needs another one is
+  declined (`:function`). Next are a fast version for GPUs, in
   `float` with `double` only for arguments that are hard to round; then the
   change of the default; then more functions than `exp` and `log`.
 
+  The report is `:functions` in the metadata of the compiled function: for each operation and carrier the
+  function that is called, whether its numbers are those of the `:source` or of the `:target`,
+  and why (`kernel/with-functions`).
+
   Raster has the first two of such a library. `exp` and `log` of a `float` in
-  [cpu.h](../../modules/raster-compiler/src/raster/compiler/backend/cpu.h) use only
+  [functions.h](../../modules/raster-compiler/src/raster/compiler/backend/functions.h) use only
   operations that are the same on every target. They give the result of
   `StrictMath`, rounded to `float`, for each of the 2^32 arguments, and so does
-  `Math` on the JVM of the test machine. Native code for the CPU uses them.
-  In a trial, a training step with them had the same bits on CUDA as on the CPU.
+  `Math` on the JVM of the test machine. Native code for the CPU always uses them.
+  With them a training step in `float` has the same bits on CUDA as on the JVM (`device-test`).
   They compute in `double`, which made that step two to three times as slow for a
-  million elements and more on an RTX 3080 Ti, so CUDA keeps its own for now.
+  million elements and more on an RTX 3080 Ti, so CUDA calls its own when it may.
 * **The sign and the payload of a NaN.** That a result is a NaN is specified,
   and which NaN is not. An operation that reads the sign, such as `copysign`,
   may give either sign for one.
+
+A fused multiply-add rounds once where `a * b + c` rounds twice. The compiler does not
+make one from the two operations. A permission `:contract`, off by default, comes with the
+tiles that need it ([tensors](tensors.md#4-order-and-what-a-tile-may-change)).
 
 A sum that is combined in blocks (`:reassociate`) also depends on the cut, the
 width of a group, the limit of groups and the least number of rounds in one

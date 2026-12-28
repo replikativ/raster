@@ -395,8 +395,9 @@ and slow. Two known cases that are refused and need not be: `x - a`, which is
 since fusion chose the equation for the CPU.
 
 With permission the result depends on the number of elements, on the cut (the
-width of a group, the limit of groups and the least number of rounds in one), and on the mathematical functions of the target
-(numerical model, 5). It does not depend on timing. `schedule/interpret` computes
+width of a group, the limit of groups and the least number of rounds in one), and, with the
+permission `:target-functions`, on the mathematical functions of the target
+([numerical model](numerical-model.md#what-a-target-may-change)). `:functions` in the metadata says which these are. It does not depend on timing. `schedule/interpret` computes
 it on the JVM. Checks:
 
 * Without permission the schedule equals the ordered interpreter bit for bit, on
@@ -423,7 +424,7 @@ needed before schedules can be edited or searched ([spec](spec_03.md#15-from-one
 
 ```clojure
 (with-open [gpu (device/open)]
-  (let [step (device/load gpu program {:permission :reassociate})
+  (let [step (device/load gpu program {:permissions #{:reassociate :target-functions}})
         x (device/put gpu xs) t (device/put gpu ts)
         [loss x] (step x t 0.1)]
     (device/fetch x)))
@@ -473,7 +474,7 @@ one-element launches joined to the launch before.
 compiles the same schedule with the C compiler of the machine:
 
 ```clojure
-(let [step (native/compile-program program {:permission :reassociate})]
+(let [step (native/compile-program program {:permissions #{:reassociate :target-functions}})]
   (step xs ts 0.1))
 ```
 
@@ -494,7 +495,7 @@ compiler can treat so without a permission of its own:
 * A fold without permission first computes for a round what needs no carry, and
   then folds in order.
 * `exp` and `log` of a `float` are functions of
-  [cpu.h](../../modules/raster-compiler/src/raster/compiler/backend/cpu.h) without
+  [functions.h](../../modules/raster-compiler/src/raster/compiler/backend/functions.h) without
   branches. They give the numbers of `StrictMath` (numerical model, 5). Other
   functions are those of the C library, one element at a time.
 

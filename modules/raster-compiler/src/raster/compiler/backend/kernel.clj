@@ -4,12 +4,22 @@
   of a target (`dialects`). Its arithmetic is that of the regions: one C
   operation per operation, in the carrier of the region, with nothing
   contracted. The result of `+ - * /` and of a choice is the one that the JVM
-  computes; a mathematical function is the target's and has its error."
-  (:require [clojure.string :as str]
+  computes. Which mathematical function is called follows from the permissions of
+  the schedule (`with-functions`)."
+  (:require [clojure.java.io :as io]
+            [clojure.string :as str]
             [raster.compiler.backend.intrinsics :as intrinsics]
             [raster.compiler.ir.ordered :as ir]
             [raster.compiler.ir.scalar-op :as scalar-op]
             [raster.compiler.passes.schedule :as schedule :refer [per-carry]]))
+
+(def functions
+  "The text of the functions that give the numbers of the source on every target."
+  (delay (slurp (io/resource "raster/compiler/backend/functions.h"))))
+
+(def own-functions
+  "The names in `functions`, by those of C and the carrier."
+  {["exp" :float] "rstr_exp_f32" ["log" :float] "rstr_log_f32"})
 
 (def dialects
   {:cuda-c
@@ -21,10 +31,17 @@
     :kernel "extern \"C\" __global__ void "
     :buffer #(str % "* ")
     :shared "__shared__ "
-    :function "static __device__ inline "
+    :inline "static __device__ inline "
     :barrier "__syncthreads();"
     :group "blockIdx.x"
     :item "threadIdx.x"
+    ;; What `functions` needs.
+    :numbers (str "#define RSTR static __device__ inline\n"
+                  "typedef unsigned int uint32_t;\ntypedef unsigned long long uint64_t;\n"
+                  "RSTR float rstr_from_bits_f32(uint32_t i) { return __int_as_float((int)i); }\n"
+                  "RSTR double rstr_from_bits_f64(uint64_t i) { return __longlong_as_double((long long)i); }\n"
+                  "RSTR uint32_t rstr_bits_f32(float x) { return (uint32_t)__float_as_int(x); }\n"
+                  "RSTR uint64_t rstr_bits_f64(double x) { return (uint64_t)__double_as_longlong(x); }\n")
     :math (fn [f dtype] (str ({"pow" "rstr_pow"} f f) (when (= :float dtype) "f")))
     ;; Not a finite number: its bits.
     :bits (fn [dtype x] (if (= :float dtype)
@@ -43,15 +60,47 @@
           (= :float dtype) (str "(" (Float/toHexString x) "f)")
           :else (str "(" (Double/toHexString x) ")"))))
 
+(defn with-functions
+  "The dialect with `:function`, which gives the C name for an operation, its C
+  function and its carrier. `:called` is a volatile set of what it said of the
+  mathematical functions: the `:op` and `:dtype`, the C name as `:function`, and
+  whose `:numbers` it gives with the reason `:why`:
+
+    :source  :faster         our own function, the fastest on this target
+             :not-permitted  our own function, as that of the target is not permitted
+    :target  :permitted      that of the target, which is faster than ours
+             :only-one       that of the target, as there is no other
+
+  Without the permission `:target-functions` the last one is a decline."
+  [{:keys [math own-is-faster?] :as dialect} permissions]
+  (let [called (volatile! #{}) permitted? (contains? permissions :target-functions)]
+    (assoc dialect :called called
+           :function (fn [op f dtype]
+                       (if-not (scalar-op/library-call? op)
+                         (math f dtype)
+                         (let [own (own-functions [f dtype])
+                               [f numbers why] (cond (and own own-is-faster?) [own :source :faster]
+                                                     (and own (not permitted?)) [own :source :not-permitted]
+                                                     permitted? [(math f dtype) :target (if own :permitted :only-one)]
+                                                     :else (throw (ex-info "No function with the numbers of the source"
+                                                                           {:declined :function :op op :dtype dtype :permission :target-functions})))]
+                           (vswap! called conj {:op op :dtype dtype :function f :numbers numbers :why why})
+                           f))))))
+
+(defn called
+  "What a dialect `with-functions` was asked for, in a fixed order."
+  [{:keys [called]}]
+  (vec (sort-by (juxt :op :dtype) @called)))
+
 (defn- operation
   "The C expression of an operation on C atoms."
-  [{:keys [math]} op dtype args]
+  [{:keys [function]} op dtype args]
   (let [{:keys [key]} (scalar-op/operation op)
         {:keys [kind] c :op} (when-not (#{:min :max} key) (intrinsics/op->c-lowering op false))
         call #(str % "(" (str/join ", " args) ")")]
     (cond (#{:min :max} key) (call (intrinsics/c-floating-extremum-name key dtype))
           (= :infix kind) (str (first args) " " c " " (second args))
-          (and (= :fn kind) (re-matches #"\w+" c)) (call (math c dtype))
+          (and (= :fn kind) (re-matches #"\w+" c)) (call (function op c dtype))
           (= :fn kind) (call c)
           :else (throw (ex-info "Operation without a C form" {:declined :method :op op :dtype dtype})))))
 
@@ -237,13 +286,14 @@
 
 (defn module
   "The kernels of a schedule for a target of `dialects` and work-groups of
-  `width`, or a decline as data: {:target :width :source :kernels}. There is
+  `width`, or a decline as data: {:target :width :source :kernels :functions}, the
+  last as `with-functions` has it. There is
   one kernel per launch, in order: {:name :kind :equation :extent :width
   :shared-bytes :parameters}. The arrays in shared memory are declared in the
   source, and `:shared-bytes` says what they take. A parameter has the :name of one of the
   schedule's values, or :n, :chunk or :blocks for a number that `sizes` gives."
-  [{:keys [launches] :as schedule} target width]
-  (let [{:keys [prelude kernel buffer function] :as dialect} (dialects target)
+  [{:keys [launches permissions] :as schedule} target width]
+  (let [{:keys [prelude numbers kernel buffer inline] :as dialect} (with-functions (dialects target) permissions)
         signature (fn [{:keys [c-name dtype kind]}]
                     (str (when (= :input kind) "const ")
                          (if (= :scalar kind) (str (name dtype) " ") (buffer (name dtype)))
@@ -252,10 +302,12 @@
       (let [kernels (kernels schedule width)
             text (str/join "\n" (for [[{:keys [name parameters]} launch] (map vector kernels launches)]
                                   (str kernel name "(" (str/join ", " (map signature parameters)) ") {\n"
-                                       (str/join "\n" (body schedule width dialect parameters launch)) "\n}\n")))]
+                                       (str/join "\n" (body schedule width dialect parameters launch)) "\n}\n")))
+            called (called dialect)]
         {:target target :width width
-         :source (str prelude (str/replace (intrinsics/c-floating-extremum-helper-sources text) "inline " function) text)
-         :kernels kernels})
+         :source (str prelude (when (some (comp #{:source} :numbers) called) (str numbers @functions))
+                      (str/replace (intrinsics/c-floating-extremum-helper-sources text) "inline " inline) text)
+         :kernels kernels :functions called})
       (catch clojure.lang.ExceptionInfo e
         (if (:declined (ex-data e)) (ex-data e) (throw e))))))
 

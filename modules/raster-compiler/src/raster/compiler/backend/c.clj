@@ -12,11 +12,6 @@
             [raster.compiler.passes.schedule :refer [per-carry]]
             [raster.compiler.passes.workspace :as workspace]))
 
-(def ^:private own-functions
-  "The mathematical functions of cpu.h."
-  {["exp" :float] "rstr_exp_f32" ["log" :float] "rstr_log_f32"
-   ["pow" :float] "rstr_pow_f32" ["pow" :double] "rstr_pow_f64"})
-
 (def library-functions
   "The functions of the C library whose results are its own. The compiler must
   not evaluate one itself: its result may differ in the last digit."
@@ -29,8 +24,10 @@
   262144)
 
 (def ^:private dialect
-  {:math (fn [f dtype]
-           (cond (own-functions [f dtype]) (own-functions [f dtype])
+  {;; Several elements at once, where the library computes one.
+   :own-is-faster? true
+   :math (fn [f dtype]
+           (cond (= "pow" f) (if (= :float dtype) "rstr_pow_f32" "rstr_pow_f64")
                  (= :double dtype) f
                  ;; As on the JVM: computed in double, then rounded.
                  (library-functions f) (str "(float)" f)
@@ -65,7 +62,7 @@
 (defn- body
   "The lines of one launch over the units `from` to `to`: elements of a map,
   positions of a loop, groups of a fold."
-  [{:keys [program values]} width parameters
+  [{:keys [program values]} width dialect parameters
    {:keys [kind order arrays captures step rows finals identities dtypes slots starts carries strided?] f :region}]
   (let [{:keys [lines line bind] :as w} (kernel/writer)
         {:keys [destinations]} (second program)
@@ -216,11 +213,11 @@
             (close) (close))))
     @lines))
 
-(def ^:private functions (delay (slurp (io/resource "raster/compiler/backend/cpu.h"))))
+(def ^:private prelude (delay (str (slurp (io/resource "raster/compiler/backend/cpu.h")) @kernel/functions)))
 
 (defn module
   "The C text of a schedule for groups of `width`, or a decline as data. It has
-  the :kernels of `kernel/module`, one `static` function each, and one function
+  the :kernels and :functions of `kernel/module`, one `static` function for each kernel, and one function
   that a caller sees:
 
     void run(<arrays>, <numbers>, char* w, const long* a, long only, long from, long to)
@@ -230,9 +227,10 @@
   Every other value is in the workspace w, from the byte that `a` has for its
   place in :inside. After these places, `a` has :n, :chunk and :blocks of each
   kernel."
-  [{:keys [launches program values] :as schedule} width]
+  [{:keys [launches program values permissions] :as schedule} width]
   (try
     (let [[_ {:keys [inputs] facts :values}] program
+          dialect (kernel/with-functions dialect permissions)
           kernels (kernel/kernels schedule width)
           array? #(seq (:shape (facts %)))
           arrays (into (filterv array? inputs) (workspace/own-outputs program))
@@ -251,13 +249,14 @@
                                                    (str "(" (pointer x) ")(w + a[" (place x) "])")))
                                              [from to]))
                       ");"))
-          units (fn [i kind] (a i (if (#{:map :sequential} kind) 0 2)))]
-      {:target :c :width width :kernels kernels :arrays arrays :numbers numbers :inside inside
-       :source (str @functions "\n"
-                    (str/join "\n" (for [[{:keys [name parameters]} launch] (map vector kernels launches)]
-                                     (str "static __attribute__((noinline)) void " name "("
-                                          (str/join ", " (concat (map signature parameters) ["long from" "long to"])) ") {\n"
-                                          (str/join "\n" (body schedule width parameters launch)) "\n}\n")))
+          units (fn [i kind] (a i (if (#{:map :sequential} kind) 0 2)))
+          texts (mapv (fn [{:keys [name parameters]} launch]
+                        (str "static __attribute__((noinline)) void " name "("
+                             (str/join ", " (concat (map signature parameters) ["long from" "long to"])) ") {\n"
+                             (str/join "\n" (body schedule width dialect parameters launch)) "\n}\n"))
+                      kernels launches)]
+      {:target :c :width width :kernels kernels :functions (kernel/called dialect) :arrays arrays :numbers numbers :inside inside
+       :source (str @prelude "\n" (str/join "\n" texts)
                     "\nvoid run(" (str/join ", " (concat (for [x arrays] (str (pointer x) " " (given x)))
                                                          (for [x numbers] (str (name (:dtype (values x))) " " (given x)))
                                                          ["char* w" "const long* a" "long only" "long from" "long to"])) ") {\n"

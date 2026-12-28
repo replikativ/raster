@@ -347,7 +347,7 @@
                   d (r/vjp p)
                   general (with-redefs [r/choice-fold (constantly nil)] (r/vjp p))
                   compiled (jvm/compile-program d)
-                  {:keys [decisions] :as launches} (schedule/schedule d nil)]]
+                  {:keys [decisions] :as launches} (schedule/schedule d #{})]]
       ;; No array beside the gradient, and no fold that waits for an order.
       (is (empty? (keep :reason decisions)))
       (is (= '[m] (nth (first (nth d 2)) 2)))

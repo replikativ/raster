@@ -736,7 +736,7 @@ The review of the same day (Codex, on `692c905b..92c6820e`) asked for these befo
 edited or searched, and they are part of the order in the design:
 
 * A checker that does not trust the pass that made the schedule.
-* Permissions as a set and not one keyword.
+* Permissions as a set and not one keyword. (Done, with a report of the functions that are called.)
 * One way to execute: `raster.gpu.device` compiles and runs beside the executor of §5.2, and has to become a part of it.
 * A record of what each rewrite did, on the equations, as `:decisions` has it for schedules only.
 * `passes/workspace.clj` takes the kernels' parameters from `backend/kernel.clj`, against the order of the layers (R2).

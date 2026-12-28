@@ -2,7 +2,7 @@
   "Arrays that live on a device, and compiled programs that take and give them.
 
     (with-open [gpu (device/open)]
-      (let [step (device/load gpu program {:permission :reassociate})
+      (let [step (device/load gpu program {:permissions #{:reassociate :target-functions}})
             x (device/put gpu (float-array …)) t (device/put gpu (float-array …))]
         (let [[loss x] (step x t 0.1)]
           (device/fetch x))))
@@ -279,14 +279,16 @@
 (defn load
   "The function of an ordered program on the device, compiled for every size, or
   the decline of a pass as data. It takes arrays of the device and numbers, and
-  gives them. Its metadata has the :schedule with its :decisions, and the :source."
-  [^Device device program {:keys [permission]}]
+  gives them. `permissions` is that of `schedule/schedule`. The metadata has the
+  :schedule with its :decisions, the :functions that are called
+  (`kernel/with-functions`), and the :source."
+  [^Device device program {:keys [permissions] :or {permissions schedule/default-permissions}}]
   (let [program (fusion/fuse (simplify/simplify program))
         [_ {:keys [destinations]} _ outputs] program
         unreturned (first (remove (set outputs) (keys destinations)))
         {:keys [target compile unload facts]} (.-provider device)
         width (:width (.-cut device))
-        schedule (schedule/schedule program permission)
+        schedule (schedule/schedule program permissions)
         {:keys [source kernels] :as module} (if (:declined schedule) schedule (kernel/module schedule target width))
         shared (reduce max 0 (map :shared-bytes kernels))
         room (:shared-local-memory facts)]
@@ -304,4 +306,4 @@
            (if most
              (do (unload loaded) {:declined :width :width width :max-workgroup-size most})
              (do (swap! (.-state device) update :modules conj loaded)
-                 (with-meta (fn [& args] (operation device (fn [] (call device p args)))) {:schedule schedule :source source}))))))))
+                 (with-meta (fn [& args] (operation device (fn [] (call device p args)))) {:schedule schedule :functions (:functions module) :source source}))))))))

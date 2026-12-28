@@ -3,6 +3,8 @@
   bit for bit, and `exp` and `log` against `StrictMath`. Without a C compiler
   only the decline is tested."
   (:require [clojure.test :refer [deftest is]]
+            [raster.compiler.backend.c :as c]
+            [raster.compiler.backend.kernel :as kernel]
             [raster.compiler.ir.carriers-test :as carriers]
             [raster.compiler.ir.ordered :as ir]
             [raster.compiler.ir.positions-test :as positions]
@@ -29,12 +31,7 @@
 (defn- function-of
   "A map of terms over u as a function of an array."
   [terms dtype]
-  (let [ys (mapv #(symbol (str "y" %)) (range (count terms)))]
-    (compiled (list 'soac-program
-                    {:inputs '[x] :sizes '[n] :effects #{} :equations '{e {:effects #{} :aliases {}}}
-                     :values (zipmap (conj ys 'x) (repeat {:kind :tensor :dtype dtype :shape '[n] :effects #{} :representation {:kind :plain}}))}
-                    [(list '= 'e ys (list 'map (over 'n) '[x] [] (list 'lambda '[u] (list 'region [] terms))))] ys)
-              {})))
+  (compiled (st/map-program terms dtype) {}))
 
 (defn- function [term dtype] (function-of [term] dtype))
 
@@ -42,42 +39,42 @@
   ;; A program of numbers needs no groups.
   (delay (st/library-algebra #(compiled % {}))))
 
-(defn- agrees! [label p permission cut argument-lists]
-  (let [p (st/returning p) f (compiled p {:permission permission :cut cut}) s (:schedule (meta f))]
+(defn- agrees! [label p permissions cut argument-lists]
+  (let [p (st/returning p) f (compiled p {:permissions permissions :cut cut}) s (:schedule (meta f))]
     (doseq [args argument-lists]
       (let [y (apply f (lt/native p args))]
         (is (= (lt/bits (schedule/interpret s args cut @algebra))
                (lt/bits (map #(if (number? %) % (vec %)) (if (= 1 (count (peek (vec p)))) [y] y))))
-            (pr-str label permission args))))
+            (pr-str label permissions args))))
     f))
 
 (deftest random-programs
   (when @compiler?
     (dotimes [seed 14]
-      (doseq [p (st/random-programs seed) permission [nil :reassociate]]
-        (agrees! seed p permission ([{:width 8 :limit 3} {:width 5 :limit 2 :rounds 2}] (mod seed 2))
+      (doseq [p (st/random-programs seed) permissions st/permission-sets]
+        (agrees! seed p permissions ([{:width 8 :limit 3} {:width 5 :limit 2 :rounds 2}] (mod seed 2))
                  (for [k [0 1 7 61] adversarial? [false true]] (lt/arguments p k adversarial?)))))))
 
 (deftest special-programs
   (when @compiler?
-    (doseq [[label p] st/special-programs permission [nil :reassociate]]
-      (agrees! label p permission {:width 5 :limit 2} (for [k [0 1 4 23] adversarial? [false true]] (lt/arguments p k adversarial?))))
-    (doseq [n [1 3 30] permission [nil :reassociate]
+    (doseq [[label p] st/special-programs permissions st/permission-sets]
+      (agrees! label p permissions {:width 5 :limit 2} (for [k [0 1 4 23] adversarial? [false true]] (lt/arguments p k adversarial?))))
+    (doseq [n [1 3 30] permissions st/permission-sets
             :let [x (mapv #(float (- (* 0.1 (mod (* 5 %) 13)) 0.7)) (range n))
                   y (mapv #(* (- 0.3 (mod % 3)) ([1.0 1e-41 1e-60 1e300] (mod % 4))) (range n))]]
-      (agrees! :mixed (carriers/mixed n) permission {:width 4 :limit 2} [[x y 1.25] [x y 1e20]]))
+      (agrees! :mixed (carriers/mixed n) permissions {:width 4 :limit 2} [[x y 1.25] [x y 1e20]]))
     (doseq [order [:left :right] dtype [:float :double]]
-      (agrees! [order dtype] (positions/latest order dtype) nil {:width 4 :limit 3}
+      (agrees! [order dtype] (positions/latest order dtype) #{} {:width 4 :limit 3}
                (for [[xs c] positions/cases] [(mapv (partial ir/literal dtype) xs) (ir/literal dtype c)])))
-    (doseq [[p xs] positions/limits] (agrees! :limits p nil {:width 4 :limit 3} (map vector xs)))))
+    (doseq [[p xs] positions/limits] (agrees! :limits p #{} {:width 4 :limit 3} (map vector xs)))))
 
 (deftest a-computation-in-parts
   ;; Long launches are cut into calls. The numbers do not depend on it.
   (when @compiler?
     (with-redefs-fn {#'native/step-elements 10}
       (fn []
-        (doseq [seed [1 2 3 4] p (st/random-programs seed) permission [nil :reassociate]]
-          (agrees! [:parts seed] p permission {:width 4 :limit 5}
+        (doseq [seed [1 2 3 4] p (st/random-programs seed) permissions st/permission-sets]
+          (agrees! [:parts seed] p permissions {:width 4 :limit 5}
                    (for [k [0 1 9 61]] (lt/arguments p k true))))))))
 
 (defn wrong-values
@@ -146,6 +143,23 @@
       (is (= (Math/fma a b c)
              (aget ^floats ((function (list 'raster.math/fma 'u b c) :float) (float-array [a])) 0))))))
 
+(deftest which-function-is-called
+  (let [plan (fn [target dtype permissions & terms]
+               (let [s (schedule/schedule (st/map-program (vec terms) dtype) permissions)
+                     m (if (= :c target) (c/module s 8) (kernel/module s target 8))]
+                 (if (:declined m) m (mapv (juxt :op :function :numbers :why) (:functions m)))))
+        exp '(raster.math/exp u) sin '(raster.math/sin u) root '(raster.math/sqrt u)]
+    (is (= '[[raster.math/exp "expf" :target :permitted] [raster.math/sin "sinf" :target :only-one]]
+           (plan :cuda-c :float #{:target-functions} exp root sin exp)))
+    (is (= '[[raster.math/exp "rstr_exp_f32" :source :not-permitted]] (plan :cuda-c :float #{} exp root)))
+    (is (= '[[raster.math/exp "rstr_exp_f32" :source :faster]] (plan :c :float #{} exp root) (plan :c :float #{:target-functions} exp root)))
+    (doseq [target [:c :cuda-c]]
+      (is (= [] (plan target :double #{} root)))
+      (doseq [[dtype term op] [[:double exp 'raster.math/exp] [:float sin 'raster.math/sin]]]
+        (is (= {:declined :function :op op :dtype dtype :permission :target-functions} (plan target dtype #{:reassociate} term)))))
+    (doseq [permissions [nil :reassociate #{:fast}]]
+      (is (= :permissions (:reason (refusal plan :c :float permissions exp)))))))
+
 (deftest what-is-declined
   (is (= {:declined :extent :extent 2147483648} (native/compile-program (@#'lt/counted 2147483648) {})))
   (let [many (fn [k] (let [ys (mapv #(symbol (str "a" %)) (range k))]
@@ -155,6 +169,6 @@
       (let [p (many 65) args (lt/arguments p 2 false)]
         (is (= (ir/interpret p args) (map vec (apply (compiled p {}) (lt/native p args))))))))
   (let [total (program [['e '[s] 'reduce (fold :left '[c] [0.0]) '[x] [] '[c u] '[(+ c u)]]] '[s])]
-    (is (= :width (:declined (native/compile-program total {:permission :reassociate :cut {:width 1048576 :limit 1}}))))
+    (is (= :width (:declined (native/compile-program total {:permissions #{:reassociate} :cut {:width 1048576 :limit 1}}))))
     (doseq [cut [{:width 2 :limit 2 :rounds 1.5} {:width 0 :limit 1} {:width 4}]]
-      (is (= :cut (:reason (refusal native/compile-program total {:permission :reassociate :cut cut})))))))
+      (is (= :cut (:reason (refusal native/compile-program total {:permissions #{:reassociate} :cut cut})))))))

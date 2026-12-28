@@ -55,7 +55,7 @@
 (deftest every-route-reads-the-place
   (doseq [order [:left :right] [dtype array number] [[:double double-array double] [:float float-array float]]
           :let [p (latest order dtype) both (fusion/fuse (simplify/simplify p))
-                compiled (jvm/compile-program p) launches (schedule/schedule both nil)]]
+                compiled (jvm/compile-program p) launches (schedule/schedule both #{})]]
     ;; The places take no storage.
     (is (not-any? #{'at} (map :name (mapcat :parameters (:kernels (kernel/module launches :cuda-c 4))))))
     (doseq [[xs c] cases :let [args [(mapv number xs) (number c)] want (expected order xs c)]]

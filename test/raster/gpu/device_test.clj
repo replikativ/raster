@@ -40,16 +40,16 @@
     (doseq [a (concat given ys) :when (not (number? a))] (device/release! a))
     host))
 
-(defn- load! [gpu p permission]
-  (let [f (device/load gpu p {:permission permission})] (when-not (fn? f) (throw (ex-info "declined" f))) f))
+(defn- load! [gpu p permissions]
+  (let [f (device/load gpu p {:permissions permissions})] (when-not (fn? f) (throw (ex-info "declined" f))) f))
 
-(defn- algebra [gpu] (st/library-algebra #(load! gpu % nil)))
+(defn- algebra [gpu] (st/library-algebra #(load! gpu % schedule/default-permissions)))
 
-(defn- agrees! [gpu cut label p permission argument-lists]
-  (let [p (st/returning p) f (load! gpu p permission) s (:schedule (meta f)) algebra (algebra gpu)]
+(defn- agrees! [gpu cut label p permissions argument-lists]
+  (let [p (st/returning p) f (load! gpu p permissions) s (:schedule (meta f)) algebra (algebra gpu)]
     (doseq [args argument-lists]
       (is (= (lt/bits (schedule/interpret s args cut algebra)) (lt/bits (call gpu f p args)))
-          (pr-str label permission args)))
+          (pr-str label permissions args)))
     f))
 
 (deftest random-programs
@@ -57,16 +57,16 @@
     (on-device cut
       (fn [gpu]
         (dotimes [seed 40]
-          (doseq [p (st/random-programs seed) permission [nil :reassociate]]
-            (agrees! gpu cut seed p permission
+          (doseq [p (st/random-programs seed) permissions st/permission-sets]
+            (agrees! gpu cut seed p permissions
                      (for [k [0 1 7 61] adversarial? [false true]] (lt/arguments p k adversarial?)))))))))
 
 (deftest what-the-random-programs-do-not-reach
   (let [cut {:width 5 :limit 2}]
     (on-device cut
       (fn [gpu]
-        (doseq [[label p] st/special-programs permission [nil :reassociate]]
-          (agrees! gpu cut label p permission
+        (doseq [[label p] st/special-programs permissions st/permission-sets]
+          (agrees! gpu cut label p permissions
                    (for [k [0 1 4 23] adversarial? [false true]] (lt/arguments p k adversarial?))))))))
 
 (deftest special-values
@@ -76,11 +76,11 @@
   (let [cut {:width 4 :limit 2}]
     (on-device cut
       (fn [gpu]
-        (doseq [n [1 3 30] permission [nil :reassociate]
+        (doseq [n [1 3 30] permissions st/permission-sets
                 :let [x (mapv #(float (- (* 0.1 (mod (* 5 %) 13)) 0.7)) (range n))
                       ;; Products that round to a subnormal, to a zero and to infinity in float.
                       y (mapv #(* (- 0.3 (mod % 3)) ([1.0 1e-41 1e-60 1e300] (mod % 4))) (range n))]]
-          (agrees! gpu cut :mixed (carriers/mixed n) permission [[x y 1.25] [x y 1e20]]))))))
+          (agrees! gpu cut :mixed (carriers/mixed n) permissions [[x y 1.25] [x y 1e20]]))))))
 
 (defn- refusal [f & args] (try (apply f args) nil (catch clojure.lang.ExceptionInfo e (ex-data e))))
 
@@ -89,30 +89,52 @@
     (on-device cut
       (fn [gpu]
         (doseq [order [:left :right] dtype [:float :double]]
-          (agrees! gpu cut [order dtype] (positions/latest order dtype) nil
+          (agrees! gpu cut [order dtype] (positions/latest order dtype) #{}
                    (for [[xs c] positions/cases] [(mapv (partial ir/literal dtype) xs) (ir/literal dtype c)])))
         ;; A position of a program is an output too.
         (let [[tag facts body] (positions/latest :left :float)]
-          (agrees! gpu cut :given (list tag facts body '[before p z]) nil [[[(float 1) (float 0) (float 2)] (float 0.5)]]))
-        (doseq [[p xs] positions/limits] (agrees! gpu cut :limits p nil (map vector xs)))
-        (is (= :argument (:reason (refusal (load! gpu (ffirst positions/limits) nil) 0.5))))))))
+          (agrees! gpu cut :given (list tag facts body '[before p z]) #{} [[[(float 1) (float 0) (float 2)] (float 0.5)]]))
+        (doseq [[p xs] positions/limits] (agrees! gpu cut :limits p #{} (map vector xs)))
+        (is (= :argument (:reason (refusal (load! gpu (ffirst positions/limits) #{}) 0.5))))))))
 
 (deftest a-training-step
   (doseq [cut [{:width 16 :limit 4} {:width 256 :limit 64}]]
     (on-device cut
       (fn [gpu]
-        (doseq [dtype [:float :double] permission [nil :reassociate]
+        (doseq [dtype [:float :double] permissions st/permission-sets
                 :let [number (partial ir/literal dtype)
                       cases (for [xt training/cases] (mapv (partial mapv number) xt))]]
-          (agrees! gpu cut :step (training/step dtype) permission (map #(conj % (number 0.125)) cases))
-          (let [p (training/gradient dtype) f (load! gpu p permission)]
+          (agrees! gpu cut :step (training/step dtype) permissions (map #(conj % (number 0.125)) cases))
+          (let [p (training/gradient dtype) f (load! gpu p permissions)]
             (doseq [[x t :as args] cases :let [[value found] (call gpu f p args)]]
-              (is (training/within? dtype x t value found) (pr-str dtype permission cut x t value found)))))))))
+              (is (training/within? dtype x t value found) (pr-str dtype permissions cut x t value found)))))))))
+
+(deftest the-numbers-of-the-source
+  ;; Without permission for the functions of the target, a step in float gives
+  ;; what the interpreter does with those of StrictMath.
+  (let [cut {:width 16 :limit 4}]
+    (on-device cut
+      (fn [gpu]
+        (doseq [permissions [#{} #{:reassociate}]
+                :let [p (training/step :float) f (load! gpu p permissions) {s :schedule functions :functions} (meta f)]]
+          (is (= #{:source} (set (map :numbers functions))))
+          (doseq [[x t] training/cases :let [args [(mapv float x) (mapv float t) (float 0.125)]]]
+            (is (= (lt/bits (schedule/interpret s args cut nil)) (lt/bits (call gpu f p args))) (pr-str permissions args))))
+        (is (= {:declined :function :dtype :double} (select-keys (device/load gpu (training/step :double) {:permissions #{}}) [:declined :dtype])))
+        (let [f (load! gpu (st/map-program '[(raster.math/exp u) (raster.math/log u)] :float) #{})
+              n 1048576 xs (float-array n)]
+          (dotimes [i n] (aset xs i (Float/intBitsToFloat (unchecked-int (* 4099 i)))))
+          (let [x (device/put gpu xs) ys (f x)]
+            (doseq [[y strict] (map vector ys [#(StrictMath/exp %) #(StrictMath/log %)])
+                    :let [^floats y (device/fetch y)]]
+              (is (= [] (take 5 (for [i (range n) :let [u (aget xs i)]
+                                      :when (not= (Float/floatToIntBits (aget y i)) (Float/floatToIntBits (unchecked-float (strict (double u)))))]
+                                  u)))))))))))
 
 (deftest what-a-call-admits
   (on-device {:width 8 :limit 4}
     (fn [gpu]
-      (let [step (load! gpu (training/step :float) :reassociate)
+      (let [step (load! gpu (training/step :float) #{:reassociate :target-functions})
             xs (float-array [0.5 -1.25 2.0]) x (device/put gpu xs) t (device/put gpu (float-array [0 1 0]))
             unchanged (fn [] (= (vec xs) (vec (device/fetch x))))]
         (is (= {:reason :size :size 'n1 :lengths [3 2] :inputs '[a0 a1]}
@@ -135,12 +157,12 @@
   (on-device {:width 8 :limit 4}
     (fn [gpu]
       (is (= {:declined :destination :rule :not-returned :at 'a}
-             (device/load gpu (ir/place (program [['e '[a] 'map (over 'n) '[x] [] '[u] '[(+ u u)]]] '[start]) 'a 'x) nil))))))
+             (device/load gpu (ir/place (program [['e '[a] 'map (over 'n) '[x] [] '[u] '[(+ u u)]]] '[start]) 'a 'x) {}))))))
 
 (deftest a-buffer-serves-again
   (on-device {:width 8 :limit 4}
     (fn [gpu]
-      (let [step (load! gpu (training/step :float) :reassociate)
+      (let [step (load! gpu (training/step :float) #{:reassociate :target-functions})
             t (device/put gpu (float-array 100))
             buffers #(count (:addresses @(.-state ^raster.gpu.device.Device gpu)))]
         (loop [i 0 x (device/put gpu (float-array (range 100))) seen #{}]
@@ -155,7 +177,7 @@
       (let [p (program [['e '[a b c d] 'reduce (fold :left '[p q r s] [0.0 0.0 0.0 0.0]) '[x] [] '[p q r s u]
                          '[(raster.numeric/max p u) (raster.numeric/max q (+ u 1.0)) (raster.numeric/max r (+ u 2.0)) (raster.numeric/max s (+ u 3.0))]]]
                        '[a b c d])
-            f (load! gpu p nil)]
+            f (load! gpu p #{})]
         (is (= [2.0 3.0 4.0 5.0] (call gpu f p [[1.0 2.0] [0.0 0.0] [0.0] 0.0 [0 0]]))))))
   (on-device {:width 1024 :limit 1}
     (fn [gpu]
@@ -198,7 +220,7 @@
 (deftest a-step-that-fails-leaves-nothing-behind
   (let [{:keys [provider fail events]} (fake) cut {:width 8 :limit 4}]
     (with-open [gpu (device/open provider cut)]
-      (let [f (load! gpu in-place nil) x (device/put gpu (double-array 100)) y (device/put gpu (double-array 100)) [_ all] (pools gpu)
+      (let [f (load! gpu in-place #{}) x (device/put gpu (double-array 100)) y (device/put gpu (double-array 100)) [_ all] (pools gpu)
             given [x y]]
         (is (= 2 all))
         ;; No room for the workspace, also after the free buffers went.
@@ -235,7 +257,7 @@
 (deftest nothing-is-freed-while-it-may-be-in-use
   (let [{:keys [provider fail events]} (fake) host (atom nil)
         gpu (device/open (update provider :upload (fn [f] (fn [address memory] (reset! host memory) (f address memory)))) {:width 8 :limit 4})
-        f (load! gpu doubled nil) x (device/put gpu (double-array 100)) y (device/put gpu (double-array 100))
+        f (load! gpu doubled #{}) x (device/put gpu (double-array 100)) y (device/put gpu (double-array 100))
         alive? (fn [] (.isAlive (.scope ^java.lang.foreign.MemorySegment @host)))]
     (is (not (alive?)))
     (reset! fail #{:upload :wait})
@@ -257,7 +279,7 @@
   (let [{:keys [provider fail events]} (fake)
         gpu (device/open provider {:width 8 :limit 4})
         arrays (mapv #(device/put gpu (double-array %)) [10 100 1000])]
-    (load! gpu doubled nil)
+    (load! gpu doubled #{})
     (run! device/release! (take 2 arrays))
     ;; The next allocation fails, and then the second of the frees that make room.
     (reset! fail #{:allocate [:free 2]})
@@ -275,7 +297,7 @@
 (deftest one-operation-at-a-time
   (let [{:keys [provider during events]} (fake)
         gpu (device/open provider {:width 8 :limit 4})
-        f (load! gpu doubled nil) x (device/put gpu (double-array 100))
+        f (load! gpu doubled #{}) x (device/put gpu (double-array 100))
         inside (promise) go (promise)
         _ (reset! during (fn [] (deliver inside true) (deref go 10000 nil)))
         call (future (f x (device/put gpu (double-array 100))))]
@@ -305,6 +327,6 @@
 (deftest an-array-of-no-elements
   (let [{:keys [provider]} (fake)]
     (with-open [gpu (device/open provider {:width 8 :limit 4})]
-      (let [f (load! gpu in-place nil) x (device/put gpu (double-array 0))]
+      (let [f (load! gpu in-place #{}) x (device/put gpu (double-array 0))]
         (is (= {:reason :alias :destination 'x :input 'y} (refusal f x x)))
         (is (= 0 (alength ^doubles (device/fetch x))))))))
