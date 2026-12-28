@@ -1,7 +1,9 @@
 # Tensors, axes and schedules
 
-Draft of 2026-12-28 for review. Nothing here is built, and the programs below were
-tried on paper only. The one measurement is marked. This replaces the row "Rank 2 and contraction, with BLAS as
+Draft of 2026-12-28 for review. No pass uses it. The equations of section 3 run in a small interpreter,
+[tensor_probe.clj](tensor_probe.clj), with the programs of section 8 in
+[tensor_examples.clj](tensor_examples.clj). Derivatives in them are written by hand, and schedules (sections 6 and 7)
+are on paper only. The one measurement is marked. This replaces the row "Rank 2 and contraction, with BLAS as
 a registered intrinsic" of [C1 slice 4](package_C1_array_programs.md#slices): BLAS
 becomes one candidate among schedules.
 
@@ -40,21 +42,33 @@ meaning is written as equations over them. No pass knows the format. This needs 
 ```clojure
 ;; c[i j] = the sum over l of a[i l] * b[l j]
 (= e [c] (reduce {:axes [[i m] [j n]] :over [[l k]] :identities [0.0] …}
-                 [[a [i l]] [b [l j]]] []
+                 [[a [i l]] [b [l j]]]
                  (lambda [acc u v] (region [] [(+ acc (* u v))]))))
 ```
 
-`:axes` are mapped, and `:over` is folded, in the order given, the last axis fastest. An index map
+`:axes` are mapped, and `:over` is folded, in the order given, the last axis fastest. A number is an array
+without axes, read as `[x []]`, so captures need no list of their own. An index map
 has one entry for each axis of the array:
 
 | Entry | Example | Use |
 |---|---|---|
 | an axis | `[i l]`, `[l i]`, `[i i]`, `[i]` for a row | product, transpose, diagonal, broadcast |
 | an affine sum | `(+ i s -1)`, `(* 2 i)` | stencil, stride, window |
+| a remainder or a bound | `(mod (+ i 1) m)`, `(min p (- n 1))` | periodic or repeated borders |
 | a table | `(at nbr [i s])` | neighbours, resampling |
 
-An affine read is proved to be in range, or has a guard (below). The indices of a table are checked before the call
+A read may also be an index expression alone. It gives the position, which a region can compare and convert to a number.
+
+**Outside of an array.** An affine read is proved to be in range, or says what happens outside: `[u [(+ i 1) j] 0.0]` reads a
+number there, and `[u [(+ i 1) j] :skip]` leaves the step out of a fold. The first gives a stencil with a fixed border, and
+its derivative is of the same form. The second is for derivatives in which `0 * ∞` would appear. A schedule
+turns both into bounds of loops where it can. The indices of a table are checked before the call
 computes, as those of `gather` are today.
+
+**Extents that depend on an axis.** An axis is `[i to]` or `[i from to]`, and both may read the axes before it:
+`[l (+ i 1)]` for the past of a position, `[s (at degree [i])]` for the neighbours of a point, and
+`[s (at starts [i]) (at starts [(+ i 1)])]` for a row of a sparse matrix. A result over such an axis names its `:shape` and the
+number `:else` for the places that no point reaches.
 
 **One frame, several kinds.** All kinds share axes, index maps and regions. What differs
 between them stays a kind with rules of its own:
@@ -63,17 +77,22 @@ between them stays a kind with rules of its own:
 |---|---|
 | `map`, `reduce` | nothing. Every product, broadcast and stencil is one of these |
 | `scan` | the one axis that is ordered, and the states in between as a result |
-| `scatter-add` | several points write one place: the order in which they add up |
-| segments | the extent of an axis comes from a table of offsets (sparse rows, neighbour lists) |
+| `scatter` | an index map for the place that is written, in an array that is given or zero. `:by :add` adds in the order of the axes. `:by :set` needs places that differ, and writes one row into a cache |
+| `search` | the place of a number in a sorted array. It is defined as the result of one certain bisection, so all targets agree even when the array is not sorted |
 | a loop over time | equations inside, a condition to stop. It is host control (V3), not an equation |
 
-`gather` becomes a read through a table. The review of 2026-12-28 argued for this split and against one
+`gather` becomes a read through a table, and segments are an extent that depends on an axis. The review of 2026-12-28 argued for this split and against one
 form for everything, since conflicts, order and stopping would otherwise be hidden in index maps. Futhark
 has the same structure: one space of axes and four kinds of operation in it.
 
-**Guards.** A region may compare positions, as today, and a fold may skip a step by such a
-comparison. A schedule turns the guard into bounds of a loop where it can. Boundaries of
-stencils and their derivatives need this.
+**Loops.** A loop has carries, each with the value that it begins with and the one that the equations give for the next round. Its axis can
+be used in index maps, so a loop from the end reads `[before [(- T 1 t) i j]]`. `:stack` keeps a value of every round. `:while` names a
+carry that says whether to go on. When the loop has members (`:axes`), each has a flag of its own. A member that is
+done keeps its carries, and the loop ends when all are.
+
+**One more axis for a whole program** (`add-axis`) puts an axis in front of what depends on the given inputs, and leaves the rest as it is.
+It changes index maps and extents, never a region. An ensemble of simulations, a batch of examples and solutions of an ODE with
+steps of their own are all written for one member.
 
 **Recognized early.** The staging pass writes the axes and maps from the source form. No later
 pass recovers them from arithmetic on a flat index, which cost the 0.2 compiler a
@@ -97,7 +116,8 @@ C with AVX2, least of 15 runs on a machine with other work:
 
 So tiles need no permission and give a factor of 22. A fused multiply-add rounds once and not twice, and
 needs a permission of its own, beside `:reassociate` and the one for approximate
-functions. A single permission is therefore too coarse. A permission becomes a set:
+functions. Permissions are therefore a set (`schedule/permissions`). The first and the last exist, `:contract`
+comes with the tiles:
 
 | Permission | Allows |
 |---|---|
@@ -115,9 +135,9 @@ Reverse AD exchanges reading and writing:
 * An index map of distinct axes gives another `map` or `reduce`: what the operand does not have is
   folded. The gradient of a product for `a` is `reduce` over `j` of `c̄[i j] * b[l j]`.
 * A broadcast gives a fold, and a fold by `+` a broadcast.
-* An affine map gives the same with a shifted index and a guard, so the gradient of
-  a stencil is a stencil.
-* A table gives a `scatter-add`.
+* In general a read gives a `scatter` by `:add` with the same index map. Where the map can be inverted, that
+  is a `map` or `reduce` again. So the gradient of a stencil is a stencil, with 0.0 outside, and that of a read with a stride
+  or through a table stays a `scatter`.
 * An operation with a better rule of its own keeps it, as `max` does today.
 
 The order in which contributions add up is part of the result in floating point, and has to be
@@ -186,35 +206,65 @@ a failure is not freed.
 | Resampling of particles | a scan of the weights, a search in it, reads of whole rows through the result |
 | Many solutions of an ODE at once, with steps of their own | an axis added to a whole program, a loop that stops when all are done |
 
-On paper the first five fit sections 2 to 6. Two things are missing for the others:
+All seven run in the small interpreter, and each result is compared with something else (`check` in `tensor_examples`):
 
-* **Resampling** computes positions, by a search. Regions only compare and carry positions today. It
-  needs either a loop with a fixed number of rounds in a region or a `search` operation. The latter is easier to
-  check and to compute in parallel.
-* **An ensemble with adaptive steps** needs a rule for members that are done: they keep their state while the
-  others go on. Adding an axis to a loop has to do this by itself.
+| Program | Compared with |
+|---|---|
+| Layers, springs between neighbours, diffusion | gradients: central differences |
+| Attention with a cache, one position after the other | attention for all positions at once, same bits |
+| `int8` product | plain Clojure |
+| Diffusion for three rates, by `add-axis` | three runs, same bits, and the sum of the plane with a periodic border |
+| Resampling | plain Clojure |
+| Three pendulums with steps of their own, by `add-axis` | three runs, same bits, and the cosine without damping |
+
+They changed the draft in these points: captures and segments are no separate things, reads say what is outside, `scatter` also sets
+and begins from an array, `search` is a kind, and positions and small integers convert to numbers.
+Not tried: derivatives by a pass, and extents that depend on an axis in them. The derivative of a fold over
+`[l (+ i 1)]` runs over `[i l T]`, while one over `[s (at degree [i])]` needs a `scatter`.
 
 The first simulation that is built is an ensemble of diffusions on a plane with a border, many time steps, a loss on
 observations and the gradient for a parameter. It is compared for results, conservation, gradient, memory
-and the cost of what is recomputed. Forces from neighbours come next.
+and the cost of what is recomputed.
+
+The second is the model of firms that Raster has (`raster.abm.firms`), as it needs what the first does not. It comes in three steps:
+
+1. A period with a fixed set of firms: reads of neighbours through a table, totals per firm by `scatter-add`, a
+   smooth choice between firms, and the gradient through several periods. `firms_gradient_test` has the numbers to compare.
+2. The whole model, in which firms begin and end: segments of changing length, compaction, random numbers.
+3. `city-rstr`, a simulation outside of this repository with inference of its parameters.
+
+Forces between particles stay a small test.
 
 ## 9. Order of work
 
 1. The permission as a set, the report, and this design with its programs written out against a small interpreter
-   of the new equations. A program that does not fit changes the design.
+   of the new equations. (Done.)
 2. Values with axes and `map`, `reduce` with index maps: staging, interpreter, plain loops on the JVM and in C.
 3. Derivatives, then fusion as steps of a schedule.
 4. The checker. After it tiles, packing and instructions on the CPU, then CUDA. `candidates`, `measure`, `keep`.
 5. The diffusion ensemble with its gradient. It uses 2 to 4 and needs a loop over time.
-6. `int8`, BLAS as a candidate, tables with several axes, segments, neighbours.
+6. `int8`, BLAS as a candidate, tables with several axes, segments, the model of firms.
 
 The plan of section 7 starts with step 2, as places of buffers are a part of each schedule.
 
-## 10. Questions
+## 10. Decided on 2026-12-28
 
-1. **How a tensor is written.** Proposed: a value of an array with its shape, read as `(aget a i l)`, and a form that names
-   axes, `(tabulate [i m j n] (sum [l k] …))`, to which `einsum` expands. The alternative is flat arrays with shape
-   arguments, as `par/contract` has it. It needs no new value and leaves index arithmetic to the user.
-2. **`:contract` by default or not.** Without it a product has the same bits on every target and about half the speed
-   on a CPU with fused multiply-add.
-3. **Which particle or neighbour problem** is the second simulation.
+1. **How a tensor is written.** A value of an array with its shape, read as `(aget a i l)`, and a form that names
+   axes, `(tabulate [i m j n] (sum [l k] …))`, to which `einsum` expands.
+2. **`:contract` is off by default.** A product then has the same bits on every target, at about half the speed
+   on a CPU with fused multiply-add. One permission turns it on.
+3. **The second simulation** is the model of firms (section 8). This one is a proposal still.
+
+### What becomes of `par/contract`
+
+It is the contraction that 0.2 has, a kind of TypedSOAC with free and contracted axes, to which `einsum` and `rearrange` expand.
+An equation over named axes takes its place, and its tests are the numbers to compare.
+
+| `par/contract` | Here |
+|---|---|
+| `(aget A (+ (* i k) l))`, from which a pass finds the axes | `(aget a i l)`, whose axes are never lost |
+| `:init`, `:combine` | the identity and the step of a fold |
+| `:stages` | steps of a schedule |
+| `:epilogue` | fusion with the next equation |
+| `:decode` | an equation over the stored numbers, fused |
+| a pair of forms for each gradient (`raster.linalg.contract`) | section 5 |
