@@ -1,6 +1,12 @@
 (ns raster.compiler.passes.reverse
   "Seeded reverse AD. A step pullback is a scalar SSA region. A recurrent
-  pullback is an ordinary scan in the opposite direction."
+  pullback is an ordinary scan in the opposite direction.
+
+  A cotangent that may be absent comes with a flag, 0 for absent. Absence is no
+  zero: a zero times an infinite factor is NaN. The value beside a flag of 0 is
+  any number and is read under the flag only; an output is 0 there. A sum takes
+  -0 for an absent part, as -0 + x is x for every x, so that it stays a fold
+  with + and its flag one with max."
   (:require [clojure.walk :as walk]
             [raster.compiler.ir.ordered :as ir]
             [raster.compiler.ir.scalar-op :as scalar-op]
@@ -11,6 +17,9 @@
 ;; A cotangent and its presence flag have the carrier of their primal.
 (defn- zero [dtype] (ir/literal dtype 0))
 (defn- one [dtype] (ir/literal dtype 1))
+(defn- nothing "The neutral element of +, also for -0." [dtype] (ir/literal dtype -0.0))
+
+(def ^:private either "The flag of a sum: one of its parts is present." 'raster.numeric/max)
 
 (defn- slice
   "Keep only bindings reaching the requested results, in evaluation order."
@@ -31,13 +40,11 @@
       (if (= active more) active (recur more)))))
 
 (defn- add-bars
-  "A cotangent is [value] when present, or [value presence] otherwise.
-  Never use numerical addition with zero as a substitute for absence."
+  "A cotangent is [value] when present, or [value flag] otherwise."
   [dtype bind [a ma] [b mb]]
-  (let [sum (bind dtype scalar-op/accumulation a b)
-        both (if mb (bind dtype 'select mb sum a) sum)
-        value (if ma (bind dtype 'select ma both b) both)]
-    (if (and ma mb) [value (bind dtype 'select ma (one dtype) mb)] [value])))
+  (let [part (fn [x flag] (if flag (bind dtype 'select flag x (nothing dtype)) x))
+        value (bind dtype scalar-op/accumulation (part a ma) (part b mb))]
+    (if (and ma mb) [value (bind dtype either ma mb)] [value])))
 
 (defn- varying?
   "An unchanged set of live carries after one step is a fixed point
@@ -113,13 +120,17 @@
         sums (mapv vector (names "c" (count captures)) (names "b" (count captures)))
         bars (reduce (fn [env [i prior]]
                        (let [x (params i)]
-                         (assoc env x (if-let [dx (env x)] (add-bars (types i) bind prior dx) prior))))
+                         ;; The sum so far, whose value the fold carries under no flag.
+                         (assoc env x (if-let [[dx flag] (env x)]
+                                        (let [[c b] prior [value] (add-bars (types i) bind [c] (cond-> [dx] flag (conj flag)))]
+                                          [value (bind (types i) either b (or flag (one (types i))))])
+                                        prior))))
                      adjoints (map vector captures sums))
         emit (fn [i]
                (let [d (types i)
                      [v mask] (get bars (params i) [(zero d) (zero d)])]
                  (cond (not guarded?) [v]
-                       mask [(bind d 'select mask v (zero d)) mask]
+                       mask [v mask]
                        :else [v (one d)])))
         ports (vec (concat (range k) captures elements))
         outputs (into [] (mapcat emit) ports)
@@ -197,15 +208,22 @@
                                (pointwise emit! (port x) old dx)
                                dx)]
                    (vswap! bars assoc x total))))
-        bar (fn [x] (first (or (@bars x) (pointwise emit! (port x) [] []))))]
+        ;; A cotangent for a reader without its flag: 0 where it is absent.
+        bar (fn [x [v flag :as dx]]
+              (cond (nil? dx) (first (pointwise emit! (port x) [] []))
+                    (nil? flag) v
+                    :else (first (emit! [(port x)]
+                                        (list (if (seq (shape x)) 'map 'scalar) {:index 'i :extent (or (first (shape x)) 1)} dx []
+                                              (list 'lambda '[x0 x1] (list 'region [] [(list 'select 'x1 'x0 (zero (dtype x)))])))))))]
     (doseq [[x seed] (map vector outs seeds)] (add! x [seed]))
     (letfn [(transpose [[_ _ results [kind attrs arrays captures f] :as equation]]
               (cond
                 (not (some @bars results)) equation
                 (ir/indexed-op? kind)
                 (let [[x indices] arrays
-                      [dy mask] (@bars (first results))
                       gather? (= kind 'gather)
+                      [y] results
+                      [dy mask] (cond-> (@bars y) gather? (assoc 0 (bar y (@bars y))))
                       opposite (if gather? 'scatter-add 'gather)
                       apply-op (fn [v] (first (emit! [(port x)] (list opposite attrs [v indices] []))))
                       ;; Count contributions separately. Unvisited groups
@@ -241,7 +259,7 @@
                       lookup (merge existing (zipmap (map params missing) extra))
                       tape (mapv #(lookup (params %)) saved)
                       initial (into (vec (mapcat #(initial-bar (dtype %) guarded? (@bars %)) (take k results)))
-                                    (mapcat #(repeat stride (zero (carriers %)))) scalars)
+                                    (mapcat #(vector (nothing (carriers %)) (zero (carriers %)))) scalars)
                       initial-dtypes (into (vec (mapcat #(repeat stride (dtype %)) (take k results)))
                                            (mapcat #(repeat stride (carriers %))) scalars)
                       [read constants] (split-with #(< % split) (drop (count saved) reads))
@@ -261,7 +279,7 @@
                     (add! (operands i) (vec dx)))
                   (save-carries equation missing extra))))]
       (let [forward (reverse (mapv transpose (rseq body)))
-            outputs (into outs (map bar wrt))
+            outputs (into outs (map #(bar % (@bars %))) wrt)
             equations (into (vec forward) @reverse-body)
             facts (cond-> {:values @types :inputs (into inputs seeds) :effects #{}
                            :equations (zipmap (map second equations) (repeat {:effects #{} :aliases {}}))}

@@ -104,6 +104,9 @@
            :sources [raster.compiler.passes.fusion]
            :tests [raster.compiler.passes.fusion-test raster.compiler.passes.differential-test
                    raster.compiler.open-defects-test]}
+          {:owner :c1/simplify
+           :sources [raster.compiler.passes.simplify]
+           :tests [raster.compiler.passes.simplify-test raster.compiler.passes.differential-test]}
           {:owner :c1/checkpoint
            :sources [raster.compiler.passes.checkpoint]
            :tests [raster.compiler.passes.checkpoint-test]}

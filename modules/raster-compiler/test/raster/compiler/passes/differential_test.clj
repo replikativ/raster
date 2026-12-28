@@ -1,9 +1,9 @@
 (ns raster.compiler.passes.differential-test
   "Random ordered programs, one answer. A small evaluator written here
-  gives the values. The interpreter and the unfused and the fused compiled
-  program agree with it bit for bit, return the declared destinations and
-  otherwise fresh arrays, write nothing else, and accept and refuse the
-  same calls: distinct arrays, every pair of inputs shared, and every
+  gives the values. The interpreter, before and after each pass, and the
+  compiled program, as it is and simplified and fused, agree with it bit for
+  bit, return the declared destinations and otherwise fresh arrays, write
+  nothing else, and accept and refuse the same calls: distinct arrays, every pair of inputs shared, and every
   input longer or shorter than the others of its size."
   (:require [clojure.test :refer [deftest is]]
             [clojure.walk :as walk]
@@ -11,7 +11,8 @@
             [raster.compiler.jvm :as jvm]
             [raster.compiler.passes.fusion :as fusion]
             [raster.compiler.passes.fusion-test :as ft]
-            [raster.compiler.passes.loops-test :as lt]))
+            [raster.compiler.passes.loops-test :as lt]
+            [raster.compiler.passes.simplify :as simplify]))
 
 (def ^:private program @#'ft/program)
 (def ^:private over @#'ft/over)
@@ -50,7 +51,9 @@
         rows (if (= 'reduce kind) [] (named (str "v" i "_") (some-of r 0.3)))
         results (into (named (str "s" i "_") (count accs)) rows)]
     {:equation [(symbol (str "e" i)) results kind attrs arrays captures params
-                (mapv (fn [_] (term r params 2)) results)]
+                ;; Now and then a carry gives itself on.
+                (mapv (fn [i] (if (and (< i (count accs)) (chance r 0.25)) (accs i) (term r params 2)))
+                      (range (count results)))]
      :extent extent :rows rows :totals (vec (drop-last (count rows) results))}))
 
 (defn- at-float [p]
@@ -215,9 +218,11 @@
   "Compare every route on every call. Returns the refusals seen."
   [label [_ {:keys [inputs values destinations]} _ outputs :as p]]
   (let [fused (fusion/fuse p)
+        simple (simplify/simplify p)
+        both (fusion/fuse simple)
         warnings (java.io.StringWriter.)
         routes (binding [*err* warnings]
-                 {:unfused (#'jvm/compile-fused p) :fused (#'jvm/compile-fused fused)})
+                 {:unfused (#'jvm/compile-fused p) :fused (#'jvm/compile-fused both)})
         refusals (volatile! {:size 0 :alias 0})
         destination? (set (vals destinations))
         arrays (filterv #(seq (:shape (values %))) inputs)
@@ -231,8 +236,8 @@
     (doseq [k [0 1 5] :let [args (lt/arguments p k false)]]
       (doseq [adversarial? [false true]
               :let [args (lt/arguments p k adversarial?) env (evaluated p args) want (lt/bits (map env outputs))]]
-        (is (= want (lt/bits (ir/interpret p args))) (pr-str label :interpreted k adversarial?))
-        (is (= want (lt/bits (ir/interpret fused args))) (pr-str label :fused-interpreted k adversarial?))
+        (doseq [[pass q] {:interpreted p :fused fused :simplified simple :simplified-and-fused both}]
+          (is (= want (lt/bits (ir/interpret q args))) (pr-str label pass k adversarial?)))
         (compare! [k adversarial?] #(lt/native p args) (accepted p args)))
       ;; One array for two inputs, read or not.
       (doseq [[i a] (map-indexed vector arrays) b (subvec arrays (inc i))
@@ -252,7 +257,7 @@
     @refusals))
 
 (deftest one-program-one-answer
-  (let [found (volatile! {:placed 0 :placed-twice 0 :composed 0 :write-stays 0 :size 0 :alias 0 :over-z 0})
+  (let [found (volatile! {:placed 0 :placed-twice 0 :composed 0 :write-stays 0 :size 0 :alias 0 :over-z 0 :simplified 0})
         found! (fn [k] (vswap! found update k inc))]
     (dotimes [seed seeds]
       (let [[_ {:keys [destinations]} body :as p] (peek (generate seed))
@@ -260,6 +265,8 @@
         (when (seq destinations) (found! :placed))
         (when (next destinations) (found! :placed-twice))
         (when (< (count (nth program 2)) (count body)) (found! :composed))
+        (when (not= (map #(first (nth % 3)) body) (map #(first (nth % 3)) (nth (simplify/simplify p) 2)))
+          (found! :simplified))
         (when (some #{:destination} (map :reason decisions)) (found! :write-stays))
         (when (some #{'z} (mapcat ir/operands body)) (found! :over-z))
         (vswap! found (partial merge-with +) (check-program seed p))))

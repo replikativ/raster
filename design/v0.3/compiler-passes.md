@@ -237,8 +237,12 @@ an unobserved terminal state has no cotangent, even when an earlier
 iteration needs one. Substituting a numeric zero can evaluate zero times
 infinity and contaminate an observed derivative. For unconditional regions
 with fixed carry demand, the compiler can represent activity statically.
-Where demand varies, it threads explicit presence flags (currently encoded
-as FP64 zeros and ones) through the backward scan and preceding equations.
+Where demand varies, it threads presence flags, the numbers zero and one,
+through the backward scan and preceding equations. The value beside a zero
+flag may be any number and is read only under its flag. A sum of contributions
+takes -0.0 for an absent one, which changes no other number, so the sum is a
+fold by `+` and its flag a fold by `max`. Both are associative folds that a
+parallel schedule can recognise; an output whose flag is zero is 0.0.
 The scalar `select` operation chooses a value by a nonzero flag. It is
 pure, and every operation of a region is total. So a backend may compute both
 arms or one; the JVM lowering skips a mathematical function that only the other
@@ -253,6 +257,18 @@ recomputed from those inputs. A later schedule can replay
 segments when those logical values do not fit in private memory. See the [transpose and
 numerical checks](../../modules/raster-compiler/test/raster/compiler/passes/reverse_test.clj)
 for mixed derivatives, repeated arguments, inactive carries and zero trips.
+
+### Simplifying before composing
+
+[`simplify`](../../modules/raster-compiler/src/raster/compiler/passes/simplify.clj)
+runs before fusion. It removes what is known or read by nobody: a carry that
+each step gives on as it got it is its initial value, so a fold whose carries
+all are such is a map and does not wait for the previous step; a result that is
+a literal or a captured scalar is put in where it is read; a `select` by a
+literal flag is its arm. It computes no operation, reorders none and identifies
+none with another, so no number changes, and 0.0 and -0.0 stay two. Reverse AD
+needs it most: it writes the general rule with a flag for every contribution,
+and most flags of a program are known.
 
 ### Composing scan consumers
 

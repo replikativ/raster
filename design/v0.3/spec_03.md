@@ -625,14 +625,14 @@ pool depend on the device fixtures, never the reverse.
 
 ### Open questions for the next revision
 
-1. **Where the owner lives.** Either a `raster-runtime` module after
-   `raster-core` that `raster-gpu` and `raster-state` depend on, or a
-   driver-free layer inside `raster-gpu` with the CPU path depending on
-   `raster-gpu`. Only the first satisfies §5.3 and C2 for off-heap CPU
-   memory.
-2. **Where the portable planner lives.** In `raster-compiler` beside V3/V4
-   or in `raster-gpu` before V8. `command_plan` already serves a CPU walk,
-   OpenCL queues and CUDA graphs.
+1. **Where the owner lives.** Decided 2026-12-27: in namespaces that load no
+   GPU library and that nothing else loads by default. What counts is that
+   nobody has to load what they do not use; a module of its own follows only
+   when a dependency asks for one (§14). The CPU path and `raster-gpu` both
+   use them.
+2. **Where the portable planner lives.** Decided 2026-12-27: the checks of
+   dependencies, order and placement are in `raster-compiler` and serve a CPU
+   walk, OpenCL queues and CUDA graphs alike, as `command_plan` does.
 3. **Who composes snapshot and restore.** `raster-state` as a public
    operation over owner transitions and provider realizations, or the
    application, with `raster-state` supplying only checks.

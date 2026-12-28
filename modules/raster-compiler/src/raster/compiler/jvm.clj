@@ -13,10 +13,10 @@
    run as sequential loops, as in the lazy JIT. Buffer fusion, SOAC fusion, SIMD
    and device backends are not on this route.
 
-   An ordered program (V2) enters the same route late: `raster.compiler.passes.fusion`
-   composes it, `raster.compiler.passes.loops` lowers it to `:sequential` loops, and
+   An ordered program (V2) enters the same route late: `raster.compiler.passes.simplify`
+   removes what is known or unread, `raster.compiler.passes.fusion` composes it, `raster.compiler.passes.loops` lowers it to `:sequential` loops, and
    only the tail of the route (scalar operations, hoist, bytecode) runs on them
-   (`compile-program`). The unfused lowering is `loops/lower` itself."
+   (`compile-program`). The lowering without both is `loops/lower` itself."
   (:require [clojure.pprint :as pp]
             [raster.compiler.backend.jvm.loader :as loader]
             [raster.compiler.core.closure :as closure]
@@ -38,6 +38,7 @@
             [raster.compiler.passes.scalar.inline :as inline]
             [raster.compiler.passes.scalar.inline.operation :as operation]
             [raster.compiler.passes.scalar.local-products :as local-products]
+            [raster.compiler.passes.simplify :as simplify]
             [raster.compiler.specialization :as spec]))
 
 (defn- check-dialect! [dialect form step]
@@ -214,7 +215,8 @@
 (defn compile-program
   "Compile a valid ordered program (V2) to a JVM function of its inputs, in
   order: primitive arrays for tensors, primitive scalars for rank zero.
-  The program is fused first (`raster.compiler.passes.fusion`). Sizes are
+  The program is simplified (`raster.compiler.passes.simplify`) and fused
+  (`raster.compiler.passes.fusion`) first. Sizes are
   read from the array lengths on each call; a length that breaks a
   recorded equality throws ex-info {:reason :size :size :lengths :inputs}.
   One output is returned as itself (primitive scalar or array); several
@@ -225,7 +227,7 @@
   methods they have now."
   [program]
   (or (declined-extent (ir/validate! program))
-      (compile-fused (fusion/fuse program))))
+      (compile-fused (fusion/fuse (simplify/simplify program)))))
 
 (defn- declining
   "The result of `(run)`, or the data of a decline."
@@ -245,7 +247,7 @@
                    (let [{:keys [program guard! declined] :as staged} (stage method)]
                      (if-let [refused (if declined staged (declined-extent program))]
                        refused
-                       (let [{fused :program :as fusion} (fusion/inspect program)
+                       (let [{fused :program :as fusion} (fusion/inspect (simplify/simplify program))
                              compiled (compile-fused fused)]
                          (if (:declined compiled)
                            compiled
@@ -259,8 +261,8 @@
           (assoc compiled :fn (if (var? method) method f-var))))))
 
 (defn compile-staged
-  "Stage the deftm Var `f-var` (`raster.compiler.passes.stage/stage`), fuse and
-  compile the program. Returns {:fn :program :fusion :now}: the function, the
+  "Stage the deftm Var `f-var` (`raster.compiler.passes.stage/stage`), simplify,
+  fuse and compile the program. Returns {:fn :program :fusion :now}: the function, the
   fused program and the :decisions and :removed of `fusion/inspect`; or the
   decline of staging or lowering as data.
 

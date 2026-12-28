@@ -273,7 +273,10 @@ one, so these two do not compare. The new code is slower, for two reasons. The
 exponentials take 11 of the 34 µs, one call each, where 0.2 uses vector
 instructions. The five backward loops take 18 µs: each carries presence flags,
 27 `select`s in all, although the flag of a fold's cotangent never changes. The
-first belongs to the SIMD slice of C1, the second to C3.
+first belongs to the SIMD slice of C1. The second is closed since: reverse AD
+sums with `+` and `max` alone, and `raster.compiler.passes.simplify` removes the
+carries that never change. The step has 7 equations after fusion instead of 12,
+and 1,000 `float` logits take 21.2 µs and 24,200 bytes, 1,000 `double` 29.9 µs.
 
 **LeNet.** A training step on the CPU took 8.9 ms on this branch and 4.7 ms on
 0.2. A profile showed `im2col-2d`, an ordinary method that the lazy JIT
