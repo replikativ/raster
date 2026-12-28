@@ -121,10 +121,21 @@
                 symbolic (abstract ((fixtures fixture) n))]]
     (is (= (ir/interpret concrete args) (ir/interpret symbolic args)) (pr-str fixture k))))
 
+(defn- same?
+  "Whether two concrete programs are one, or compute the same: a pullback needs no flag for a fold that is known to have a step."
+  [p q]
+  (or (= p q)
+      (let [[_ {:keys [inputs values]}] p
+            args (map-indexed (fn [i x] (let [{:keys [dtype shape]} (values x)]
+                                          (ir/tensor shape (map (fn [j] (ir/literal dtype (if (= :long dtype) 0 (- (* 0.5 (mod (+ (* 3 i) (* 5 j)) 7)) 1.0)))) (range (reduce * shape))))))
+                              inputs)
+            bits (fn [p] (mapv (fn [y] (mapv #(Double/doubleToLongBits (double %)) (ir/data y))) (ir/interpret p args)))]
+        (and (= inputs (:inputs (second q))) (= (bits p) (bits q))))))
+
 (defn- commutes? [pass s k]
   (let [b {'n k}
         bound (ir/bind-sizes s b)]
-    (= (pass bound) (ir/bind-sizes (pass s) b))))
+    (same? (pass bound) (ir/bind-sizes (pass s) b))))
 
 (deftest structural-passes-commute-with-binding
   (doseq [[fixture make] fixtures
@@ -148,7 +159,9 @@
   (doseq [[fixture make] fixtures
           :let [s (abstract (make n))]
           k bindings]
-    (is (= (r/linearize (ir/bind-sizes s {'n k})) (bind-split (r/linearize s) {'n k})) (pr-str fixture k)))
+    (let [a (r/linearize (ir/bind-sizes s {'n k})) b (bind-split (r/linearize s) {'n k}) programs [:combined :forward :backward]]
+      (is (= (apply dissoc a programs) (apply dissoc b programs)) (pr-str fixture k))
+      (doseq [program programs] (is (same? (program a) (program b)) (pr-str fixture k program)))))
   ;; The pullback of a sum reads only its seed. No backward input fixes n,
   ;; so n is a free size of the backward program.
   (let [sum (fn [m]

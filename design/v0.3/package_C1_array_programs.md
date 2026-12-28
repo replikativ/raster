@@ -157,6 +157,7 @@ move `par_simd_test` and the typed fold tests off the root JVM branch.
 | 4.2 Loops over several axes | Done 2026-12-28 for the JVM and C: one nest for each equation, sizes as arguments, tables checked. CUDA declines them. A matrix product is as fast as a loop written by hand in the same order; tiles and fusion follow. |
 | 4.3 Tensors in source | Done 2026-12-28 for the JVM: `(Tensor T n)` as a type of methods, `tabulate`, `fold` and `sum` ([tensors](tensors.md#in-source)), staged into equations over several axes. A product, a layer with a non-linear function and a sum in two stages equal the uncompiled methods bit for bit, and the product equals `par/contract`. |
 | 4.4 Sizes with relations | Done 2026-12-28 for the JVM: relations of sizes are facts of a program and are proved, inferred and checked (`ir/affine`). Stencils in the inner part of a plane or with a border, parts of longer arrays, positions as numbers and in tests, and methods called in a body are staged ([tensors](tensors.md#in-source)). |
+| 4.5 Derivatives over several axes | Done 2026-12-28 in `passes/transpose`: the pullback of a point, and the index map of a read solved for the points that read an element. A product gives its two products, a stencil a stencil, a table a `scatter-add` ([tensors](tensors.md#5-derivatives)). Every method of the staging tests has a gradient, which is that of forward mode and the same bits from the interpreter and the JVM. |
 
 Owed to core, found in 1.3c (the lineage gap found there is closed, see
 "Core gaps, second pass"). The typed

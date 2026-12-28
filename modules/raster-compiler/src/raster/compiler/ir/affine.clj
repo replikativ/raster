@@ -31,6 +31,16 @@
                      * (reduce (fn [a b] (cond (nil? a) nil (number a) (plus (scaled (number a) b)) (number b) (plus (scaled (number b) a)))) parts)
                      nil))))))
 
+(defn substituted
+  "The sum with other ones, {name sum}, in the place of names."
+  [forms form]
+  (apply plus (map (fn [[x k]] (if-let [other (forms x)] (scaled k other) {x k})) form)))
+
+(defn solved
+  "The sum that the name x is if `form` is y, where x has the factor 1 or -1 in it."
+  [form x y]
+  (let [k (form x)] (scaled k (minus {y 1} (dissoc form x)))))
+
 (defn- magnitude
   "A bound of an expression over sizes, each of which is at most 2^31."
   [e]
@@ -124,7 +134,9 @@
                 (when-let [forms (bounds axes e d)]
                   (let [facts (known where axes also)] (every? (partial follows? facts) forms)))))))
 
-(defn- expression [form]
+(defn expression
+  "The index expression of a sum as `linear` gives it."
+  [form]
   (let [[a & more :as terms] (concat (for [[x k] (sort-by (comp str key) (dissoc form 1))] (if (= 1 k) x (list '* k x)))
                                      (when-let [c (form 1)] [c]))]
     (cond (empty? terms) 0 more (cons '+ terms) :else a)))

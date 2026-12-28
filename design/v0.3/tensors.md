@@ -74,6 +74,7 @@ is a matter of the schedule.
 | `:operation` on elements of an `(Array long)` | arithmetic on integers that are data. As a place, `(aget a (+ (aget at i) 1))`, it is there |
 | `:index` | integer arithmetic that may leave 64 bits, such as the product of three sizes, where the method has an error |
 | `:nested-local` | a fold within a fold that reads the carry of the outer one |
+| `:seed` | a fold that begins with another number at each place, `(fold [p (aget xs i)] …)`: an identity with index expressions |
 | `:guarded-index` | a place from a table that is read in one branch only |
 
 An element of a table that is used as a place has to be below 2^31. A larger one is an error, even if arithmetic would bring it back.
@@ -194,22 +195,38 @@ products can use their instructions freely. The report says what was used and wh
 
 ## 5. Derivatives
 
-Reverse AD exchanges reading and writing:
+Built 2026-12-28 in [`transpose`](../../modules/raster-compiler/src/raster/compiler/passes/transpose.clj). Reverse AD exchanges reading and
+writing. At one point, the region has a cotangent for each number that it reads. An element gets the sum of those of all points that read it,
+and the index map of the read says which these are:
 
-* An index map of distinct axes gives another `map` or `reduce`: what the operand does not have is
-  folded. The gradient of a product for `a` is `reduce` over `j` of `c̄[i j] * b[l j]`.
-* A broadcast gives a fold, and a fold by `+` a broadcast.
-* In general a read gives a `scatter` by `:add` with the same index map. Where the map can be inverted, that
-  is a `map` or `reduce` again. So the gradient of a stencil is a stencil, with 0.0 outside, and that of a read with a stride
-  or through a table stays a `scatter`.
-* An operation with a better rule of its own keeps it, as `max` does today.
+| Read | Points that read the element | Its cotangent |
+|---|---|---|
+| `a [i l]` in a product over i, j and l | each j | a `reduce` over j. For `a` it is `c̄[i j] * b[l j]`, the product that one writes by hand |
+| `u [(+ i 1) j]` | one, if it is within the axes | a `map` with a condition. The gradient of a stencil is a stencil |
+| `x [(+ i t)]` in a window, folded over t | one i for each t | a `reduce` over t |
+| `x [0]`, `x [i i]` | those of a part of the array | a `reduce` for this part, then a `map` that puts it there |
+| `x [(* 2 i)]`, `x [(at table [i])]`, `x [(+ i t)]` in a `map` over both | not solved | a `scatter-add` with the same index map |
+| `x [i]` beside `w [(at table [i])]`, where `x` may be longer than the axis | known, but the table has nothing for the rest of `x` | a `scatter-add` too |
 
-The order in which contributions add up is part of the result in floating point, and has to be
-fixed for several axes: today it is ascending for a map and descending for
-a fold. Derivatives are taken from the program as it was staged. A rewrite before that may
-change the order, although it does not change the values of the program itself: the review found
-that `simplify` before `vjp` merges two uses of a number, so that their contributions add up in another
-order. So: differentiate first, then simplify and fuse.
+Conditions that the relations of sizes prove are left out. An element that no point reads has no cotangent, which is another
+thing than 0.0: a factor of infinity before it does not give NaN. A flag says so, one number for the whole array if all elements have it alike.
+
+* A fold of one `max` or `min` has the rule of its own that it has over one axis: a second fold finds the place, with a position for each folded axis.
+* A fold whose steps depend on each other, as `(+ (* p x) 1.0)`, runs from its end for each point of the mapped axes, and gives a row of its carry's cotangent
+  for the elements to read.
+* **Order.** The points that read an element add up in ascending order of the axes that its place leaves free, j for `a [i l]`, the last axis fastest. This holds for a fold
+  too, in whichever order it goes, so its pullback can run in the same loop. Only a recurrence goes from its end. The reads of one array in one
+  equation add up first: scatters, then the reads with one point each, in one `map`, then the folds, each group in the order of the reads.
+
+Not there yet: a fold with dependent steps over several folded axes (`:recurrence`), and a read with a number outside whose map is not solved,
+as `[x [(* 3 i)] 0.0]` or `(aget-or x (aget table i) 0.0)` (`:index-map`), which needs a `scatter-add` that leaves places out.
+
+Derivatives are taken from the program as it was staged. A rewrite before that may
+change the order in which contributions add up, although it does not change the values of the program itself: the review found
+that `simplify` before `vjp` merges two uses of a number. So: differentiate first, then simplify and fuse.
+
+Two checks go over random programs and random methods: forward and reverse mode give the same number for a direction and a seed, and
+the interpreter, the fused program, the JVM and C give the same bits.
 
 ## 6. Schedules
 
@@ -306,7 +323,7 @@ All seven run in the small interpreter, and each result is compared with somethi
 
 They changed the draft in these points: captures and segments are no separate things, reads say what is outside, `scatter` also sets
 and begins from an array, `search` is a kind, and positions and small integers convert to numbers.
-Not tried: derivatives by a pass, and extents that depend on an axis in them. The derivative of a fold over
+Not tried: extents that depend on an axis in derivatives by a pass. The derivative of a fold over
 `[l (+ i 1)]` runs over `[i l T]`, while one over `[s (at degree [i])]` needs a `scatter`.
 
 The first simulation that is built is an ensemble of diffusions on a plane with a border, many time steps, a loss on
@@ -329,7 +346,7 @@ Forces between particles stay a small test.
 2. Values with axes and equations with index maps: validator and interpreter (done, `ir/ordered`), plain loops on
    the JVM and in C (done, [compiler passes](compiler-passes.md#loops-over-several-axes)), staging (done for the JVM,
    section 2), with relations of sizes, positions as numbers and in tests, borders, parts of longer arrays and inner parts of a plane.
-3. Derivatives, then fusion as steps of a schedule.
+3. Derivatives (done, section 5), then fusion as steps of a schedule.
 4. The checker. After it tiles, packing and instructions on the CPU, then CUDA. `candidates`, `measure`, `keep`.
 5. The diffusion ensemble with its gradient. It uses 2 to 4 and needs a loop over time.
 6. `int8`, BLAS as a candidate, tables with several axes, segments, the model of firms.

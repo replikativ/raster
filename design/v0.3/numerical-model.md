@@ -59,6 +59,9 @@ check with a proof covering the values and all paths to that use.
   completed index. Floating adjoints project to the input tangent space
   on each edge before fan-in. The choice of derivative for a rounding
   operation must be explicit in the AD rules.
+* The cotangent of an element is the sum of those of all points that read it. They add up in ascending order of the points, also for a fold, but for a recurrence,
+  which goes from its end to its beginning. [Section 5 of the tensors](tensors.md#5-derivatives) has the exact order, with that of several reads. An element that no point reads, or whose value is not chosen, has none. A program gives 0.0 for it, and
+  no factor is multiplied by this 0.0, so that infinity elsewhere does not make it NaN.
 * `max` and `min` have the derivative of one operand alone: the one that wins, and
   the first one at a tie and when it is NaN. Zeros of either sign tie here,
   although the value tells them apart: `(max -0.0 0.0)` is `0.0` and has the derivative

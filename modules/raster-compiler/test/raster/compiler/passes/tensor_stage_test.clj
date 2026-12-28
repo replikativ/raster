@@ -7,8 +7,11 @@
             [raster.numeric :as n]
             [raster.par :as par]
             [raster.tensor :as t :refer [dim elements fold shape sum tabulate tensor]]
+            [raster.compiler.ir.ordered :as ir]
             [raster.compiler.jvm :as jvm]
+            [raster.compiler.passes.forward :as forward]
             [raster.compiler.passes.loops-test :as lt]
+            [raster.compiler.passes.reverse :as reverse]
             [raster.compiler.passes.stage :as stage])
   (:import [raster.compiler.core.tensor_class Tensor]))
 
@@ -289,6 +292,83 @@
   (agrees #'narrow-grid nil [5 (float 0.3)]))
 
 ;; ================================================================
+;; Gradients
+;; ================================================================
+
+(defn- of-method
+  "The program of a method for a call: its inputs, as values of the interpreter, and sizes by name, or nil if it is not the method there."
+  [{:keys [program call]} args]
+  (when-let [sizes (#'jvm/sizes-of call args)]
+    (let [values (:values (second program)) shape-of #(mapv (fn [d] (get sizes d d)) (:shape (values %)))]
+      {:sizes sizes :shape-of shape-of
+       :inputs (mapv (fn [id i] (let [x (args i)] (if (number? x) x (ir/tensor (shape-of id) (vec (if (instance? Tensor x) (elements x) x))))))
+                     (:inputs (second program)) (:arguments call))})))
+
+(defn- like [shape dtype k]
+  (let [x (mapv #(ir/literal dtype (/ (- (mod (* 29 (+ k %)) 13) 6) 4.0)) (range (reduce * shape)))] (if (= [] shape) (first x) (ir/tensor shape x))))
+(defn- inner-product [xs ys] (reduce + 0.0 (map (fn [a b] (* (double a) (double b))) (mapcat ir/data xs) (mapcat ir/data ys))))
+
+(defn- gradient
+  "The gradient of a method, for the inputs of its program, by the interpreter. The compiled one is the same, and along a direction it is that of forward mode."
+  [{[_ {:keys [inputs values]} _ [y]] :program :as staged} args backward]
+  (when-let [{:keys [sizes shape-of] given :inputs} (of-method staged args)]
+    (let [dtype (:dtype (values y)) seed (like (shape-of y) dtype 3)
+          wrt (ir/differentiable-inputs {:inputs inputs :values values})
+          direction (map-indexed (fn [k x] (like (shape-of x) dtype k)) wrt)
+          run (fn [p args] (rest (ir/interpret p (into args (map sizes) (ir/free-sizes p)))))
+          {:keys [reversed f along]} backward
+          back (run reversed (conj given seed))
+          [a b] [(inner-product [seed] (run along (into given direction))) (inner-product direction back)]]
+      (is (< (abs (- a b)) (* (if (= :float dtype) 1e-3 1e-9) (+ 1.0 (abs a)))) (pr-str a b))
+      (is (= (lt/bits (map ir/data back))
+             (lt/bits (map #(if (number? %) [%] (vec %)) (rest (apply f (lt/native reversed (into (conj given seed) (map sizes) (ir/free-sizes reversed)))))))))
+      back)))
+
+(defn- gradients
+  "Those of a method for each of the arguments, or why it has none. The method is staged and compiled once."
+  [v dtype calls]
+  (let [{:keys [program declined] :as staged} (stage/stage v {:dtype dtype})
+        reversed (when program (try (reverse/vjp program) (catch clojure.lang.ExceptionInfo e (:declined (ex-data e) e))))]
+    (cond declined declined
+          (seq? reversed) (let [f (jvm/compile-program reversed)]
+                            (is (fn? f) (pr-str v f))
+                            (mapv #(gradient staged % {:reversed reversed :f f :along (forward/jvp program)}) calls))
+          :else reversed)))
+
+(deftm swept (All [T] [a :- (Tensor T 2) xs :- (Array T)] :- (Array T)
+                  (tabulate [i (dim a 0)] (fold [p 1.0] [j (dim a 1)] (n/+ (n/* p (aget a i j)) (aget xs i))))))
+
+(deftest gradients-of-methods
+  (doseq [dtype [:double :float] :let [of-shape (partial numbers dtype) k (aget (numbers dtype 1) 0)]]
+    (doseq [[v & calls] [[#'product [(of-shape 5 7) (of-shape 7 4)] [(of-shape 2 0) (of-shape 0 2)]]
+                         [#'layer [(of-shape 5 7) (of-shape 7 4) (of-shape 4)]]
+                         [#'blocks [(of-shape 12) (of-shape 3) (of-shape 12) 3] [(of-shape 0) (of-shape 0) (of-shape 0) 0]]
+                         [#'centered [(of-shape 4 3)]]
+                         [#'turned [(of-shape 2 3 4)]]
+                         [#'diagonal [(of-shape 4 4)]]
+                         [#'chosen [(of-shape 4 3) (of-shape 4)]]
+                         [#'chained [(of-shape 4 3) (of-shape 3 2) (of-shape 4)]]
+                         [#'steps [(of-shape 5) 3] [(of-shape 1) 3]]
+                         [#'part [(of-shape 4 3) 2]]
+                         [#'picked [(of-shape 4 3) (long-array [3 0 0 2 1]) k]]
+                         [#'power [(of-shape 4 3) k] [(of-shape 4 0) k]]
+                         [#'swept [(of-shape 4 3) (of-shape 4)]]
+                         [#'inner [(of-shape 5 6) k] [(of-shape 2 2) k]]
+                         [#'bordered [(of-shape 5 6) k] [(of-shape 1 4) k]]
+                         [#'walled [(of-shape 5 6) k] [(of-shape 1 1) k] [(of-shape 0 3) k]]
+                         [#'periodic [(of-shape 5)] [(of-shape 1)]]
+                         [#'below-the-diagonal [(of-shape 5 4)]]
+                         [#'with-the-first [(of-shape 5) 3]]
+                         [#'distances [(of-shape 4 3) (of-shape 4)]]
+                         [#'next-to [(of-shape 4 3) (long-array [2 0 1])]]
+                         [#'beside-its-view [(of-shape 6)]]]
+            :let [found (gradients v dtype calls)]]
+      (is (vector? found) (pr-str v found))))
+  (testing "by hand"
+    ;; The seed of a number is 0.75.
+    (is (= [[[1.5 3.0 -4.5]]] (gradients #'square-sum nil [[(double-array [1.0 2.0 -3.0])]])))))
+
+;; ================================================================
 ;; Random methods
 ;; ================================================================
 
@@ -344,16 +424,28 @@
         matrix (fn [] (let [p (size) q (size)] (t/tensor-of (numbers (* p q)) [p q])))]
     [(matrix) (matrix) (numbers (size)) (long-array (repeatedly (size) #(.nextInt r (if (zero? (.nextInt r 12)) (inc n) n)))) (if (zero? (.nextInt r 25)) -1 (size)) 0.3]))
 
+(defn- random-var [seed body]
+  (binding [*ns* (the-ns 'raster.compiler.passes.tensor-stage-test)]
+    (try (eval (list 'raster.core/deftm (symbol (str "random-" seed)) '[a :- (Tensor double 2) b :- (Tensor double 2) xs :- (Array double) at :- (Array long) m :- Long c :- Double]
+                     :- '(Tensor double 2) body))
+         (ns-resolve *ns* (symbol (str "random-" seed)))
+         (catch Throwable e (throw (ex-info (str "seed " seed) {:body body} e))))))
+
+(defn check-random-gradient
+  "The gradient of a random method. Returns why there is none, or how many calls had one."
+  [seed]
+  (let [r (java.util.Random. (* 7919 (long seed))) body (random-method r) method (random-var seed body)
+        calls (repeatedly 8 #(random-arguments r))
+        ;; Where a place does not exist, the method is an error too.
+        found (testing (str seed " " (pr-str body))
+                (gradients method nil (filterv #(try (apply @method %) (catch Exception _ nil)) calls)))]
+    (if (vector? found) (count (remove nil? found)) found)))
+
 (defn check-random
   "Compares a random method, compiled, with itself. An error is the same as any other. Returns why it was declined, or how
   many of its calls gave a value."
   [seed]
-  (let [r (java.util.Random. (* 7919 (long seed))) body (random-method r) name (symbol (str "random-" seed))
-        method (binding [*ns* (the-ns 'raster.compiler.passes.tensor-stage-test)]
-                 (try (eval (list 'raster.core/deftm name '[a :- (Tensor double 2) b :- (Tensor double 2) xs :- (Array double) at :- (Array long) m :- Long c :- Double]
-                                  :- '(Tensor double 2) body))
-                      (ns-resolve *ns* name)
-                      (catch Throwable e (throw (ex-info (str "seed " seed) {:body body} e)))))
+  (let [r (java.util.Random. (* 7919 (long seed))) body (random-method r) method (random-var seed body)
         outcome (fn [f args] (try (seen (apply f args)) (catch Exception _ :error)))
         {f :fn :keys [declined]} (jvm/compile-staged method)]
     (or declined
@@ -364,4 +456,8 @@
 
 (deftest random-methods
   (let [found (mapv check-random (range 12))]
+    (is (< 3 (count (filter #(and (int? %) (pos? %)) found))) (pr-str found))))
+
+(deftest gradients-of-random-methods
+  (let [found (mapv check-random-gradient (range 100 110))]
     (is (< 3 (count (filter #(and (int? %) (pos? %)) found))) (pr-str found))))

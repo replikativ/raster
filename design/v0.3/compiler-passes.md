@@ -185,8 +185,8 @@ must already have resolved the numerical operations.
   the contributions. This distinguishes an element that nobody read from one that
   received an explicit zero, even before a nonfinite product.
 * The interpreter, simplification, the forward pass and composition take every program. Fusion leaves an equation alone
-  that is not over one axis at its own place (`ir/line`, reason `:index-map`), the reverse pass takes those and
-  copies through tables. The JVM and C compute each other equation in loops of its own (below), and CUDA declines
+  that is not over one axis at its own place (`ir/line`, reason `:index-map`). The reverse pass takes them too, but for two
+  cases (below). The JVM and C compute each other equation in loops of its own, and CUDA declines
   it (`:nest`, `:rank`, `:free-size`).
   [The design](tensors.md) has the order in which they follow.
 * The flag of a `select` is a number, where zero means the last operand, or a
@@ -233,13 +233,18 @@ may depend on the selected inputs. Passive observations remain available
 as coefficients without requiring observation cotangent arrays. Requested
 inputs with no contribution receive shape-correct zeros.
 
-A captured scalar's cotangent is a reverse-loop carry. Each occurrence
-accumulates separately, in reverse traversal order for scans and folds
-and increasing index order for maps. The carry starts absent, preserving
-a lone negative zero. Repeated ports combine in occurrence order after
-the loop. This keeps accumulation in the same language as the primal
-and allows further differentiation. Activity is conservative across the
-results of a single equation. It does not minimize all carry storage.
+An equation has its pullback in one of two ways.
+
+**From that of one point**, in [`transpose`](../../modules/raster-compiler/src/raster/compiler/passes/transpose.clj). This is the way of a map, of a fold
+that adds up, of one that chooses, and of all equations over several axes. It takes the region at one
+point, and solves the index map of each read for the points that read an element. This gives a `map`, a `reduce` over the free axes or a
+`scatter-add` ([the rules](tensors.md#5-derivatives)). A number is an array without axes, so the cotangent of a captured scalar is a `reduce` over all of
+them. It declines a fold with dependent steps over several folded axes (`:recurrence`), and a read with a number outside whose
+map it does not solve (`:index-map`).
+
+**As one loop from the end**, in `reverse`, for a recurrence over one axis at its own place. There a captured scalar's cotangent is a carry of the
+reverse loop, and those of the arrays are its rows. One loop is less than the way above needs, which runs the recurrence first
+and then reads its rows, and the checkpoint planner cuts such pairs of loops:
 
 1. Trace the region once symbolically into scalar SSA. Close the live
    output set over incoming carry dependencies until it stops growing.
@@ -254,6 +259,11 @@ results of a single equation. It does not minimize all carry storage.
    final carry cotangents, read row seeds at the original indices, and
    propagate the resulting initial cotangents to dynamic initial values.
    On an empty domain the carry cotangents pass through unchanged.
+
+Each occurrence of a captured scalar adds up separately, in the order of the reverse loop for a recurrence and in ascending order otherwise. Repeated ports
+combine in the order of the reads after that. A sum starts absent, which keeps a lone negative zero. The result is a program of the same
+language, so it can be differentiated again. Activity is conservative across the results of a single equation. It
+does not minimize all carry storage.
 
 The set of possibly active results is an upper bound. At a loop boundary
 an unobserved terminal state has no cotangent, even when an earlier

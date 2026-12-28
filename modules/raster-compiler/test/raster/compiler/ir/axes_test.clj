@@ -148,7 +148,6 @@
 (deftest what-is-not-there-yet
   ;; No pass takes them for equations over one axis.
   (doseq [[label [p]] cases]
-    (is (= :index-map (reason #(reverse/vjp p))) (pr-str label))
     (is (= :nest (:declined (kernel/module (schedule/schedule p #{}) :cuda-c 4))) (pr-str label))
     (is (every? #{:no-producer :index-map} (map :reason (:decisions (fusion/inspect p)))) (pr-str label))
     (is (= p (fusion/fuse p)))))
@@ -275,7 +274,7 @@
         term (fn term [d]
                (cond (or (zero? d) (likely? r 0.2)) (if-let [xs (and (likely? r 0.9) (seq (of dtype)))] (pick r xs) (number (pick r [0 7 -1])))
                      (or (= :long dtype) (likely? r 0.25)) (list 'select (flag term (dec d)) (term (dec d)) (term (dec d)))
-                     :else (list (pick r '[raster.numeric/+ raster.numeric/* raster.numeric/-]) (term (dec d)) (term (dec d)))))
+                     :else (list (pick r '[raster.numeric/+ raster.numeric/* raster.numeric/- raster.numeric/max]) (term (dec d)) (term (dec d)))))
         ends (mapv #(symbol (str "s" e "_" %)) (range (count carries)))
         rows (mapv #(symbol (str "r" e "_" %)) (range (case kind reduce 0 map (inc (.nextInt r 2)) 1)))
         starts (into [(number 0) (number 1.5)] (keep (fn [[x [d shape]]] (when (and (= d dtype) (= [] shape)) x))) known)
@@ -338,6 +337,154 @@
                                                   (lambda [a b c d] (region [(let-value x :double (raster.numeric/+ a b)) (let-value y :double (raster.numeric/+ c d))]
                                                                             [(raster.numeric/+ x y)])))]] '[v])]
     (list* tag (assoc facts :where '[[= p (- n 2)] [= q (- m 2)]]) more)))
+
+(defn- inner-product [xs ys] (reduce + 0.0 (map (fn [a b] (* (double a) (double b))) (mapcat ir/data xs) (mapcat ir/data ys))))
+
+(defn check-gradients
+  "Forward and reverse mode give one inner product for the programs of these seeds, and each route the same gradient. Gives how many had one, and why
+  the others have none."
+  [seeds every]
+  (let [counts (volatile! {}) count! (fn [k] (vswap! counts update k (fnil inc 0)))]
+    (doseq [seed seeds
+            :let [p (random-program seed) [_ {:keys [values]} _ outs] p
+                  outs (filterv #(ir/floating (:dtype (values %))) outs)
+                  [tag facts body] p p (when (seq outs) (list tag facts body outs))
+                  g (when p (try (reverse/vjp p) (catch clojure.lang.ExceptionInfo e (count! (:declined (ex-data e) (ex-message e))) nil)))]
+            :when g
+            :let [fused (fusion/fuse (simplify/simplify g)) along (forward/jvp p)
+                  compiled (for [[route compile!] routes :when (or (= :jvm route) (zero? (mod seed every))) :let [f (compile! g)] :when f] [route f])]]
+      (count! :gradient)
+      (doseq [[n m q] [[3 2 2] [2 3 4] [0 2 1] [1 1 0]]
+              :let [r (java.util.Random. seed) sizes {'n n 'm m 'q q} dtype (:dtype (values 'start)) number (fn [& _] (ir/literal dtype (* 0.25 (- (.nextInt r 9) 4))))
+                    like (fn [x] (let [shape (map #(get sizes % %) (:shape (values x)))] (ir/tensor shape (repeatedly (reduce * shape) number))))
+                    args (assoc (mapv like '[a b x t start]) 3 (mapv (fn [_] (long (.nextInt r (max n 1)))) (range n)))
+                    outcome (fn [f] (try (f) (catch clojure.lang.ExceptionInfo e (if (= :index (or (:declined (ex-data e)) (:reason (ex-data e)))) :index (throw e)))))
+                    direction (map like '[a b x start]) seeds (mapv like outs) given (cond-> (into args seeds) (seq (ir/free-sizes g)) (conj q))
+                    want (outcome #(wanted g given))]]
+        (if (= :index want)
+          (count! :refused)
+          (let [ahead (drop (count outs) (ir/interpret along (-> args (into direction) (conj q)))) back (drop (count outs) (ir/interpret g given))
+                [a b] [(inner-product seeds ahead) (inner-product direction back)]]
+            ;; Where numbers overflow, forward mode has 0 times infinity.
+            (is (or (not (Double/isFinite a)) (< (abs (- a b)) (* (if (= :float dtype) 1e-3 1e-9) (+ 1.0 (abs a))))) (pr-str seed n m q a b))))
+        (is (= want (outcome #(wanted fused given))) (pr-str seed :fused n m q))
+        (doseq [[route f] compiled]
+          (is (= want (if (fn? f) (outcome #(found f g given)) f)) (pr-str seed route n m q)))))
+    @counts))
+
+(defn- steps
+  "What the pullback of a program does for x, before its flags are applied: the kind, axes and folded axes of each equation that reads the seed."
+  [p x]
+  (let [[_ {:keys [inputs]} body] (simplify/simplify (reverse/vjp p {:wrt [x]})) seed (peek inputs)]
+    (for [[_ _ _ [kind {:keys [axes over]} reads]] body :when (some #(and (vector? %) (= seed (first %))) reads)] [kind (mapv second axes) (mapv second over)])))
+
+(deftest what-a-pullback-is
+  (let [one (fn [sizes inputs values operation & [where]]
+              (let [[tag facts & more] (program sizes inputs values [['e '[y] operation]] '[y])] (list* tag (cond-> facts where (assoc :where where)) more)))
+        sum '(lambda [r a b] (region [(let-value p :double (raster.numeric/* a b))] [(raster.numeric/+ r p)]))
+        same '(lambda [a] (region [] [a]))
+        fold (fn [axes over] {:axes axes :over over :order :left :identities [0.0] :dtypes [:double]})
+        matrix-product (one '[n m k] '[a b] '{a [n k] b [k m] y [n m]} (list 'reduce (fold '[[i n] [j m]] '[[l k]]) '[[a [i l]] [b [l j]]] sum))
+        window (one '[n k s] '[x w] '{x [n] w [s] y [k]} (list 'reduce (fold '[[i k]] '[[t s]]) '[[x [(+ i t)]] [w [t]]] sum) '[[<= (+ k s) (+ n 1)]])
+        patches (one '[n k s] '[x] '{x [n] y [k s]} (list 'map '{:axes [[i k] [t s]]} '[[x [(+ i t)]]] same) '[[<= (+ k s) (+ n 1)]])
+        first-one (one '[n k] '[x] '{x [n] y [k]} (list 'map '{:axes [[i k]]} '[[x [0]]] same) '[[<= 1 n]])
+        diagonal (one '[n k] '[x] '{x [n n] y [n k]} (list 'map '{:axes [[i n] [j k]]} '[[x [i i]]] same))
+        back (fn [p args] (peek (ir/interpret (reverse/vjp p {:wrt '[x]}) args)))]
+    (testing "a product gives the two products of its factors, a window one, and places that are not told apart by a sum a scatter"
+      (is (= '[[reduce [n k] [m]]] (steps matrix-product 'a)))
+      (is (= '[[reduce [k m] [n]]] (steps matrix-product 'b)))
+      (is (= '[[reduce [n] [s]]] (steps window 'x)))
+      (is (= '[[reduce [s] [k]]] (steps window 'w)))
+      (is (= '[[map [n m] []]] (steps inner 'u)))
+      (is (= 'scatter-add (ffirst (steps patches 'x)))))
+    (testing "a place that is the same for all points gets one sum"
+      (is (= '[[reduce [] [k]]] (steps first-one 'x)))
+      (is (= '[[reduce [n] [k]]] (steps diagonal 'x)))
+      (is (= [6.0 0.0 0.0] (back first-one [[1.0 1.0 1.0] [1.0 2.0 3.0]])))
+      (is (= {:shape [2 2] :data [3.0 0.0 0.0 7.0]} (back diagonal [(ir/tensor [2 2] (repeat 4 1.0)) (ir/tensor [2 2] [1.0 2.0 3.0 4.0])]))))
+    (testing "windows and patches"
+      (is (= [10.0 120.0 220.0 200.0] (back window [[1.0 1.0 1.0 1.0] [10.0 100.0] [1.0 2.0 2.0]])))
+      (is (= [1.0 5.0 9.0 6.0] (back patches [[1.0 1.0 1.0 1.0] (ir/tensor [3 2] [1.0 2.0 3.0 4.0 5.0 6.0])]))))))
+
+(deftest the-greatest-over-several-axes
+  (let [p (program '[n m k] '[x start] '{x [n m k] start [] y [n]}
+                   '[[e [y] (reduce {:axes [[i n]] :over [[j m] [l k]] :order :left :identities [start] :dtypes [:double]} [[x [i j l]]]
+                                    (lambda [r a] (region [] [(raster.numeric/max r a)])))]] '[y])
+        x (ir/tensor [3 2 2] [1.0 5.0 5.0 2.0, -1.0 -2.0 -3.0 -4.0, 9.0 7.0 ##NaN 1.0]) args [x 0.0 [1.0 10.0 100.0]]
+        [y dx start] (ir/interpret (reverse/vjp p) args)]
+    (testing "the first of equal ones, the start, and NaN"
+      (is (= [5.0 0.0] (pop y)))
+      (is (Double/isNaN (peek y)))
+      (is (= [0.0 1.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 100.0 0.0] (:data dx)))
+      (is (= 10.0 start)))))
+
+(deftest a-recurrence-for-each-row
+  ;; r = r x + w, so dr/dr0 is the product of a row, and with no element the start is the result.
+  (let [p (program '[n m] '[x w start] '{x [n m] w [m] start [] y [n]}
+                   '[[e [y] (reduce {:axes [[i n]] :over [[j m]] :order :left :identities [start] :dtypes [:double]} [[x [i j]] [w [j]]]
+                                    (lambda [r a b] (region [(let-value p :double (raster.numeric/* r a))] [(raster.numeric/+ p b)])))]] '[y])
+        run (fn [m x w] (ir/interpret (reverse/vjp p) [(ir/tensor [2 m] x) w 3.0 [1.0 10.0]]))]
+    ;; The rows are 3, 16, 101 and 3, 7, 21.
+    (is (= [[101.0 21.0] {:shape [2 2] :data [15.0 16.0 0.0 70.0]} [5.0 11.0] 10.0] (run 2 [2.0 5.0 -1.0 0.0] [10.0 21.0])))
+    (is (= [[3.0 3.0] [] 11.0] (let [[y _ dw d0] (run 0 [] [])] [y dw d0])))))
+
+(deftest absence-over-several-axes
+  ;; The corners of u v are read by no point of the stencil, and an infinite factor there is not multiplied by 0.
+  (let [[_ facts [stencil]] inner
+        p (program '[n m p q] '[x f] '{x [n m] f [n m] u [n m] v [p q]}
+                   [['g '[u] '(map {:axes [[i n] [j m]]} [[x [i j]] [f [i j]]] (lambda [a b] (region [(let-value c :double (raster.numeric/* a b))] [c])))] (vec (rest stencil))] '[v])
+        p (list* (first p) (assoc (second p) :where (:where facts)) (drop 2 p))
+        factors (assoc (vec (repeat 9 2.0)) 0 ##Inf 8 ##Inf)]
+    (is (= [0.0 2.0 0.0 2.0 0.0 2.0 0.0 2.0 0.0]
+           (:data (peek (ir/interpret (reverse/vjp p {:wrt '[x]}) [(ir/tensor [3 3] (repeat 9 1.0)) (ir/tensor [3 3] factors) (ir/tensor [1 1] [1.0])])))))))
+
+(deftest pullbacks-that-are-easy-to-get-wrong
+  (let [one (fn [sizes inputs values operation & [out]] (program sizes inputs values [['e (or out '[y]) operation]] [(peek (or out '[y]))]))
+        back (fn [p wrt args] (drop 1 (ir/interpret (reverse/vjp p {:wrt wrt}) args)))
+        positions (fn [x shape [tag facts & more]]
+                    (list* tag (assoc-in facts [:values x] {:kind :tensor :dtype :long :shape shape :effects #{} :representation {:kind :plain}}) more))
+        with-table (partial positions 't '[n])]
+    (testing "what a scatter gives is no row of its points"
+      (is (= [[1.0 1.0]] (back (one '[n] '[x] '{x [n] y [1]} '(scatter-add {:axes [[i n]] :to [0]} [[x [i]]] (lambda [a] (region [] [(raster.math/exp a)])))) '[x] [[0.0 0.0] [1.0]]))))
+    (testing "0.0 and -0.0 are two numbers"
+      (let [[[g]] (back (one '[n] '[x] '{x [n] y [n]} '(map {:axes [[i n]]} [[x [i]]] (lambda [a] (region [] [(raster.numeric/+ (raster.numeric// a 0.0) (raster.numeric// a -0.0))])))) '[x] [[1.0] [1.0]])]
+        (is (Double/isNaN g))))
+    (testing "a table is read at the points of the equation alone"
+      (is (= [[4.0 0.0]] (back (positions 't [2] (one '[k] '[x w t] '{x [2] w [k] t [2] y [1]} '(map {:axes [[i 1]]} [[x [i]] [w [(at t [i])]]] (lambda [a b] (region [] [(raster.numeric/* a b)])))))
+                               '[x] [[2.0 3.0] [4.0] [0 1] [1.0]]))))
+    (testing "a scatter may not leave places out yet"
+      (is (= :index-map (reason #(reverse/vjp (with-table (one '[n] '[x t] '{x [n] t [n] y [n]} '(map {:axes [[i n]]} [[x [(at t [i])] 0.0]] (lambda [a] (region [] [a]))))))))))
+    (testing "the reads add up in their order, also when the first and the last one are one equation"
+      (is (= [[1.0]] (back (one '[n] '[x] '{x [n] y [n n]} '(map {:axes [[i n] [j n]]} [[x [i]] [x [j]] [x [i]]]
+                                                             (lambda [a b c] (region [] [(raster.numeric/+ (raster.numeric/+ (raster.numeric/* 1.0E20 a) (raster.numeric/* -1.0E20 b)) c)]))))
+                           '[x] [[1.0] (ir/tensor [1 1] [1.0])]))))
+    (testing "the points add up ascending, for a fold of either order, and by a table as by a place"
+      (doseq [order [:left :right] place '[0 (at t [i])]]
+        (is (= [1.0] (first (back (with-table (one '[n m] '[x w t] '{x [m] w [n] t [n] y []}
+                                                   (list 'reduce {:axes [] :over '[[i n]] :order order :identities [0.0] :dtypes [:double]} [(cond-> ['x [place]] (= 0 place) (conj 0.0)) '[w [i]]]
+                                                         '(lambda [r a b] (region [] [(raster.numeric/+ r (raster.numeric/* a b))])))))
+                                  '[x] [[1.0] [1.0E20 -1.0E20 1.0] [0 0 0] 1.0]))) (pr-str order place))))
+    (testing "a fold whose only carry is a position"
+      (is (= [{:shape [1 2] :data [1.0 0.0]}]
+             (map #(if (map? %) % {:shape [1 2] :data %})
+                  (back (positions 'last '[m] (one '[n m] '[x] '{x [n] last [m] y [m n]} '(scan {:axes [[j m]] :over [[i n]] :order :left :identities [1] :dtypes [:long]} [[x [i]] i]
+                                                                 (lambda [r a b] (region [] [b (raster.numeric/* a (convert {:from :long :to :double} r))]))) '[last y]))
+                        '[x] [[3.0 4.0] (ir/tensor [1 2] [1.0 1.0])])))))
+    (testing "a size that only an index names"
+      (let [p (one '[k n] '[x] '{x [k] y [1]} '(map {:axes [[i 1]]} [[x [n] 0.0]] (lambda [a] (region [] [a]))))
+            {:keys [backward]} (reverse/linearize p)]
+        (is (= '[n] (filterv '#{n} (ir/free-sizes backward))))
+        (is (= [0.0 4.0] (first (back p '[x] [[2.0 3.0] [4.0] 1]))))))))
+
+(deftest what-has-no-pullback-yet
+  (is (= :recurrence (reason #(reverse/vjp (program '[n m] '[x] '{x [n m] y []}
+                                                    '[[e [y] (reduce {:axes [] :over [[i n] [j m]] :order :left :identities [1.0] :dtypes [:double]} [[x [i j]]]
+                                                                     (lambda [r a] (region [] [(raster.numeric/* r a)])))]] '[y])))))
+  (is (= :index-map (reason #(reverse/vjp (program '[n] '[x] '{x [n] y [n]}
+                                                   '[[e [y] (map {:axes [[i n]]} [[x [(* 2 i)] 0.0]] (lambda [a] (region [] [a])))]] '[y]))))))
+
+(deftest random-gradients
+  (println "gradients over several axes:" (check-gradients (range 150) 10)))
 
 (deftest relations-of-sizes
   (let [u [1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0] want [{:shape [1 2] :data [24.0 28.0]}]

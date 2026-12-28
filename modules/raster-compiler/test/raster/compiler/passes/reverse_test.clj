@@ -7,6 +7,7 @@
             [raster.compiler.passes.forward :as f]
             [raster.compiler.passes.fusion :as fusion]
             [raster.compiler.passes.reverse :as r]
+            [raster.compiler.passes.transpose :as transpose]
             [raster.compiler.passes.schedule :as schedule]
             [raster.compiler.passes.simplify :as simplify]))
 
@@ -340,7 +341,7 @@
             :let [case {:op op :order order :carry-first? carry-first? :initial initial}
                   p (extremum case)
                   d (r/vjp p)
-                  general (with-redefs [r/choice-fold (constantly nil)] (r/vjp p))
+                  general (with-redefs [transpose/choice-fold (constantly nil)] (r/vjp p))
                   compiled (jvm/compile-program d)
                   {:keys [decisions] :as launches} (schedule/schedule d #{})]]
       ;; No array beside the gradient, and no fold that waits for an order.
