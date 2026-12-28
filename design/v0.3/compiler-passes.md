@@ -389,8 +389,8 @@ and slow. Two known cases that are refused and need not be: `x - a`, which is
 `x + (-a)`, and a fold that shares its equation with one that does not compose,
 since fusion chose the equation for the CPU.
 
-With permission the result depends on the number of elements, on the width of a
-group and the limit of groups, and on the mathematical functions of the target
+With permission the result depends on the number of elements, on the cut (the
+width of a group, the limit of groups and the least number of rounds in one), and on the mathematical functions of the target
 (numerical model, 5). It does not depend on timing. `schedule/interpret` computes
 it on the JVM. Checks:
 
@@ -456,6 +456,67 @@ so it ran in its `:equation-first` mode through OpenCL, without returning the lo
 expected gain: folds over the same elements computed in one launch, although
 neither reads what the other gives; the blocks combined as a tree; and
 one-element launches joined to the launch before.
+
+### Native code for the CPU
+
+[`native/compile-program`](../../modules/raster-compiler/src/raster/compiler/native.clj)
+compiles the same schedule with the C compiler of the machine:
+
+```clojure
+(let [step (native/compile-program program {:permission :reassociate})]
+  (step xs ts 0.1))
+```
+
+The function takes and returns Java arrays, with the rules of
+`jvm/compile-program` for sizes and for arrays that are written. It converts no
+argument of another class. It is optional: nothing loads the namespace by itself, and
+without a C compiler (`cc`, or the one that RASTER_CC names) the program is
+declined with `:compiler`.
+
+[`backend/c`](../../modules/raster-compiler/src/raster/compiler/backend/c.clj)
+writes the text. HotSpot does not compute several elements at once when a loop
+contains `exp`, or adds up in order. The text is therefore made of loops that a C
+compiler can treat so without a permission of its own:
+
+* A round of a group is a loop over arrays of the group's width. Its iterations do
+  not depend on each other, and neither do the pairs of one level of the tree that
+  combines them.
+* A fold without permission first computes for a round what needs no carry, and
+  then folds in order.
+* `exp` and `log` of a `float` are functions of
+  [cpu.h](../../modules/raster-compiler/src/raster/compiler/backend/cpu.h) without
+  branches. They give the numbers of `StrictMath` (numerical model, 5). Other
+  functions are those of the C library, one element at a time.
+
+The numbers are those of `schedule/interpret`, bit for bit, for any cut, as on a
+device. `native-test` checks this on random programs, together with a computation
+that is split into several calls and with calls from several threads. The code runs
+on one thread.
+
+C works on the Java arrays themselves, during which the garbage collector has to
+wait. A long computation is therefore cut into calls of 262,144 elements, about a
+millisecond of `exp`. A group is not cut further, so with the default cut a call
+takes longer from 67 million elements on. What the C compiler could evaluate
+itself, such as `exp` of a literal, it must leave to the library, whose last digit
+can differ. A program is declined when its arrays and numbers are more than a call
+from Java takes, about 75 arrays (`:arguments`), and when the arrays of a round would take
+more than 256 KiB of the stack (`:width`).
+
+The training step in `float`, in microseconds, on one core of an i7-8700K with
+other work on the machine:
+
+| Elements | JVM | C, in order | C, `:reassociate` |
+|---:|---:|---:|---:|
+| 1,000 | 27 | 17 | 8 |
+| 10,000 | 280 | 117 | 65 |
+| 100,000 | 2,700 | 1,160 | 670 |
+| 1,000,000 | 32,000 | 13,000 | 8,500 |
+
+A map and a sum of 4,096 doubles take 0.9 µs, as with the SIMD of 0.2, and 3.7 µs on
+the JVM. A call costs about 0.3 µs, and to compile a program takes about 0.7 s, so
+the JVM stays the better choice for small arrays and at the REPL. The Vector API is
+the next step for the JVM: in a trial it computed `exp` in 2.9 ns, C in 1.9 ns and
+`Math/exp` in 7.1 ns, with the same functions and the same numbers.
 
 ### Bounded checkpoint replay
 

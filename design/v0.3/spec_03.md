@@ -697,8 +697,9 @@ program, so that each of these is a pass over the same values.
   path.
 * **Speed.** G2 compares with `archive/0.2`. The hardest known row on the
   JVM is map then reduce at 4,096 doubles: 898 ns with 0.2's SIMD, about
-  3,600 ns fused in 0.3 today. It needs permission to reassociate and
-  returns with C1 slice 3.
+  3,700 ns on the JVM in 0.3 today, and 900 ns with 0.3's native code
+  (`raster.compiler.native`), with permission to reassociate. The JVM
+  follows with C1 slice 3.
 * **Simplifications.** A rule that narrows what 0.2 accepted says so,
   says what the user writes instead, and is recorded in the package page.
   It may refuse a program. It may not give another answer silently.

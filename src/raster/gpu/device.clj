@@ -66,10 +66,10 @@
   (.write w (str "#<DeviceArray " (name (.-dtype a)) " " (.-length a) ">")))
 
 (defn open
-  "A device from `provider`, by default the first CUDA device. `cut` is the width
-  of a work-group and the limit of groups of a fold (`schedule/blocks`)."
-  ([] (open ((requiring-resolve 'raster.gpu.cuda-provider/open)) {:width 256 :limit 256}))
-  ([provider cut] (Device. provider (owner/owner {}) (atom {:addresses {} :free {} :next 0 :modules []}) cut)))
+  "A device from `provider`, by default the first CUDA device. `cut` says
+  how a fold is cut for work-groups (`schedule/blocks`)."
+  ([] (open ((requiring-resolve 'raster.gpu.cuda-provider/open)) schedule/default-cut))
+  ([provider cut] (Device. provider (owner/owner {}) (atom {:addresses {} :free {} :next 0 :modules []}) (schedule/check-cut cut))))
 
 (defn- refuse! [reason data] (throw (ex-info "Refused by the device" (assoc data :reason reason))))
 
@@ -187,7 +187,7 @@
                  (let [length (.-length ^DeviceArray x) expected (if (symbol? d) (get sizes d length) d)]
                    (when-not (= expected length)
                      (refuse! :size {:size d :lengths [expected length] :inputs (filterv some? [(from d) id])}))
-                   [(cond-> sizes (symbol? d) (assoc d length)) (update from d #(or % id))]))))
+                   [(cond-> sizes (symbol? d) (assoc d length)) (cond-> from (symbol? d) (update d #(or % id)))]))))
            [{} {}] (map vector inputs args))))
 
 (defn- admit!
@@ -210,7 +210,7 @@
         _ (admit! device destinations arrays)
         {:keys [launches bytes offsets] own :outputs room :workspace}
         (or (get @plans sizes)
-            (get (swap! plans assoc sizes (workspace/plan schedule module sizes (:limit (.-cut device)))) sizes))
+            (get (swap! plans assoc sizes (workspace/plan schedule module sizes (.-cut device))) sizes))
         written (set (vals destinations))
         {:keys [launch wait]} (.-provider device)
         memory (.-memory device)

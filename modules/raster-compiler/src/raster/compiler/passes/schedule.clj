@@ -173,13 +173,25 @@
       (catch clojure.lang.ExceptionInfo e
         (if (:declined (ex-data e)) (ex-data e) (throw e))))))
 
+(def default-cut
+  "The cut (`blocks`) of a program whose caller names none, on every target."
+  {:width 256 :limit 256 :rounds 16})
+
+(defn check-cut
+  "The cut, if its numbers are ones of `blocks`."
+  [{:keys [width limit rounds] :or {rounds 1} :as cut}]
+  (when-not (every? pos-int? [width limit rounds])
+    (throw (ex-info "A cut has positive integers as :width, :limit and :rounds" {:reason :cut :cut cut})))
+  cut)
+
 (defn blocks
   "How a domain of n elements is cut for groups of `width` work-items, at most
-  `limit` groups. A group takes `:block` elements in `:chunk` rounds of one
+  `limit` groups, each of at least `rounds` rounds as long as there are
+  elements (default 1). A group takes `:block` elements in `:chunk` rounds of one
   element per work-item, so a round reads neighbouring elements."
-  [n {:keys [width limit]}]
+  [n {:keys [width limit rounds] :or {rounds 1}}]
   (let [up (fn [a b] (cond-> (quot a b) (pos? (rem a b)) inc))
-        chunk (max 1 (up n (* width limit)))
+        chunk (max rounds (up n (* width limit)))
         block (* width chunk)]
     {:chunk chunk :block block :blocks (up n block)}))
 

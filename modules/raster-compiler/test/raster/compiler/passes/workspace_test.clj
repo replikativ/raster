@@ -13,7 +13,7 @@
   "The plan, with what `verify!` needs beside it as metadata."
   [p permission n]
   (let [s (schedule/schedule p permission) m (kernel/module s :cuda-c 8)]
-    (with-meta (workspace/plan s m {'n n 'm n} 4) {:for [s m]})))
+    (with-meta (workspace/plan s m {'n n 'm n} {:width 8 :limit 4}) {:for [s m]})))
 
 (defn- reason [plan]
   (try (apply workspace/verify! plan (:for (meta plan))) nil (catch clojure.lang.ExceptionInfo e (:reason (ex-data e)))))

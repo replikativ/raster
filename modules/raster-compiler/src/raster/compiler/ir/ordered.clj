@@ -436,6 +436,16 @@
   [[_ {:keys [inputs values]} :as program]]
   (filterv (complement (set (mapcat #(:shape (values %)) inputs))) (sizes program)))
 
+(defn declined-extent
+  "The decline of a program with a constant extent, or a number of elements of
+  one value, that is no index of a JVM array; else nil. Ask it of the program as
+  given: a rewrite can remove the equation and with it the failure."
+  [[_ {:keys [values]} body]]
+  (when-let [extent (->> (concat (map (fn [[_ _ _ [_ attrs]]] (:extent attrs)) body)
+                                 (map #(reduce *' (filter integer? (:shape %))) (vals values)))
+                         (some #(when (and (integer? %) (< Integer/MAX_VALUE %)) %)))]
+    {:declined :extent :extent extent}))
+
 (defn infer-sizes
   "Read the size binding from argument lengths, in input order. `given`
   supplies the free sizes and may repeat others; every length must agree."

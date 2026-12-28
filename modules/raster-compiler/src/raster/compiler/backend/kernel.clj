@@ -27,7 +27,9 @@
                           (format "__int_as_float(0x%08x)" (Float/floatToIntBits x))
                           (format "__longlong_as_double(0x%016xLL)" (Double/doubleToLongBits x))))}})
 
-(defn- literal [{:keys [bits]} x]
+(defn literal
+  "The C text of a number."
+  [{:keys [bits]} x]
   (let [dtype (ir/literal-dtype x)]
     (cond (= :long dtype) (if (= Long/MIN_VALUE x)
                             ;; C has no such literal: its digits are too great before the sign.
@@ -49,7 +51,7 @@
           (= :fn kind) (call c)
           :else (throw (ex-info "Operation without a C form" {:declined :method :op op :dtype dtype})))))
 
-(defn- writer
+(defn writer
   "Collects lines. `:fresh` names a new local, `:bind` defines one."
   []
   (let [lines (volatile! []) n (volatile! -1)
@@ -58,7 +60,7 @@
     {:lines lines :line line :fresh fresh
      :bind (fn [dtype x] (let [v (fresh)] (line "const " (name dtype) " " v " = " x ";") v))}))
 
-(defn- emit-region
+(defn emit-region
   "Write the locals of a region over C atoms; return those of its results."
   [dialect {:keys [bind]} f dtypes args]
   (ir/region f dtypes args
@@ -218,6 +220,17 @@
         (line barrier) (close)))
     @lines))
 
+(defn kernels
+  "What is known of the kernels of a schedule for work-groups of `width` before
+  they have a text: one per launch, in order, as `module` describes them."
+  [{:keys [launches values] :as schedule} width]
+  (mapv (fn [i {:keys [kind equation extent slots] :as launch}]
+          (let [one? (= :sequential kind)]
+            {:name (str "k" i) :kind kind :equation equation :extent extent
+             :width (if one? 1 width) :parameters (parameters schedule launch)
+             :shared-bytes (if one? 0 (* width (transduce (map #(ir/element-bytes (:dtype (values %)))) + slots)))}))
+        (range) launches))
+
 (defn module
   "The kernels of a schedule for a target of `dialects` and work-groups of
   `width`, or a decline as data: {:target :width :source :kernels}. There is
@@ -225,35 +238,28 @@
   :shared-bytes :parameters}. The arrays in shared memory are declared in the
   source, and `:shared-bytes` says what they take. A parameter has the :name of one of the
   schedule's values, or :n, :chunk or :blocks for a number that `sizes` gives."
-  [{:keys [launches values] :as schedule} target width]
+  [{:keys [launches] :as schedule} target width]
   (let [{:keys [prelude kernel buffer function] :as dialect} (dialects target)
         signature (fn [{:keys [c-name dtype kind]}]
                     (str (when (= :input kind) "const ")
                          (if (= :scalar kind) (str (name dtype) " ") (buffer (name dtype)))
                          c-name))]
     (try
-      (let [kernels (mapv (fn [i {:keys [kind equation extent slots] :as launch}]
-                            (let [parameters (parameters schedule launch)
-                                  one? (= :sequential kind)]
-                              {:name (str "k" i) :kind kind :equation equation :extent extent
-                               :width (if one? 1 width) :parameters parameters
-                               :shared-bytes (if one? 0 (* width (transduce (map #(ir/element-bytes (:dtype (values %)))) + slots)))
-                               :lines (body schedule width dialect parameters launch)}))
-                          (range) launches)
-            text (str/join "\n" (for [{:keys [name parameters lines]} kernels]
+      (let [kernels (kernels schedule width)
+            text (str/join "\n" (for [[{:keys [name parameters]} launch] (map vector kernels launches)]
                                   (str kernel name "(" (str/join ", " (map signature parameters)) ") {\n"
-                                       (str/join "\n" lines) "\n}\n")))]
+                                       (str/join "\n" (body schedule width dialect parameters launch)) "\n}\n")))]
         {:target target :width width
          :source (str prelude (str/replace (intrinsics/c-floating-extremum-helper-sources text) "inline " function) text)
-         :kernels (mapv #(dissoc % :lines) kernels)})
+         :kernels kernels})
       (catch clojure.lang.ExceptionInfo e
         (if (:declined (ex-data e)) (ex-data e) (throw e))))))
 
 (defn sizes
-  "What a launch of a kernel of `module` over n elements needs: its number of work-groups, and the
-  numbers of its parameters :n, :chunk and :blocks. `limit` is that of
-  `schedule/blocks`. No launch is needed when `:groups` is 0."
-  [module {:keys [kind width]} n limit]
-  (let [{:keys [chunk blocks]} (schedule/blocks n {:width (:width module) :limit limit})]
+  "What a launch of a kernel over n elements needs: its number of work-groups, and the
+  numbers of its parameters :n, :chunk and :blocks. `cut` is that of
+  `schedule/blocks`, with the width of the module. No launch is needed when `:groups` is 0."
+  [{:keys [kind width]} n cut]
+  (let [{:keys [chunk blocks]} (schedule/blocks n cut)]
     {:groups (case kind :map (cond-> (quot n width) (pos? (rem n width)) inc) (:sequential :combine) 1 blocks)
      :numbers {:n n :chunk chunk :blocks blocks}}))

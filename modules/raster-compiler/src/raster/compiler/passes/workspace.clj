@@ -66,24 +66,29 @@
       (check-reads! live (map #(get destinations % %) outputs)))
     plan))
 
+(defn own-outputs
+  "The array outputs of a program that are neither an input nor written in one, each once."
+  [[_ {:keys [inputs destinations values]} _ outputs]]
+  (into [] (comp (distinct) (filter #(seq (:shape (values %)))) (remove (into (set inputs) (keys destinations)))) outputs))
+
 (defn plan
   "The plan of a schedule and its module (`kernel/module`) for `sizes`, a map from
-  each size of the program to a number, and a `limit` of groups (`schedule/blocks`):
+  each size of the program to a number, and a `cut` (`schedule/blocks`) of the width of the module:
   :launches   the kernels that run, each with its :groups and :numbers,
   :bytes      of every value,
   :outputs    the array outputs with a buffer of their own, each once,
   :outside    these and the inputs,
   :workspace  the bytes of the workspace, and :offsets the values in it."
-  [{:keys [program values] :as schedule} {:keys [kernels width] :as module} sizes limit]
-  (let [[_ {:keys [inputs destinations] facts :values} _ outputs] program
+  [{:keys [program values] :as schedule} {:keys [kernels] :as module} sizes cut]
+  (let [[_ {:keys [inputs]} _ outputs] program
         size #(get sizes % %)
         elements (fn [{:keys [elements]}]
-                   (if (vector? elements) (:blocks (schedule/blocks (size (second elements)) {:width width :limit limit})) (size elements)))
+                   (if (vector? elements) (:blocks (schedule/blocks (size (second elements)) cut)) (size elements)))
         bytes (update-vals values (fn [v] (* (elements v) (ir/element-bytes (:dtype v)))))
-        launches (into [] (comp (map (fn [{:keys [extent] :as k}] (merge k (kernel/sizes module k (size extent) limit))))
+        launches (into [] (comp (map (fn [{:keys [extent] :as k}] (merge k (kernel/sizes k (size extent) cut))))
                                 (filter (comp pos? :groups)))
                        kernels)
-        own (into [] (comp (distinct) (filter #(seq (:shape (facts %)))) (remove (into (set inputs) (keys destinations)))) outputs)
+        own (own-outputs program)
         outside (into (set inputs) own)
         inside (into #{} (comp (mapcat (comp :writes accesses)) (remove outside)) kernels)
         ;; A scalar output is read once more, after the last launch.

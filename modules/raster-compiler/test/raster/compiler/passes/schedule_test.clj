@@ -5,6 +5,7 @@
   (:require [clojure.test :refer [deftest is]]
             [clojure.walk :as walk]
             [raster.compiler.ir.ordered :as ir]
+            [raster.compiler.ir.scalar-op :as scalar-op]
             [raster.compiler.passes.differential-test :as dt]
             [raster.compiler.passes.fusion :as fusion]
             [raster.compiler.passes.fusion-test :as ft]
@@ -13,6 +14,7 @@
             [raster.compiler.passes.simplify :as simplify]))
 
 (def ^:private program @#'ft/program)
+(def ^:private over @#'ft/over)
 (def ^:private fold @#'ft/fold)
 
 (def ^:private cuts [{:width 4 :limit 3} {:width 1 :limit 2} {:width 8 :limit 1}])
@@ -50,6 +52,50 @@
         p (peek (@#'dt/generate seed))
         p (apply list (composing r p))]
     (for [p [p (with-max p)]] (fusion/fuse (simplify/simplify p)))))
+
+(defn returning
+  "The program with every row that is placed in an input among its outputs."
+  [[tag {:keys [destinations] :as facts} body outputs]]
+  (list tag facts body (vec (distinct (concat outputs (keys destinations))))))
+
+(defn library-algebra
+  "An algebra whose mathematical functions are those of a target. `load` gives
+  the function of a program there."
+  [load]
+  (let [function (memoize
+                  (fn [op dtype n]
+                    (let [xs (mapv #(symbol (str "x" %)) (range n))
+                          value {:kind :tensor :dtype dtype :shape [] :effects #{} :representation {:kind :plain}}]
+                      (load (list 'soac-program {:inputs xs :effects #{} :values (zipmap (conj xs 'y) (repeat value))
+                                                 :equations '{e {:effects #{} :aliases {}}}}
+                                  [(list '= 'e '[y] (list 'scalar {:index 'i :extent 1} xs []
+                                                          (list 'lambda xs (list 'region [] [(apply list op xs)]))))]
+                                  '[y])))))
+        known (atom {})
+        value (fn [op dtype args]
+                ;; Zeros of either sign are equal, and are two arguments.
+                (let [k [op dtype (mapv lt/number-bits args)]]
+                  (or (get @known k)
+                      (get (swap! known assoc k (apply (function op dtype (count args)) args)) k))))]
+    {:apply (fn [op args dtype]
+              (if (scalar-op/library-call? op) (value op dtype args) (scalar-op/apply-op op dtype args)))}))
+
+(def special-programs
+  "Programs that the random ones do not reach, by what is special in them."
+  (let [one (fn [& outs] (program [['e (mapv #(symbol (str "a" %)) (range (count outs))) 'map (over 'n) '[x y] '[start] '[u v w] (vec outs)]]
+                                  (mapv #(symbol (str "a" %)) (range (count outs)))))]
+    {:operations (one '(raster.math/sqrt u) '(raster.numeric/min u v) '(raster.numeric/max u v) '(raster.numeric/abs u)
+                      '(raster.math/copysign u v) '(raster.math/floor u) '(raster.math/sin u) '(raster.math/pow u v))
+     ;; Every next carry is computed from the old ones.
+     :exchange (program [['e '[s t] 'reduce (fold :left '[a b] '[1.0 start]) '[x] [] '[a b u] '[b a]]] '[s t])
+     :exchange-scan (program [['e '[s t w] 'scan (fold :right '[a b] '[1.0 start]) '[x] [] '[a b u] '[(+ b u) a (- a b)]]] '[s t w])
+     :literals (one ##Inf ##-Inf ##NaN -0.0 '(- u ##Inf) '(* u 4.9e-324))
+     ;; The names of the pass and of the program are two sets.
+     :names (program [['e '[s] 'reduce (fold :left '[c] [0.0]) '[x] [] '[c e0] '[(raster.numeric/max c (+ (* e0 e0) e0))]]] '[s])
+     :inputs-only (program [] '[x start start y])
+     :placed (ir/place (program [['e '[a] 'map (over 'n) '[x] [] '[u] '[(+ u u)]]
+                                 ['f '[b s] 'scan (fold :left '[c] [0.0]) '[a y] [] '[c u v] '[(raster.numeric/max c u) (- c v)]]]
+                                '[b a a]) 'a 'x)}))
 
 (def ^:private prime 65521)
 

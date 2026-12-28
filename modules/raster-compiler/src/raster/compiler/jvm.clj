@@ -184,16 +184,6 @@
       (do (check-dialect! :sequential form :loops)
           (assoc lowered :form (:form (pass/run sequential-route {:form form} {} nil)))))))
 
-(defn- declined-extent
-  "The decline of a program with a constant extent, or a number of elements of
-  one value, that is no index of a JVM array; else nil. Ask it of the program as
-  given: a rewrite can remove the equation and with it the failure."
-  [[_ {:keys [values]} body]]
-  (when-let [extent (->> (concat (map (fn [[_ _ _ [_ attrs]]] (:extent attrs)) body)
-                                 (map #(reduce *' (filter integer? (:shape %))) (vals values)))
-                         (some #(when (and (integer? %) (< Integer/MAX_VALUE %)) %)))]
-    {:declined :extent :extent extent}))
-
 (defn- compile-fused
   "The function of a fused program, or the decline of `loops/lower`. The
   definitions that its lowering read are questions of the basis."
@@ -226,7 +216,7 @@
   no JVM array has. The program names its operations, so this compiles the
   methods they have now."
   [program]
-  (or (declined-extent (ir/validate! program))
+  (or (ir/declined-extent (ir/validate! program))
       (compile-fused (fusion/fuse (simplify/simplify program)))))
 
 (defn- declining
@@ -245,7 +235,7 @@
         method (declining #(method-var f-var dtype))
         compile! (fn []
                    (let [{:keys [program guard! declined] :as staged} (stage method)]
-                     (if-let [refused (if declined staged (declined-extent program))]
+                     (if-let [refused (if declined staged (ir/declined-extent program))]
                        refused
                        (let [{fused :program :as fusion} (fusion/inspect (simplify/simplify program))
                              compiled (compile-fused fused)]

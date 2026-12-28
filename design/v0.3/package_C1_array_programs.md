@@ -115,7 +115,8 @@ retired from the root tree only when its workload passes on the new path.
 | Masked and indexed writes (`effect-map` with a conflict contract) | D1, with the finite-volume code that uses them |
 | Array regions under host `loop` and `if` (`structured_control_route`) | C1 slice 2 |
 | Map–map, map–reduce, write–read and scan fusion (`typed_soac_fusion`, `write_read_fuse`) | C1 slice 2 |
-| JVM SIMD (`par_simd`, `segop_simd`) | C1 slice 3 |
+| CPU-C (`cpu/codegen`, `cpu/aot`) for maps, folds and scans | Done: [native code for the CPU](compiler-passes.md#native-code-for-the-cpu) |
+| JVM SIMD (`par_simd`, `segop_simd`) | C1 slice 3, from the same schedule |
 | Contraction, matrix bodies, BLAS (`contract_route`, `contraction_schedule`, `matrix_body_plan`) | C1 slice 4 |
 | Loop lifting of scalar loops into array forms (`loop_lift`) | C1, after slice 2 |
 | Reverse AD of all of the above; train step | C3 |

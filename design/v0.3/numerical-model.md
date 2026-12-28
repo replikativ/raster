@@ -527,14 +527,23 @@ nothing contracted and subnormals kept. Two things are the target's own:
   needed, since each result is still one approximation of the exact value. A
   program that needs the numbers of the JVM on a device has no way to ask for
   them yet. Klara decided otherwise: its functions give the results of
-  `StrictMath` on every backend. Raster will need such a library before it can
-  follow.
+  `StrictMath` on every backend.
+
+  Raster has the first two of such a library. `exp` and `log` of a `float` in
+  [cpu.h](../../modules/raster-compiler/src/raster/compiler/backend/cpu.h) use only
+  operations that are the same on every target. They give the result of
+  `StrictMath`, rounded to `float`, for each of the 2^32 arguments, and so does
+  `Math` on the JVM of the test machine. Native code for the CPU uses them.
+  In a trial, a training step with them had the same bits on CUDA as on the CPU.
+  They compute in `double`, which made that step two to three times as slow for a
+  million elements and more on an RTX 3080 Ti, so CUDA keeps its own for now.
 * **The sign and the payload of a NaN.** That a result is a NaN is specified,
   and which NaN is not. An operation that reads the sign, such as `copysign`,
   may give either sign for one.
 
 A sum that is combined in blocks (`:reassociate`) also depends on the cut, the
-width of a group and the limit of groups. The cut is part of what a caller
+width of a group, the limit of groups and the least number of rounds in one
+(`schedule/default-cut`). The cut is part of what a caller
 chooses, never of what the device happens to be.
 
 ## 6. Transformations

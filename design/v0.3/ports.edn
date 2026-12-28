@@ -116,6 +116,9 @@
           {:owner :d1/kernel
            :sources [raster.compiler.backend.kernel]
            :tests [raster.compiler.passes.schedule-test]}
+          {:owner :d1/native
+           :sources [raster.compiler.backend.c raster.compiler.native]
+           :tests [raster.compiler.native-test]}
           {:owner :d1/workspace
            :sources [raster.compiler.passes.workspace]
            :tests [raster.compiler.passes.workspace-test]}

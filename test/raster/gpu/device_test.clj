@@ -8,7 +8,6 @@
             [raster.compiler.ir.carriers-test :as carriers]
             [raster.compiler.ir.ordered :as ir]
             [raster.compiler.ir.positions-test :as positions]
-            [raster.compiler.ir.scalar-op :as scalar-op]
             [raster.compiler.passes.fusion-test :as ft]
             [raster.compiler.passes.loops-test :as lt]
             [raster.compiler.passes.schedule :as schedule]
@@ -44,37 +43,10 @@
 (defn- load! [gpu p permission]
   (let [f (device/load gpu p {:permission permission})] (when-not (fn? f) (throw (ex-info "declined" f))) f))
 
-(defn- function-value
-  "The value of a mathematical function on the device."
-  [gpu]
-  (let [function (memoize
-                  (fn [op dtype n]
-                    (let [xs (mapv #(symbol (str "x" %)) (range n))
-                          value {:kind :tensor :dtype dtype :shape [] :effects #{} :representation {:kind :plain}}
-                          p (list 'soac-program {:inputs xs :effects #{} :values (zipmap (conj xs 'y) (repeat value))
-                                                 :equations '{e {:effects #{} :aliases {}}}}
-                                  [(list '= 'e '[y] (list 'scalar {:index 'i :extent 1} xs []
-                                                          (list 'lambda xs (list 'region [] [(apply list op xs)]))))]
-                                  '[y])]
-                      (load! gpu p nil))))
-        known (volatile! {})]
-    (fn [op dtype args]
-      ;; Zeros of either sign are equal, and are two arguments.
-      (let [k [op dtype (mapv lt/number-bits args)]]
-        (or (get @known k)
-            (get (vswap! known assoc k (apply (function op dtype (count args)) args)) k))))))
-
-(defn- algebra [gpu]
-  (let [value (function-value gpu)]
-    {:apply (fn [op args dtype] (if (scalar-op/library-call? op) (value op dtype args) (scalar-op/apply-op op dtype args)))}))
-
-(defn- returning
-  "The program with every row that is placed in an input among its outputs."
-  [[tag {:keys [destinations] :as facts} body outputs]]
-  (list tag facts body (vec (distinct (concat outputs (keys destinations))))))
+(defn- algebra [gpu] (st/library-algebra #(load! gpu % nil)))
 
 (defn- agrees! [gpu cut label p permission argument-lists]
-  (let [p (returning p) f (load! gpu p permission) s (:schedule (meta f)) algebra (algebra gpu)]
+  (let [p (st/returning p) f (load! gpu p permission) s (:schedule (meta f)) algebra (algebra gpu)]
     (doseq [args argument-lists]
       (is (= (lt/bits (schedule/interpret s args cut algebra)) (lt/bits (call gpu f p args)))
           (pr-str label permission args)))
@@ -90,25 +62,10 @@
                      (for [k [0 1 7 61] adversarial? [false true]] (lt/arguments p k adversarial?)))))))))
 
 (deftest what-the-random-programs-do-not-reach
-  (let [cut {:width 5 :limit 2}
-        one (fn [& outs] (program [['e (mapv #(symbol (str "a" %)) (range (count outs))) 'map (over 'n) '[x y] '[start] '[u v w] (vec outs)]]
-                                  (mapv #(symbol (str "a" %)) (range (count outs)))))
-        cases
-        {:operations (one '(raster.math/sqrt u) '(raster.numeric/min u v) '(raster.numeric/max u v) '(raster.numeric/abs u)
-                          '(raster.math/copysign u v) '(raster.math/floor u) '(raster.math/sin u) '(raster.math/pow u v))
-         ;; Every next carry is computed from the old ones.
-         :exchange (program [['e '[s t] 'reduce (fold :left '[a b] '[1.0 start]) '[x] [] '[a b u] '[b a]]] '[s t])
-         :exchange-scan (program [['e '[s t w] 'scan (fold :right '[a b] '[1.0 start]) '[x] [] '[a b u] '[(+ b u) a (- a b)]]] '[s t w])
-         :literals (one ##Inf ##-Inf ##NaN -0.0 '(- u ##Inf) '(* u 4.9e-324))
-         ;; The names of the pass and of the program are two sets.
-         :names (program [['e '[s] 'reduce (fold :left '[c] [0.0]) '[x] [] '[c e0] '[(raster.numeric/max c (+ (* e0 e0) e0))]]] '[s])
-         :inputs-only (program [] '[x start start y])
-         :placed (ir/place (program [['e '[a] 'map (over 'n) '[x] [] '[u] '[(+ u u)]]
-                                     ['f '[b s] 'scan (fold :left '[c] [0.0]) '[a y] [] '[c u v] '[(raster.numeric/max c u) (- c v)]]]
-                                    '[b a a]) 'a 'x)}]
+  (let [cut {:width 5 :limit 2}]
     (on-device cut
       (fn [gpu]
-        (doseq [[label p] cases permission [nil :reassociate]]
+        (doseq [[label p] st/special-programs permission [nil :reassociate]]
           (agrees! gpu cut label p permission
                    (for [k [0 1 4 23] adversarial? [false true]] (lt/arguments p k adversarial?))))))))
 
