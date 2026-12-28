@@ -25,7 +25,8 @@
      :primitive-fp-total  nonthrowing only after actual primitive FP operand completion;
                           never a purity, unboxing or generic source-call certificate
      :algebra  laws of the operation in exact arithmetic ({:associative :commutative}); never a
-               permission to reassociate floating-point arithmetic"
+               permission to reassociate floating-point arithmetic. :exact says that the
+               operation gives one of its operands, so its laws hold for every number"
   (:require [clojure.string :as str]
             [raster.compiler.core.op-descriptor :as operation]
             [raster.compiler.support.mangled :as mangled]))
@@ -156,9 +157,9 @@
            :typed-expansion :java-round :source-signatures {:float :int :double :long}}
    :neg   {:arity 1 :kind :fn :wasm (vt3 :f64.neg :f32.neg nil) :c {:prefix "-"} :wgsl {:prefix "-"}}
    ;; math — binary
-   :min {:arity 2 :kind :fn :wasm (vt3 :f64.min :f32.min nil) :c {:fn "fmin" :glsl "min"} :wgsl {:fn "min"}
+   :min {:arity 2 :kind :fn :algebra {:associative true :commutative true :exact true} :wasm (vt3 :f64.min :f32.min nil) :c {:fn "fmin" :glsl "min"} :wgsl {:fn "min"}
          :native-c (native-extremum :min)}
-   :max {:arity 2 :kind :fn :wasm (vt3 :f64.max :f32.max nil) :c {:fn "fmax" :glsl "max"} :wgsl {:fn "max"}
+   :max {:arity 2 :kind :fn :algebra {:associative true :commutative true :exact true} :wasm (vt3 :f64.max :f32.max nil) :c {:fn "fmax" :glsl "max"} :wgsl {:fn "max"}
          :native-c (native-extremum :max)}
    ;; transcendentals — wasm has no opcode; all lower to an inline polynomial
    ;; (:wasm :poly, see backend.wasm.transcendental): sin/cos/tan + exp via

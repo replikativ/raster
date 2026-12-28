@@ -1,7 +1,7 @@
 (ns paged-access-cases
   (:require [clojure.test :refer [deftest is run-tests]]
             [paged-access :as access]
-            [d2.owner :as mem]))
+            [raster.runtime.owner :as mem]))
 
 (def geometry {:batch 1 :rows 1 :page-size 4 :pages-per-sequence 4 :physical-pages 6
                :slabs {:keys [0 8] :values [0 12]}})

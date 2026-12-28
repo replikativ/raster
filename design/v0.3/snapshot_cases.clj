@@ -7,7 +7,7 @@
   the routes, and one more decode step against the FP64 reference."
   (:require [clojure.set :as set]
             [clojure.test :refer [deftest is run-tests testing]]
-            [d2.owner :as mem]
+            [raster.runtime.owner :as mem]
             [host-transfer :as ht]
             [paged-access :as access]
             [kv-snapshot :as kv]

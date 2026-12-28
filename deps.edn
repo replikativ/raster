@@ -9,7 +9,7 @@
         org.replikativ/pattern {:mvn/version "1.0.452"}
         org.replikativ/beichte {:mvn/version "0.2.13"}}
  :aliases
- {:test {:extra-paths ["test" "modules/raster-core/test"]
+ {:test {:extra-paths ["test" "modules/raster-core/test" "modules/raster-compiler/test" "verified"]
          :extra-deps {io.github.cognitect-labs/test-runner
                       {:git/tag "v0.5.1" :git/sha "dfb30dd"}
                       ;; Pure-JVM WebAssembly runtime — validates + executes the

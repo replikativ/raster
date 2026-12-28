@@ -2,7 +2,7 @@
   "Shared inputs and delayed device pullbacks. Only the executor owns the OpenCL buffers."
   (:require [joint-storage :as storage] [joint-plan :as jp] [joint-ordered :as ordered]
             [joint-runner :as runner] [checked-ad :as ad]
-            [raster.gpu.ocl-runtime :as ocl] [d2.owner :as memory]))
+            [raster.gpu.ocl-runtime :as ocl] [raster.runtime.owner :as memory]))
 
 (defn- invoke! [owner reads writes f]
   (let [tokens (try

@@ -5,7 +5,7 @@
   only movement. Between repetitions the route's leases are released
   without poisoning, since the next restore overwrites the same pages."
   (:require [command-device :as dev]
-            [d2.owner :as mem]
+            [raster.runtime.owner :as mem]
             [host-transfer :as ht]
             [kv-snapshot :as kv]
             [paged-device :as pd]

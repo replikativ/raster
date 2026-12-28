@@ -72,9 +72,10 @@
 
 (defn law
   "Whether law k (:associative or :commutative) holds for op in exact
-  arithmetic. Permission to use it on floating point is the caller's."
+  arithmetic. Permission to use it on floating point is the caller's, unless
+  the operation is :exact: then its laws hold for every number."
   [op k]
-  {:pre [(#{:associative :commutative} k)]}
+  {:pre [(#{:associative :commutative :exact} k)]}
   (boolean (when-let [{:keys [key]} (operation op)]
              (get-in (intrinsics/descriptor key) [:algebra k]))))
 

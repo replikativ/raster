@@ -18,6 +18,7 @@ archive	raster.vk.pipeline	349				application code
 archive	raster.abm.firms.differentiable	347				application code
 archive	raster.vk.frame	314				application code
 archive	raster.vk.compute	261				application code
+gpu	raster.gpu.device	256	0	0	0	new in 0.3: arrays on a device and calls of ordered programs (D2)
 archive	raster.vk.mem	255				application code
 archive	raster.render.shader	246				application code
 archive	raster.vk.window	240				application code
@@ -61,6 +62,7 @@ archive	raster.render	84				application code
 archive	raster.ode.amr-cycle-lowering	67				parked scope (distributed/AMR/web/vulkan)
 archive	raster.gpu.structured-loop	63	0	703	35	no source referrer; ≤2 test files
 archive	raster.gpu	57	0	0	0	no source referrer; ≤2 test files
+gpu	raster.gpu.cuda-provider	49	1	0	0	new in 0.3: the operations of one CUDA device for raster.gpu.device (D2)
 archive	raster.compiler.passes.scalar.hoist	38	0	404	0	no source referrer; ≤2 test files
 archive	raster.ode.multilevel	28				parked scope (distributed/AMR/web/vulkan)
 archive	raster.abm	14				application code

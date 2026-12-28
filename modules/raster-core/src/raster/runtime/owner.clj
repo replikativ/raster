@@ -1,5 +1,7 @@
-(ns d2.owner
-  "Experimental interval owner. No native calls or callbacks inside transitions.
+(ns raster.runtime.owner
+  "Who may read or write which bytes of which root, now. A root is a buffer on
+  a device or a stretch of memory outside the heap; the owner knows its name and
+  capacity, never its address. No native calls or callbacks inside transitions.
   Handles and operation tokens are local capabilities of type Token. Nil
   means refused, including for malformed input.
 
@@ -9,7 +11,8 @@
   at s has offset k + p - s. Versions are positional, so a copy of part of
   a write keeps the identity of each byte. Copies carry versions to their
   destination. See
-  external-memory.md and the b0.resident oracle.")
+  design/v0.3/resident-model.md and external-memory.md, and the oracle
+  b0.resident in verified/.")
 
 (deftype Token [])
 
@@ -177,13 +180,22 @@
         (let [t (get r :lease) span (parse-span (get r :span))]
           (when (and (token? t) span) {:lease t :span span}))))
 
-(defn- write-request [w]
+(defn- place-request
+  "[id span], or [id span k] for a copy of the k-th read."
+  [w]
   (when (vector? w)
     (let [n (count w)]
       (when (#{2 3} n)
         (let [id (nth w 0) span (parse-span (nth w 1)) k (when (= 3 n) (index (nth w 2)))]
           (when (and span (or (= 2 n) (and k (<= 0 k))))
             (if k [id span k] [id span])))))))
+
+(defn- write-request
+  "A place, or {:update t} for the span of the lease t, which the write uses up."
+  [w]
+  (if (plain-map? w)
+    (let [t (get w :update)] (when (and (= 1 (count w)) (token? t)) {:update t}))
+    (place-request w)))
 
 (defn- view-request [v]
   (when (vector? v)
@@ -209,7 +221,7 @@
         ws (ordered write-request writes)
         placement (when (plain-map? expected)
                     (let [er (ordered view-request (get expected :reads))
-                          ew (ordered write-request (get expected :writes))
+                          ew (ordered place-request (get expected :writes))
                           roots (roots-request (get expected :roots))]
                       (when (and er ew roots)
                         {:reads er :writes ew :roots roots})))]
@@ -234,6 +246,11 @@
                  (if-let [[id span] (first vs)]
                    (when-let [[s t] (retain s id span)] (recur s (next vs) (conj out t)))
                    [s out]))))))
+
+(defn holds?
+  "Whether the lease is held, so that its holder may read its bytes."
+  [o lease]
+  (contains? (:leases @o) lease))
 
 (defn fork! [o lease]
   (when (token? lease)
@@ -295,11 +312,22 @@
                        (= [generation size] (get-in expected [:roots id]))))
                    (concat views writes)))))
 
-(defn- reserve
-  [s {:keys [reads writes expected]} extra]
+(defn- use-up
+  "The state without the leases that the writes update, those writes as places,
+  and the leases with their views. Nil if one of them is stale."
+  [s writes]
+  (reduce (fn [[s places used] {t :update :as w}]
+            (if-not t
+              [s (conj places w) used]
+              (if-let [[id span :as view] (get-in s [:leases t])]
+                [(-> s (update :leases dissoc t) (drop-use id t)) (conj places [id span]) (assoc used t view)]
+                (reduced nil))))
+          [s [] {}] writes))
+
+(defn- reserve-places
+  [s views {:keys [writes expected]} extra]
   ;; Views are resolved once per attempt; placement and admission share them.
-  (let [views (mapv #(read-view s %) reads)
-        requests (into (mapv #(vector :read %) views) (map #(vector :write %) writes))
+  (let [requests (into (mapv #(vector :read %) views) (map #(vector :write %) writes))
         source (fn [k] (get views k))]
     (when (and (seq requests) (every? some? views) (matches? s views writes expected)
                (every? (fn [[_ span k :as w]]
@@ -322,9 +350,17 @@
             [(assoc-in state [:ops op] (merge {:phase :reserved :accesses accesses :copies copies} extra))
              op]))))))
 
+(defn- reserve [s {:keys [reads writes] :as req} extra]
+  (let [views (mapv #(read-view s %) reads)]
+    (when-let [[s places used] (use-up s writes)]
+      (reserve-places s views (assoc req :writes places) (cond-> extra (seq used) (assoc :used used))))))
+
 (defn reserve!
   "Optional fixed placement is checked in the same transaction as admission.
-  A write [id span k] copies the k-th read and inherits its versions."
+  A write [id span k] copies the k-th read and inherits its versions. A write
+  {:update t} replaces what the lease t holds, and may read it first: an update
+  in place. It uses the lease up. Any other lease or read of those bytes
+  refuses it. If the operation is rejected the lease is back."
   ([o reads writes] (reserve! o reads writes nil))
   ([o reads writes expected]
    (when-let [req (request reads writes expected)]
@@ -364,6 +400,15 @@
              [written outputs])))))
    [(update s :ops dissoc op) []] accesses))
 
+(defn- give-back
+  "The state with the leases that a rejected operation had used up."
+  [s used]
+  (reduce-kv (fn [s t [id span]]
+               (let [{:keys [generation serial]} (get-in s [:memory id])]
+                 (-> s (assoc-in [:leases t] [id span])
+                     (add-use id t {:mode :lease :span span :stamp [id generation serial]}))))
+             s used))
+
 (defn- reads-done [s op {:keys [phase accesses persist]}]
   (let [read? (fn [[id t]] (= :read (get-in s [:memory id :uses t :mode])))
         reads (filter read? accesses)
@@ -382,13 +427,14 @@
   (when (and (token? op) (keyword? event))
    (commit! o
     (fn [s]
-      (when-let [{:keys [phase accesses copies persist] :as entry} (get-in s [:ops op])]
+      (when-let [{:keys [phase accesses copies persist used] :as entry} (get-in s [:ops op])]
         (case event
           :submit (when (= phase :reserved) [(assoc-in s [:ops op :phase] :pending) true])
           :uncertain (when (#{:reserved :pending} phase)
                        [(assoc-in s [:ops op :phase] :unknown) true])
           :reads-done (reads-done s op entry)
-          :reject (when (= phase :reserved) (finish s op accesses copies persist event))
+          :reject (when (= phase :reserved)
+                    (update (finish s op accesses copies persist event) 0 give-back used))
           (:complete :publish :failed) (when (#{:pending :unknown} phase)
                                          (finish s op accesses copies persist event))
           nil))))))

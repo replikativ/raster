@@ -3,7 +3,7 @@
   (:require [clojure.string :as str]
             [command-plan :as plan]
             [command-device :as dev]
-            [d2.owner :as mem]
+            [raster.runtime.owner :as mem]
             [kv-plan :as kv :refer [checked]]))
 
 (defn- source [target name arity size body]

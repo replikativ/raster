@@ -241,7 +241,7 @@ From the root on JDK 25, in fresh processes, run
 
 ```sh
 clojure -J-Xmx1g -Sdeps '{:paths ["verified"]}' -M -m b0.region-check
-clojure -J-Xmx1g -Sdeps '{:paths ["verified" "design/v0.3"]}' -M -m d2.owner-test
+clojure -J-Xmx1g -Sdeps '{:paths ["verified" "modules/raster-core/src" "modules/raster-core/test"]}' -M -m raster.runtime.owner-test
 clojure -J-Xss16m -J-Xmx2g -Sdeps '{:paths ["verified"] :deps {org.replikativ/ansatz {:mvn/version "0.2.686"}}}' -M verified/region_proofs.clj
 clojure -Srepro -J-Xmx1500m -J--add-modules=jdk.incubator.vector -M design/v0.3/resource_audit.clj
 ```
@@ -255,7 +255,7 @@ are expected to pass.
   one to four bytes. Compare admission with agreement of every serial
   order against immutable reads on a distinguishing input. This tests a
   finite fragment. It is not completeness for equivalent numerical functions.
-* [Interval owner differential](d2/owner_test.clj) checks seven split
+* [Interval owner differential](../../modules/raster-core/test/raster/runtime/owner_test.clj) checks seven split
   points and five event histories each. The projection compares stamps,
   leases, active ranges and retirement using the existing D2 owner.
 * [Ansatz](../../verified/region_proofs.clj) checks width conservation

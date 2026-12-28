@@ -535,9 +535,9 @@ source release with four transfer event chains (17 histories). The source
 is reusable exactly when its lease is released and its read is over. The
 destination is free exactly after terminal evidence.
 
-[d2/owner.clj](d2/owner.clj) stores positional content versions as runs
+[The owner](../../modules/raster-core/src/raster/runtime/owner.clj) stores positional content versions as runs
 with an offset. It rebases a run when splitting it and coalesces a run that
-continues its predecessor. [The differential suite](d2/owner_test.clj)
+continues its predecessor. [The differential suite](../../modules/raster-core/test/raster/runtime/owner_test.clj)
 compares per-byte versions, durable versions, origin, generations and uses
 against the oracle, and checks the admission indices against the uses. It runs 24 seeded traces of 600 actions over owned,
 persistent and sealed roots with copies, early retirement, persistence,
@@ -548,7 +548,7 @@ early retirement dropping writes and missing coalescing of continuing runs.
 
 ```sh
 clojure -Sdeps '{:paths ["verified"]}' -M -m b0.resident-check
-clojure -J-Xmx1g -Sdeps '{:paths ["verified" "design/v0.3"]}' -M -m d2.owner-test
+clojure -J-Xmx1g -Sdeps '{:paths ["verified" "modules/raster-core/src" "modules/raster-core/test"]}' -M -m raster.runtime.owner-test
 ```
 
 ## Not yet established

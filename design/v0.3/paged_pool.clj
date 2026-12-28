@@ -2,7 +2,7 @@
   "Application stand-in for pretrained-rstr's page pool. It owns page choice,
   copy-on-write, prospective routes, commit and rollback. Raster only checks
   the access set and completion. Single caller."
-  (:require [d2.owner :as mem]
+  (:require [raster.runtime.owner :as mem]
             [paged-access :as access]
             [paged-device :as pd]))
 

@@ -1,8 +1,9 @@
-(ns d2.owner-test
+(ns raster.runtime.owner-test
+  "The interval owner against the byte oracle of verified/b0."
   (:require [clojure.test :refer [deftest is run-tests]]
             [b0.resident :as ref]
             [b0.region :as region]
-            [d2.owner :as o])
+            [raster.runtime.owner :as o])
   (:import [java.util Random]
            [java.util.concurrent CountDownLatch]))
 
@@ -80,7 +81,10 @@
                                            (if (zero? (.nextInt rng 5)) 1 0))
                                       lo (.nextInt rng (- 13 (min 12 w)))]
                                   [wid [lo (+ lo w)] k])
-                                [wid ws]))))
+                                (if (and h (zero? (.nextInt rng 3)))
+                                  {:update (if (zero? (.nextInt rng 3)) (pick (vec (keys handles))) h)}
+                                  [wid ws])))))
+              as-write (fn [w f] (if (map? w) (update w :update f) w))
               as-read (fn [[t sub] f] (if sub {:lease (f t) :span sub} (f t)))
               [expected actual]
               (case action
@@ -90,7 +94,7 @@
                 :fork [(ref/fork model h) (o/fork! owner (handles h))]
                 :release [(ref/release model h) (o/release! owner (handles h))]
                 (:write :read) [(ref/reserve model (mapv #(as-read % identity) reads) writes)
-                                (o/reserve! owner (mapv #(as-read % handles) reads) writes)]
+                                (o/reserve! owner (mapv #(as-read % handles) reads) (mapv #(as-write % handles) writes))]
                 :signal [(if (= :publish event) (ref/publish model op) (ref/signal model op event))
                          (o/signal! owner (ops op) event)])]
           (when-not (= (some? expected) (some? actual))
@@ -107,6 +111,42 @@
                          (#{:read :write} action) (assoc ops (second expected) actual)
                          (and (= action :signal) (not (get-in new [:ops op]))) (dissoc ops op)
                          :else ops))))))))
+
+(deftest update-in-place
+  (let [o (o/owner {:x 8})
+        run (fn [op event] (and (o/signal! o op :submit) (o/signal! o op event)))
+        [x] (run (o/reserve! o [] [[:x [0 8]]]) :publish)
+        other (o/fork! o x)]
+    (is (nil? (o/reserve! o [] [{:update x}])) "another lease of the bytes")
+    (is (nil? (o/reserve! o [x] [{:update other}])) "a read of the bytes in the same operation")
+    (is (o/release! o other))
+    (is (nil? (o/reserve! o [] [{:update x} {:update x}])))
+    (let [before @o op (o/reserve! o [] [{:update x}])]
+      (is op)
+      (is (nil? (o/release! o x)) "the operation has used it up")
+      (is (nil? (o/reserve! o [] [[:x [0 1]]])))
+      (is (o/signal! o op :reject))
+      (is (= (:leases before) (:leases @o)) "a rejected operation gives it back"))
+    (let [version (o/versions o :x [0 8])
+          [y] (run (o/reserve! o [] [{:update x}]) :publish)]
+      (is y)
+      (is (not= version (o/versions o :x [0 8])))
+      (is (nil? (o/reserve! o [x] [])))
+      (is (run (o/reserve! o [] [{:update y}]) :failed))
+      (is (nil? (o/retain! o :x [0 8])) "a failed update leaves nothing")
+      (is (o/close! o :x)))))
+
+;; The handles of the oracle are plain data, so a caller could change one.
+(deftest the-oracle-keeps-its-own-handle
+  (let [[s op] (ref/reserve (ref/executor {:x 2 :y 2}) [] [[:x [0 2]]])
+        [s [x]] (ref/publish (ref/signal s op :submit) op)
+        [root generation serial] x
+        array (object-array root)
+        [s op] (ref/reserve s [] [{:update [(vec array) generation serial]}])
+        _ (aset array 1 :y)
+        s (ref/signal s op :reject)]
+    (is (ref/held s x))
+    (is (nil? (ref/reserve s [] [[:x [0 2]]])))))
 
 (deftest byte-refinement
   (doseq [seed (range 12)] (trace seed 500)))
@@ -700,6 +740,6 @@
       (is (= before (o/versions o :b [0 4]))))))
 
 (defn -main []
-  (let [{:keys [fail error]} (run-tests 'd2.owner-test)]
+  (let [{:keys [fail error]} (run-tests 'raster.runtime.owner-test)]
     (shutdown-agents)
     (System/exit (+ fail error))))

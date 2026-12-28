@@ -1,7 +1,7 @@
 (ns command-device
   "Checked full-buffer realization shared by the resident device experiments."
   (:require [command-plan :as plan]
-            [d2.owner :as memory]
+            [raster.runtime.owner :as memory]
             [raster.compiler.ir.kernel-abi :as abi]
             [raster.compiler.ir.kernel-artifact :as artifact]
             [raster.compiler.ir.kernel-call :as call]

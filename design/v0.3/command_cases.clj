@@ -2,7 +2,7 @@
   (:require [clojure.test :refer [deftest is run-tests]]
             [command-plan :as plan]
             [training-cpu :as cpu]
-            [d2.owner :as memory]))
+            [raster.runtime.owner :as memory]))
 
 ;; Scalar stand-ins for two layers' K/V projections. A single arena holds
 ;; an immutable prefill and two private append regions.

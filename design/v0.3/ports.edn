@@ -57,6 +57,9 @@
            raster.compiler.core.literals-test raster.compiler.core.literals-generator-test
            raster.compiler.core.typed-carries-test raster.compiler.core.frontend-test
            raster.compiler.core.ftm-test]}
+  {:owner :d2/owner
+   :sources [raster.runtime.owner]
+   :tests [raster.runtime.owner-test]}
   {:owner :b2/checked-importer
    :sources [raster.compiler.core.checked]
    :tests [raster.compiler.core.checked-test raster.compiler.core.checked-jvm raster.compiler.core.checked-jvm-test
@@ -107,6 +110,15 @@
           {:owner :c1/simplify
            :sources [raster.compiler.passes.simplify]
            :tests [raster.compiler.passes.simplify-test raster.compiler.passes.differential-test]}
+          {:owner :d1/schedule
+           :sources [raster.compiler.passes.schedule]
+           :tests [raster.compiler.passes.schedule-test]}
+          {:owner :d1/kernel
+           :sources [raster.compiler.backend.kernel]
+           :tests [raster.compiler.passes.schedule-test]}
+          {:owner :d1/workspace
+           :sources [raster.compiler.passes.workspace]
+           :tests [raster.compiler.passes.workspace-test]}
           {:owner :c1/checkpoint
            :sources [raster.compiler.passes.checkpoint]
            :tests [raster.compiler.passes.checkpoint-test]}

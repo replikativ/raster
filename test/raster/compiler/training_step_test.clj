@@ -24,7 +24,7 @@
     (is (nil? declined) (pr-str (dissoc result :guard!)))
     program))
 
-(defn- gradient [dtype]
+(defn gradient [dtype]
   (let [d (reverse/vjp (staged #'loss dtype) {:wrt '[a0]})]
     (compose/fix d (peek (:inputs (second d))) 1.0)))
 
@@ -51,7 +51,7 @@
         relative (* u (+ k (* 2 range) 24))]
     (* relative (+ (reduce + (map abs t)) (abs value)))))
 
-(def ^:private cases
+(def cases
   (let [r (java.util.Random. 7)
         xs (fn [k spread] (vec (repeatedly k #(* spread (- (.nextDouble r) 0.5)))))
         one-hot (fn [k j] (assoc (vec (repeat k 0.0)) j 1.0))]
@@ -59,20 +59,24 @@
      ;; Equal greatest elements, targets that are no distribution, none at all.
      [[1.0 1.0 -1.0] [0.25 0.5 0.0]] [(xs 17 8.0) (mapv abs (xs 17 1.0))] [[1.0 2.0] [0.0 0.0]]]))
 
+(defn within?
+  "Whether the loss and the gradient found for x and t are those of the closed
+  form up to `bound`. x and t are the numbers that the program got."
+  [dtype x t value found]
+  (let [[x t] (mapv (partial mapv double) [x t])
+        {:keys [loss dx]} (reference x t)
+        limit (bound (Math/pow 2 ({:float -24 :double -53} dtype)) x t loss)]
+    (every? true? (map #(<= (abs (- (double %1) %2)) limit) (cons value found) (cons loss dx)))))
+
 (deftest a-step-equals-the-closed-form
-  (doseq [[dtype u number array] [[:float (Math/pow 2 -24) unchecked-float float-array]
-                                  [:double (Math/pow 2 -53) double double-array]]
+  (doseq [[dtype number array] [[:float unchecked-float float-array] [:double double double-array]]
           :let [f (jvm/compile-program (step dtype)) g (jvm/compile-program (gradient dtype)) rate (number 0.125)]
           [x t] cases
-          ;; The reference starts from the numbers that the program gets.
-          :let [[x t] (mapv (partial mapv (comp double number)) [x t])
-                {:keys [loss dx]} (reference x t)
-                limit (bound u x t loss)
+          :let [[x t] (mapv (partial mapv number) [x t])
                 xs (array x)
                 [value found] (g xs (array t))
                 [stepped updated] (f xs (array t) rate)]]
-    (is (<= (abs (- (double value) loss)) limit) (pr-str dtype x t value loss))
-    (doseq [[a b] (map vector found dx)] (is (<= (abs (- (double a) b)) limit) (pr-str dtype x t a b limit)))
+    (is (within? dtype x t value found) (pr-str dtype x t value (vec found)))
     ;; The step takes that gradient, in the array of x.
     (is (= value stepped))
     (is (identical? xs updated))

@@ -5,7 +5,7 @@
             [contraction-fixtures :as fixture]
             [command-plan :as plan]
             [training-plan :as training]
-            [d2.owner :as memory]
+            [raster.runtime.owner :as memory]
             [command-device :refer [spec stage entry with-all layout with-replays
                                     span invoke! upload! release!]]))
 

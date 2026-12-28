@@ -6,7 +6,7 @@
   (:require [clojure.string :as str]
             [command-plan :as plan]
             [command-device :as dev]
-            [d2.owner :as mem]
+            [raster.runtime.owner :as mem]
             [paged-access :as access]
             [raster.compiler.ir.kernel-abi :as abi]
             [raster.compiler.ir.kernel-artifact :as artifact]

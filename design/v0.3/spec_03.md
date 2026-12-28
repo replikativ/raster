@@ -306,8 +306,8 @@ adds executable traces and four arithmetic lemmas with explicit assumptions.
 | C | [C1a Consolidation](package_C1a_consolidation.md) | one [typed program](typed-program.md), order-independent aliasing, preserved failures, one train step end to end. C1 slices 3–4, C3 and D wait for it | Opus / Sol |
 | C | C2 JVM/CPU AOT entry | `compile-aot` without gpu on the classpath | Opus / Sol |
 | C | [C3 Reverse AD](package_C3_reverse_ad.md) | ported onto C1; R7 | Opus / Sol |
-| D | D1 `raster-gpu` IR + emit | V5–V8, C-family emitters | Sol / Opus |
-| D | D2 Executor | §5.2 written fresh against one driver (CUDA here), then a second device API | Sol / Opus |
+| D | D1 `raster-gpu` IR + emit | V5–V8, C-family emitters. Started: [device schedules](compiler-passes.md#device-schedules) for map, reduce and scan, CUDA only | Sol / Opus |
+| D | D2 Executor | §5.2 written fresh against one driver (CUDA here), then a second device API. Started: `raster.gpu.device`, one device, calls that wait | Sol / Opus |
 | D | D3 `raster-state` | snapshot/restore and paged-KV on the executor | Sol / Opus |
 | D | D4 Decoder cut-over | `pretrained-rstr` on `Compiled`; remaining declines listed | Fable / both |
 | D | D5 `raster-dl` | ported; GPU rows of G1 | Sol / Opus |
@@ -558,7 +558,7 @@ The input contract:
   identities are immutable values, and caller collections realize without
   throwing. An exception raised while realizing one propagates before any
   state changes. The [oracle](../../verified/b0/resident.clj)
-and [D2 owner](d2/owner.clj) implement the same rule.
+and [D2 owner](../../modules/raster-core/src/raster/runtime/owner.clj) implement the same rule.
 
 ### Fixed: versions are positional
 
@@ -582,7 +582,7 @@ fail without them.
 
 | Experiment | Responsibility | Destination |
 |---|---|---|
-| [d2/owner](d2/owner.clj) | Versions, leases, admission, completion, durability, sealing, recovery, atomically across allocations | Runtime ownership, free of GPU libraries (open question 1) |
+| [raster.runtime.owner](../../modules/raster-core/src/raster/runtime/owner.clj) | Versions, leases, admission, completion, durability, sealing, recovery, atomically across allocations | Done 2026-12-27: `raster-core`, which requires nothing for it and does not load it |
 | [b0.resident](../../verified/b0/resident.clj) | Finite byte oracle | Verification only, never on a production classpath |
 | [command_plan](command_plan.clj) | Dependencies, pool effects, placement checks | Portable planner (open question 2) |
 | [command_device](command_device.clj) | Binding commands to roots, invoking through the owner | Executor, §5.2 |

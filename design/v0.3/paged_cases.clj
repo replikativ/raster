@@ -3,7 +3,7 @@
   attention against a full-history FP64 softmax and every pool byte against
   the contents implied by the routes. Unrouted rows must remain NaN."
   (:require [clojure.test :refer [deftest is run-tests]]
-            [d2.owner :as mem]
+            [raster.runtime.owner :as mem]
             [paged-device :as pd]
             [paged-fixture :as fx]
             [paged-pool :as pool]))

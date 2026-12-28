@@ -1,7 +1,7 @@
 (ns kv-cases
   (:require [clojure.test :refer [deftest is run-tests]]
             [kv-device :as cache]
-            [d2.owner :as mem]))
+            [raster.runtime.owner :as mem]))
 
 (def layers 2)
 (def d 5)

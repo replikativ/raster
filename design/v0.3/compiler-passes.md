@@ -325,6 +325,114 @@ Materialize that output before the first state write. Only shifts whose
 source is a slice of a packed fold qualify as views, which also prevents
 recursive duplication of shared shifts during source generation.
 
+### Device schedules
+
+[`schedule`](../../modules/raster-compiler/src/raster/compiler/passes/schedule.clj)
+turns a fused program into launches: data that says what each one reads and
+writes, over how many elements, with its arithmetic still as regions. It knows
+no target. [`kernel/module`](../../modules/raster-compiler/src/raster/compiler/backend/kernel.clj)
+writes the source text of the launches in one C dialect, CUDA so far. Both are
+pure JVM code in `raster-compiler` (spec, 13).
+
+A `map` is one launch of independent work-items. A fold is parallel when its
+steps compose. The pass evaluates the region over names and finds, for each
+carry x, one of four forms, where p, k, a and v read no carry:
+
+| Step | One or more steps together |
+|---|---|
+| `(op x a)` | `(op a b)` |
+| `p ? (op x a) : x` | which steps took part, and their `a` combined |
+| `k ? x : v` | whether x is still there, and the last v |
+| `k ? (op x a) : v` | the same, with what was combined since the last v |
+
+A fold is then two launches: blocks reduced side by side, and one work-item that
+combines the blocks in order, from the initial value. A group goes over its
+block in rounds of one element per work-item, so that a round reads
+neighbouring elements. When every step commutes, each work-item instead keeps
+the sum of its own elements and the group combines once. When a row reads a
+carry, a third launch computes all rows of the equation from the start of each
+block. Otherwise the first launch writes them. The same four forms serve sums, a masked sum,
+segmented scans and the backward pass of `max`, whose carry is "nothing greater
+came since".
+
+An operation that rounds gives other numbers when its steps are combined, so
+it needs the permission `:reassociate`. `min`, `max` and the choice between
+values do not: the registry marks them `:exact`. A fold without permission
+(`:order`) and one whose steps do not compose (`:carry-dependence`) runs as it is
+written on one work-item, and `:decisions` says which it was. That is correct
+and slow. Two known cases that are refused and need not be: `x - a`, which is
+`x + (-a)`, and a fold that shares its equation with one that does not compose,
+since fusion chose the equation for the CPU.
+
+With permission the result depends on the number of elements, on the width of a
+group and the limit of groups, and on the mathematical functions of the target
+(numerical model, 5). It does not depend on timing. `schedule/interpret` computes
+it on the JVM. Checks:
+
+* Without permission the schedule equals the ordered interpreter bit for bit, on
+  random programs. With it, both compute in a field, where every order gives
+  one result (`schedule-test`).
+* The CUDA kernels equal `schedule/interpret` bit for bit, with special values
+  and with `float` and `double` in one program. The sign of a NaN is excepted,
+  and so is what `copysign` makes of it. The interpreter takes the values
+  of mathematical functions from the device (`raster.gpu.device-test`, which
+  needs a device).
+* The training step of softmax and cross-entropy equals the closed form within
+  the bound that the CPU has to keep.
+
+[`workspace/plan`](../../modules/raster-compiler/src/raster/compiler/passes/workspace.clj)
+then places the temporaries of one call in one buffer, for given sizes. Two
+values share bytes when no launch needs both. `verify!` replays a plan without
+regard to how it was found: a launch is left out only if it writes nothing, and
+each launch, like the caller after the last one, reads what an input holds or
+what the last writer of these bytes put there.
+
+[`raster.gpu.device`](../../src/raster/gpu/device.clj) runs the result:
+
+```clojure
+(with-open [gpu (device/open)]
+  (let [step (device/load gpu program {:permission :reassociate})
+        x (device/put gpu xs) t (device/put gpu ts)
+        [loss x] (step x t 0.1)]
+    (device/fetch x)))
+```
+
+An array on the device is a value. A program that writes an input in place uses
+the array up and gives the new one, and the old handle is refused from then on
+(`:released`). A call is also refused for arrays of unequal length (`:size`), one
+array for two inputs of which one is written (`:alias`), and an input to be
+written whose bytes another handle holds as well (`:in-use`). A refused call
+changes nothing. A program that writes an input and does not return it is
+declined when it is loaded (`:not-returned`), because the caller would lose the
+array.
+
+A device does one operation at a time, and the other threads wait. That covers
+an operation from its admission to its clean-up, so closing the device or giving
+an array up waits for a running call. When a launch or an upload fails, nobody knows
+what still runs. Its buffers then stay reserved until the device is closed. After
+the launches are done, a failure (of the copy of a number to the host) is
+final: the call throws, its buffers are free again and an array that it wrote in
+place is gone. The device test checks these orders on a provider that computes
+nothing.
+
+One step in `float` on an RTX 3080 Ti, in microseconds, least of 20 rounds with
+the loss copied to the host. The device was shared with another process, so take
+the numbers as rough. 0.2 has no CUDA runtime for this program ("use :opencl"),
+so it ran in its `:equation-first` mode through OpenCL, without returning the loss.
+
+| Elements | 0.3, CUDA | 0.2, OpenCL |
+|---:|---:|---:|
+| 1,000 | 202 | 168 |
+| 100,000 | 336 | 156 |
+| 1,000,000 | 444 | 169 |
+| 10,000,000 | 2,140 | 1,116 |
+
+0.3 is slower here. It has 14 launches and 0.2 has 11. Two of the 14 are scans
+that come from differentiating through the `max` of softmax as the source has it.
+They need about 0.6 of the 2.1 ms at the greatest size. Known steps, by expected gain: a derivative
+of `max` that records where the greatest element is, in place of two scans; the
+blocks combined as a tree; and one-element launches joined to the launch before.
+
 ### Bounded checkpoint replay
 
 The [checkpoint planner](../../modules/raster-compiler/src/raster/compiler/passes/checkpoint.clj)

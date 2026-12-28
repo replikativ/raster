@@ -3,7 +3,8 @@
    this leaf marshals native calls and brackets the calling thread's context stack."
   (:require [raster.gpu.resource-cleanup :as cleanup])
   (:import [java.lang.foreign Arena FunctionDescriptor Linker Linker$Option
-            MemoryLayout MemorySegment SymbolLookup ValueLayout]))
+            MemoryLayout MemorySegment SymbolLookup ValueLayout]
+           [java.lang.invoke MethodHandleProxies MethodType]))
 
 (def I32 ValueLayout/JAVA_INT)
 (def I64 ValueLayout/JAVA_LONG)
@@ -19,18 +20,30 @@
         (throw (ex-info "CUDA driver is unavailable" {:reason :cuda-driver-unavailable})))))
 (def ^:private handles (atom {}))
 
+(definterface NativeCall (^Object invoke [^"[Ljava.lang.Object;" arguments]))
+
+(defn- native-call
+  "A driver function as an object with one method, called without looking at the
+   types of the arguments again as `invokeWithArguments` does."
+  ^raster.gpu.cuda_driver.NativeCall [symbol layouts]
+  (let [found (.find ^SymbolLookup @library symbol) n (count layouts)]
+    (when-not (.isPresent found)
+      (throw (ex-info "CUDA driver symbol is unavailable"
+                      {:reason :cuda-driver-symbol-unavailable :symbol symbol})))
+    (MethodHandleProxies/asInterfaceInstance
+     raster.gpu.cuda_driver.NativeCall
+     (-> (.downcallHandle (Linker/nativeLinker) ^MemorySegment (.get found)
+                          (FunctionDescriptor/of I32 (into-array MemoryLayout layouts))
+                          (into-array Linker$Option []))
+         (.asType (MethodType/genericMethodType n))
+         (.asSpreader (class (object-array 0)) n)))))
+
 (defn- raw! [symbol layouts arguments]
   (let [key [symbol layouts]
-        ^java.lang.invoke.MethodHandle handle (or (get @handles key)
-                   (let [found (.find @library symbol)]
-                     (when-not (.isPresent found)
-                       (throw (ex-info "CUDA driver symbol is unavailable"
-                                       {:reason :cuda-driver-symbol-unavailable :symbol symbol})))
-                     (let [h (.downcallHandle (Linker/nativeLinker) (.get found)
-                                             (FunctionDescriptor/of I32 (into-array MemoryLayout layouts))
-                                             (into-array Linker$Option []))]
-                       (swap! handles assoc key h) h)))
-        result (int (.invokeWithArguments handle ^objects (into-array Object arguments)))]
+        ^raster.gpu.cuda_driver.NativeCall call
+        (or (get @handles key)
+            (let [call (native-call symbol layouts)] (swap! handles assoc key call) call))
+        result (int (.invoke call (object-array arguments)))]
     (when-not (zero? result)
       (throw (ex-info "CUDA driver operation failed"
                       {:reason :cuda-driver-error :operation symbol :error-code result})))
@@ -61,7 +74,7 @@
                           (vreset! pop-attempted? true)
                           (with-open [arena (Arena/ofConfined)]
                             (let [popped (output! arena PTR "cuCtxPopCurrent_v2" [] [])]
-                              (when-not (= (.address context) (.address popped))
+                              (when-not (= (.address ^MemorySegment context) (.address ^MemorySegment popped))
                                 (throw (ex-info "CUDA context stack changed during operation"
                                                 {:reason :cuda-context-stack-mismatch})))))))]
          (try

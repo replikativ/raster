@@ -23,7 +23,7 @@
   The CUDA realizations issue into the runtime's stream through its
   ledger-aware native entry, so they order with recorded graphs."
   (:require [command-device :as dev]
-            [d2.owner :as mem]
+            [raster.runtime.owner :as mem]
             [kv-snapshot :as kv]
             [paged-pool :as pool])
   (:import (java.lang.foreign MemorySegment)))

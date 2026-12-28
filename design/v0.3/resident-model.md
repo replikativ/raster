@@ -59,6 +59,14 @@ version groups, with conservative read footprints for strided views. Bounding
 a strided partial write by its span does **not** establish that holes were
 initialized. The oracle accepts only complete contiguous writes.
 
+* A write `{:update h}` replaces the bytes that the live handle h holds and may
+  read them first. This is what a program with a destination does
+  (`ordered/place`): each iteration reads its elements before it stores them,
+  which the compiler has checked. The handle is retired in the transition that
+  reserves the write, so no other use can come between. Any other handle or
+  read of these bytes refuses it, which is how two arguments that are one
+  buffer are found. `:reject` brings the handle back.
+
 ## Evidence on JDK 25
 
 * [Six model tests](../../verified/b0/resident_check.clj), 3,836 assertions.
@@ -101,7 +109,7 @@ raster_probe "$ref" design/v0.3/cuda_ad.clj
 
 ## D2 interval owner experiment
 
-[The candidate](d2/owner.clj) stores sorted change points per allocation.
+[The candidate](../../modules/raster-core/src/raster/runtime/owner.clj) stores sorted change points per allocation.
 A lease pins a version of a range. An operation's read names a held lease,
 for its whole span, or a subspan of it. The lease is the permission and the
 read is the range one operation accesses, so a planner's footprints need
@@ -120,7 +128,7 @@ This implementation scales with fragmentation and live uses, independent
 of byte capacity. Measure contention
 and fragmentation before selecting production data structures.
 
-[The differential suite](d2/owner_test.clj) compares admission, byte stamps,
+[The differential suite](../../modules/raster-core/test/raster/runtime/owner_test.clj) compares admission, byte stamps,
 generation, serial, open state and active use counts on two allocations for
 12 seeded traces of 500 actions each. Operations carry up to two reads and
 two writes, copies name any read by position, and `:reads-done` retires
@@ -142,7 +150,7 @@ as well as a drained failure. The schedule affects assertion counts. The
 concurrency test is bounded evidence, not a proof of linearizability.
 
 ```sh
-clojure -J-Xmx1g -Sdeps '{:paths ["verified" "design/v0.3"]}' -M -m d2.owner-test
+clojure -J-Xmx1g -Sdeps '{:paths ["verified" "modules/raster-core/src" "modules/raster-core/test"]}' -M -m raster.runtime.owner-test
 ```
 
 The CUDA probe uses this owner to authorize transfers and launches. Each

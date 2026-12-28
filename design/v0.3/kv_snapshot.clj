@@ -29,7 +29,7 @@
   with the final identities, then fsync and seal. See external-memory.md."
   (:require [boring.core :as boring]
             [command-device :as dev]
-            [d2.owner :as mem]
+            [raster.runtime.owner :as mem]
             [paged-device :as pd]
             [paged-pool :as pool])
   (:import (java.lang.foreign Arena FunctionDescriptor Linker Linker$Option MemoryLayout MemorySegment

@@ -149,10 +149,26 @@
   (when (or (nil? xs) (sequential? xs) (instance? clojure.core.Eduction xs))
     (let [v (mapv f xs)] (when (every? some? v) v))))
 
+(defn- use-up
+  "Resolve writes {:update h}: the span of the live handle h, which is retired.
+  From here on h is the state's own key, since the caller may change theirs."
+  [s writes]
+  (reduce (fn [[s places used] w]
+            (if-not (map? w)
+              [s (conj places w) used]
+              (let [given (:update w) hold (held s given)]
+                (if hold
+                  (let [h (key (find (get-in s [:allocations (allocation-id given) :holds]) given))]
+                    [(release s h) (conj places [(allocation-id h) (:span hold)]) (assoc used h hold)])
+                  (reduced nil)))))
+          [s [] {}] writes))
+
 (defn- reserve*
   [s reads writes extra]
   (let [views (ordered #(read-view s %) reads)
-        writes (ordered parse-write writes)]
+        writes (ordered #(if (plain-map? %) (when (= [:update] (keys %)) %) (parse-write %)) writes)
+        [s writes used] (when writes (use-up s writes))
+        extra (cond-> extra (seq used) (assoc :used used))]
     (when (and views writes
                (every? (fn [[_ span k]]
                          (or (nil? k)
@@ -179,8 +195,9 @@
   "Reserve a group atomically. Reads must name live handles or subspans of
   them (read-view). Each write is a complete overwrite of a contiguous
   range. A write [id span k] copies the k-th read, which must have the same
-  width. Inputs are parsed once; malformed input is refused. No in-place
-  kernels here."
+  width. Inputs are parsed once; malformed input is refused. A write
+  {:update h} replaces the bytes that the live handle h holds, in place: it
+  retires h, and a rejected operation brings h back."
   [s reads writes]
   (reserve* s reads writes {}))
 
@@ -227,7 +244,7 @@
   (and (vector? op) (= 2 (count op)) (identical? (:owner s) (nth op 0)) (int? (nth op 1))))
 
 (defn signal [s op event]
-  (when-let [{:keys [tickets copies persist]} (and (op? s op) (keyword? event) (get-in s [:ops op]))]
+  (when-let [{:keys [tickets copies persist used]} (and (op? s op) (keyword? event) (get-in s [:ops op]))]
     (if (= event :reads-done)
       (reads-done s op)
       (let [spans (mapv #(get-in s [:allocations (allocation-id %) :holds % :span]) tickets)]
@@ -236,6 +253,8 @@
                                       (reduced nil)))
                                 s tickets)]
           (cond-> next
+            (= event :reject)
+            (as-> st (reduce (fn [st [h hold]] (assoc-in st [:allocations (allocation-id h) :holds h] hold)) st used))
             (and persist (= event :complete))
             (as-> st (reduce (fn [st [t [lo hi]]]
                                (let [id (allocation-id t)]

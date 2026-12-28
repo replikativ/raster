@@ -8,8 +8,7 @@
             [raster.gpu.cuda-runtime :as cu]
             [raster.gpu.runtime-root :as root]))
 
-(load-file "design/v0.3/d2/owner.clj")
-(require '[d2.owner :as memory])
+(require '[raster.runtime.owner :as memory])
 
 (defn ensure! [ok data]
   (when-not ok (throw (ex-info "Unexpected CUDA AD result or interface" data))))

@@ -110,7 +110,7 @@ The last two need CUDA and NVRTC with CUDA_HOME set.
 
 ```sh
 clojure -Srepro -Sdeps '{:paths ["design/v0.3"]}' -M design/v0.3/command_cases.clj
-clojure -J-Xmx1g -Srepro -Sdeps '{:paths ["verified" "design/v0.3"]}' -M -m d2.owner-test
+clojure -J-Xmx1g -Srepro -Sdeps '{:paths ["verified" "modules/raster-core/src" "modules/raster-core/test"]}' -M -m raster.runtime.owner-test
 design/v0.3/check-opencl-training
 design/v0.3/check-cuda-training
 design/v0.3/check-cuda-training --probe

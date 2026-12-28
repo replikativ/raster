@@ -507,6 +507,28 @@ error bound with a comparison procedure. Tolerance in a test grants no
 rewrite permission. Preserve random stream identity and draw order unless
 the program specifies independent indexed streams.
 
+### What a target may change
+
+`+ - * /`, `sqrt`, comparisons, choices and conversions give the same number on
+every target: the correctly rounded one in the carrier of the operation, with
+nothing contracted and subnormals kept. Two things are the target's own:
+
+* **Mathematical functions.** `exp`, `log`, `sin`, `pow` and the others come
+  from the target and have its documented error, for CUDA up to 2 ulp for `exp`
+  in `float`. Running on that target accepts it, and no `:reassociate` is
+  needed, since each result is still one approximation of the exact value. A
+  program that needs the numbers of the JVM on a device has no way to ask for
+  them yet. Klara decided otherwise: its functions give the results of
+  `StrictMath` on every backend. Raster will need such a library before it can
+  follow.
+* **The sign and the payload of a NaN.** That a result is a NaN is specified,
+  and which NaN is not. An operation that reads the sign, such as `copysign`,
+  may give either sign for one.
+
+A sum that is combined in blocks (`:reassociate`) also depends on the cut, the
+width of a group and the limit of groups. The cut is part of what a caller
+chooses, never of what the device happens to be.
+
 ## 6. Transformations
 
 | Boundary | Result | Required evidence |
