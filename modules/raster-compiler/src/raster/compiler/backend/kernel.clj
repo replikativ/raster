@@ -127,18 +127,21 @@
 (defn- parameters
   "The parameters of a launch in order: a buffer once per storage, then scalar
   inputs by value, then what the caller computes from the size."
-  [{:keys [program values]} {:keys [kind reads rows finals slots starts identities source]}]
+  [{:keys [program values]} {:keys [kind reads rows finals slots starts identities source locals]}]
   (let [[_ {:keys [inputs destinations] facts :values}] program
         by-value? #(and (some #{%} inputs) (empty? (:shape (facts %))))
         place #(get destinations % %)
+        ;; Of a group: what it reads and has not written, and what it writes and others need or has more than one number.
+        made (into [] (mapcat #(nth % 2)) (:equations source))
+        needed (when source (remove (set made) (mapcat ir/operands (:equations source))))
         scalars (if source
-                  (filter #(empty? (:shape (facts %))) (ir/operands source))
+                  (filter #(empty? (:shape (facts %))) needed)
                   (concat (map first (filter ir/rank-zero? reads)) (filter symbol? identities)))
         [slots-read slots-written starts-read starts-written]
         (case kind :blocks [[] slots [] []] :combine [slots [] [] starts] :rows [[] [] starts []] [[] [] [] []])
-        reads (concat (map place (if source (filter #(seq (:shape (facts %))) (ir/operands source)) (map first (filter ir/element? reads))))
+        reads (concat (map place (if source (filter #(seq (:shape (facts %))) needed) (map first (filter ir/element? reads))))
                       (remove by-value? scalars) slots-read starts-read)
-        writes (concat finals (map place (if source (nth source 2) rows)) slots-written starts-written)
+        writes (concat finals (map place (if source (remove locals made) rows)) slots-written starts-written)
         read? (set reads) written? (set writes)]
     (vec (concat
           (map-indexed (fn [i x] {:name x :c-name (str "b" i) :dtype (:dtype (values x))
@@ -282,9 +285,9 @@
   "What is known of the kernels of a schedule for work-groups of `width` before
   they have a text: one per launch, in order, as `module` describes them."
   [{:keys [launches values] :as schedule} width]
-  (mapv (fn [i {:keys [kind equation extent slots axes] :as launch}]
+  (mapv (fn [i {:keys [kind equation equations extent slots points] :as launch}]
           (let [one? (#{:sequential :nest} kind)]
-            {:name (str "k" i) :kind kind :equation equation :extent extent :axes (or axes [extent])
+            {:name (str "k" i) :kind kind :equations (or equations [equation]) :extent extent :points (or points [[]])
              :width (if one? 1 width) :parameters (parameters schedule launch)
              :shared-bytes (if one? 0 (* width (transduce (map #(ir/element-bytes (:dtype (values %)))) + slots)))}))
         (range) launches))
@@ -293,8 +296,8 @@
   "The kernels of a schedule for a target of `dialects` and work-groups of
   `width`, or a decline as data: {:target :width :source :kernels :functions}, the
   last as `with-functions` has it. There is
-  one kernel per launch, in order: {:name :kind :equation :extent :axes :width
-  :shared-bytes :parameters}, with the extents of all its axes. The arrays in shared memory are declared in the
+  one kernel per launch, in order: {:name :kind :equations :extent :points :width
+  :shared-bytes :parameters}. `:points` has, for each thing that one unit of the extent computes, the dimensions of its loops. The arrays in shared memory are declared in the
   source, and `:shared-bytes` says what they take. A parameter has the :name of one of the
   schedule's values, or :n, :chunk or :blocks for a number that `sizes` gives.
   A program with values of several axes or with loops over such is declined."
@@ -305,7 +308,7 @@
                          (if (= :scalar kind) (str (name dtype) " ") (buffer (name dtype)))
                          c-name))]
     (try
-      (when-let [declined (cond (some :source launches) {:declined :nest :equations (keep #(when (:source %) (:equation %)) launches)}
+      (when-let [declined (cond (some :source launches) {:declined :nest :equations (into [] (mapcat :equations) launches)}
                                 (some #(next (:shape %)) (vals (:values (second program)))) {:declined :rank}
                                 (seq (ir/given-sizes program)) {:declined :free-size :sizes (ir/given-sizes program)})]
         (throw (ex-info "Not for a device" declined)))

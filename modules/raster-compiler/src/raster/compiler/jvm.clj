@@ -32,6 +32,7 @@
             [raster.compiler.pass :as pass]
             [raster.compiler.passes.fusion :as fusion]
             [raster.compiler.passes.loops :as loops]
+            [raster.compiler.passes.nest :as nest]
             [raster.compiler.passes.parallel.materialize :as materialize]
             [raster.compiler.passes.region-copy :as region-copy]
             [raster.compiler.passes.scalar.dce :as dce]
@@ -278,7 +279,8 @@
                          (if (:declined compiled)
                            compiled
                            (do (world/ask method :guard #(guard!))
-                               {:fn (as-method compiled method fused call) :assumed (:assumed call) :program fused :fusion (select-keys fusion [:inlined :decisions :removed])}))))))
+                               {:fn (as-method compiled method fused call) :assumed (:assumed call) :program fused :fusion (select-keys fusion [:inlined :decisions :removed])
+                                :loops (mapv #(select-keys % [:tree :private]) (nest/plan fused))}))))))
         {:keys [declined] :as compiled} (if (:declined method) method (declining compile!))]
     (if-not declined
       compiled
@@ -288,8 +290,8 @@
 
 (defn compile-staged
   "Stage the deftm Var `f-var` (`raster.compiler.passes.stage/stage`), simplify,
-  fuse and compile the program. Returns {:fn :program :assumed :fusion :now}: the function, the
-  fused program and the :inlined, :decisions and :removed of `fusion/inspect`; or the
+  fuse and compile the program. Returns {:fn :program :assumed :fusion :loops :now}: the function, the
+  fused program, the :inlined, :decisions and :removed of `fusion/inspect` and the trees of `nest/plan`; or the
   decline of staging or lowering as data.
 
   :fn is live (`raster.compiler.core.live`): after a change of a definition or a

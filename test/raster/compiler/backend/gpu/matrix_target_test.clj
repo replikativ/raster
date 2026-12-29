@@ -12,7 +12,9 @@
             [raster.compiler.ir.kernel-call :as kernel-call]
             [raster.compiler.ir.kernel-launch :as kernel-launch]
             [raster.compiler.ir.scheduled-kernel-body :as scheduled-body]
-            [raster.compiler.passes.parallel.contraction-schedule :as schedule]))
+            [raster.compiler.passes.parallel.contraction-schedule :as schedule]
+            ;; The epilogues name its operations.
+            [raster.numeric]))
 
 (def ^:private mma
   {:family :mma :m 16 :n 16 :k 16 :subgroup 32})

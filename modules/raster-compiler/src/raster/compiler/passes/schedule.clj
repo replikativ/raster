@@ -13,10 +13,8 @@
   the permission `:reassociate` (`permissions`); `max` and a choice between values do not. Any
   other fold runs as it is written, on one work-item, and `:decisions` says why."
   (:require [raster.compiler.ir.ordered :as ir]
-            [raster.compiler.ir.scalar-op :as scalar-op]))
-
-(defn- decline! [ok data]
-  (when-not ok (throw (ex-info "No device schedule" data))))
+            [raster.compiler.ir.scalar-op :as scalar-op]
+            [raster.compiler.passes.nest :as nest]))
 
 ;; What a step does to one carry x, where everything else in it reads no carry:
 ;;   :step       (op x a)
@@ -155,12 +153,22 @@
           scan? (conj (assoc common :kind :rows :reads reads :rows rows
                              :region (element []) :step f)))))))
 
-(defn- launches [values permitted [_ id results [kind attrs reads f] :as eq]]
+(defn- nest
+  "The launch of a whole group, whose units are those of the last node at the top of its tree. `:points` has the other loops
+  around each leaf, and `:locals` the values that are one number in each round."
+  [[_ {facts :values} :as program] group]
+  (let [{:keys [equations tree values] :as group} (nest/rooms program group)
+        folded (into {} (map (fn [[_ id _ [_ {:keys [over]}]]] [id over])) equations)
+        around (fn around [[tag x _ & more]]
+                 (case tag :for (map (partial cons x) (mapcat around more)) :fold [(folded x)] [[]]))
+        [axis units] (ffirst (around (peek tree)))]
+    {:kind :nest :equations (mapv second equations) :extent (or units 1) :source group
+     :points (mapv (fn [axes] (into [] (comp (remove #(= axis (first %))) (map second)) axes)) (mapcat around tree))
+     :locals (into #{} (for [[_ _ ys] equations, y ys :when (and (empty? (:shape (values y))) (seq (:shape (facts y))))] y))}))
+
+(defn- launches [values permitted [_ id results [kind _ reads f] :as eq]]
   (let [extent (ir/line eq)]
     (cond
-      ;; Over several axes, or with places of its own: loops in the order of the source.
-      (nil? extent) (let [[[_ units] :as axes] (ir/axes-of attrs)]
-                      [{:kind :nest :equation id :extent (or units 1) :axes (mapv second axes) :source eq}])
       (= :none extent) [{:kind :sequential :equation id :extent 1 :order :left :reads reads :region f
                          :identities [] :dtypes [] :finals [] :rows results}]
       (= 'map kind) [{:kind :map :equation id :extent extent :reads (mapv ir/at-i reads) :region f :rows results}]
@@ -172,24 +180,27 @@
   set of `permissions`. Returns {:program :permissions :launches :values :decisions}.
   Launches read and write names of `:values`: the values of the program and
   the temporaries, each {:dtype :elements}. `:elements` is a vector of dimensions
-  or [:blocks extent] (`blocks`). A launch `:nest` is a whole equation, its `:source`. `:decisions` has the kinds
+  or [:blocks extent] (`blocks`). A launch `:nest` is a group of whole equations with its loops, its `:source`
+  (`raster.compiler.passes.nest`), and other equations have launches of their own. `:decisions` has the kinds
   of the launches of each equation, and the reason of a sequential fold:
   `:order` when it lacks the permission, `:carry-dependence` when its steps
   do not compose."
   [program permitted]
   (check-permissions permitted)
-  (let [[_ {:keys [values]} body] (ir/validate! program)]
+  (let [[_ {:keys [values]} body] (ir/validate! program) source (into {} (map (juxt second identity)) body)]
     (try
-      (let [each (mapv (partial launches values permitted) body)
+      (let [each (into [] (mapcat (fn [{:keys [equations] :as group}]
+                                    (if (every? ir/line equations) (map #(launches values permitted (source (second %))) equations) [[(nest program group)]])))
+                       (nest/plan program))
+            shapes (into {} (comp cat (filter :source) (mapcat (fn [{{:keys [equations values]} :source}] (for [[_ _ ys] equations, y ys] [y (:shape (values y))])))) each)
             temporaries (for [{:keys [slots starts extent dtypes]} (apply concat each) [_ _ j :as x] (concat slots starts)]
                           [x {:dtype (dtypes j) :elements [:blocks extent]}])]
         {:program program :permissions permitted
          :launches (into [] cat each)
-         :values (into (into {} (map (fn [[id {:keys [dtype shape]}]] [id {:dtype dtype :elements shape}])) values)
+         :values (into (into {} (map (fn [[id {:keys [dtype shape]}]] [id {:dtype dtype :elements (shapes id shape)}])) values)
                        temporaries)
-         :decisions (mapv (fn [[l :as ls]] (cond-> {:equation (:equation l) :launches (mapv :kind ls)}
-                                             (:reason l) (assoc :reason (:reason l))))
-                          each)})
+         :decisions (vec (for [[l :as ls] each, id (or (:equations l) [(:equation l)])]
+                            (cond-> {:equation id :launches (mapv :kind ls)} (:reason l) (assoc :reason (:reason l)))))})
       (catch clojure.lang.ExceptionInfo e
         (if (:declined (ex-data e)) (ex-data e) (throw e))))))
 
@@ -313,9 +324,9 @@
         algebra (or algebra {:apply (fn [op args dtype] (scalar-op/apply-op op dtype args))})
         [_ {bound :values} equations] (if (seq sizes) (ir/bind-sizes program sizes) program)
         source (into {} (map (juxt second identity)) equations)
-        env (reduce (fn [env {:keys [kind equation] :as launch}]
+        env (reduce (fn [env {:keys [kind equations] :as launch}]
                       (if (= :nest kind)
-                        (ir/execute algebra bound env (source equation))
+                        (reduce (fn [env id] (ir/execute algebra bound env (source id))) env equations)
                         (run values algebra cut size env launch)))
                     (zipmap inputs args) launches)]
     (mapv env outputs)))

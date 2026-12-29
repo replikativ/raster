@@ -318,7 +318,7 @@
     (contains? #{"min" "max"} (name h))
     (or (infer-arg-stack-type (second form) locals) :double)
         ;; Unchecked int ops
-    (contains? #{"unchecked-add-int" "unchecked-inc-int" "unchecked-dec-int"
+    (contains? #{"unchecked-int" "unchecked-add-int" "unchecked-inc-int" "unchecked-dec-int"
                  "unchecked-subtract-int" "unchecked-multiply-int"} (name h)) :int
         ;; .invk: return type from walker metadata on the impl symbol.
         ;; Handles both pre-expand (.invk impl args) and post-expand (. impl invk args).
@@ -2587,6 +2587,14 @@
                (retain-floating-conversion! ctx (first args) t Float/TYPE locals)
                (if (= t :float) t (do (emit-coerce code t :float) :float)))
     ("int" "long") (emit-source-integral-cast code head-name args locals ctx)
+    ;; Wraps, as the function does: an index calculated in 64 bits needs no call and no check.
+    "unchecked-int" (let [t (emit-form code (first args) locals ctx)]
+                      (case t
+                        :int nil
+                        :long (.l2i code)
+                        (let [descriptor (case t :float F-cd :double D-cd (do (when (primitive? t) (emit-box-to-ref code t)) obj-cd))]
+                          (.invokestatic code rt-cd "uncheckedIntCast" (MethodTypeDesc/of I-cd (into-array ClassDesc [descriptor])))))
+                      :int)
     ;; Arithmetic — dispatched to emit-arithmetic helper
     ("+" "-" "*" "/") (retain-primitive-index-route! ctx :primitive-arithmetic
                                                        (emit-arithmetic code head-name args locals ctx))

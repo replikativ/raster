@@ -141,8 +141,8 @@
         {:keys [offsets workspace] own :outputs} (workspace/plan schedule module sizes cut)
         size #(get sizes % %)
         numbers (mapv (fn [{:keys [extent] :as k}] (:numbers (kernel/sizes k (size extent) cut))) kernels)
-        ;; The elements that one unit of the first axis takes, and all.
-        inner (fn [{:keys [axes]}] (ir/elements (map size (rest axes))))
+        ;; The points that one unit of a kernel takes, and all.
+        inner (fn [{:keys [points]}] (transduce (map #(ir/elements (map size %))) + points))
         work (reduce + (map (fn [k {:keys [n]}] (* n (inner k))) kernels numbers))
         parts (fn [only {:keys [kind] :as k} {:keys [n chunk blocks]}]
                 (let [[units step] (case kind

@@ -186,8 +186,8 @@ must already have resolved the numerical operations.
   received an explicit zero, even before a nonfinite product.
 * The interpreter, simplification, the forward pass and composition take every program. Fusion puts a map into its only reader over any axes, and composes further only
   equations over one axis that read at their own place (`ir/line`, else the reason `:index-map`). The reverse pass takes them too, but for two
-  cases (below). The JVM and C compute each other equation in loops of its own, and CUDA declines
-  it (`:nest`, `:rank`, `:free-size`).
+  cases (below). The JVM and C compute the other equations in [trees of loops](#loops-over-several-axes), and CUDA declines
+  them (`:nest`, `:rank`, `:free-size`).
   [The design](tensors.md) has the order in which they follow.
 * The flag of a `select` is a number, where zero means the last operand, or a
   comparison of two terms of one carrier: `(select (raster.numeric/< x y) a b)`.
@@ -571,10 +571,23 @@ the next step for the JVM: in a trial it computed `exp` in 2.9 ns, C in 1.9 ns a
 
 ### Loops over several axes
 
-An equation over several axes, or one that reads elsewhere than at its own place, is one nest of loops in the order of the
-program: `:axes` outside, `:over` inside, on the JVM (`passes/loops`) and in C (a launch `:nest`, one call for a
-range of the first axis). Nothing is exchanged, cut into tiles or fused yet. For a product
-of two 340 × 340 matrices of `float` the JVM takes 53 ms and C 34 ms, as a loop written by hand in that order.
+Which loops the equations run in is a tree of loops ([`passes/nest`](../../modules/raster-compiler/src/raster/compiler/passes/nest.clj),
+[design](tensors.md#one-tree-of-loops)), which the JVM (`passes/loops`) and C (a launch `:nest`) print. An equation joins the loops of the last one whose
+values it reads, as far as it reads what the same round gives. Such a value has room for one round only: it is a row, or a number.
+For the devices and the grouping of folds, equations over one axis at their own place that share loops only with each other keep launches of their own. A launch is cut into calls along
+the last loop at the top of its tree, and a fold goes on where the last call stopped.
+
+A mapped axis runs inside of a folded one if its elements are next to each other in memory and those of the folded axis are not. The result has the same bits,
+and both compilers compute several elements at once. Two matrices of `float` with 340 × 340 elements, on one core of an i7-8700K:
+
+| | JVM 25, fold inside | JVM 25 | C, fold inside | C |
+|---|---:|---:|---:|---:|
+| product | 46 ms | 18 ms | 35 ms | 5.4 ms |
+| product, a vector added, cubed, `max` with 0 | 46 ms | 17 ms | 35 ms | 3.1 ms |
+
+The JVM needs some care for this. An index is computed and an element is loaded in the outermost loop where the place is known to exist, as the JVM does not see that a load gives the
+same number after a store. Offsets are `int`, which `unchecked-int` makes of a `long` without a call. JVM 25 does not use vector instructions where a load and a store may meet in one array; a
+copy of the loop in Java took 0.42 ns for each step there and 0.12 ns on JVM 27, which tests for it at run time.
 
 * A value of several axes is a flat Java array, the last axis fastest. [`ir/places`](../../modules/raster-compiler/src/raster/compiler/ir/places.clj)
   lowers index maps for both backends, so that they check the same places.

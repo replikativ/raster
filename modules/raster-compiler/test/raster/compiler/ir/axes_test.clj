@@ -157,7 +157,10 @@
 (def ^:private routes
   "Functions that compile a program: for the JVM, and as C where the machine has a compiler."
   {:jvm jvm/compile-program
-   :native #(let [f (native/compile-program % {:cut {:width 4 :limit 2}})] (when-not (= :compiler (:declined f)) f))})
+   :native #(let [f (native/compile-program % {:cut {:width 4 :limit 2}})]
+              (cond (not (fn? f)) (when-not (= :compiler (:declined f)) f)
+                    ;; In calls of a few points, each of which goes on where the last one stopped.
+                    :else (fn [& args] (with-redefs-fn {#'native/step-elements 7} (fn [] (apply f args))))))})
 
 (defn- found [f p args] (let [y (apply f (lt/native p args))] (lt/bits (map #(if (number? %) [%] (vec %)) (if (= 1 (count (last p))) [y] y)))))
 (defn- wanted [p args] (lt/bits (map ir/data (ir/interpret p args))))

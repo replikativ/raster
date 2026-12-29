@@ -1,10 +1,11 @@
 (ns raster.compiler.passes.loops
   "Lower a validated ordered program (V2) to sequential loops in the
-  `:sequential` dialect of the JVM route. No fusion and no storage plan:
-  each equation is its own nest of loops over `int` indices whose bounds are read
-  once, in the order of its axes. Accumulators are primitive loop locals of their carrier, and each
+  `:sequential` dialect of the JVM route. Which loops there are, in which order, and which equations share them is said by
+  `raster.compiler.passes.nest`. Indices are `int`, and bounds are read
+  once. Accumulators are primitive loop locals of their carrier where the fold is the loop inside, and each
   array result is a fresh primitive array of its elements, or the input
-  array it is placed in. A value of several axes is a flat array, the last axis fastest.
+  array it is placed in. A value of several axes is a flat array, the last axis fastest. One that is used in one round of a loop only is a number or
+  an array for a round.
 
   A region operation becomes the typed call of the method it denotes at
   its carrier (`scalar-op/method`), a `convert` the call of its declared
@@ -15,9 +16,11 @@
   recorded equality is checked there. A decline is data."
   (:require [clojure.string :as str]
             [raster.compiler.core.util :as util]
+            [raster.compiler.ir.affine :as affine]
             [raster.compiler.ir.ordered :as ir]
             [raster.compiler.ir.places :as places]
-            [raster.compiler.ir.scalar-op :as scalar-op]))
+            [raster.compiler.ir.scalar-op :as scalar-op]
+            [raster.compiler.passes.nest :as nest]))
 
 (defn- decline! [ok data]
   (when-not ok (throw (ex-info "Outside sequential lowering" data))))
@@ -144,147 +147,172 @@
                       (list 'let* [s (list 'clojure.core/unchecked-multiply p d)] (list 'if (list 'clojure.core/< s ir/most-elements) s ir/most-elements))))
           (map #(if (integer? %) (long %) (sizes %)) shape)))
 
-(defn- index-backend
-  "The operations of `places/place` in forms of 64 bits, whose bindings and checks go to the volatile `out`.
-  `number` gives the form of an axis or a size, and `extent` that of a dimension."
-  [{:keys [values where]} axes env number extent out]
-  (let [bind (fn [prefix tag form] (let [s (stamp (gensym prefix) tag)] (vswap! out conj s form) s))]
-    {:axes axes :values values :where where
-     :atom number :extent extent
-     :op (fn [op a b] (list ('{+ clojure.core/unchecked-add - clojure.core/unchecked-subtract * clojure.core/unchecked-multiply} op) a b))
-     :bind (partial bind "e" 'long)
-     :load (fn [x offset] (bind "t" (scalar-tags (:dtype (values x)))
-                                (if (some? offset) (list 'clojure.core/aget (env x) (list 'clojure.core/unchecked-int offset)) (env x))))
-     :within (fn [a b] [(list 'clojure.core/<= 0 a) (list 'clojure.core/< a b)])
-     :small (fn [a] [(list 'clojure.core/< (- ir/most-elements) a) (list 'clojure.core/< a ir/most-elements)])
-     :check (fn [conditions x]
-              (vswap! out conj (gensym "_index")
-                      (reduce (fn [then c] (list 'if c then (refusal "An index is out of range" :reason :index :value (list 'quote x))))
-                              nil (reverse conditions))))}))
+(def ^:private wide-op '{+ clojure.core/unchecked-add - clojure.core/unchecked-subtract * clojure.core/unchecked-multiply})
+(def ^:private int-op '{clojure.core/unchecked-add clojure.core/unchecked-add-int clojure.core/unchecked-subtract clojure.core/unchecked-subtract-int
+                        clojure.core/unchecked-multiply clojure.core/unchecked-multiply-int})
 
-(defn- equation
-  "Append the bindings of one equation to `out` and return `env` with its
-  results bound."
-  [{:keys [values sizes destinations] :as facts} out env [_ _ results [kind {:keys [axes over identities order to] :as attrs} reads lambda] :as eq]]
-  (let [dtypes (vec (:dtypes attrs))
-        k (count dtypes)
-        all (ir/axes-of attrs)
-        param-dtypes (ir/parameter-dtypes values eq)
-        out-dtypes (mapv (comp :dtype values) results)
-        shapes (mapv (comp :shape values) results)
-        array? (fn [j] (seq (shapes j)))
-        bind! (fn [id form]
-                (let [s (stamp (gensym (prefix id)) (tag-of (values id)))]
-                  (vswap! out conj s form) s))
+(defn- as-int
+  "The form of 64 bits as one of 32, which is the same number if that is a place in an array."
+  [form]
+  (let [[op & args] (when (seq? form) form)]
+    (cond (int-op op) (list* (int-op op) (map as-int args))
+          (= 'clojure.core/long op) (first args)
+          :else (list 'clojure.core/unchecked-int form))))
+
+;; A scope is what is being written in some loops: the volatile vectors of bindings of each, outermost first, in `:bodies`, and their axes. `known`, a
+;; volatile map, has the names that can be used in a loop further outside, with the number of loops around them, and what has a name.
+
+(defn- inner [scope axis] (-> scope (update :bodies conj (volatile! [])) (update :axes conj axis)))
+(defn- body [scope] (peek (:bodies scope)))
+(defn- depth [scope] (count (:axes scope)))
+
+(defn- bind! [scope base tag form] (let [s (stamp (gensym base) tag)] (vswap! (body scope) conj s form) s))
+(defn- do! [scope form] (vswap! (body scope) conj (gensym "_do") form) nil)
+
+(defn- level
+  "The number of loops that a form needs around it."
+  [{:keys [known] :as scope} form]
+  (transduce (comp (filter #(and (simple-symbol? %) (not= 'if %))) (map #(get @known % (depth scope)))) max 0 (tree-seq seq? seq form)))
+
+(defn- lift!
+  "The name of a form in the outermost loop where it can be computed, which has at least `least` loops around. A processor does not have to do it
+  in each round, and the compiler of the JVM cannot see that a load gives the same number after a store. The same form has one name in a loop."
+  [{:keys [known bodies] :as scope} base tag form least]
+  (let [k (max least (level scope form)) body (bodies k) [s there] (if (symbol? form) [form body] (get @known form))]
+    (if (identical? body there) s
+        (let [s (stamp (gensym base) tag)]
+          (vswap! body conj s form)
+          (vswap! known assoc s k form [s body])
+          s))))
+
+(defn- index-backend
+  "The operations of `places/place` in forms of 64 bits, whose bindings and checks go to the scope.
+  `number` gives the form of an axis or a size, and `extent` that of a dimension."
+  [{:keys [values where]} axes env number extent scope]
+  {:axes axes :values values :where where
+   :atom number :extent extent
+   :op (fn [op a b] (let [form (list (wide-op op) a b)] (if (< (level scope form) (depth scope)) (lift! scope "e" 'long form 0) form)))
+   :bind (fn [form] (lift! scope "e" 'long form 0))
+   ;; An index of a table is checked in the round that uses it, and no other.
+   :load (fn [x offset] (bind! scope "t" (scalar-tags (:dtype (values x))) (if (some? offset) (list 'clojure.core/aget (env x) (as-int offset)) (env x))))
+   :within (fn [a b] [(list 'clojure.core/<= 0 a) (list 'clojure.core/< a b)])
+   :small (fn [a] [(list 'clojure.core/< (- ir/most-elements) a) (list 'clojure.core/< a ir/most-elements)])
+   :check (fn [conditions x]
+            (do! scope (reduce (fn [then c] (list 'if c then (refusal "An index is out of range" :reason :index :value (list 'quote x))))
+                               nil (reverse conditions))))})
+
+(defn- group
+  "Append the bindings of a group of equations (`raster.compiler.passes.nest`) to `out`: its loops, as the tree says. Returns `env` with the results that others read."
+  [program {:keys [sizes destinations where] :as facts} out env group]
+  (let [{:keys [equations tree values places]} (nest/rooms program group)
+        facts (assoc facts :values values)
+        dtype-of (comp :dtype values)
+        array? #(seq (:shape (values %)))
+        known (volatile! (into {} (comp (mapcat #(tree-seq seq? seq %)) (filter simple-symbol?) (map (fn [x] [x 0]))) (concat (vals env) (vals sizes))))
+        out {:bodies [out] :axes [] :known known}
+        axes (into {} (mapcat (fn [[_ _ _ [_ attrs]]] (ir/axes-of attrs))) equations)
         ;; A placed row is its input array: the loop stores into it.
-        arrays (mapv (fn [j id]
-                       (when (array? j)
-                         (or (env (destinations id))
-                             (bind! id (list (allocators (:dtype (values id)))
-                                             (list 'clojure.core/int (if (next (shapes j)) (elements-form sizes (shapes j))
-                                                                         (extent-form sizes (first (shapes j))))))))))
-                     (range) results)
+        arrays (into {} (for [[_ _ ys] equations, y ys :when (array? y) :let [{:keys [dtype shape] :as value} (values y)]]
+                          [y (or (env (destinations y))
+                                 (bind! out (prefix y) (tag-of value)
+                                        (list (allocators dtype) (list 'clojure.core/int (if (next shape) (elements-form sizes shape) (extent-form sizes (first shape)))))))]))
+        env (into env arrays)
+        _ (vswap! known into (map (fn [x] [x 0])) (vals arrays))
         ;; The extents and the sizes in index expressions are read once.
-        bounds (into {} (for [d (distinct (map second all))]
-                          [d (if (symbol? d)
-                               (let [s (stamp (gensym "n") 'int)] (vswap! out conj s (list 'clojure.core/int (sizes d))) s)
-                               (list 'clojure.core/int d))]))
-        indices (into {} (for [[i] all] [i (stamp (gensym "i") 'int)]))
+        bounds (into {} (for [d (distinct (vals axes))]
+                          [d (if (symbol? d) (lift! out "n" 'int (list 'clojure.core/int (sizes d)) 0) (list 'clojure.core/int d))]))
+        indices (into {} (for [i (keys axes)] [i (stamp (gensym "i") 'int)]))
         ;; A dimension is a size, also where an axis has its name.
         extent (fn [x] (if (integer? x) (long x) (if-let [n (bounds x)] (cast-to :long n) (sizes x))))
         number (fn [x] (if-let [i (indices x)] (cast-to :long i) (extent x)))
-        ;; Carries beyond the first leave a loop through one small
-        ;; primitive array per carrier.
-        spill (into {} (for [d (distinct (rest dtypes))
-                             :let [s (stamp (gensym (str "fin_" (name d))) (array-tags d))]]
-                         (do (vswap! out conj s (list (allocators d) (count (filter #{d} (rest dtypes)))))
-                             [d s])))
-        slots (vec (rest (reductions (fn [seen d] (update seen d (fnil inc -1))) {} (rest dtypes))))
-        spilled (fn [j] (let [d (dtypes j)] [(spill d) (get-in slots [(dec j) d])]))
-        ;; An element at the place of the innermost loop needs no arithmetic.
-        offset (fn [body x at]
-                 (if (and (= 1 (count at)) (indices (first at)))
-                   (indices (first at))
-                   (list 'clojure.core/unchecked-int (:offset (places/place (index-backend facts all env number extent body) x at false)))))
-        operand (fn [body r d]
-                  (let [backend (index-backend facts all env number extent body)
-                        x (when (vector? r) (first r))
-                        bind (fn [form] (let [s (stamp (gensym "x") (scalar-tags d))] (vswap! body conj s form) s))]
-                    (cond (ir/rank-zero? r) (env x)
-                          (not x) (bind (places/index backend r))
-                          (= 2 (count r)) (bind (list 'clojure.core/aget (env x) (offset body x (second r))))
-                          :else (let [{:keys [offset inside]} (places/place backend x (second r) true)]
-                                  (bind (reduce (fn [form c] (list 'if c form (literal d (nth r 2))))
-                                                (list 'clojure.core/aget (env x) (list 'clojure.core/unchecked-int offset))
-                                                (reverse (apply concat inside))))))))
-        ;; What a point computes, after the bindings that go to `body`.
-        point (fn [body carries]
-                (region body lambda param-dtypes (into carries (mapv (partial operand body) reads (subvec param-dtypes k))) out-dtypes))
-        store (fn [body j at x] (list 'clojure.core/aset (arrays j) (offset body (results j) at) (cast-to (out-dtypes j) x)))
-        ;; A loop over the axis i. `step` gives its body from a function that goes on.
-        over-axis (fn [[i n] right? carried exit step]
-                    (let [i (indices i) n (bounds n)]
-                      (list 'loop* (into [i (if right? (list 'clojure.core/unchecked-dec-int n) (list 'clojure.core/int 0))] carried)
-                            (list 'if (if right? (list 'clojure.core/>= i 0) (list 'clojure.core/< i n))
-                                  (step (fn [xs] (apply list 'recur (list (if right? 'clojure.core/unchecked-dec-int 'clojure.core/unchecked-inc-int) i) xs)))
+        ;; A loop over the axis i in the scope. `step` gives the last form of its body from the scope in it and a function that goes on.
+        over-axis (fn [scope [x n :as axis] down? carried exit step]
+                    (let [i (indices x) n (bounds n) scope (inner scope axis)
+                          _ (vswap! known assoc i (depth scope))
+                          end (step scope (fn [xs] (apply list 'recur (list (if down? 'clojure.core/unchecked-dec-int 'clojure.core/unchecked-inc-int) i) xs)))]
+                      (list 'loop* (into [i (if down? (list 'clojure.core/unchecked-dec-int n) (list 'clojure.core/int 0))] carried)
+                            (list 'if (if down? (list 'clojure.core/>= i 0) (list 'clojure.core/< i n))
+                                  (list 'let* @(body scope) end)
                                   exit))))
-        ;; The nest of `axes` around the statements that `inside` gives for a volatile of bindings.
-        nest (fn nest [[axis & more] inside]
-               (over-axis axis false [] (some identity arrays)
-                          (fn [go-on]
-                            (if more
-                              (list 'let* [(gensym "_loop") (nest more inside)] (go-on []))
-                              (let [body (volatile! []) statements (inside body)]
-                                (list 'let* @body (apply list 'do (concat statements [(go-on [])]))))))))
-        around (fn [axes inside]
-                 (if (seq axes)
-                   (vswap! out conj (gensym "_loop") (nest axes inside))
-                   (doseq [statement (inside out)] (vswap! out conj (gensym "_store") statement))))
-        right? (= :right order)
-        ;; The first carry after the loops over `axes` from the forms `initial`. The others are in `spill`.
-        fold (fn fold [[axis & more] initial]
-               (let [carries (mapv #(stamp (gensym "c") (scalar-tags %)) dtypes)
-                     exit (apply list 'do (concat (for [j (range 1 k) :let [[array at] (spilled j)]] (list 'clojure.core/aset array at (carries j)))
-                                                  [(first carries)]))]
-                 (over-axis axis right? (interleave carries initial) exit
-                            (fn [go-on]
-                              (let [body (volatile! [])]
-                                (if more
-                                  (let [ends (mapv #(stamp (gensym "c") (scalar-tags %)) dtypes)]
-                                    (vswap! body conj (first ends) (fold more carries))
-                                    (doseq [j (range 1 k)] (vswap! body conj (ends j) (apply list 'clojure.core/aget (spilled j))))
-                                    (list 'let* @body (go-on ends)))
-                                  (let [outs (point body carries)
-                                        stores (mapv #(store body % (mapv first all) (outs %)) (range k (count results)))]
-                                    (list 'let* @body (apply list 'do (concat stores [(go-on (map cast-to dtypes (subvec outs 0 k)))]))))))))))
-        initial (mapv (fn [d x] (cast-to d (if (symbol? x) (env x) (literal d x)))) dtypes identities)
-        results-in (fn [env ids xs] (into env (map vector ids xs)))]
-    (cond
-      (and (= 'map kind) (empty? all)) (results-in env results (point out []))
-      (= 'map kind)
-      (do (around all (fn [body] (let [outs (point body [])] (mapv #(store body % (mapv first all) (outs %)) (range (count results))))))
-          (results-in env results arrays))
-      (= 'scatter-add kind)
-      (let [d (first out-dtypes) add (scalar-op/method scalar-op/accumulation d)]
-        (decline! add {:declined :method :op scalar-op/accumulation :dtype d})
-        (around all (fn [body]
-                      (let [[x] (point body [])
-                            place (offset body (first results) to)
-                            at (stamp (gensym "at") 'int)]
-                        (vswap! body conj at place)
-                        [(list 'clojure.core/aset (first arrays) at (call add [(list 'clojure.core/aget (first arrays) at) x]))])))
-        (results-in env results arrays))
-      (empty? axes)
-      (let [first-end (bind! (first results) (fold over initial))
-            ends (into [first-end] (for [j (range 1 k)] (bind! (results j) (apply list 'clojure.core/aget (spilled j)))))]
-        (results-in env results (into ends (subvec arrays k))))
-      :else
-      (do (around axes (fn [body]
-                         (let [ends (mapv #(stamp (gensym "c") (scalar-tags %)) dtypes)]
-                           (vswap! body conj (first ends) (fold over initial))
-                           (doseq [j (range 1 k)] (vswap! body conj (ends j) (apply list 'clojure.core/aget (spilled j))))
-                           (mapv #(store body % (mapv first axes) (ends %)) (range k)))))
-          (results-in env results arrays)))))
+        ;; What each equation computes at a point, by the kind of the leaf.
+        written
+        (fn [[_ id results [_ {:keys [over identities order dtypes] :as attrs} reads lambda] :as eq]]
+          (let [k (count dtypes)
+                param-dtypes (ir/parameter-dtypes values eq)
+                out-dtypes (mapv dtype-of results)
+                ;; Carries beyond the first leave a loop through one small
+                ;; primitive array per carrier.
+                slots (vec (rest (reductions (fn [seen d] (update seen d (fnil inc -1))) {} (rest dtypes))))
+                spill (when (some #{[:fold id]} (tree-seq vector? seq tree))
+                        (into {} (for [d (distinct (rest dtypes))]
+                                   [d (bind! out (str "fin_" (name d)) (array-tags d) (list (allocators d) (count (filter #{d} (rest dtypes)))))])))
+                spilled (fn [j] (let [d (dtypes j)] [(spill d) (get-in slots [(dec j) d])]))
+                backend (fn [scope env] (index-backend facts (ir/axes-of attrs) env number extent scope))
+                ;; An element at the place of a loop needs no arithmetic.
+                offset (fn [scope env x at]
+                         (if (and (= 1 (count at)) (indices (first at)))
+                           (indices (first at))
+                           (as-int (:offset (places/place (backend scope env) x at false)))))
+                ;; How many loops a read needs around it: those that prove that its place exists. The values of this group are there in their round only.
+                needs (fn [{:keys [axes] :as scope} x at]
+                        (if (or (arrays x) (seq (mapcat ir/tables at))) (depth scope)
+                            (first (filter (fn [k] (and (<= (level scope (map #(indices % %) (flatten at))) k)
+                                                        (every? true? (map (fn [e d] (affine/within? where (subvec axes 0 k) e d)) at (:shape (values x))))))
+                                           (concat (range (depth scope)) [(depth scope)])))))
+                operand (fn [scope env r d]
+                          (let [x (when (vector? r) (first r))]
+                            (cond (ir/rank-zero? r) (env x)
+                                  (not x) (bind! scope "x" (scalar-tags d) (places/index (backend scope env) r))
+                                  (= 2 (count r)) (lift! scope "x" (scalar-tags d) (list 'clojure.core/aget (env x) (offset scope env x (second r))) (or (needs scope x (second r)) (depth scope)))
+                                  :else (let [{:keys [offset inside]} (places/place (backend scope env) x (second r) true)]
+                                          (bind! scope "x" (scalar-tags d)
+                                                 (reduce (fn [form c] (list 'if c form (literal d (nth r 2))))
+                                                         (list 'clojure.core/aget (env x) (as-int offset))
+                                                         (reverse (apply concat inside))))))))
+                point (fn [scope env carries]
+                        (let [args (into carries (mapv (partial operand scope env) reads (subvec param-dtypes k)))] (region (body scope) lambda param-dtypes args out-dtypes)))
+                load (fn [scope env y] (bind! scope "c" (scalar-tags (dtype-of y)) (list 'clojure.core/aget (env y) (offset scope env y (places y)))))
+                ;; The environment with the results: a number has a name, and an element is stored.
+                store (fn [scope env ys xs]
+                        (reduce (fn [env [y x]]
+                                  (if (array? y)
+                                    (do (do! scope (list 'clojure.core/aset (env y) (offset scope env y (places y)) (cast-to (dtype-of y) x))) env)
+                                    (assoc env y x)))
+                                env (map vector ys xs)))
+                start (fn [env] (mapv (fn [d x] (cast-to d (if (symbol? x) (env x) (literal d x)))) dtypes identities))
+                ends (fn [scope form]
+                       (into [(bind! scope "c" (scalar-tags (first dtypes)) form)]
+                             (for [j (range 1 k)] (bind! scope "c" (scalar-tags (dtypes j)) (apply list 'clojure.core/aget (spilled j))))))
+                ;; The first carry after the loops over `axes` from the forms `initial`. The others are in `spill`.
+                fold (fn fold [scope env [axis & more] initial]
+                       (let [carries (mapv #(stamp (gensym "c") (scalar-tags %)) dtypes)
+                             exit (apply list 'do (concat (for [j (range 1 k) :let [[array at] (spilled j)]] (list 'clojure.core/aset array at (carries j)))
+                                                          [(first carries)]))]
+                         (over-axis scope axis (= :right order) (interleave carries initial) exit
+                                    (fn [scope go-on]
+                                      (go-on (if more
+                                               (ends scope (fold scope env more carries))
+                                               (let [outs (point scope env carries)]
+                                                 (store scope env (drop k results) (drop k outs))
+                                                 (map cast-to dtypes outs))))))))]
+            {:point (fn [scope env] (store scope env results (point scope env [])))
+             :fold (fn [scope env] (store scope env (take k results) (ends scope (fold scope env over (start env)))))
+             :start (fn [scope env] (store scope env results (start env)))
+             :step (fn [scope env] (store scope env results (point scope env (mapv (partial load scope env) results))))
+             :add (fn [scope env]
+                    (let [[y] results d (dtype-of y) add (scalar-op/method scalar-op/accumulation d)
+                          _ (decline! add {:declined :method :op scalar-op/accumulation :dtype d})
+                          [x] (point scope env [])
+                          at (bind! scope "at" 'int (offset scope env y (places y)))]
+                      (do! scope (list 'clojure.core/aset (env y) at (call add [(list 'clojure.core/aget (env y) at) x])))
+                      env))}))
+        leaves (into {} (map (juxt second written)) equations)
+        emit (fn emit [scope env [tag x order & more]]
+               (if (= :for tag)
+                 (do (do! scope (over-axis scope x (= :down order) [] (first (vals arrays)) (fn [scope go-on] (reduce (partial emit scope) env more) (go-on []))))
+                     env)
+                 ((get-in leaves [x tag]) scope env)))]
+    (reduce (partial emit out) env tree)))
 
 (defn- size-check [size expected actual inputs]
   (list 'if (list 'clojure.core/== expected actual) nil
@@ -374,8 +402,8 @@
             out (volatile! [])
             {:keys [sizes]} (bind-sizes out values where inputs given arguments)
             _ (alias-guards out values destinations inputs arguments)
-            env (reduce (partial equation {:values values :where where :sizes sizes :destinations destinations} out)
-                        arguments body)
+            env (reduce (partial group program {:where where :sizes sizes :destinations destinations} out)
+                        arguments (nest/plan program))
             result (if (= 1 (count outputs))
                      (env (first outputs))
                      (apply list 'clojure.core/vector (map env outputs)))]

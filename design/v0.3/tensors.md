@@ -267,27 +267,31 @@ permissions it holds for. The choice is data, so a person or an agent can change
 
 ### One tree of loops
 
-Proposed, not built. The steps above need one form that they produce and every backend prints. Today `passes/loops` and `backend/c` each write the loops of an
-equation themselves, in one fixed order. The form is a tree of loops, with the computations of the equations as leaves:
+Built 2026-12-28 in [`nest`](../../modules/raster-compiler/src/raster/compiler/passes/nest.clj), for the JVM and for C
+([compiler passes](compiler-passes.md#loops-over-several-axes)). The steps above are to produce one form that every backend prints: a tree of loops, with the
+computations of the equations as leaves.
 
 ```clojure
 ;; c[i j] = the sum over l of a[i l] * b[l j], and then d[i j] = f(c[i j])
-[:for i n
- [:row c [m] 0.0]                          ; instead of an array [n m]
- [:for l k [:for j m [:step product]]]     ; j runs inside of l, each c[j] still adds up in the order of l
- [:for j m [:point f]]]
+{:tree [[:for [i n] :up
+         [:for [j m] :up [:start e]]                  ; the initial values of a row
+         [:for [l k] :up [:for [j m] :up [:step e]]]  ; each c[j] still adds up in the order of l
+         [:for [q m] :up [:point f]]]]
+ :private {c #{0}}}                                   ; c has room for one row, and none for i
 ```
 
 * **Sharing.** Equations share a loop if every value that goes from one to the other is read at the place of that loop where it was written. Such a value needs
   only the dimensions of the loops inside: a number, a row or a tile. This is the `:epilogue` of `par/contract`, and it follows from the index maps.
 * **Order.** Mapped axes may go anywhere, also inside of a folded one. A carry then becomes a row, one number for each point of the inner axes. The folded axes keep their order, so
   no bit changes, and the inner loop can use instructions for several numbers without a permission.
-* **Tiles, packing and groups of a device** are further nodes of the same tree: an axis in two parts, a copy with an index map of its own, a loop that work-items run.
-* **What is legal** is said once, about the tree: a value is written before it is read, each point is computed once, and each fold sees its steps in order. The checker of this
-  section reads the tree, and not the way in which it was found. A small interpreter runs a tree, so that it can be compared with the interpreter of the equations.
+* **What is legal** is said once, about the tree (`verify!`): a value is written before it is read, an input is read before it is overwritten, each point is computed once, each fold sees its steps in order, and a value that has
+  no room for a dimension is used in the round that made it. The checker does not know how the tree was found. `interpret` runs a
+  tree with the room that its values have, and random programs and gradients give the bits of the interpreter of the equations.
+* **Tiles, packing and groups of a device** will be further nodes of the same tree: an axis in two parts, a copy with an index map of its own, a loop that work-items run.
 
-The backends keep what is theirs: how a number, a loop and a load are written. The default shares the outer loops where this
-saves an array, and puts a mapped axis that reads neighbours in memory inside.
+The backends keep what is theirs: how a number, a loop and a load are written. The default (`plan`) shares the outer loops where this
+saves an array, and puts a mapped axis that reads neighbours in memory inside. An equation that joins earlier loops so runs before
+equations between that it does not need. It does not yet fold a value in the loop that computes it, join loops that read nothing of each other, or move whole groups.
 
 ### Rewrites across a graph of equations
 

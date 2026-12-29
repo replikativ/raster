@@ -193,7 +193,7 @@
 
 (deftest layering
   ;; R2: the pass loads IR and raster-core compiler support only. Allowed
-  ;; Raster namespaces: raster.compiler.ir.*, raster.compiler.passes.loops,
+  ;; Raster namespaces: raster.compiler.ir.*, raster.compiler.passes.loops and nest,
   ;; raster.compiler.support.*, raster.compiler.core.* from raster-core, and
   ;; raster.compiler.backend.intrinsics (read by ir.scalar-op; owed since 1.1).
   (let [libs (loaded-in-fresh-jvm 'raster.compiler.passes.loops)
@@ -201,7 +201,7 @@
         allowed? (fn [lib]
                    (or (str/starts-with? lib "raster.compiler.ir.")
                        (str/starts-with? lib "raster.compiler.support.")
-                       (= lib "raster.compiler.passes.loops")
+                       (contains? #{"raster.compiler.passes.loops" "raster.compiler.passes.nest"} lib)
                        (= lib "raster.compiler.backend.intrinsics")
                        (and (str/starts-with? lib "raster.compiler.core.") (core-source? lib))))]
     (is (some #{"raster.compiler.passes.loops"} raster))

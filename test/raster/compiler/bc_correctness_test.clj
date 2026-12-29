@@ -441,6 +441,20 @@
     (is (number? (call-typed #'bc-brent-like 1.0 2.0)))
     (is (number? (call-typed #'bc-brent-like 1.0 2.0)))))
 
+(deftm bc-wrapped [x :- Long] :- Long (long (unchecked-int x)))
+(deftm bc-wrapped-double [x :- Double] :- Long (long (unchecked-int x)))
+(deftm bc-element [xs :- (Array double) i :- Long n :- Long] :- Double
+  (raster.arrays/aget xs (unchecked-add-int (unchecked-int (unchecked-multiply i n)) 1)))
+
+(deftest bc-unchecked-int
+  (testing "It wraps as the function does, and is no call"
+    (doseq [x [0 -1 2147483647 2147483648 4294967297 Long/MIN_VALUE Long/MAX_VALUE] _ [1 2]]
+      (is (= (long (unchecked-int x)) (call-typed #'bc-wrapped x))))
+    (doseq [x [0.0 -1.9 1e10 -1e300 ##NaN ##Inf] _ [1 2]]
+      (is (= (long (unchecked-int x)) (call-typed #'bc-wrapped-double x))))
+    (is (= 7.0 (call-typed #'bc-element (double-array [1 2 3 4 5 6 0 7]) 2 3)
+           (call-typed #'bc-element (double-array [1 2 3 4 5 6 0 7]) 2 3)))))
+
 ;; ================================================================
 ;; 10. reify* / ftm — typed closures
 ;; ================================================================

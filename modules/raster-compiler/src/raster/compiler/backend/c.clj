@@ -62,83 +62,97 @@
      :worth? (boolean (seq before))}))
 
 (defn- nest
-  "The lines of a launch of a whole equation: its loops in the order of its axes, over the
-  units `from` to `to` of the first one. A place that a table gives is checked before it is used. The function returns the
-  number that `wrong` has for a value when an index from it, or for it, is out of range."
-  [{:keys [program]} dialect parameters wrong [_ _ results [kind {:keys [axes over identities dtypes order to] :as attrs} reads f] :as eq]]
-  (let [{:keys [lines line bind]} (kernel/writer)
-        w {:lines lines :line line :bind bind}
-        [_ {:keys [destinations values where]}] program
+  "The lines of a group of equations (`raster.compiler.passes.nest`): its loops, as the tree says. The last node at the top is cut
+  into units, and gets those `from` to `to`. What is before it runs with the first ones. A place that a table gives is checked before it is used. The
+  function returns the number that `wrong` has for a value when an index from it, or for it, is out of range."
+  [{:keys [program]} dialect parameters wrong {:keys [locals] {:keys [equations tree values places]} :source}]
+  (let [{:keys [lines line bind fresh] :as w} (kernel/writer)
+        [_ {:keys [destinations where]}] program
         c-name (into {} (map (juxt :name identity)) parameters)
+        ;; A number of one round has a name in its loop.
+        numbers (volatile! {})
         at (fn [x i] (let [{:keys [c-name kind]} (c-name (get destinations x x))]
                        (if (= :scalar kind) c-name (str c-name "[" (or i 0) "]"))))
         dtype (comp :dtype values)
-        all (ir/axes-of attrs)
-        index (into {} (map-indexed (fn [j [i]] [i (str "i" j)])) all)
+        axes (into {} (mapcat (fn [[_ _ _ [_ attrs]]] (ir/axes-of attrs))) equations)
+        index (into {} (map-indexed (fn [j i] [i (str "i" j)])) (keys axes))
         ;; A dimension is a size, also where an axis has its name.
         extent (fn [x] (if (integer? x) (str x "L") (:c-name (c-name [:size x]))))
         number (fn [x] (or (index x) (extent x)))
+        written (into #{} (mapcat #(nth % 2)) equations)
+        ;; Numbers are read once: a load inside of a loop would hinder the compiler.
         held (into {} (map-indexed (fn [j x] [x (str "h" j)]))
-                   (distinct (concat (map first (filter ir/rank-zero? reads)) (filter symbol? identities))))
-        scalar #(if (symbol? %) (held %) (kernel/literal dialect %))
-        backend {:axes all :values values :where where :atom number :extent extent
-                 :op (fn [op a b] (str "(" a " " op " " b ")"))
-                 :bind (partial bind :long)
-                 :load (fn [x offset] (bind (dtype x) (at x offset)))
-                 :within (fn [a b] (str "0 <= " a " && " a " < " b))
-                 :small (fn [a] (str "-" ir/most-elements "L < " a " && " a " < " ir/most-elements "L"))
-                 :check (fn [condition x] (line "if (!(" condition ")) return " (wrong x) ";"))}
-        offset (fn [x at] (:offset (places/place backend x at false)))
-        types (ir/parameter-dtypes values eq)
-        k (count identities)
-        operand (fn [r d]
-                  (cond (ir/rank-zero? r) (scalar (first r))
-                        (not (vector? r)) (bind d (places/index backend r))
-                        (= 2 (count r)) (bind d (at (first r) (offset (first r) (second r))))
-                        :else (let [{:keys [offset inside]} (places/place backend (first r) (second r) true)]
-                                (bind d (if (seq inside)
-                                          (str "(" (str/join " && " inside) ") ? " (at (first r) offset) " : " (kernel/literal dialect (nth r 2)))
-                                          (at (first r) offset))))))
-        point (fn [carries] (kernel/emit-region dialect w f types (into (vec carries) (mapv operand reads (subvec types k)))))
-        store (fn [ids xs axes] (doseq [[y x] (map vector ids xs)] (line (at y (offset y (mapv first axes))) " = " x ";")))
+                   (distinct (for [[_ _ _ [_ {:keys [identities]} reads]] equations
+                                   x (concat (map first (filter ir/rank-zero? reads)) (filter symbol? identities)) :when (not (written x))] x)))
+        scalar #(if (symbol? %) (or (held %) (@numbers %) (at % 0)) (kernel/literal dialect %))
         open (fn [& xs] (apply line (concat xs [" {"])))
-        ;; The loops over `axes` around what `inside` writes. The first axis of all is cut into units.
-        around (fn [axes right? inside]
-                 (doseq [[i n] axes :let [c (index i) n (extent n)]]
-                   (cond (= i (ffirst all)) (do (open "for (long p = from; p < to; ++p)")
-                                                (line "const long " c " = " (if right? (str n " - 1 - p") "p") ";"))
-                         right? (open "for (long " c " = " n " - 1; " c " >= 0; --" c ")")
-                         :else (open "for (long " c " = 0; " c " < " n "; ++" c ")")))
-                 (inside)
-                 (doseq [_ axes] (line "}")))
-        carries (mapv #(str "c" %) (range k))
-        fold (fn [start]
-               (doseq [[c d x] (map vector carries dtypes start)] (line (name d) " " c " = " x ";"))
-               (around over (= :right order)
-                       (fn []
-                         (let [out (point carries)]
-                           (store (subvec results k) (subvec out k) all)
-                           ;; All at once: an x may be the old value of another name.
-                           (doseq [[c x] (mapv vector carries (mapv bind dtypes (subvec out 0 k)))] (line c " = " x ";"))))))]
+        close #(line "}")
+        ;; The loop over the axis i around what `inside` writes. A cut one runs over the units.
+        around (fn [i down? cut? inside]
+                 (let [c (index i) n (extent (axes i))]
+                   (cond cut? (do (open "for (long p = from; p < to; ++p)")
+                                  (line "const long " c " = " (if down? (str n " - 1 - p") "p") ";"))
+                         down? (open "for (long " c " = " n " - 1; " c " >= 0; --" c ")")
+                         :else (open "for (long " c " = 0; " c " < " n "; ++" c ")"))
+                   (inside)
+                   (close)))
+        leaf
+        (fn [tag [_ _ results [_ {:keys [over identities dtypes order] :as attrs} reads f] :as eq] cut?]
+          (let [k (count identities)
+                types (ir/parameter-dtypes values eq)
+                backend {:axes (ir/axes-of attrs) :values values :where where :atom number :extent extent
+                         :op (fn [op a b] (str "(" a " " op " " b ")"))
+                         :bind (partial bind :long)
+                         :load (fn [x offset] (bind (dtype x) (at x offset)))
+                         :within (fn [a b] (str "0 <= " a " && " a " < " b))
+                         :small (fn [a] (str "-" ir/most-elements "L < " a " && " a " < " ir/most-elements "L"))
+                         :check (fn [condition x] (line "if (!(" condition ")) return " (wrong x) ";"))}
+                offset (fn [x at] (:offset (places/place backend x at false)))
+                operand (fn [r d]
+                          (cond (ir/rank-zero? r) (scalar (first r))
+                                (not (vector? r)) (bind d (places/index backend r))
+                                (= 2 (count r)) (bind d (at (first r) (offset (first r) (second r))))
+                                :else (let [{:keys [offset inside]} (places/place backend (first r) (second r) true)]
+                                        (bind d (if (seq inside)
+                                                  (str "(" (str/join " && " inside) ") ? " (at (first r) offset) " : " (kernel/literal dialect (nth r 2)))
+                                                  (at (first r) offset))))))
+                point (fn [carries] (kernel/emit-region dialect w f types (into (vec carries) (mapv operand reads (subvec types k)))))
+                store (fn [ys xs]
+                        (doseq [[y x] (map vector ys xs)]
+                          (if (locals y) (vswap! numbers assoc y x) (line (at y (offset y (places y))) " = " x ";"))))]
+            (case tag
+              :point (store results (point []))
+              :start (store results (map scalar identities))
+              :step (store results (point (mapv (fn [y] (bind (dtype y) (at y (offset y (places y))))) results)))
+              :add (let [[y] results d (dtype y) [x] (point []) place (bind :long (offset y (places y)))]
+                     (line (at y place) " = "
+                           (first (kernel/emit-region dialect w (list 'lambda '[a b] (list 'region [] [(list scalar-op/accumulation 'a 'b)])) [d d] [(at y place) x]))
+                           ";"))
+              :fold (let [carries (vec (repeatedly k fresh))]
+                      ;; A part that is not the first goes on where the last one stopped.
+                      (doseq [[c d x y] (map vector carries dtypes identities results)]
+                        (line (name d) " " c " = " (when cut? (str "from ? " (at y 0) " : ")) (scalar x) ";"))
+                      ((reduce (fn [inside [j [i]]] #(around i (= :right order) (and cut? (zero? j)) inside))
+                               (fn []
+                                 (let [out (point carries)]
+                                   (store (subvec results k) (subvec out k))
+                                   ;; All at once: an x may be the old value of another name.
+                                   (doseq [[c x] (mapv vector carries (mapv bind dtypes (subvec out 0 k)))] (line c " = " x ";"))))
+                               (reverse (map-indexed vector over))))
+                      (store (subvec results 0 k) carries)))))
+        equation (into {} (map (juxt second identity)) equations)
+        write (fn write [cut? [tag x order & more]]
+                (if (= :for tag)
+                  (around (first x) (= :down order) cut? #(run! (partial write false) more))
+                  (leaf tag (equation x) cut?)))]
     (doseq [[x h] held] (line "const " (name (dtype x)) " " h " = " (at x 0) ";"))
-    (case kind
-      map (if (seq all)
-            (around all false #(store results (point []) all))
-            (store results (point []) []))
-      scatter-add
-      (let [[y] results d (dtype y)]
-        (line "if (from == 0) for (long i = 0; i < " (str/join " * " (map extent (:shape (values y)))) "; ++i) " (at y "i") " = 0;")
-        (around all false
-                (fn []
-                  (let [[x] (point []) place (bind :long (offset y to))]
-                    (line (at y place) " = "
-                          (first (kernel/emit-region dialect w (list 'lambda '[a b] (list 'region [] [(list scalar-op/accumulation 'a 'b)])) [d d] [(at y place) x]))
-                          ";")))))
-      (if (seq axes)
-        (around axes false (fn [] (fold (map scalar identities)) (store (subvec results 0 k) carries axes)))
-        ;; A part that is not the first goes on where the last one stopped.
-        (do (fold (map (fn [x y] (str "from ? " (at y 0) " : " (scalar x))) identities results))
-            (store (subvec results 0 k) carries []))))
+    (let [places (for [[_ _ [y] [kind]] equations :when (= 'scatter-add kind)] y)]
+      (when (or (seq places) (next tree))
+        (open "if (from == 0)")
+        (doseq [y places] (line "for (long i = 0; i < " (str/join " * " (map extent (:shape (values y)))) "; ++i) " (at y "i") " = 0;"))
+        (run! (partial write false) (pop tree))
+        (close)))
+    (write true (peek tree))
     (line "return 0;")
     @lines))
 
@@ -347,8 +361,8 @@
           texts (mapv (fn [{:keys [name parameters]} launch]
                         (str "static __attribute__((noinline)) " (if (:source launch) "long " "void ") name "("
                              (str/join ", " (concat (map signature parameters) ["long from" "long to"])) ") {\n"
-                             (str/join "\n" (if-let [eq (:source launch)]
-                                              (nest schedule dialect parameters wrong eq)
+                             (str/join "\n" (if (:source launch)
+                                              (nest schedule dialect parameters wrong launch)
                                               (body schedule width dialect parameters launch))) "\n}\n"))
                       kernels launches)]
       {:target :c :width width :kernels kernels :functions (kernel/called dialect) :arrays arrays :numbers numbers :inside inside :checked checked
