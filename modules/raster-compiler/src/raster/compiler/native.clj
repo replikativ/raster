@@ -19,7 +19,8 @@
             [raster.compiler.passes.fusion :as fusion]
             [raster.compiler.passes.schedule :as schedule]
             [raster.compiler.passes.simplify :as simplify]
-            [raster.compiler.passes.workspace :as workspace])
+            [raster.compiler.passes.workspace :as workspace]
+            [raster.compiler.target :as target])
   (:import [java.lang.foreign Arena FunctionDescriptor Linker Linker$Option MemoryLayout MemorySegment SymbolLookup ValueLayout]
            [java.lang.invoke MethodHandle MethodHandleProxies MethodType]
            [java.nio.file Files Path]
@@ -140,7 +141,7 @@
   (let [[_ {facts :values} _ outputs] program
         {:keys [offsets workspace] own :outputs} (workspace/plan schedule module sizes cut)
         size #(get sizes % %)
-        numbers (mapv (fn [{:keys [extent] :as k}] (:numbers (kernel/sizes k (size extent) cut))) kernels)
+        numbers (mapv (fn [{:keys [extent] :as k}] (:numbers (kernel/sizes k (schedule/units size extent) cut))) kernels)
         ;; The points that one unit of a kernel takes, and all.
         inner (fn [{:keys [points]}] (transduce (map #(ir/elements (map size %))) + points))
         work (reduce + (map (fn [k {:keys [n]}] (* n (inner k))) kernels numbers))
@@ -245,14 +246,16 @@
   decline of a pass as data, or `:compiler` when the machine has no C compiler
   (`cc`, or the one that RASTER_CC names). `permissions` is that of
   `schedule/schedule`, and `cut` is that of `schedule/blocks`, on which
-  the numbers depend when a fold was grouped by permission. The metadata has the
+  the numbers depend when a fold was grouped by permission. `target` has the facts by which loops are put in tiles, by default those of this
+  machine, whose instructions the C compiler uses. `loops` is that of `schedule/schedule`, with which a caller can write other loops. The numbers
+  depend on neither. The metadata has the
   :schedule with its :decisions, the :functions that are called
   (`kernel/with-functions`), and the :source."
-  [program {:keys [permissions cut] :or {permissions schedule/default-permissions cut schedule/default-cut}}]
+  [program {:keys [permissions cut target loops] :or {permissions schedule/default-permissions cut schedule/default-cut target (target/host)}}]
   (let [{:keys [width] :as cut} (schedule/check-cut cut)
         and-then (fn [x f] (if (:declined x) x (f x)))
         schedule (or (ir/declined-extent (ir/validate! program))
-                     (schedule/schedule (fusion/fuse (simplify/simplify program)) permissions))
+                     (schedule/schedule (fusion/fuse (simplify/simplify program)) permissions {:target target :loops loops}))
         module (and-then schedule #(c/module % width))
         slots (and-then module #(+ (* 3 (+ 2 (count (:arrays %)))) (* 2 (+ 3 (count (:numbers %))))))
         run (cond (map? slots) slots

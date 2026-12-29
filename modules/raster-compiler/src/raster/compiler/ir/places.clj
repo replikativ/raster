@@ -30,11 +30,12 @@
     :bind    of an expression, a name for it,
     :load    of a value and an offset, a name for the element there,
     :within  of two expressions, the condition 0 <= a < b,
+    :sure    if there, the set of index expressions that are known to be within their dimension,
     :small   of an expression, the condition that its magnitude is that of a place,
     :check   of a condition and the value that is wrong if it does not hold, no result."
-  [{:keys [axes values where extent op bind within check] :as backend} x at outside?]
+  [{:keys [axes values where extent op bind within check sure] :as backend} x at outside?]
   (reduce (fn [{:keys [offset inside]} [e d]]
-            (let [known? (and (empty? (ir/tables e)) (affine/within? where axes e d))
+            (let [known? (or (contains? sure e) (and (empty? (ir/tables e)) (affine/within? where axes e d)))
                   c (cond-> (index backend e) (not known?) bind)
                   exists (when-not known? (within c (extent d)))]
               (when (and exists (not outside?)) (check exists (or (first (ir/tables e)) x)))

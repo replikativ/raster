@@ -290,7 +290,7 @@
         unreturned (first (remove (set outputs) (keys destinations)))
         {:keys [target compile unload facts]} (.-provider device)
         width (:width (.-cut device))
-        schedule (schedule/schedule program permissions)
+        schedule (schedule/schedule program permissions {:target {:fused? (= :cuda-c target)}})
         {:keys [source kernels] :as module} (if (:declined schedule) schedule (kernel/module schedule target width))
         shared (reduce max 0 (map :shared-bytes kernels))
         room (:shared-local-memory facts)]

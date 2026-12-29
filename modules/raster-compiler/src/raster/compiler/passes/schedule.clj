@@ -14,6 +14,7 @@
   other fold runs as it is written, on one work-item, and `:decisions` says why."
   (:require [raster.compiler.ir.ordered :as ir]
             [raster.compiler.ir.scalar-op :as scalar-op]
+            [raster.compiler.passes.fused :as fused]
             [raster.compiler.passes.nest :as nest]))
 
 ;; What a step does to one carry x, where everything else in it reads no carry:
@@ -107,8 +108,10 @@
   "What the numbers of a program may differ in from those of the source, if the
   caller allows it:
     :reassociate       a fold may be grouped in another way,
+    :contract          a product and the sum that takes it may be rounded once (`raster.compiler.passes.fused`). This is done where the
+                       target has it as one instruction, and not in a fold that is grouped,
     :target-functions  a mathematical function may be that of the target."
-  #{:reassociate :target-functions})
+  #{:reassociate :contract :target-functions})
 
 (def default-permissions
   "Those of a caller who names none. Without `:target-functions` a program is
@@ -154,16 +157,22 @@
                              :region (element []) :step f)))))))
 
 (defn- nest
-  "The launch of a whole group, whose units are those of the last node at the top of its tree. `:points` has the other loops
-  around each leaf, and `:locals` the values that are one number in each round."
+  "The launch of a whole group, whose units are those of the last node at the top of its tree. `:points` has what one of them
+  computes: for each leaf the lengths of its other loops, and `:locals` the values that are one number in each round."
   [[_ {facts :values} :as program] group]
   (let [{:keys [equations tree values] :as group} (nest/rooms program group)
         folded (into {} (map (fn [[_ id _ [_ {:keys [over]}]]] [id over])) equations)
         around (fn around [[tag x _ & more]]
-                 (case tag :for (map (partial cons x) (mapcat around more)) :fold [(folded x)] [[]]))
-        [axis units] (ffirst (around (peek tree)))]
+                 (case tag :for (map (partial cons x) (mapcat around more)) (:block :copy) (mapcat around more) :fold [(folded x)] [[]]))
+        [top head] (peek tree) [_ axis length] (when (= :block top) head)
+        ;; A unit is a round of the outermost loop or one of its blocks.
+        [axis units] (case top
+                       :block [axis [:parts (some (fn [[i n]] (when (= axis i) n)) (mapcat identity (around (peek tree)))) length]]
+                       ;; A copy is made once, for all that is in it.
+                       :copy nil
+                       (ffirst (around (peek tree))))]
     {:kind :nest :equations (mapv second equations) :extent (or units 1) :source group
-     :points (mapv (fn [axes] (into [] (comp (remove #(= axis (first %))) (map second)) axes)) (mapcat around tree))
+     :points (mapv (fn [axes] (into (if (and (= :block top) (some #(= axis (first %)) axes)) [length] []) (comp (remove #(= axis (first %))) (map second)) axes)) (mapcat around tree))
      :locals (into #{} (for [[_ _ ys] equations, y ys :when (and (empty? (:shape (values y))) (seq (:shape (facts y))))] y))}))
 
 (defn- launches [values permitted [_ id results [kind _ reads f] :as eq]]
@@ -175,34 +184,57 @@
       :else (let [planned (parallel-fold values permitted eq)]
               (if (keyword? planned) [(sequential eq planned)] planned)))))
 
+(defn units
+  "How many units a launch of this `:extent` has: a dimension, or [:parts dimension t], the blocks of t of its elements."
+  [size extent]
+  (if (vector? extent) (let [[_ n t] extent] (quot (+ (size n) (dec t)) t)) (size extent)))
+
 (defn schedule
   "The device schedule of a valid program, or a decline as data. `permitted` is a
-  set of `permissions`. Returns {:program :permissions :launches :values :decisions}.
+  set of `permissions`. The options:
+    :target  facts of the machine (`raster.compiler.target`), nil for none,
+    :loops   a function of the program and its groups (`nest/plan`), which gives the groups to use. `nest/verify!` refuses them
+             if they compute something else.
+  Returns {:program :permissions :target :groups :launches :values :decisions}, the program and its groups as they are computed.
   Launches read and write names of `:values`: the values of the program and
   the temporaries, each {:dtype :elements}. `:elements` is a vector of dimensions
   or [:blocks extent] (`blocks`). A launch `:nest` is a group of whole equations with its loops, its `:source`
   (`raster.compiler.passes.nest`), and other equations have launches of their own. `:decisions` has the kinds
   of the launches of each equation, and the reason of a sequential fold:
   `:order` when it lacks the permission, `:carry-dependence` when its steps
-  do not compose."
-  [program permitted]
-  (check-permissions permitted)
-  (let [[_ {:keys [values]} body] (ir/validate! program) source (into {} (map (juxt second identity)) body)]
-    (try
-      (let [each (into [] (mapcat (fn [{:keys [equations] :as group}]
-                                    (if (every? ir/line equations) (map #(launches values permitted (source (second %))) equations) [[(nest program group)]])))
-                       (nest/plan program))
-            shapes (into {} (comp cat (filter :source) (mapcat (fn [{{:keys [equations values]} :source}] (for [[_ _ ys] equations, y ys] [y (:shape (values y))])))) each)
-            temporaries (for [{:keys [slots starts extent dtypes]} (apply concat each) [_ _ j :as x] (concat slots starts)]
-                          [x {:dtype (dtypes j) :elements [:blocks extent]}])]
-        {:program program :permissions permitted
-         :launches (into [] cat each)
-         :values (into (into {} (map (fn [[id {:keys [dtype shape]}]] [id {:dtype dtype :elements (shapes id shape)}])) values)
-                       temporaries)
-         :decisions (vec (for [[l :as ls] each, id (or (:equations l) [(:equation l)])]
-                            (cond-> {:equation id :launches (mapv :kind ls)} (:reason l) (assoc :reason (:reason l)))))})
-      (catch clojure.lang.ExceptionInfo e
-        (if (:declined (ex-data e)) (ex-data e) (throw e))))))
+  do not compose. `:fused` is the number of sums that took a product, and `:program` has them so."
+  ([program permitted] (schedule program permitted nil))
+  ([program permitted {:keys [target loops]}]
+   (check-permissions permitted)
+   (let [[tag {:keys [values] :as facts} body outputs :as program] (ir/validate! program)]
+     (try
+       (let [own (into {} (for [[_ id :as eq] body :when (ir/line eq)] [id (launches values permitted eq)]))
+             ;; A fold in groups keeps its steps: its states are combined by the sum that a fused step would hide.
+             contracted (into {} (for [[_ id :as eq] (when (and (permitted :contract) (:fused? target)) body)
+                                       :when (not-any? (comp #{:blocks} :kind) (own id))
+                                       :let [[eq n] (fused/contract values eq)] :when (pos? n)]
+                                   [id [eq n]]))
+             program (if (seq contracted) (ir/validate! (list tag facts (mapv (fn [[_ id :as eq]] (first (contracted id [eq]))) body) outputs)) program)
+             ;; Why a fold is in order follows from the source.
+             own (into own (for [[id [eq]] contracted :when (ir/line eq) :let [[{:keys [reason]}] (own id)]]
+                             [id (mapv #(cond-> % reason (assoc :reason reason)) (launches values permitted eq))]))
+             groups (nest/plan program target)
+             given (if loops (nest/verify! program (vec (loops program groups))) groups)
+             ;; A group whose equations all have one axis has a launch for each, unless a caller wrote its loops.
+             each (into [] (mapcat (fn [{:keys [equations] :as group}]
+                                     (if (and (every? ir/line equations) (some #{group} groups)) (map (comp own second) equations) [[(nest program group)]])))
+                        given)
+             shapes (into {} (comp cat (filter :source) (mapcat (fn [{{:keys [equations values]} :source}] (for [[_ _ ys] equations, y ys] [y (:shape (values y))])))) each)
+             temporaries (for [{:keys [slots starts extent dtypes]} (apply concat each) [_ _ j :as x] (concat slots starts)]
+                           [x {:dtype (dtypes j) :elements [:blocks extent]}])]
+         {:program program :permissions permitted :target target :groups given
+          :launches (into [] cat each)
+          :values (into (into {} (map (fn [[id {:keys [dtype shape]}]] [id {:dtype dtype :elements (shapes id shape)}])) values)
+                        temporaries)
+          :decisions (vec (for [[l :as ls] each, id (or (:equations l) [(:equation l)]) :let [[_ n] (contracted id)]]
+                            (cond-> {:equation id :launches (mapv :kind ls)} (:reason l) (assoc :reason (:reason l)) n (assoc :fused n))))})
+       (catch clojure.lang.ExceptionInfo e
+         (if (:declined (ex-data e)) (ex-data e) (throw e)))))))
 
 (def default-cut
   "The cut (`blocks`) of a program whose caller names none, on every target."

@@ -101,8 +101,11 @@
            :tests [raster.compiler.passes.stage-test raster.compiler.passes.tensor-stage-test raster.compiler.passes.stage-workloads
                    raster.compiler.passes.stage-literal-test]}
           {:owner :c1/nest
-           :sources [raster.compiler.passes.nest]
+           :sources [raster.compiler.passes.nest raster.compiler.target]
            :tests [raster.compiler.passes.nest-test]}
+          {:owner :c1/fused
+           :sources [raster.compiler.passes.fused]
+           :tests [raster.compiler.passes.fused-test]}
           {:owner :c1/loops
            :sources [raster.compiler.passes.loops]
            :tests [raster.compiler.passes.loops-test raster.compiler.passes.loops-staged-test]}

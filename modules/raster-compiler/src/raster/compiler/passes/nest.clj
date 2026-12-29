@@ -6,14 +6,20 @@
   name, which all equations in it use. The nodes of the tree are
 
     [:for [i n] order node …]  a loop over the axis i, `order` is :up or :down
+    [:block [b i t] order node …]
+                               a loop over the blocks of t elements of the axis i, the last one shorter. A loop over i in it goes over
+                               the block, and a block in it is a part of this one. b is the index of its first element
+    [:copy [y [i …]] mode node …]
+                               in it, the part of the value y that the loops and blocks around it leave is in an array of its own, whose
+                               dimensions are the axes i …, the last one fastest. `mode` is :in, or :back if y is written in it
     [:point e]                 a point of a map: its results
     [:add e]                   a point of a scatter-add
     [:fold e]                  the whole fold of e at a point of its mapped axes, with its carries as numbers of their own
     [:start e] [:step e]       a fold whose carries are in the rows of its results: the initial values, and one step
 
-  With the last two a mapped axis can run inside of a folded one. `:private` {value #{dimension …}} has the values that nobody
-  outside of the group reads, with those of their dimensions that are loops around both the writer and all readers. Such a value
-  needs no room for them: it is a number, or a row.
+  With the last two a mapped axis can run inside of a folded one. `:private` #{value …} has values that nobody
+  outside of the group reads. Such a value has room for one round of the loops that are around its writer and all readers: it is a number, a row
+  or a block (`rooms`). A copy has a constant size: each of its axes is in a block, or its extent is a number.
 
   A name of an axis has one extent in a group. `verify!` says whether groups compute what the equations say, whoever wrote them. `plan` is the default for the CPU."
   (:require [raster.compiler.ir.affine :as affine]
@@ -30,15 +36,52 @@
   ([nodes] (leaves nodes [] []))
   ([nodes loops path]
    (mapcat (fn [i [tag x order & more]]
-             (if (= :for tag)
-               (leaves more (conj loops [x order]) (conj path i))
+             (if (#{:for :block :copy} tag)
+               (leaves more (conj loops [tag x order]) (conj path i))
                [{:kind tag :id x :loops loops :path (conj path i)}]))
            (range) nodes)))
 
+(defn- over-axes
+  "The loops and blocks among the nodes around a leaf, as {:axis :order :extent :start}. A block has the last two."
+  [loops]
+  (keep (fn [[tag x order]]
+          (case tag
+            :for {:axis (first x) :order order}
+            :block {:axis (second x) :order order :extent (nth x 2) :start (first x)}
+            nil))
+        loops))
+
 (defn- together
-  "How many loops two leaves are in together."
+  "How many nodes two leaves are in together."
   [a b]
   (count (take-while true? (map (fn [_ x y] (= x y)) (:loops a) (:path a) (:path b)))))
+
+(defn- around-all "The nodes that all of the leaves are in." [[a & more]]
+  (take (apply min (count (:loops a)) (map (partial together a) more)) (:loops a)))
+
+(defn- room
+  "What a value of these axes needs for each dimension if its writer and readers are in these nodes together: :none, the block
+  {:start :extent} that they are in, or nil, all."
+  [axes loops]
+  (let [loops (group-by :axis (over-axes loops))]
+    (mapv (fn [[i n]]
+            (let [{:keys [extent] :as innermost} (peek (vec (loops i)))]
+              (cond (nil? innermost) nil (nil? extent) :none
+                    :else {:start (:start innermost) :extent (if (integer? n) (min n extent) extent)})))
+          axes)))
+
+(defn- room-of "The `room` in these nodes for axes by their names." [axes extents loops] (room (map (juxt identity extents) axes) loops))
+
+(defn- readers [equations y] (filter (fn [eq] (some #{y} (ir/operands eq))) equations))
+
+(defn- round-room
+  "The `room` of a value of a group, whose leaves are `leaf` by equation: that of the nodes around the equation that writes it and all of its readers. A copy of
+  the value is made from this room and written back to it, so what is in the copy does not count."
+  [equations leaf y]
+  (let [[_ id _ [_ {:keys [axes]}]] (first (filter (fn [[_ _ ys]] (some #{y} ys)) equations))]
+    (room axes (take-while (fn [[tag [x]]] (not (and (= :copy tag) (= x y)))) (around-all (mapcat leaf (cons id (map second (readers equations y)))))))))
+
+(defn- one-number? "Whether this room is that of one number for each round." [room] (and (seq room) (every? #{:none} room)))
 
 (defn- before? "Whether all of the leaf a is done when b begins, within the loops that they are in together." [a b]
   (let [k (together a b)] (< (nth (:path a) k) (nth (:path b) k))))
@@ -61,67 +104,128 @@
 ;; The checker
 ;; ================================================================
 
+(defn- way
+  "Whether the axes are taken in this order, one after the other, all of them :up or :down."
+  [loops axes order]
+  (let [mine (filter (comp (set axes) :axis) (over-axes loops))]
+    (and (every? #(= order (:order %)) mine) (= axes (dedupe (map :axis mine))))))
+
+(defn- points?
+  "Whether the nodes give each point of these axes once: one loop for each, and its blocks are around it."
+  [loops axes]
+  (let [loops (over-axes loops) fors (map :axis (remove :extent loops))]
+    (and (= (set axes) (set fors)) (= (count axes) (count fors))
+         (every? (fn [[_ of]] (and (nil? (:extent (last of))) (every? :extent (butlast of)))) (group-by :axis loops)))))
+
+(defn- accesses
+  "The reads and writes of an equation in a leaf of this kind, each [value index-map …], and as [value] what has another place than a copy may have."
+  [[_ _ ys [_ {:keys [axes over identities to]} reads]] kind]
+  (let [initial (map vector (filter symbol? identities))
+        at (mapv first axes)
+        writes (if (= :add kind) (map vector ys) (map-indexed (fn [j y] [y (if (< j (count identities)) at (mapv first (concat axes over)))]) ys))]
+    {:writes writes
+     :reads (if (= :start kind) initial
+              (concat (when (= :fold kind) initial) (filter vector? reads)
+                      (map vector (concat (mapcat ir/tables to) (mapcat ir/tables (mapcat #(if (vector? %) (second %) [%]) reads))))))}))
+
+;; A program says that an element exists at the points of the equation that reads it. An equation without points says nothing.
+
+(defn- packing
+  "What a copy [y axes] with these nodes around it and these leaves in it gets, as {:read :equation :domain}, or nil if an element of it may not exist.
+  The domain has the axes of the equation that have a point whenever the copy is made."
+  [[_ {:keys [values where]}] equation around [y axes] under]
+  (let [here (into (set axes) (map :axis) (over-axes around))
+        found (for [{:keys [id kind]} under
+                    :let [[_ _ _ [_ attrs] :as eq] (equation id) all (ir/axes-of attrs)]
+                    [x at :as r] (:reads (accesses eq kind)) :when (and (= x y) at)]
+                {:read r :equation id :all all :domain (filterv (fn [[i n]] (or (here i) (and (integer? n) (pos? n)))) all)})
+        exists? (fn [{[_ at :as r] :read :keys [domain]}]
+                  (and (empty? (mapcat ir/tables at))
+                       (or (= 3 (count r)) (every? true? (map #(affine/within? where domain %1 %2) at (:shape (values y)))))))]
+    (or (first (filter #(= (:all %) (:domain %)) found)) (first (filter exists? found)))))
+
+(defn- verify-copies!
+  "What is under a copy reads and writes its value at one place, for which the copy has room."
+  [program fail! equation leaves extents]
+  (doseq [k (range (apply max 0 (map (comp count :loops) leaves)))
+          [_ under] (group-by #(take (inc k) (:path %)) (filter #(= :copy (first (get (:loops %) k))) leaves))
+          :let [around (take k (:loops (first under)))
+                [_ [y axes] mode] (nth (:loops (first under)) k)
+                used (map #(accesses (equation (:id %)) (:kind %)) under)
+                [reads writes] (map (fn [part] (filter #(= y (first %)) (mapcat part used))) [:reads :writes])
+                [[_ at] :as all] (concat reads writes)
+                done (into #{} (comp (remove :extent) (map :axis)) (over-axes around))
+                left (when at (distinct (filter #(and (extents %) (not (done %))) (mapcat ir/index-names at))))]]
+    ;; The part is read when the copy is made, and the tables of its place with it.
+    (when (some (set (mapcat ir/tables at)) (map first (mapcat :writes used))) (fail! :order y))
+    (when-not (and at (every? second all) (apply = (map #(rewrite/exact (second %)) all)) (>= 1 (count (distinct (map rewrite/exact reads))))
+                   (= mode (if (seq writes) :back :in))
+                   (apply distinct? nil axes) (= (set axes) (set left))
+                   (not-any? (fn [[tag [x]]] (and (= :copy tag) (= x y))) around))
+      (fail! :copy y))
+    (when-not (or (= :back mode) (packing program equation around [y axes] under)) (fail! :copy y))
+    (when-not (every? integer? (map #(or (:extent %1) (extents %2)) (room-of axes extents around) axes)) (fail! :room y))))
+
 (defn- verify-group!
   "Each point of an equation of the group is computed once, the steps of a fold in their order, and a value is read after it is complete."
-  [[_ {:keys [destinations]} body outputs] {:keys [equations tree private]}]
+  [[_ {:keys [destinations sizes]} body outputs :as program] {:keys [equations tree private]}]
   (let [fail! (fn [reason x] (throw (ex-info "Invalid loops" {:reason reason :at x})))
         source (into {} (map (juxt second identity)) body)
+        equation (into {} (map (juxt second identity)) equations)
         ids (map second equations)
-        leaf (group-by :id (leaves tree))
+        all (leaves tree)
+        leaf (group-by :id all)
         writer (into {} (for [[_ id ys] equations, y ys] [y id]))
-        axes-in (fn [{:keys [loops]}] (mapv first loops))
-        up (fn [{:keys [loops]} axes] (every? (fn [[[i] order]] (or (= :up order) (not-any? #(= i (first %)) axes))) loops))
         ;; The leaf after which the values of an equation are there.
-        last-of (fn [id] (peek (vec (leaf id))))]
+        last-of (fn [id] (peek (vec (leaf id))))
+        nodes (filter vector? (tree-seq vector? #(drop 3 %) (into [:top nil nil] tree)))
+        blocks (keep (fn [[tag x]] (when (= :block tag) x)) nodes)
+        axes (distinct (concat (keep (fn [[tag x]] (when (= :for tag) x)) nodes) (mapcat (fn [[_ _ _ [_ attrs]]] (ir/axes-of attrs)) equations)))]
     (when-not (and (seq ids) (apply distinct? ids)) (fail! :equations ids))
     (when-not (= (set ids) (set (keys leaf))) (fail! :leaves (keys leaf)))
     ;; A name is one loop with one length.
-    (let [names (map first (distinct (concat (mapcat (comp (partial map first) :loops) (leaves tree))
-                                             (mapcat (fn [[_ _ _ [_ attrs]]] (ir/axes-of attrs)) equations))))]
-      (when-not (apply distinct? nil names) (fail! :extent names)))
+    (when-not (apply distinct? nil (map first axes)) (fail! :extent (map first axes)))
+    (when-not (and (apply distinct? nil (map first blocks)) (not-any? (set (concat (map first axes) sizes)) (map first blocks)) (every? pos-int? (map peek blocks))) (fail! :blocks blocks))
     (doseq [[_ id _ [kind {:keys [axes over order]}] :as eq] equations
-            :let [[a b & more] (leaf id) kinds (mapv :kind (leaf id))]]
+            :let [[a b & more] (leaf id) kinds (mapv :kind (leaf id)) axes (map first axes) over (map first over)]]
       (when-not (and (source id) (= (canonical eq) (canonical (source id)))) (fail! :equation id))
-      (when-not (and (apply distinct? nil (axes-in a)) (or (nil? b) (apply distinct? nil (axes-in b)))) (fail! :axes id))
+      (when-let [i (some (set sizes) (concat axes over))] (fail! :extent i))
       (when more (fail! :leaves id))
       (case kind
-        map (when-not (and (= [:point] kinds) (= (set (axes-in a)) (set axes))) (fail! :points id))
+        map (when-not (and (= [:point] kinds) (points? (:loops a) axes)) (fail! :points id))
         ;; Additions to one place have an order.
-        scatter-add (when-not (and (= [:add] kinds) (= (axes-in a) axes) (up a axes)) (fail! :points id))
+        scatter-add (when-not (and (= [:add] kinds) (points? (:loops a) axes) (way (:loops a) axes :up)) (fail! :points id))
         (cond
-          (= [:fold] kinds) (when-not (= (set (axes-in a)) (set axes)) (fail! :points id))
+          (= [:fold] kinds) (when-not (points? (:loops a) axes) (fail! :points id))
           (and (= [:start :step] kinds) (= 'reduce kind))
-          (when-not (and (seq axes) (= (set (axes-in a)) (set axes))
-                         (= (set (axes-in b)) (set (concat axes over)))
-                         (= (vec over) (filterv (set over) (axes-in b)))
-                         (every? (fn [[axis way]] (or (not (some #{axis} over)) (= way (if (= :right order) :down :up)))) (:loops b))
-                         (before? a b) (every? (set axes) (take (together a b) (axes-in a))))
+          (when-not (and (seq axes) (points? (:loops a) axes) (points? (:loops b) (concat axes over))
+                         (way (:loops b) over (if (= :right order) :down :up))
+                         (before? a b) (every? (set axes) (map :axis (over-axes (around-all [a b])))))
             (fail! :steps id))
           :else (fail! :leaves id))))
+    (verify-copies! program fail! equation all (into {} axes))
+    (when (and (some #(= :copy (first %)) nodes) (some #(some (set (keys destinations)) (nth % 2)) equations)) (fail! :copy (keys destinations)))
     (doseq [[_ id _ [_ {:keys [identities to]} reads] :as eq] equations
             y (distinct (ir/operands eq)) :when (writer y)
-            :let [w (last-of (writer y))
-                  [_ _ _ [kind {:keys [axes]}]] (first (filter #(= (writer y) (second %)) equations))]
+            :let [w (last-of (writer y)) [_ _ _ [kind {:keys [axes]}]] (equation (writer y))]
             l (leaf id)
-            :let [shared (axes-in (update l :loops (partial take (together w l))))
+            :let [shared (distinct (map :axis (over-axes (around-all [w l]))))
                   at (if (= 'scatter-add kind) [] (mapv first axes))]]
       (when-not (before? w l) (fail! :order [id y]))
       ;; In a loop of the writer only the part of this round is there.
-      (when-not (and (every? (set (when (not= 'scatter-add kind) axes)) shared)
+      (when-not (and (every? (set at) shared)
                      (or (empty? shared)
                          (and (not-any? #{y} (concat (filter symbol? identities) (mapcat ir/tables to) (mapcat ir/tables (mapcat #(if (vector? %) (second %) [%]) reads))))
-                              (every? (fn [[_ place]] (every? (fn [[i]] (= i (nth place (.indexOf ^java.util.List at i)))) shared))
+                              (every? (fn [[_ place]] (every? (fn [i] (= i (nth place (.indexOf ^java.util.List at i)))) shared))
                                       (filter #(and (vector? %) (= y (first %))) reads)))))
         (fail! :round [id y])))
     (let [outside (into (set outputs) (comp (remove (comp (set ids) second)) (mapcat ir/operands)) body)]
-      (doseq [[y dimensions] private
-              :let [[_ id _ [kind {:keys [axes]}]] (first (filter #(= (writer y) (second %)) equations)) w (leaf id)
-                    readers (mapcat #(leaf (second %)) (filter #(some #{y} (ir/operands %)) equations))]]
-        ;; Between its steps a carry is in memory.
-        (when (and (= :start (:kind (first w))) (every? (set dimensions) (range (count axes)))) (fail! :room y))
+      (doseq [y private :let [[_ id _ [kind]] (equation (writer y))]]
         (when (or (nil? id) (outside y) (contains? destinations y) (not (#{'map 'reduce} kind))) (fail! :private y))
-        (doseq [d dimensions :let [axis (nth axes d nil)] l (concat w readers)]
-          (when-not (some #{axis} (take (apply min (count (:loops l)) (map (partial together l) (concat w readers))) (axes-in l))) (fail! :room y)))))))
+        ;; Between its steps a carry is in memory.
+        (when (one-number? (round-room equations leaf y))
+          (when (= :start (:kind (first (leaf id)))) (fail! :room y))
+          (when (some (fn [[tag x]] (and (= :copy tag) (= y (first x)))) nodes) (fail! :copy y)))))))
 
 (defn verify!
   "The groups, if they compute the program in this order: each equation once, and a value or an input that is overwritten where what it reads is there."
@@ -144,19 +248,36 @@
 ;; ================================================================
 
 (defn rooms
-  "The group as a backend needs it, with `:values`, those of the program where a private value has only the dimensions that it needs,
-  and `:places` {result index-map}, where a point writes it. The reads of the equations are as many entries shorter."
-  [[_ {:keys [values]}] {:keys [equations private] :as group}]
-  (let [kept (fn [y xs] (if-let [gone (private y)] (into [] (keep-indexed (fn [d x] (when-not (gone d) x))) xs) xs))
-        reduced (fn [r] (if (vector? r) (assoc r 1 (kept (first r) (second r))) r))]
+  "The group as a backend needs it, with `:values`, those of the program where a private value has room for one round,
+  and `:places` {result index-map}, where a point writes it. The reads of the equations are changed alike. A place in a block counts from its start.
+  A copy is [:copy {:value :axes :extents :starts} mode node …] here: how long each dimension is, and the name of the block that it counts from, or nil.
+  With the mode :in it has the :read that gives an element, the :equation of this read and its :domain, the axes that have a point when the copy is made."
+  [[_ {:keys [values]} :as program] {:keys [equations tree private] :as group}]
+  (let [leaf (group-by :id (leaves tree))
+        equation (into {} (map (juxt second identity)) equations)
+        lengths (into {} (mapcat (fn [[_ _ _ [_ attrs]]] (ir/axes-of attrs))) equations)
+        room (into {} (map (juxt identity (partial round-room equations leaf))) private)
+        kept (fn [y xs f] (if-let [room (room y)] (into [] (mapcat (fn [r x] (case r nil [x] :none [] [(f r x)])) room xs)) xs))
+        place (fn [y at] (kept y at (fn [{:keys [start]} e] (list '- e start))))
+        reduced (fn [r] (if (vector? r) (assoc r 1 (place (first r) (second r))) r))
+        nodes (fn nodes [around [tag x order & more :as node]]
+                (case tag
+                  (:for :block) (into [tag x order] (map (partial nodes (conj around [tag x order]))) more)
+                  :copy (let [[y axes] x rooms (room-of axes lengths around)]
+                          (into [tag (cond-> {:value y :axes axes :extents (mapv #(or (:extent %1) (lengths %2)) rooms axes) :starts (mapv :start rooms)}
+                                       (= :in order) (merge (-> (packing program equation around x (leaves more)) (select-keys [:read :equation :domain]) (update :read reduced))))
+                                 order]
+                                (map (partial nodes (conj around [tag x order]))) more))
+                  node))]
     (assoc group
-           :values (reduce (fn [values y] (update-in values [y :shape] (partial kept y))) values (keys private))
+           :tree (mapv (partial nodes []) tree)
+           :values (reduce (fn [values y] (update-in values [y :shape] #(kept y % (fn [{:keys [extent]} _] extent)))) values (keys room))
            :places (into {} (for [[_ _ ys [kind attrs]] equations
                                   [j y] (map-indexed vector ys)
                                   :let [over? (<= (count (:identities attrs)) j)]]
-                              [y (kept y (cond (= 'scatter-add kind) (:to attrs)
-                                               over? (mapv first (ir/axes-of attrs))
-                                               :else (mapv first (:axes attrs))))]))
+                              [y (place y (cond (= 'scatter-add kind) (:to attrs)
+                                                over? (mapv first (ir/axes-of attrs))
+                                                :else (mapv first (:axes attrs))))]))
            :equations (mapv (fn [[tag id ys [kind attrs reads lambda]]] (list tag id ys (list kind attrs (mapv reduced reads) lambda))) equations))))
 
 ;; ================================================================
@@ -167,7 +288,7 @@
   "How many of these reads and writes, as [value index-map], go over an array in steps that are longer than one element when x is the axis inside."
   [x accesses]
   (count (filter (fn [[_ at]]
-                   (let [here? (fn [e] (some #{x} (tree-seq sequential? seq e)))
+                   (let [here? (fn [e] (some #{x} (ir/index-names e)))
                          form (affine/linear (peek at))]
                      (or (some here? (pop at)) (and (here? (peek at)) (not (#{1 -1} (get form x)))))))
                  (filter (comp seq second) accesses))))
@@ -227,37 +348,115 @@
       [(renamed (into {} (map (fn [[i x]] [x i])) fits) eq) (count fits)])))
 
 (defn- privates
-  "What nobody outside of the group reads, with the dimensions that need no room."
+  "What nobody outside of the group reads and needs not all of its room."
   [[_ {:keys [destinations]} body outputs] {:keys [equations tree]}]
   (let [ids (set (map second equations))
         outside (-> (set outputs) (into (keys destinations)) (into (comp (remove (comp ids second)) (mapcat ir/operands)) body))
         leaf (group-by :id (leaves tree))]
-    (into {}
-          (for [[_ id ys [kind {:keys [axes]}]] equations :when (#{'map 'reduce} kind)
-                y ys :when (not (outside y))
-                :let [all (mapcat leaf (cons id (keep (fn [[_ reader _ _ :as eq]] (when (some #{y} (ir/operands eq)) reader)) equations)))
-                      k (apply min (map (partial together (first all)) all))
-                      shared (set (map (comp first first) (take k (:loops (first all)))))]]
-            [y (into #{} (keep-indexed (fn [d [i]] (when (shared i) d))) axes)]))))
+    (into #{}
+          (for [[_ _ ys [kind]] equations :when (#{'map 'reduce} kind)
+                y ys :when (and (not (outside y)) (some some? (round-room equations leaf y)))]
+            y))))
+
+;; ================================================================
+;; Tiles
+;; ================================================================
+
+(defn tile-sizes
+  "The sizes of the tiles of a fold with these carries on a `target` (`raster.compiler.target`), or nil if it lacks a fact:
+    :rows :columns  of the results that are in registers during the steps. The columns are whole vectors, at least two of them, and
+                    beside the carries there is room for one row of what they multiply, one number and one product
+    :depth          the steps between a load of these and a store. What they read of one block of columns takes half of the first cache
+    :height         the rows for which a block of steps reads the same columns again. What they read by rows fits in the second one"
+  [{:keys [vector-bytes vector-registers l1 l2]} dtypes]
+  (when (and vector-bytes vector-registers l1 l2)
+    (let [bytes (apply max (map ir/element-bytes dtypes)) lanes (quot vector-bytes bytes)
+          shapes (for [vectors (range 2 vector-registers)
+                       :let [rows (quot (- vector-registers vectors 2) (* vectors (count dtypes)))] :when (< 1 rows)]
+                   {:rows rows :columns (* vectors lanes)})]
+      (when (and (< 1 lanes) (seq shapes))
+        (let [{:keys [rows columns] :as shape} (apply max-key (fn [{:keys [rows columns]}] (/ (* rows columns) (+ rows columns))) (reverse shapes))
+              depth (max 1 (quot l1 (* 2 columns bytes)))]
+          (assoc shape :depth depth :height (* rows (max 1 (quot l2 (* depth bytes rows))))))))))
+
+(defn- serves-many?
+  "Whether a tile of the axes i and j uses what it reads more than once in both directions: a read lacks i, and one lacks j."
+  [[_ _ _ [_ _ reads]] i j]
+  (let [lacks? (fn [axis] (some (fn [r] (and (vector? r) (seq (second r)) (not-any? #{axis} (mapcat ir/index-names (second r))))) reads))]
+    (and (lacks? i) (lacks? j))))
+
+(defn- tile
+  "The nodes of a fold in tiles. The caller has the loops over i and j, and whether i is in a block already."
+  [{:keys [rows columns depth height]} fresh [_ id ys [_ {:keys [axes over order]} reads] :as eq] i j in-block?]
+  (let [[l] over way (if (= :right order) :down :up) at (mapv first axes)
+        block (fn [axis t order nodes] [(into [:block [(fresh) (first axis) t] order] nodes)])
+        within (fn [[y axes] mode nodes] [(into [:copy [y axes] mode] nodes)])
+        loops (fn [nodes & axes] (reduce (fn [nodes axis] [(into [:for axis :up] nodes)]) nodes (reverse axes)))
+        in? (fn [axis r] (some #{(first axis)} (mapcat ir/index-names (second r))))
+        elements (filter vector? reads)
+        ;; What has its columns in other lines at each step.
+        packed (for [[y & more :as r] (distinct elements)
+                     :when (and (in? j r) (in? l r) (not (in? i r)) (= 1 (count (distinct (map rewrite/exact (filter #(= y (first %)) elements)))))
+                                (not-any? #{y} (mapcat ir/tables (mapcat #(if (vector? %) (second %) [%]) reads))))]
+                 [y (into [] (filter (set (mapcat ir/index-names (first more)))) (map first [l j]))])
+        steps [(into [:for l way] (loops [[:step id]] i j))]
+        kernel (reduce (fn [nodes y] (within [y (filterv #{(first i) (first j)} at)] :back nodes)) steps ys)
+        nodes (into (loops [[:start id]] i j)
+                    (block l depth way (block j columns :up (reduce (fn [nodes copy] (within copy :in nodes)) (block i rows :up kernel) packed))))]
+    (if in-block? nodes (block i height :up nodes))))
+
+(defn- tiled
+  "The nodes with the first fold of each loop in tiles for which these are of use."
+  [target fresh {:keys [values destinations]} equations nodes in-block?]
+  (let [equation (into {} (map (juxt second identity)) equations)
+        sizes (fn [id i j]
+                (let [[_ _ ys [_ {:keys [over dtypes]}] :as eq] (equation id)]
+                  (when (and (= 1 (count over)) (= (count ys) (count dtypes)) (serves-many? eq (first i) (first j)) (not-any? (set (keys destinations)) ys))
+                    (tile-sizes target dtypes))))
+        ;; [loop over j, its fold, what else is in this loop], if the node is that.
+        whole (fn [[tag j _ [leaf id] & more]] (when (and (= :for tag) (= :fold leaf)) [j id more]))
+        parted (fn [[tag j _ [leaf id] & more] [_ _ _ [_ j* _ step]]] (when (and (= :for tag) (= :start leaf) (nil? more) (= j j*) (= step [:step id])) [j id nil]))]
+    (mapcat (fn [[tag i order & nodes :as node]]
+              (if (not= :for tag)
+                [node]
+                (let [[k [j id more] size used]
+                      (first (for [k (range (count nodes))
+                                   :let [a (nth nodes k) b (nth nodes (inc k) nil) [found used] (if-let [w (whole a)] [w 1] [(when b (parted a b)) 2])
+                                         size (when found (sizes (second found) i (first found)))]
+                                   :when size]
+                               [k found size used]))
+                      again (fn [nodes] (when (seq nodes) (tiled target fresh {:values values :destinations destinations} equations [(into [tag i order] nodes)] true)))]
+                  (if-not size
+                    [(into [tag i order] (tiled target fresh {:values values :destinations destinations} equations nodes in-block?))]
+                    (let [before (take k nodes) after (concat (when more [(into [:for j :up] more)]) (drop (+ k used) nodes))
+                          [block :as made] (tile size fresh (equation id) i j in-block?)
+                          around (fn [made] (concat (when (seq before) [(into [tag i order] before)]) made (again after)))]
+                      (if in-block? (around made) [(into (subvec block 0 3) (around (subvec block 3)))]))))))
+            nodes)))
 
 (defn plan
   "The groups of a valid program in the order in which they run, each checked. An equation joins the group of the
-  last one whose values it reads, if it can be in a loop of it. The axis inside is one whose elements are next to each other in memory."
-  [[_ {:keys [destinations sizes]} body :as program]]
-  (let [counter (volatile! -1)
-        fresh (fn [] (first (remove (set sizes) (repeatedly #(symbol (str "t" (vswap! counter inc)))))))
-        made (fn [groups] (into {} (for [[g {:keys [equations]}] (map-indexed vector groups), [_ _ ys] equations, y ys] [y g])))
-        groups
-        (reduce (fn [groups [_ _ _ [_ attrs] :as eq]]
-                  (let [owner (made groups) sources (sort (distinct (keep owner (ir/operands eq)))) g (peek (vec sources))
-                        eq* (renamed (into {} (map (fn [[i]] [i (fresh)])) (ir/axes-of attrs)) eq)
-                        [joined k] (when (and g (empty? destinations)) (fitting (groups g) eq*))]
-                    (if joined
-                      (let [done (set (map first (take k (spine (:tree (groups g))))))]
-                        (update groups g (fn [group] (-> group (update :equations conj joined) (update :tree hung k (nodes joined done))))))
-                      (conj groups {:equations [eq*] :tree (nodes eq* #{})}))))
-                [] body)]
-    (verify! program (mapv #(assoc % :private (privates program %)) groups))))
+  last one whose values it reads, if it can be in a loop of it. The axis inside is one whose elements are next to each other in memory.
+  With the facts of a `target` (`raster.compiler.target`), folds that use what they read more than once are in tiles."
+  ([program] (plan program nil))
+  ([[_ {:keys [destinations sizes] :as facts} body :as program] target]
+   (let [counter (volatile! -1)
+         fresh (fn [] (first (remove (set sizes) (repeatedly #(symbol (str "t" (vswap! counter inc)))))))
+         made (fn [groups] (into {} (for [[g {:keys [equations]}] (map-indexed vector groups), [_ _ ys] equations, y ys] [y g])))
+         groups
+         (reduce (fn [groups [_ _ _ [_ attrs] :as eq]]
+                   (let [owner (made groups) sources (sort (distinct (keep owner (ir/operands eq)))) g (peek (vec sources))
+                         eq* (renamed (into {} (map (fn [[i]] [i (fresh)])) (ir/axes-of attrs)) eq)
+                         [joined k] (when (and g (empty? destinations)) (fitting (groups g) eq*))]
+                     (if joined
+                       (let [done (set (map first (take k (spine (:tree (groups g))))))]
+                         (update groups g (fn [group] (-> group (update :equations conj joined) (update :tree hung k (nodes joined done))))))
+                       (conj groups {:equations [eq*] :tree (nodes eq* #{})}))))
+                 [] body)]
+     (verify! program (mapv (fn [{:keys [equations] :as group}]
+                              (let [group (cond-> group target (update :tree #(vec (tiled target fresh facts equations % false))))]
+                                (assoc group :private (privates program group))))
+                            groups)))))
 
 ;; ================================================================
 ;; What a tree computes
@@ -292,15 +491,33 @@
                 fetch (fn [here r]
                         (if-not (vector? r) (number here r)
                                 (let [[y at outside] r at (mapv (partial number here) at)]
-                                  (if (or (there? y at) (nil? outside)) (load! y at) outside))))
+                                  (cond (get-in here [:copies y]) (@(get-in here [:copies y :data]) (map here (get-in here [:copies y :axes])))
+                                        (or (there? y at) (nil? outside)) (load! y at)
+                                        :else outside))))
                 point (fn [[_ _ _ [_ _ reads lambda] :as eq] here carries]
                         (ir/region lambda (ir/parameter-dtypes values eq) (into (vec carries) (map (partial fetch here)) reads) algebra))
                 place (fn [here y] (mapv (partial number here) (places y)))
-                store! (fn [here ys xs] (doseq [[y x] (mapv vector ys xs)] (put! y (place here y) x)))
+                ;; What is in a copy, by its axes.
+                own (fn [here y] (when-let [{:keys [data axes]} (get-in here [:copies y])] [data (map here axes)]))
+                fetch! (fn [here y] (if-let [[data at] (own here y)] (@data at) (get! y (place here y))))
+                store! (fn [here ys xs] (doseq [[y x] (mapv vector ys xs)]
+                                          (if-let [[data at] (own here y)] (vswap! data assoc at x) (put! y (place here y) x))))
+                ;; The part of an axis that the blocks around it leave.
+                span (fn [here i n] (get-in here [:spans i] [0 (size n)]))
+                extents (into {} (mapcat (fn [[_ _ _ [_ attrs]]] (ir/axes-of attrs))) equations)
                 points (fn points [[[i n] & more]] (if i (for [v (range (size n)) here (points more)] (assoc here i v)) [{}]))
                 run (fn run [here [tag x order & more]]
-                      (if (= :for tag)
-                        (doseq [:let [[i n] x n (size n)] v (if (= :up order) (range n) (range (dec n) -1 -1)), node more] (run (assoc here i v) node))
+                      (case tag
+                        :for (doseq [:let [[i n] x [lo hi] (span here i n)] v (if (= :up order) (range lo hi) (range (dec hi) (dec lo) -1)), node more]
+                               (run (assoc here i v) node))
+                        :block (doseq [:let [[b i t] x [lo hi] (span here i (extents i)) starts (range lo hi t)]
+                                       v (if (= :up order) starts (reverse starts)), node more]
+                                 (run (-> here (assoc b v) (assoc-in [:spans i] [v (min hi (+ v t))])) node))
+                        :copy (let [{y :value :keys [axes read]} x data (volatile! {})
+                                    each (reduce (fn [heres i] (for [here heres v (apply range (span here i (extents i)))] (assoc here i v))) [here] axes)]
+                                (doseq [here each] (vswap! data assoc (map here axes) (if read (fetch here read) (get! y (place here y)))))
+                                (run! (partial run (assoc-in here [:copies y] {:data data :axes axes})) more)
+                                (when (= :back order) (doseq [here each] (put! y (place here y) (@data (map here axes))))))
                         (let [[_ _ [y :as ys] [_ {:keys [identities over order]}] :as eq] (equation x)
                               k (count identities)
                               initial (mapv #(if (symbol? %) (@state %) %) identities)]
@@ -310,7 +527,7 @@
                                    (when-not (there? y at) (throw (ex-info "Outside of the array" {:reason :index :value y})))
                                    (put! y at (scalar-op/apply-op scalar-op/accumulation (:dtype (values y)) [(get! y at) (first (point eq here []))])))
                             :start (store! here ys initial)
-                            :step (store! here ys (point eq here (map #(get! % (place here %)) ys)))
+                            :step (store! here ys (point eq here (map #(fetch! here %) ys)))
                             :fold (store! here ys
                                           (reduce (fn [carries more]
                                                     (let [here (merge here more) out (point eq here carries)]

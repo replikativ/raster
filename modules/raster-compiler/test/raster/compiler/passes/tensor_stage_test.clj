@@ -72,7 +72,7 @@
                       [:for [t1 n1_1] :up [:start e0]]
                       [:for [t2 n0_1] :up [:for [t1 n1_1] :up [:step e0]]]
                       [:for [t4 n1_1] :up [:point e1]]]]
-              :private {end0 #{0}}}]
+              :private #{end0}}]
            (:loops (jvm/compile-staged #'layer :dtype :float)))))
   (doseq [dtype [:float :double]]
     (is (= '[reduce map] (mapv (comp first #(nth % 3)) (agrees #'layer dtype [(numbers dtype 5 7) (numbers dtype 7 4) (numbers dtype 4)]))))))

@@ -157,6 +157,14 @@
         (= 'at (first e)) (cons (second e) (mapcat tables (nth e 2)))
         :else (mapcat tables (rest e))))
 
+(defn index-names
+  "The axes and sizes in an index expression. A table may have the name of an axis and is none of them."
+  [e]
+  (cond (symbol? e) [e]
+        (integer? e) []
+        (= 'at (first e)) (mapcat index-names (nth e 2))
+        :else (mapcat index-names (rest e))))
+
 (defn map-index
   "The index expression with `value` applied to the tables in it, and `other` to the axes and sizes."
   [value other e]
@@ -593,7 +601,6 @@
   a size that was another before."
   [value size [q id results [kind {:keys [axes over] :as attrs} reads lambda]]]
   (let [axis? (set (map first (concat axes over)))
-        index-names (fn index-names [e] (cond (symbol? e) [e] (integer? e) [] (= 'at (first e)) (mapcat index-names (nth e 2)) :else (mapcat index-names (rest e))))
         sizes (into #{} (comp (mapcat index-names) (remove axis?) (map size)) (concat (mapcat #(if (vector? %) (second %) [%]) reads) (:to attrs)))
         axis (reduce (fn [names i] (assoc names i (first (remove (some-fn sizes (set (vals names)) (disj axis? i)) (cons i (map #(symbol (str i "_" %)) (range)))))))
                      {} axis?)

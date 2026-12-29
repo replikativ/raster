@@ -585,6 +585,24 @@ and both compilers compute several elements at once. Two matrices of `float` wit
 | product | 46 ms | 18 ms | 35 ms | 5.4 ms |
 | product, a vector added, cubed, `max` with 0 | 46 ms | 17 ms | 35 ms | 3.1 ms |
 
+**Tiles.** With the facts of a machine (`raster.compiler.target`, which the native route takes from the host), a fold that uses what it reads more than once, along rows and along columns, is computed in tiles
+([design](tensors.md#one-tree-of-loops)). The bits stay the same. The same machine, one core, least of several runs while others used it too:
+
+| 340 × 340, native | rows | tiles | tiles, `:contract` |
+|---|---:|---:|---:|
+| `float`, a b | 3.0 ms | 1.5 ms | 1.1 ms |
+| `float`, a bᵀ | 33 ms | 1.5 ms | 1.1 ms |
+| `double`, a b | 6.0 ms | 2.8 ms | 1.9 ms |
+| `float`, a b, 1000 × 1000 | 80 ms | 35 ms | 24 ms |
+
+These are for clang 22. gcc 15 is between a tenth faster and a third slower. The loop over a whole block of columns is written in vectors (`cpu.h`): from plain loops gcc made tiles of `double` that were twice as slow as rows. An operation that vectors do not have, as `max` or a
+choice, leaves the plain loop there. OpenBLAS takes 0.7 ms for the first row. Not there yet: tiles on the JVM and for folds over several axes, packing of the
+rows of `a` (aᵀ b takes a tenth to a third longer), and a call is not cut within a block of rows, which takes 6 ms for 1000 × 1000.
+
+`(native/compile-program program {:loops (fn [program groups] …)})` lets a caller write other loops. They are checked by the same rules, and refused with a reason if they compute
+something else. `nest-test` changes trees of fixed and of random programs at random and compares the bits of those that the checker accepts, all in the interpreter
+and a part of them in C. This does not find every mistake of the checker: `what-a-copy-gets` has those that a review found and the random trees did not.
+
 The JVM needs some care for this. An index is computed and an element is loaded in the outermost loop where the place is known to exist, as the JVM does not see that a load gives the
 same number after a store. Offsets are `int`, which `unchecked-int` makes of a `long` without a call. JVM 25 does not use vector instructions where a load and a store may meet in one array; a
 copy of the loop in Java took 0.42 ns for each step there and 0.12 ns on JVM 27, which tests for it at run time.

@@ -232,7 +232,8 @@ Driver interface (per backend: Level Zero, OpenCL, CUDA): compile module, alloca
 in/out with ranges, launch with a concrete LaunchGeometry, event wait/release. Nothing else.
 
 Adaptation attaches at two points only: `measure` returns device timings keyed by LinkInstance id,
-and KernelDispatch is the only place an alternative schedule is selected.
+and KernelDispatch is the only place an alternative schedule is selected. Facts of the hardware, estimates and measurements all come back from 0.2:
+[what a machine is good for](tensors.md#what-a-machine-is-good-for) says what exists in the new route and what is still to come.
 
 Multi-device is out of scope for 0.3 but the executor must not preclude it: a LinkPlan names its
 target, and the executor holds no global session state.

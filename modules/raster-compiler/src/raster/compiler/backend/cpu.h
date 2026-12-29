@@ -29,3 +29,27 @@ RSTR_EXTREMUM(min, double, f64, <, |)
 RSTR double rstr_pow_f64(double x, double y) {
   return y != y || (fabs(x) == 1.0 && fabs(y) == INFINITY) ? y - y : pow(x, y); }
 RSTR float rstr_pow_f32(float x, float y) { return (float)rstr_pow_f64(x, y); }
+
+#ifdef RSTR_VECTOR
+/* Vectors of so many bytes: rstr_v_T, with a load and a store at any place, one number in all lanes, and x * y + z rounded once.
+   The arithmetic of C holds for each lane. */
+#define RSTR_VECTORS(T, FMA) \
+  typedef T rstr_v_##T __attribute__((vector_size(RSTR_VECTOR))); \
+  typedef T rstr_u_##T __attribute__((vector_size(RSTR_VECTOR), aligned(sizeof(T)), may_alias)); \
+  RSTR rstr_v_##T rstr_load_##T(const T* p) { return *(const rstr_u_##T*)p; } \
+  RSTR void rstr_store_##T(T* p, rstr_v_##T x) { *(rstr_u_##T*)p = x; } \
+  RSTR rstr_v_##T rstr_all_##T(T x) { return x - (rstr_v_##T){}; } \
+  RSTR rstr_v_##T rstr_fma_##T(rstr_v_##T x, rstr_v_##T y, rstr_v_##T z) { return FMA; }
+#define RSTR_LANES(T, F) ({ rstr_v_##T r; for (int i = 0; i < RSTR_VECTOR / (int)sizeof(T); ++i) r[i] = F(x[i], y[i], z[i]); r; })
+/* Not every compiler finds the instruction in a loop over the lanes. */
+#if __has_builtin(__builtin_elementwise_fma)
+RSTR_VECTORS(float, __builtin_elementwise_fma(x, y, z))
+RSTR_VECTORS(double, __builtin_elementwise_fma(x, y, z))
+#elif defined(__FMA__) && RSTR_VECTOR == 32
+RSTR_VECTORS(float, __builtin_ia32_vfmaddps256(x, y, z))
+RSTR_VECTORS(double, __builtin_ia32_vfmaddpd256(x, y, z))
+#else
+RSTR_VECTORS(float, RSTR_LANES(float, fmaf))
+RSTR_VECTORS(double, RSTR_LANES(double, fma))
+#endif
+#endif

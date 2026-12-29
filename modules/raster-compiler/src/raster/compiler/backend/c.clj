@@ -11,6 +11,7 @@
             [raster.compiler.ir.ordered :as ir]
             [raster.compiler.ir.places :as places]
             [raster.compiler.ir.scalar-op :as scalar-op]
+            [raster.compiler.passes.nest :as nest]
             [raster.compiler.passes.schedule :refer [per-carry]]
             [raster.compiler.passes.workspace :as workspace]))
 
@@ -61,11 +62,37 @@
      :crossing (mapv dtype crossing) :rows (mapv #(- % k) ahead-rows) :rest (mapv #(- % k) rest-rows)
      :worth? (boolean (seq before))}))
 
+(defn- lanewise
+  "The C of an operation on vectors of this dtype as a function of its operands, or nil if there is none (`cpu.h`)."
+  [op dtype]
+  (let [{:keys [kind] c :op} (intrinsics/op->c-lowering op false) {:keys [key]} (scalar-op/operation op)]
+    (cond (= :infix kind) (fn [a b] (str a " " c " " b))
+          (= :fma key) (fn [x y z] (str "rstr_fma_" (name dtype) "(" x ", " y ", " z ")")))))
+
+(defn- lanes
+  "How to compute the step of a fold for neighbours along the axis j at once: {:dtype :loads}, where each load is :vector or, for a number that all share, :all.
+  Or nil, if an operation is none of vectors, or an element has its neighbour elsewhere. `axes-of` gives the axes of the copy of a value."
+  [values axes-of j [_ _ results [_ _ reads [_ _ [_ locals outs]]] :as eq]]
+  (let [dtypes (distinct (concat (ir/parameter-dtypes values eq) (map #(nth % 2) locals))) dtype (first dtypes)
+        operations (filter seq? (mapcat #(tree-seq seq? (partial filter seq?) %) (concat (map last locals) outs)))
+        loads (map (fn [r]
+                     (cond (ir/rank-zero? r) :all
+                           (not (vector? r)) nil
+                           :else (let [at (or (axes-of (first r)) (second r)) in? (fn [e] (some #{j} (ir/index-names e)))]
+                                   (cond (not-any? in? at) :all
+                                         (and (or (axes-of (first r)) (= 2 (count r))) (= j (peek at)) (not-any? in? (pop at))) :vector))))
+                   reads)]
+    (when (and (= [dtype] dtypes) (#{:float :double} dtype) (every? some? loads) (every? #(= j (peek (axes-of %))) results)
+               (every? (fn [[op]] (and (not (#{'select 'convert} op)) (lanewise op dtype))) operations))
+      {:dtype dtype :loads (vec loads)})))
+
 (defn- nest
   "The lines of a group of equations (`raster.compiler.passes.nest`): its loops, as the tree says. The last node at the top is cut
-  into units, and gets those `from` to `to`. What is before it runs with the first ones. A place that a table gives is checked before it is used. The
+  into units, and gets those `from` to `to`. What is before it runs with the first ones. The loops under a copy that is written back are there up to three times: for
+  whole blocks, whose lengths are constants, so that the C compiler has the copy in registers, for whole ones of the innermost axis only, and for any. The innermost loop over a whole block
+  is written in vectors where this is possible, as not every C compiler finds them. A place that a table gives is checked before it is used. The
   function returns the number that `wrong` has for a value when an index from it, or for it, is out of range."
-  [{:keys [program]} dialect parameters wrong {:keys [locals] {:keys [equations tree values places]} :source}]
+  [{:keys [program target]} dialect parameters wrong {:keys [locals] {:keys [equations tree values places] :as group} :source}]
   (let [{:keys [lines line bind fresh] :as w} (kernel/writer)
         [_ {:keys [destinations where]}] program
         c-name (into {} (map (juxt :name identity)) parameters)
@@ -75,7 +102,10 @@
                        (if (= :scalar kind) c-name (str c-name "[" (or i 0) "]"))))
         dtype (comp :dtype values)
         axes (into {} (mapcat (fn [[_ _ _ [_ attrs]]] (ir/axes-of attrs))) equations)
-        index (into {} (map-indexed (fn [j i] [i (str "i" j)])) (keys axes))
+        index (into {} (map-indexed (fn [j i] [i (str "i" j)]))
+                    (concat (keys axes) (keep (fn [x] (when (and (vector? x) (= :block (first x))) (first (second x)))) (tree-seq vector? seq tree))))
+        ;; The place in a block of an element of this block (`nest/rooms`). No other expression has the name of a block.
+        in-block (into #{} (keep (fn [x] (when (and (vector? x) (= :block (first x))) (let [[_ [b i]] x] (list '- i b))))) (tree-seq vector? seq tree))
         ;; A dimension is a size, also where an axis has its name.
         extent (fn [x] (if (integer? x) (str x "L") (:c-name (c-name [:size x]))))
         number (fn [x] (or (index x) (extent x)))
@@ -87,20 +117,39 @@
         scalar #(if (symbol? %) (or (held %) (@numbers %) (at % 0)) (kernel/literal dialect %))
         open (fn [& xs] (apply line (concat xs [" {"])))
         close #(line "}")
+        ;; What the blocks around a node leave of an axis: where it starts, how much it is, and the constant that this may be.
+        span (fn [{:keys [spans]} i] (or (spans i) {:start "0" :count (extent (axes i))}))
         ;; The loop over the axis i around what `inside` writes. A cut one runs over the units.
-        around (fn [i down? cut? inside]
-                 (let [c (index i) n (extent (axes i))]
+        around (fn [scope i down? cut? inside]
+                 (let [c (index i) {:keys [start count]} (span scope i) u (str c "_")]
                    (cond cut? (do (open "for (long p = from; p < to; ++p)")
-                                  (line "const long " c " = " (if down? (str n " - 1 - p") "p") ";"))
-                         down? (open "for (long " c " = " n " - 1; " c " >= 0; --" c ")")
-                         :else (open "for (long " c " = 0; " c " < " n "; ++" c ")"))
+                                  (line "const long " c " = " (if down? (str count " - 1 - p") "p") ";"))
+                         (= "0" start) (open "for (long " c " = " (if down? (str count " - 1; " c " >= 0; --" c) (str "0; " c " < " count "; ++" c)) ")")
+                         :else (do (open "for (long " u " = " (if down? (str count " - 1; " u " >= 0; --" u) (str "0; " u " < " count "; ++" u)) ")")
+                                   (line "const long " c " = " start " + " u ";")))
                    (inside)
                    (close)))
+        ;; The blocks of t elements of the axis i around what `inside` writes in the scope of one.
+        in-blocks (fn [scope [b i t] down? cut? inside]
+                    (let [c (index b) {:keys [start count]} (span scope i) all (str "(" count " + " (dec t) ") / " t) m (str c "_")]
+                      (if cut?
+                        (do (open "for (long p = from; p < to; ++p)")
+                            (line "const long " c " = " (if down? (str "(" all " - 1 - p)") "p") " * " t ";"))
+                        (do (open "for (long " m "p = 0; " m "p < " all "; ++" m "p)")
+                            (line "const long " c " = " start " + " (if down? (str "(" all " - 1 - " m "p)") (str m "p")) " * " t ";")))
+                      (line "const long " m " = " start " + " count " - " c " < " t " ? " start " + " count " - " c " : " t ";")
+                      (inside (assoc-in scope [:spans i] {:start c :count m :whole t}))
+                      (close)))
+        ;; The place in the copy of the value x at a point of its axes, or nil without one.
+        copied (fn [{:keys [copied]} x]
+                 (when-let [{:keys [c-name axes extents starts]} (copied x)]
+                   (let [terms (map (fn [i b] (if b (str "(" (index i) " - " (index b) ")") (index i))) axes starts)]
+                     (str c-name "[" (reduce (fn [offset [n x]] (str "(" offset ") * " n " + " x)) (or (first terms) 0) (map vector (rest extents) (rest terms))) "]"))))
         leaf
-        (fn [tag [_ _ results [_ {:keys [over identities dtypes order] :as attrs} reads f] :as eq] cut?]
+        (fn [scope tag [_ _ results [_ {:keys [over identities dtypes order] :as attrs} reads f] :as eq] extra]
           (let [k (count identities)
                 types (ir/parameter-dtypes values eq)
-                backend {:axes (ir/axes-of attrs) :values values :where where :atom number :extent extent
+                backend {:axes (or (:domain extra) (ir/axes-of attrs)) :values values :where where :atom number :extent extent :sure in-block
                          :op (fn [op a b] (str "(" a " " op " " b ")"))
                          :bind (partial bind :long)
                          :load (fn [x offset] (bind (dtype x) (at x offset)))
@@ -109,7 +158,8 @@
                          :check (fn [condition x] (line "if (!(" condition ")) return " (wrong x) ";"))}
                 offset (fn [x at] (:offset (places/place backend x at false)))
                 operand (fn [r d]
-                          (cond (ir/rank-zero? r) (scalar (first r))
+                          (cond (and (vector? r) (copied scope (first r))) (bind d (copied scope (first r)))
+                                (ir/rank-zero? r) (scalar (first r))
                                 (not (vector? r)) (bind d (places/index backend r))
                                 (= 2 (count r)) (bind d (at (first r) (offset (first r) (second r))))
                                 :else (let [{:keys [offset inside]} (places/place backend (first r) (second r) true)]
@@ -119,11 +169,26 @@
                 point (fn [carries] (kernel/emit-region dialect w f types (into (vec carries) (mapv operand reads (subvec types k)))))
                 store (fn [ys xs]
                         (doseq [[y x] (map vector ys xs)]
-                          (if (locals y) (vswap! numbers assoc y x) (line (at y (offset y (places y))) " = " x ";"))))]
+                          (if (locals y)
+                            (if-let [v (get-in scope [:outer y])] (line v " = " x ";") (vswap! numbers assoc y x))
+                            (line (or (copied scope y) (at y (offset y (places y)))) " = " x ";"))))]
             (case tag
+              ;; What a copy gets at a point, and gives back.
+              :in (let [{y :value :keys [read]} extra] (operand read (dtype y)))
+              :back (let [{y :value} extra] (at y (offset y (places y))))
+              :lanes (let [{:keys [dtype loads]} extra t (name dtype)
+                           fresh-vector (fn [x] (let [v (fresh)] (line "const rstr_v_" t " " v " = " x ";") v))
+                           all #(str "rstr_all_" t "(" % ")")
+                           here (fn [r] (or (copied scope (first r)) (at (first r) (offset (first r) (second r)))))
+                           carries (mapv #(fresh-vector (str "rstr_load_" t "(&" (copied scope %) ")")) results)
+                           operands (mapv (fn [load r d] (if (= :vector load) (fresh-vector (str "rstr_load_" t "(&" (here r) ")")) (fresh-vector (all (operand r d)))))
+                                          loads reads (subvec types k))
+                           xs (ir/region f types (into carries operands)
+                                         {:constant #(all (kernel/literal dialect %)) :apply (fn [op args d] (fresh-vector (apply (lanewise op d) args)))})]
+                       (doseq [[y x] (map vector results xs)] (line "rstr_store_" t "(&" (copied scope y) ", " x ");")))
               :point (store results (point []))
               :start (store results (map scalar identities))
-              :step (store results (point (mapv (fn [y] (bind (dtype y) (at y (offset y (places y))))) results)))
+              :step (store results (point (mapv (fn [y] (bind (dtype y) (or (copied scope y) (at y (offset y (places y)))))) results)))
               :add (let [[y] results d (dtype y) [x] (point []) place (bind :long (offset y (places y)))]
                      (line (at y place) " = "
                            (first (kernel/emit-region dialect w (list 'lambda '[a b] (list 'region [] [(list scalar-op/accumulation 'a 'b)])) [d d] [(at y place) x]))
@@ -131,8 +196,8 @@
               :fold (let [carries (vec (repeatedly k fresh))]
                       ;; A part that is not the first goes on where the last one stopped.
                       (doseq [[c d x y] (map vector carries dtypes identities results)]
-                        (line (name d) " " c " = " (when cut? (str "from ? " (at y 0) " : ")) (scalar x) ";"))
-                      ((reduce (fn [inside [j [i]]] #(around i (= :right order) (and cut? (zero? j)) inside))
+                        (line (name d) " " c " = " (when extra (str "from ? " (at y 0) " : ")) (scalar x) ";"))
+                      ((reduce (fn [inside [j [i]]] #(around scope i (= :right order) (and extra (zero? j)) inside))
                                (fn []
                                  (let [out (point carries)]
                                    (store (subvec results k) (subvec out k))
@@ -141,10 +206,45 @@
                                (reverse (map-indexed vector over))))
                       (store (subvec results 0 k) carries)))))
         equation (into {} (map (juxt second identity)) equations)
-        write (fn write [cut? [tag x order & more]]
-                (if (= :for tag)
-                  (around (first x) (= :down order) cut? #(run! (partial write false) more))
-                  (leaf tag (equation x) cut?)))]
+        write (fn write [scope cut? [tag x order & more]]
+                (case tag
+                  :for (let [[[child id] & others] more i (first x) {:keys [start count whole]} (span scope i)
+                             {:keys [dtype] :as by} (when (and (= :step child) (nil? others) whole (= count whole) (:vector-bytes target))
+                                                      (lanes values #(:axes ((:copied scope) %)) i (equation id)))
+                             n (when by (quot (:vector-bytes target) (ir/element-bytes dtype)))]
+                         (if (and by (< 1 n) (zero? (rem whole n)))
+                           (let [c (index i) u (str c "_")]
+                             (open "for (long " u " = 0; " u " < " whole "; " u " += " n ")")
+                             (line "const long " c " = " start " + " u ";")
+                             (leaf scope :lanes (equation id) by)
+                             (close))
+                           (around scope i (= :down order) cut? #(run! (partial write scope false) more))))
+                  :block (in-blocks scope x (= :down order) cut? (fn [scope] (run! (partial write scope false) more)))
+                  :copy
+                  (let [{y :value :keys [axes extents]} x c-name (str "k" (fresh)) inner (assoc-in scope [:copied y] (assoc x :c-name c-name))
+                        eq (if (= :in order) (equation (:equation x)) (first (filter (fn [[_ _ ys]] (some #{y} ys)) equations)))
+                        each (fn [f] ((reduce (fn [inside i] #(around scope i false false inside)) f (reverse axes))))]
+                    (when (< stack-bytes (* (ir/element-bytes (dtype y)) (reduce *' extents))) (throw (ex-info "A copy too long" {:declined :copy :value y :extents extents})))
+                    (line (name (dtype y)) " " c-name "[" (reduce * extents) "] __attribute__((aligned(64)));")
+                    (each #(line (copied inner y) " = " (leaf scope (if (= :in order) :in :back) eq x) ";"))
+                    (if (= :in order)
+                      (run! (partial write inner false) more)
+                      (let [;; A number that is made in it, and may be used after it, has a name outside of the braces.
+                            made (distinct (for [[tag id] (filter vector? (mapcat (partial tree-seq vector? seq) more)) :when (#{:point :fold} tag), y (nth (equation id) 2) :when (locals y)] y))
+                            inner (reduce (fn [scope y] (let [v (fresh)] (line (name (dtype y)) " " v " = 0;") (vswap! numbers assoc y v) (assoc-in scope [:outer y] v))) inner (remove (or (:outer scope) {}) made))
+                            blocks (filter (fn [i] (let [{:keys [whole count]} (span scope i)] (and whole (not= count whole) (not ((:parts scope) i))))) axes)]
+                        ;; Whole blocks, then a last one of the outer axes with whole ones of the innermost, then any.
+                        (doseq [whole (distinct (remove empty? [blocks (take-last 1 blocks)]))]
+                          (open "if (" (str/join " && " (map (fn [i] (let [{:keys [count whole]} (span scope i)] (str count " == " whole))) whole)) ")")
+                          (run! (partial write (reduce (fn [scope i] (assoc-in scope [:spans i :count] (get-in scope [:spans i :whole]))) (update inner :parts into blocks) whole) false) more)
+                          (close)
+                          (line "else"))
+                        (open "")
+                        (run! (partial write (update inner :parts into blocks) false) more)
+                        (close)
+                        (each #(line (leaf scope :back eq x) " = " (copied inner y) ";")))))
+                  (leaf scope tag (equation x) cut?)))
+        write (partial write {:spans {} :copied {} :parts #{}})]
     (doseq [[x h] held] (line "const " (name (dtype x)) " " h " = " (at x 0) ";"))
     (let [places (for [[_ _ [y] [kind]] equations :when (= 'scatter-add kind)] y)]
       (when (or (seq places) (next tree))
@@ -366,7 +466,7 @@
                                               (body schedule width dialect parameters launch))) "\n}\n"))
                       kernels launches)]
       {:target :c :width width :kernels kernels :functions (kernel/called dialect) :arrays arrays :numbers numbers :inside inside :checked checked
-       :source (str @prelude "\n" (str/join "\n" texts)
+       :source (str (when-let [n (:vector-bytes (:target schedule))] (str "#define RSTR_VECTOR " n "\n")) @prelude "\n" (str/join "\n" texts)
                     "\nlong run(" (str/join ", " (concat (for [x arrays] (str (pointer x) " " (given x)))
                                                          (for [x numbers] (str (name (:dtype (values x))) " " (given x)))
                                                          ["char* w" "const long* a" "long only" "long from" "long to"])) ") {\n"

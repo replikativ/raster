@@ -174,7 +174,8 @@
    :exp (assoc (target-math 1 "exp" "exp") :primitive-fp-total true)
    :log (assoc (target-math 1 "log" "log") :primitive-fp-total true)
    :pow (assoc (target-math 2 "pow" "pow") :primitive-fp-total true)
-   :fma {:arity 3 :kind :fn :wasm :poly :c {:fn "fma"} :wgsl {:fn "fma"}}
+   ;; x*y + z: what a product and the sum that takes it are with one rounding.
+   :fma {:arity 3 :kind :fn :rounds-once [:* :+] :wasm :poly :c {:fn "fma"} :wgsl {:fn "fma"}}
    ;; widening int8 multiply-accumulate: int8×int8 → int32 lane accumulate. The
    ;; ONE canonical quant primitive; scalar :c is a plain int-widening mul-add,
    ;; the vector lowering is a fixed intrinsic SEQUENCE per ISA (AVX2

@@ -181,13 +181,12 @@ C with AVX2, least of 15 runs on a machine with other work:
 
 So tiles need no permission and give a factor of 22. A fused multiply-add rounds once and not twice, and
 needs a permission of its own, beside `:reassociate` and the one for approximate
-functions. Permissions are therefore a set (`schedule/permissions`). The first and the last exist, `:contract`
-comes with the tiles:
+functions. Permissions are therefore a set (`schedule/permissions`):
 
 | Permission | Allows |
 |---|---|
 | `:reassociate` | another grouping of a fold |
-| `:contract` | `a * b + c` with one rounding |
+| `:contract` | `a * b + c` with one rounding. The program then has `fma` at these places ([numerical model](numerical-model.md#what-a-target-may-change)) |
 | `:target-functions` | the target's own mathematical functions |
 
 A library such as BLAS needs the first two. A fold of integers that cannot overflow needs none, which is why `int8`
@@ -277,7 +276,7 @@ computations of the equations as leaves.
          [:for [j m] :up [:start e]]                  ; the initial values of a row
          [:for [l k] :up [:for [j m] :up [:step e]]]  ; each c[j] still adds up in the order of l
          [:for [q m] :up [:point f]]]]
- :private {c #{0}}}                                   ; c has room for one row, and none for i
+ :private #{c}}                                       ; nobody else reads c: it has room for one row, and none for i
 ```
 
 * **Sharing.** Equations share a loop if every value that goes from one to the other is read at the place of that loop where it was written. Such a value needs
@@ -287,11 +286,54 @@ computations of the equations as leaves.
 * **What is legal** is said once, about the tree (`verify!`): a value is written before it is read, an input is read before it is overwritten, each point is computed once, each fold sees its steps in order, and a value that has
   no room for a dimension is used in the round that made it. The checker does not know how the tree was found. `interpret` runs a
   tree with the room that its values have, and random programs and gradients give the bits of the interpreter of the equations.
-* **Tiles, packing and groups of a device** will be further nodes of the same tree: an axis in two parts, a copy with an index map of its own, a loop that work-items run.
+* **Tiles and packing** are two more nodes (built 2026-12-28, printed by C). `[:block [b i 6] …]` runs over the blocks of 6 elements of the axis i, and a loop over i in it stays in
+  the block. `[:copy [y [l j]] mode …]` puts the part of y that the loops and blocks around it leave into an array of its own, with its axes in this order; with the mode `:back` it is
+  written back. A copy is refused where an element of it may not exist: an equation says that it does only if it has a point there, so an axis outside of the copy that may be empty counts. A
+  copy at the top of a tree is made once, and what is in it is not cut into several calls. So packing is a copy of what is read, and results in registers are a copy of what is written. Groups of a device will be a further node, a loop that work-items run.
+
+```clojure
+;; c = a b in tiles of 6 rows and 16 columns
+[:block [h i 252] :up
+ [:for [i n] :up [:for [j m] :up [:start e]]]
+ [:block [d l 256] :up
+  [:block [q j 16] :up
+   [:copy [b [l j]] :in
+    [:block [r i 6] :up
+     [:copy [c [i j]] :back
+      [:for [l k] :up [:for [i n] :up [:for [j m] :up [:step e]]]]]]]]]
+ …]                                                    ; what follows, for these 252 rows
+```
 
 The backends keep what is theirs: how a number, a loop and a load are written. The default (`plan`) shares the outer loops where this
 saves an array, and puts a mapped axis that reads neighbours in memory inside. An equation that joins earlier loops so runs before
 equations between that it does not need. It does not yet fold a value in the loop that computes it, join loops that read nothing of each other, or move whole groups.
+
+### What a machine is good for
+
+Three kinds of knowledge decide about a schedule, and they are kept apart:
+
+| | From | Says |
+|---|---|---|
+| Rules | the program | what computes the same. No fact of a machine makes a schedule legal |
+| Facts | the machine, as data (`raster.compiler.target`) | what fits, and what is worth trying: registers, caches, groups, shared memory, bandwidth, the cost of a launch |
+| Measurements | runs of this program on this machine | which one is kept |
+
+For the CPU the facts exist: length and number of the vector registers, the first two caches, and whether there is a fused multiply-add. The sizes of the tiles follow from them
+(`nest/tile-sizes`), and without them there are no tiles. The passes never ask a machine:
+the facts are an argument. `native/compile-program` takes those of the host if the caller gives no `:target`, and its C compiler is always told to build for the host
+(`-march=native`), so other facts change the schedule and not the instructions.
+
+For GPUs 0.2 has more than the new route, and nothing of it is given up:
+
+| 0.2 | In the new route |
+|---|---|
+| A description of a device from its driver, a catalogue and measurements, each fact with its origin (`compiler/core/hardware`, `runtime/hardware`) | The widest group and the size of shared memory are checked. The rest is still to become facts of `target` |
+| An estimate of the time from operations, bytes and launches (`roofline-time-ns`) for schedules, and the balance of computing and memory in fusion | None. It will order the candidates, and never exclude one that is legal |
+| Tiles and candidates from the registers and the matrix unit (`derive-gemm-tile`, `gemm-tile-candidates`) | On the CPU. For a GPU they come with its node of the tree |
+| Alternatives measured, the winner stored with device, driver, source, sizes and numerical mode (`gpu/dispatch-tuning`, `gpu/program-tuning`) | `measure` and `keep`, over trees and for the CPU as well |
+
+Two gaps are old: bandwidth and peak operations are measured on the CPU only (`runtime/microbench`), for a GPU they come from the catalogue; and a choice was measured for one kernel at a
+time. In the new route a candidate is the schedule of the whole program, so that a measurement also sees what fusion, copies and launches cost together.
 
 ### Rewrites across a graph of equations
 
@@ -376,7 +418,8 @@ Forces between particles stay a small test.
    the JVM and in C (done, [compiler passes](compiler-passes.md#loops-over-several-axes)), staging (done for the JVM,
    section 2), with relations of sizes, positions as numbers and in tests, borders, parts of longer arrays and inner parts of a plane.
 3. Derivatives (done, section 5), then fusion: a map in its only reader (done), and loops that equations share, as steps of a schedule.
-4. The checker. After it tiles, packing and instructions on the CPU, then CUDA. `candidates`, `measure`, `keep`.
+4. The checker (done), also for loops that a caller writes (`:loops`). Tiles and packing on the CPU and the permission `:contract` (done). Then `candidates`, `measure` and `keep`, with facts of
+   GPUs as in section 6, and CUDA for several axes.
 5. The diffusion ensemble with its gradient. It uses 2 to 4 and needs a loop over time.
 6. `int8`, BLAS as a candidate, tables with several axes, segments, the model of firms.
 

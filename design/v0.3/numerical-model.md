@@ -525,7 +525,10 @@ the program specifies independent indexed streams.
 
 `+ - * /`, `sqrt`, comparisons, choices and conversions give the same number on
 every target: the correctly rounded one in the carrier of the operation, with
-nothing contracted and subnormals kept. Two things are the target's own:
+nothing contracted and subnormals kept. A caller may permit that a product and the sum that takes it are rounded once (`:contract`, off by default). The
+compiler then writes `fma` into the program ([`passes/fused`](../../modules/raster-compiler/src/raster/compiler/passes/fused.clj)): in `a * b + c * d` it takes the last product, and
+differences and grouped folds stay. No compiler of a target chooses, so the numbers are the same on every target that has the instruction, and the report counts these sums (`:fused`). A target without it keeps
+two roundings. Two things are the target's own:
 
 * **Mathematical functions, with the permission `:target-functions`.** `exp`, `log`, `sin`,
   `pow` and the others then come from the target and have its documented error, for CUDA up to 2 ulp for `exp`
