@@ -400,3 +400,53 @@
     (reset! events [])
     (is (= :wait (:step (error #(.close gpu)))))
     (is (= [[:wait] [:close]] @events))))
+
+(defn- fp32-double [n]
+  (axes/program [] '[x] {'x [:float [n]] 'y [:float [n]]}
+                [['e '[y] (list 'map {:axes [['i n]]} '[[x [i]]]
+                                '(lambda [a] (region [] [(raster.numeric/+ a a)])))]] '[y]))
+
+(deftest encoded-input-admission
+  (let [{:keys [provider events]} (recording-provider)
+        bf {:kind :bf16}
+        program (fixture/twice 4)
+        ;; Untrusted metadata on a raw IR fact must never select an ABI.
+        spoof (list* (first program) (assoc-in (second program) [:values 'x :storage] :long) (drop 2 program))]
+    (with-open [gpu (d/open provider cut)]
+      (let [plain (d/load gpu spoof opts)
+            run (d/load-scope gpu {:double (fp32-double 4)} (chain 2) {:input-storage {'a bf}})
+            wrong (d/put gpu (long-array 4))
+            same-size (d/put-encoded gpu {:kind :scaled-int8 :block 4} (byte-array 8))
+            short (d/put-encoded gpu bf (byte-array 6))
+            a (d/put-encoded gpu bf (byte-array 8))]
+        (is (= :argument (:reason (error #(plain wrong)))))
+        (is (= :argument (:reason (error #(run same-size)))))
+        (is (= :size (:reason (error #(run short)))))
+        (is (= :input-storage (:reason (error #(d/put-encoded gpu bf (byte-array 3))))))
+        (is (= :input-storage (:declined (error #(d/put-encoded gpu (java.util.HashMap. bf) (byte-array 8))))))
+        (is (empty? (launches events)))
+        (let [[y borrowed again] (run a)]
+          (is (d/release! a))
+          (is (= :released (:reason (error #(run a)))))
+          (is (= 8 (alength ^bytes (d/fetch borrowed))))
+          (release-all [borrowed y again short same-size wrong])
+          (is (zero? (in-use gpu))))))))
+
+(deftest encoded-input-cuda
+  (when-let [provider (try (cuda/open) (catch clojure.lang.ExceptionInfo _ nil))]
+    (with-open [gpu (d/open provider cut)]
+      (doseq [[format bytes expected]
+              [[{:kind :bf16} [0 -128 -128 63 0 -64 -128 127] [-0.0 1.0 -2.0 ##Inf]]
+               ;; Two records, with scales 0.5 and -2, including -128.
+               [{:kind :scaled-int8 :block 2} [0 0 0 63 -128 127 0 0 0 -64 -1 1] [-64.0 63.5 2.0 -2.0]]]
+              :let [x (d/put-encoded gpu format (byte-array bytes))
+                    bits #(mapv (fn [v] (Float/floatToRawIntBits (unchecked-float v))) %)]]
+        (doseq [mode [:ordered :joined :auto]
+                :let [f (d/load-scope gpu {:double (fp32-double 4)} (chain 2)
+                                      {:input-storage {'a format} :submission-mode mode})]
+                _ (range 3)]
+          (let [[y z duplicate] (f x)]
+            (is (= (bits (map #(* 4.0 %) expected)) (bits (d/fetch y)) (bits (d/fetch duplicate))))
+            (is (= bytes (vec (d/fetch z))))
+            (release-all [y z duplicate])))
+        (release-all [x])))))

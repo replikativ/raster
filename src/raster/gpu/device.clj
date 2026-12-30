@@ -19,6 +19,7 @@
   (:refer-clojure :exclude [load])
   (:require [raster.compiler.backend.kernel :as kernel]
             [raster.compiler.ir.ordered :as ir]
+            [raster.compiler.ir.input-storage :as storage]
             [raster.compiler.passes.execution :as execution]
             [raster.compiler.passes.fusion :as fusion]
             [raster.compiler.passes.schedule :as schedule]
@@ -31,7 +32,8 @@
 
 (set! *warn-on-reflection* true)
 
-(def ^:private bytes-of {:float 4 :double 8 :long 8})
+;; For encoded input handles the length counts physical octets.
+(defn- bytes-of [dtype] (if (map? dtype) 1 (ir/element-bytes dtype)))
 
 (defn host-dtype
   "Device carrier of a supported primitive array, or nil."
@@ -39,11 +41,13 @@
   (condp instance? xs float/1 :float double/1 :double long/1 :long nil))
 
 (defn- new-array [dtype n]
-  (case dtype :float (float-array n) :double (double-array n) :long (long-array n)))
+  (if (map? dtype) (byte-array n)
+      (case dtype :float (float-array n) :double (double-array n) :long (long-array n))))
 
 (defn- on-heap ^MemorySegment [xs]
   (case (host-dtype xs) :float (MemorySegment/ofArray ^float/1 xs) :double (MemorySegment/ofArray ^double/1 xs)
-        :long (MemorySegment/ofArray ^long/1 xs)))
+        :long (MemorySegment/ofArray ^long/1 xs)
+        (MemorySegment/ofArray ^byte/1 xs)))
 
 (defn- attempt!
   "Try every cleanup exactly once and preserve the original failure."
@@ -84,7 +88,7 @@
 (deftype DeviceArray [^Device device root dtype ^long length lease])
 
 (defmethod print-method DeviceArray [^DeviceArray a ^java.io.Writer w]
-  (.write w (str "#<DeviceArray " (name (.-dtype a)) " " (.-length a) ">")))
+  (.write w (str "#<DeviceArray " (if (map? (.-dtype a)) (.-dtype a) (name (.-dtype a))) " " (.-length a) ">")))
 
 (defn- refuse! [reason data] (throw (ex-info "Refused by the device" (assoc data :reason reason))))
 
@@ -242,11 +246,8 @@
             (swap! (.-state device) update :pending-host (fnil conj []) arena)
             (.close ^Arena arena)))))))
 
-(defn put
-  "A copy of a primitive array on the device."
-  [^Device device xs]
-  (let [dtype (or (host-dtype xs) (refuse! :argument {:class (class xs)}))
-        n (java.lang.reflect.Array/getLength xs) bytes (long (* n (bytes-of dtype)))]
+(defn- upload! [^Device device dtype xs]
+  (let [n (java.lang.reflect.Array/getLength xs) bytes (long (* n (bytes-of dtype)))]
     (operation device
       (fn []
         (let [root (take-root! device bytes)]
@@ -255,6 +256,20 @@
                               (refuse! :in-use {}))]
               (DeviceArray. device root dtype n lease))
             (finally (give-root! device root))))))))
+
+(defn put
+  "A copy of a primitive array on the device."
+  [device xs]
+  (upload! device (or (host-dtype xs) (refuse! :argument {:class (class xs)})) xs))
+
+(defn put-encoded
+  "Upload immutable little-endian records. fetch returns the original
+  bytes. Only a matching :input-storage port can consume this handle."
+  [device encoding xs]
+  (let [[_ size] (storage/record-size encoding)]
+    (when-not (and (instance? byte/1 xs) (zero? (mod (alength ^byte/1 xs) size)))
+      (refuse! :input-storage {:storage encoding}))
+    (upload! device encoding xs)))
 
 (defn- download!
   "Read a range under its own reservation. If the provider throws, releasing
@@ -284,9 +299,9 @@
 (defn- argument
   "An argument as the program takes it: an array of this device, or a number,
   converted to the carrier of its input as a primitive parameter would be."
-  [device id {:keys [dtype shape]} x]
+  [device id {:keys [dtype shape]} storage x]
   (cond (empty? shape) (if (if (= :long dtype) (int? x) (number? x)) (ir/literal dtype x) (refuse! :argument {:input id :class (class x)}))
-        (and (instance? DeviceArray x) (identical? device (.-device ^DeviceArray x)) (= dtype (.-dtype ^DeviceArray x))) x
+        (and (instance? DeviceArray x) (identical? device (.-device ^DeviceArray x)) (= (or storage dtype) (.-dtype ^DeviceArray x))) x
         :else (refuse! :argument {:input id :argument x})))
 
 (defn- admit!
@@ -468,7 +483,7 @@
   (let [[_ {:keys [inputs destinations] facts :values} _ outputs] program
         _ (when-not (= (+ (count inputs) (count dimensions)) (count args))
             (refuse! :arity {:inputs inputs :arguments (count args)}))
-        given (zipmap inputs (map (fn [id x] (argument device id (facts id) x)) inputs args))
+        given (zipmap inputs (map (fn [id x] (argument device id (facts id) nil x)) inputs args))
         arrays (select-keys given array-inputs)
         _ (admit! device destinations arrays)
         {:keys [capacities fresh] :as plan}
@@ -561,7 +576,7 @@
 (defn- scope-arguments [device {:keys [inputs types bytes]} args]
   (when-not (= (count inputs) (count args))
     (refuse! :arity {:inputs inputs :arguments (count args)}))
-  (let [given (zipmap inputs (map #(argument device %1 (types %1) %2) inputs args))
+  (let [given (zipmap inputs (map #(argument device %1 (types %1) (:storage (types %1)) %2) inputs args))
         arrays (select-keys given (filter bytes inputs))]
     (doseq [[id ^DeviceArray a] arrays]
       (when-not (= (bytes id) (* (.-length a) (bytes-of (.-dtype a))))
@@ -570,7 +585,7 @@
     given))
 
 (defn- run-scope!
-  [^Device device {:keys [layout batches retire]} programs loaded args]
+  [^Device device {:keys [layout batches retire leaves abi]} programs loaded args]
   (let [{:keys [outputs calls capacities slots external]} layout
         given (scope-arguments device layout args)
         live (volatile! {})
@@ -584,9 +599,9 @@
               root #(if-some [slot (slots %)] (pool slot) (exported %))]
           (try
             (doseq [[{:keys [callee args fresh results]} expired] (map vector calls retire)]
-              (let [[_ {:keys [inputs]} _ names :as program] (programs callee)
+              (let [[_ {:keys [inputs]} _ names :as program] (programs (leaves callee))
                     local (zipmap inputs (map #(get @live % (given %)) args))
-                    produced (batch! device (loaded callee) program (batches callee) local (mapv root fresh))
+                    produced (batch! device (loaded (abi callee)) program (batches callee) local (mapv root fresh))
                     ids (zipmap names results)]
                 (vswap! live into (map (fn [[id value]] [(ids id) value])) produced)
                 (doseq [id expired] (drop! (@live id)))
@@ -651,17 +666,17 @@
 (defn- scope-bytes [{{:keys [capacities external inputs]} :layout}]
   (reduce + 0 (map capacity (concat capacities (vals (apply dissoc external inputs))))))
 
-(defn- install-scope [^Device device plans tree mode limit]
+(defn- install-scope [^Device device plans tree mode limit encodings]
   (let [provider (.-provider device)
         artifacts (update-vals plans (fn [{:keys [schedule module]}] [schedule module {} (cut device)]))
         auto? (= mode :auto)
         join? (if auto? (some? (:launch-joined provider)) (not= :ordered mode))
-        {:keys [layout batches modules] :as prepared} (scope/prepare artifacts tree join?)
+        {:keys [layout batches modules] :as prepared} (scope/prepare artifacts tree join? encodings)
         extra (scope-bytes prepared)
         graph (submission provider prepared mode)
         specialized? (and auto? (:resident-scalars? prepared))
         over? (and limit (> extra limit))
-        ordered #(install-scope device plans tree :ordered limit)]
+        ordered #(install-scope device plans tree :ordered limit encodings)]
     (doseq [batch (vals batches)] (check-grid! device batch))
     (cond
       ;; Materialized scalar ports can cost additional pool capacity.
@@ -687,6 +702,7 @@
 
 (defn load-scope
   "Compile concrete immutable programs and an ordered scope for this device.
+  :input-storage maps root names to physical encodings for put-encoded.
   Takes the options of lower and an optional :max-extra-bytes for additional
   in-use pool capacity, excluding the caller's arrays. Declines before
   provider compilation when over budget. The function takes resident arrays
@@ -703,4 +719,4 @@
   (let [plans (update-vals programs #(if (ir/concrete? %) (lower device % options)
                                          {:declined :symbolic-extent}))]
     (or (some #(when (:declined %) %) (vals plans))
-        (install-scope device plans tree submission-mode max-extra-bytes))))
+        (install-scope device plans tree submission-mode max-extra-bytes (get options :input-storage {})))))
