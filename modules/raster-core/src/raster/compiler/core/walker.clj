@@ -519,6 +519,15 @@
                                     (rest form))
                      (meta form))))
                form)
+        ;; A later walk can learn a primitive type for a binding whose
+        ;; initializer (for example an AD result) was opaque to the checker.
+        ;; Discharge the conversion obligation only for a proven local.
+        form (if (and (:raster.effect/object-operand (meta form))
+                      (seq? form) (descriptor/cast-op? (first form))
+                      (= 2 (count form)) (symbol? (second form))
+                      (rule/carrier? (inf/type-env-tag (:type-env ctx) (second form))))
+               (vary-meta form dissoc :raster.effect/object-operand)
+               form)
         result (walk-form form ctx)
         ;; Preserve metadata from original form
         result (if-let [m (meta form)]

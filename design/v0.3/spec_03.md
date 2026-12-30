@@ -304,7 +304,7 @@ adds executable traces and four arithmetic lemmas with explicit assumptions.
 | B | B2 [checked frontend](package_B2_frontend.md) | V1 contracts, coverage and differential CPU experiment | independent review required |
 | B | B3 `raster-sci` | ported on core | Sol / Opus |
 | C | [C1](package_C1_array_programs.md) `raster-compiler` IR + [passes](compiler-passes.md#c1-extraction-and-rewrite-boundaries) | V2–V4 with validators, R2 test | Opus / Sol |
-| C | [C1a Consolidation](package_C1a_consolidation.md) | one [typed program](typed-program.md), order-independent aliasing, preserved failures, one train step end to end. C1 slices 3–4, C3 and D wait for it | Opus / Sol |
+| C | [C1a Consolidation](package_C1a_consolidation.md) | one [typed program](typed-program.md), order-independent aliasing, preserved failures, one train step end to end. step 5 remains a release obligation | Opus / Sol |
 | C | C2 JVM/CPU AOT entry | `compile-aot` without gpu on the classpath | Opus / Sol |
 | C | [C3 Reverse AD](package_C3_reverse_ad.md) | ported onto C1; R7 | Opus / Sol |
 | D | D1 `raster-gpu` IR + emit | V5–V8, C-family emitters. Started: [device schedules](compiler-passes.md#device-schedules) for map, reduce and scan, CUDA only | Sol / Opus |
@@ -435,17 +435,17 @@ Baseline (G2):
    frontend and carried in V3, not spliced into walker-route code; a
    destination is an argument of `broadcast`; masked and indexed writes
    (`effect-map`) return in D1 with the finite-volume code.
-6. Open from the same work: a compiled caller does not see a new, more
-   specific method (§2 of the numerical model requires it); the walker's
-   literal handling differs from the rule in the cases the C1 brief lists.
-7. Decided 2026-12-25 after the cross-family review of C1: features pause
-   until [C1a](package_C1a_consolidation.md) passes; literals flow forward
-   only; a destination shares storage with no other input. The checker
-   relaxation proposed on 2026-12-19 is withdrawn: it rejected
-   `(n/+ 2 3)` at `long`. The rule is implemented (C1a step 4) and
-   will be adopted after review.
-8. Open: whether a compiled staged function is a pinned artifact or
-   follows redefinition (today it silently keeps old code). C1a decides.
+6. The checked program records literal conversions. The live compilation
+   entry tracks the method selected and detects changes to the method table.
+7. [C1a](package_C1a_consolidation.md) sets the consolidation obligations.
+   Literals flow forward only. A destination shares storage with no other input.
+   The checker relaxation proposed on 2026-12-19 was withdrawn because it
+   rejected `(n/+ 2 3)` at `long`. The CPU and CUDA schedule experiments in
+   §15 continue alongside the remaining legacy checks in step 5.
+8. The [live and linked code contract](numerical-model.md#live-and-linked-code)
+   governs redefinition. A live entry follows its definitions. An explicitly
+   linked artifact keeps its basis. The inherited compiler and loaded device
+   functions still keep their definitions.
 9. Closed 2026-12-25: `raster.numeric` replaces Clojure's operators in a
    namespace that opts in. The [numerical model](numerical-model.md#rasters-operators-beside-clojures)
    states the contract and the two results that differ. Left open: exact

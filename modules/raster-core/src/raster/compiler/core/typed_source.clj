@@ -7,10 +7,12 @@
   key of `binding-kinds`. A list whose value is a number or an array of numbers
   has its tag under `:raster.type/tag`, and so has the receiver and each
   operand of a host member. The call has the names of the classes of the
-  member's parameters under `:raster.host/parameters`. The call of a var has
+  member's parameters under `:raster.host/parameters` and the resolved static
+  receiver under `:raster.host/owner`. Calls of Vars and host methods carry
   `:raster.effect/object-operand` if an operand is not known to be a primitive
   number. It may be an object, whose conversion runs the method of its class."
   (:require [typed.cljc.analyzer.ast :as ast]
+            [typed.cljc.checker.type-rep :as r]
             [raster.compiler.core.literal-rule :as rule]
             [raster.compiler.core.macroexpand :as mex]
             [raster.compiler.core.source-arithmetic :as arithmetic]
@@ -82,8 +84,7 @@
 
 (defn- primitive?
   [{:keys [op val] ::keys [tag]}]
-  (or (contains? '#{byte short int long float double char boolean} tag)
-      (and (= :const op) (or (number? val) (char? val)))))
+  (or (rule/carrier? tag) (and (= :const op) (number? val))))
 
 (defn- invoke-form
   "A call, in the cast it needs unless that is written around it."
@@ -144,7 +145,15 @@
     :fn (function-form node)
     :reify (same node (concat (take 2 form) (arities-form (drop 2 form) 2 (:methods node))))
     :invoke (invoke-form node)
-    (:host-call :host-field :host-interop :new) (same node (host-form node))
+    (:host-call :host-field :host-interop :new)
+    ;; The checker retains a static receiver as a singleton Class value even
+    ;; when the operands have not selected an overload. Keep its identity
+    ;; across both imported names and dot syntax.
+    (let [target (:target node) t (when (nodes/typed? target) (nodes/type-of target))
+          owner (when (r/Value? t) (:val t))]
+      (cond-> (same node (host-form node))
+        (class? owner) (vary-meta assoc :raster.host/owner (symbol (.getName ^Class owner)))
+        (not-every? primitive? args) (vary-meta assoc :raster.effect/object-operand true)))
     :set! (same node (list 'set! (emit (:target node)) (emit (:val node))))
     :throw (same node (list 'throw (emit (:exception node))))
     (:monitor-enter :monitor-exit) (same node (list (first form) (emit (:target node))))

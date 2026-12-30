@@ -61,12 +61,15 @@
   the ones of `raster.arrays` that write an array have a local effect."
   '[raster.numeric raster.math raster.arrays])
 
+(def ^:private numeric-hosts #{clojure.lang.RT clojure.lang.Numbers})
+(def ^:private numeric-owners (into #{} (map #(symbol (.getName ^Class %))) numeric-hosts))
+
 (def ^:private host-entries
   ;; Beichte does not know Clojure's unchecked arithmetic and casts, which
   ;; are inlined to these methods. The two divisions can fail and stay unknown.
   ;; What an operand that is an object adds is a flag, see `object-operand?`.
   (into {#'clojure.core/ex-info :pure}
-        (for [^Class owner [clojure.lang.RT clojure.lang.Numbers]
+        (for [^Class owner numeric-hosts
               ^java.lang.reflect.Method method (.getMethods owner)
               :let [method (.getName method)]
               :when (and (str/starts-with? method "unchecked")
@@ -182,15 +185,19 @@
        (str/starts-with? (name operation) "unchecked")))
 
 (defn- object-operand?
-  "Whether an unchecked operation may convert an object. That runs the method
-  of the object's class: it can fail, and it can give another number each time.
-  The typed program says so on the call, a host call by its parameters. An
-  operand of unknown type counts as an object; a later pass may know better, so
-  the other operations do not have this rule yet."
+  "Whether the typed program leaves an object conversion possible. A pure
+  core function can still reject an argument or call a conversion method on
+  it. Preserve that obligation even for core functions outside the scalar
+  vocabulary. Array access has its own checks and expects an array object."
   [expression]
-  (let [{:raster.effect/keys [object-operand] :raster.host/keys [parameters]} (meta expression)]
-    (boolean (and (or object-operand (some '#{java.lang.Object} parameters))
-                  (unchecked-operation? (descriptor/semantic-op expression))))))
+  (let [{:raster.effect/keys [object-operand] :raster.host/keys [parameters owner]} (meta expression)]
+    (and (or object-operand (some '#{java.lang.Object} parameters))
+         (let [op (descriptor/semantic-op expression)]
+           (and (not (or (descriptor/aget-op? op) (descriptor/alength-op? op)))
+                (or (and (symbol? op) (= "clojure.core" (namespace op)))
+                    (contains? numeric-owners owner)
+                    (unchecked-operation? op) (descriptor/cast-op? op)
+                    (descriptor/comparison-op? op) (descriptor/scalar-op? op)))))))
 
 (defn- source-cast-flags
   "Evaluation obligations for source casts derived from the shared descriptor.

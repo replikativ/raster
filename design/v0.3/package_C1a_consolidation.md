@@ -1,7 +1,10 @@
 # Package C1a: consolidation
 
 Started 2026-12-25 at `f747da92`, after the Codex review of 2026-12-21.
-Feature work (C1 slices 3–4, C3, D) waits until this package passes.
+Status on 2026-12-30. Step 5 remains open. Work on CPU scheduling and the
+ordered tensor route to CUDA has proceeded alongside consolidation. These
+experiments exercise the shared IR and do not qualify the legacy device path
+or the resident executor for release.
 It serves the [north star](spec_03.md#north-star-what-the-02-compiler-does):
 the inherited families stay on the C1 roadmap unchanged.
 
@@ -21,9 +24,19 @@ Confirmed means reproduced by a second party on JDK 25.
 | 8 | Forward AD of an operation with a literal gives NaN at infinity (`0 * ##Inf`) where reverse gives the derivative | Closed (`forward-test`); a fold is finding 13 |
 | 9 | Decimal literals over integer arrays give zeros, a second `reduce!` accumulator is dropped, and unequal lengths are truncated, in the lazy JIT and `compile-aot` | Closed (`raster.compiler.array-lengths-test`) |
 | 10 | A fold result captured by a later loop can reach a hoisted helper as an `Object` parameter (47 of 150 random programs). Results are right; the cost is not measured | Closed: an ordered program says that its numbers are primitives (`differential-test`) |
-| 11 | A device index is computed without range checks: a checked `(int size)` above 2³¹ and a `long` overflow that depend on an input are no errors there. So on 0.2 | Confirmed by the second review of step 4d |
-| 12 | `compile-aot` removes an unused conversion or addition of an `Object` that would throw, and shares two of them: `(let [_ (double x)] 42)`. So on 0.2 | Closed for the unchecked operations. The typed program marks a call with an operand of unknown type, but a type may become known later, as that of a gradient does, and the mark stays. With the marks counted for every operation the joint LoRA step lost its device program |
-| 13 | The start of a fold that is a literal has no tangent, but forward AD starts the tangent's carry at 0.0. `(* 2.0 x)` computed by a fold has the derivative NaN at infinity | Found when finding 8 was closed. Reverse carries a presence flag; forward needs the same |
+| 11 | A device index is computed without range checks: a checked `(int size)` above 2³¹ and a `long` overflow that depend on an input are no errors there. So on 0.2 | Open for live legacy indices. Dead initializers now require full interval containment at every arithmetic step, including intermediate prefixes (index-algebra-test). |
+| 12 | `compile-aot` removes an unused conversion or addition of an `Object` that would throw, and shares two of them: `(let [_ (double x)] 42)`. So on 0.2 | Fixed for numeric calls with object operands (array-lengths-test). The checked program records static host ownership and the obligation to convert. A later walk can discharge it for a cast of a known numeric local. See limits below. |
+| 13 | The start of a fold that is a literal has no tangent, but forward AD starts the tangent's carry at 0.0. `(* 2.0 x)` computed by a fold has the derivative NaN at infinity | Closed in forward-test. Presence survives a carry, a conditional and a boundary between equations. See [derivatives](tensors.md#5-derivatives). |
+
+**Limits of 11 and 12.** The legacy index algebra still reasons about successful
+values for live checked arithmetic. Overlap with the carrier interval cannot
+prove absence of a trap. Do not use that proof to discard evaluation. The new
+ordered tensor path has its own magnitude checks and declines dynamic table
+checks on CUDA. For object operands test both eager failures and repeated
+conversions of a stateful Number. Recheck joint LoRA training whenever the
+effect analysis changes. The treatment of Character conversion and explicit
+static dot syntax in the inherited JIT and AOT routes needs a separate host
+semantics check. Preserving the call alone does not verify its lowering.
 
 Recorded for D3, in experiments no module uses yet (Codex): a failed page
 copy leaks its lease, a copy accepts a range outside its lease (current
@@ -41,7 +54,7 @@ Not a defect: the tangent of `1e308 / x` overflows in an intermediate at
 | 2 (done) | A destination shares storage with no other input | Finding 1 closed; generator clean |
 | 3 (done, reviewed) | Prototype: one forward literal pass before type checking, from parameter annotations and the dispatch tables, that writes explicit conversions | TypedClojure checks the result without the invoke override and the fold round trip; `nn/softmax` and `nn/cross-entropy` check at `float`; the walker can consume the same output |
 | 4 | The rule inside the checker: [the typed program](typed-program.md) | Findings 2, 3 and 9 closed; `stage`'s model of the walker deleted |
-| 5 | Validation before rewriting, reserved names, extent range, structural zeros in JVP, the redefinition contract | Findings 4 to 8 and 10 to 13 closed |
+| 5 (partial) | Validation before rewriting, reserved names, extent range, structural zeros in JVP, the redefinition contract | Findings 4 to 8 and 10 to 13 closed |
 | 6 (done) | One softmax and cross-entropy training step at `float`: gradients and an in-place update through frontend, V2, AD, fusion and storage | Equal to an independent reference within a stated bound; time and bytes per call reported beside 0.2 |
 
 Steps 1 and 2, 2026-12-25: open findings are pinned in

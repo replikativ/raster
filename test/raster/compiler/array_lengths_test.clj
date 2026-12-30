@@ -7,9 +7,11 @@
             [raster.arrays :refer [aget aset alength]]
             [raster.compiler.equation-first :as equation-first]
             [raster.compiler.pipeline :as pipeline]
+            [raster.compiler.passes.scalar.effects :as effects]
             [raster.core :as r :refer [broadcast reduce! scan]]
             [raster.numeric :as n]
             [raster.par :as par])
+  (:import [clojure.lang RT])
   (:refer-clojure :exclude [aget aset alength]))
 
 (r/deftm halves [xs :- (Array long)]
@@ -100,12 +102,54 @@
 (r/deftm two-conversions [x :- Object] (let [i (unchecked-int x) j (unchecked-int x)] (- j i)))
 (r/deftm unused-conversion [x :- Object] (let [_ (unchecked-int x)] 42))
 
+(r/deftm checked-conversions [x :- Object] (let [i (double x) j (double x)] (- j i)))
+(r/deftm unused-checked [x :- Object] (let [_ (double x)] 42))
+(r/deftm unused-add [x :- Object] (let [_ (+ x 1)] 42))
+
+(r/deftm unused-short [x :- Object] (let [_ (short x)] 42))
+(r/deftm unused-comparison [x :- Object] (let [_ (< x 0)] 42))
+(r/deftm unused-predicate [x :- Object] (let [_ (pos? x)] 42))
+(r/deftm unused-host-cast [x :- Object] (let [_ (clojure.lang.RT/doubleCast x)] 42))
+(r/deftm unused-host-add [x :- Object] (let [_ (clojure.lang.Numbers/add x 1)] 42))
+(r/deftm unused-imported-cast [x :- Object] (let [_ (RT/doubleCast x)] 42))
+(r/deftm unused-dot-add [x :- Object] (let [_ (. clojure.lang.Numbers add x 1)] 42))
+(r/deftm unused-boolean-cast [x :- Boolean] (let [_ (double x)] 42))
+(r/deftm unused-even [x :- Object] (let [_ (even? x)] 42))
+(r/deftm unused-odd [x :- Object] (let [_ (odd? x)] 42))
+(r/deftm unused-bit-and [x :- Object] (let [_ (bit-and x 1)] 42))
+(r/deftm unused-bit-not [x :- Object] (let [_ (bit-not x)] 42))
+(r/deftm unused-bigint [x :- Object] (let [_ (bigint x)] 42))
+
+(deftest a-core-call-outside-the-scalar-vocabulary-can-still-reject-an-object
+  (doseq [[label route] routes]
+    (testing label
+      (doseq [method [#'unused-even #'unused-odd]]
+        (is (thrown? ClassCastException ((route method) "text")) (str method)))
+      (doseq [method [#'unused-bit-and #'unused-bit-not]]
+        (is (thrown? IllegalArgumentException ((route method) "text")) (str method)))
+      (is (thrown? NumberFormatException ((route #'unused-bigint) "text")))))
+  (doseq [read '[(clojure.core/aget xs i) (clojure.core/alength xs)
+                 (raster.arrays/aget xs i) (raster.arrays/alength xs)]]
+    (let [call (with-meta read {:raster.effect/object-operand true})]
+      (is (not (contains? (:flags (effects/descriptor call)) :object-operand)) (str read)))))
+
+(deftest a-static-member-keeps-its-owner-even-in-dot-syntax
+  (let [[_ [_ call]] (:walked (pipeline/show-pipeline #'unused-dot-add))]
+    (is (= 'clojure.lang.Numbers (:raster.host/owner (meta call))))
+    (is (contains? (:flags (effects/descriptor call)) :object-operand))))
+
 (deftest an-object-is-converted-as-often-as-it-is-written
   (doseq [[label route] routes]
     (testing label
       (let [calls (atom 0) number (proxy [Number] [] (intValue [] (int (swap! calls inc))))]
         (is (= [1 2] [(outcome (route #'two-conversions) number) @calls])))
-      (is (thrown? ClassCastException ((route #'unused-conversion) "text"))))))
+      (let [calls (atom 0) number (proxy [Number] [] (doubleValue [] (double (swap! calls inc))))]
+        (is (= [1.0 2] [(outcome (route #'checked-conversions) number) @calls])))
+      (is (thrown? ClassCastException ((route #'unused-boolean-cast) true)))
+      (doseq [method [#'unused-conversion #'unused-checked #'unused-add #'unused-short
+                      #'unused-comparison #'unused-predicate #'unused-host-cast #'unused-host-add
+                      #'unused-imported-cast]]
+        (is (thrown? ClassCastException ((route method) "text")) (str method))))))
 
 (deftest a-length-is-that-of-the-array
   (doseq [[label route] routes]
