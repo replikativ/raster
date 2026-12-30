@@ -47,13 +47,6 @@
     (is (= (bits [-0.0 0.0]) (bits dy)))
     (is (= (bits [0.0 0.0]) (bits dz)))))
 
-(deftest operation-without-rule
-  (let [p (fixture/roots 2)
-        expected {:declined :derivative :op 'raster.numeric/sqrt}]
-    (is (nil? (derivative/rule 'raster.numeric/sqrt)))
-    (is (= expected (declined #(f/jvp p))))
-    (is (= expected (declined #(r/vjp p))))))
-
 (defn- pointwise
   "z = term over the elements of x and y."
   [n term]
@@ -62,6 +55,23 @@
           {:inputs '[x y] :effects #{} :values {'x v 'y v 'z v} :equations {'a {:effects #{} :aliases {}}}}
           [(list '= 'a '[z] (list 'map {:axes [['i n]]} '[[x [i]] [y [i]]] (list 'lambda '[x y] (list 'region [] [term]))))]
           '[z])))
+
+(deftest operation-without-rule
+  (let [p (pointwise 2 '(raster.numeric/abs x))
+        expected {:declined :derivative :op 'raster.numeric/abs}]
+    (is (nil? (derivative/rule 'raster.numeric/abs)))
+    (is (= expected (declined #(f/jvp p))))
+    (is (= expected (declined #(r/vjp p))))))
+
+(deftest root-at-the-boundary
+  (doseq [op '[raster.numeric/sqrt raster.math/sqrt]
+          :let [p (pointwise 5 (list op 'x))
+                x [4.0 0.0 -0.0 -1.0 ##Inf] one [1.0 1.0 1.0 1.0 1.0]]
+          dx [(second (ir/interpret (f/jvp p) [x one one one]))
+              (second (ir/interpret (r/vjp p) [x one one]))]]
+    (is (= (bits [0.25 ##Inf ##-Inf]) (bits (take 3 dx))))
+    (is (NaN? (nth dx 3)))
+    (is (= [0] (bits (drop 4 dx))))))
 
 (deftest exponential-and-logarithm
   (let [[_ dx dy] (ir/interpret (r/vjp (pointwise 2 '(raster.numeric/+ (raster.math/exp x) (raster.math/log y))))

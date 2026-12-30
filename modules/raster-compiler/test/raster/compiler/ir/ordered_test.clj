@@ -140,7 +140,7 @@
     (is (every? #(instance? (if (= dtype :float) Float Double) %) (conj q' r')))))
 
 (defn roots
-  "An admitted operation that has no derivative rule."
+  "Square roots of a vector."
   [n]
   (list 'soac-program
         {:inputs '[x] :effects #{} :values {'x (tensor [n]) 'y (tensor [n])}
@@ -149,7 +149,7 @@
                                 '(lambda [x] (region [] [(raster.numeric/sqrt x)]))))]
         '[y]))
 
-(deftest admitted-without-derivative-rule
+(deftest square-roots
   (let [p (roots 3)]
     (is (= [[0.0 2.0 (Math/sqrt 2.0)]] (ir/interpret p [[0.0 4.0 2.0]])))
     (is (NaN? (ffirst (ir/interpret p [[-1.0 1.0 1.0]]))))))

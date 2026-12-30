@@ -90,8 +90,6 @@
   (let [compiled (volatile! 0)]
     (doseq [[label make] programs
             [pass transform] [[:primal identity] [:jvp f/jvp] [:vjp r/vjp]]
-            ;; sqrt has no derivative rule; AD declines it before lowering.
-            :when (not (and (= label :roots) (not= pass :primal)))
             :let [program (transform (symbolic make))
                   result (jvm/compile-program program)]]
       (vswap! compiled inc)
@@ -106,7 +104,6 @@
   ;; compilation of each, extents 0 1 2 7, finite and special values.
   (doseq [[label make] (merge programs (update-vals ft/cases (comp constantly first)))
           [pass transform] [[:primal identity] [:jvp f/jvp] [:vjp r/vjp]]
-          :when (not (and (= label :roots) (not= pass :primal)))
           :let [p (make 13)
                 program (transform (if (ir/concrete? p) (sz/abstract p) p))
                 fused (fusion/fuse program)

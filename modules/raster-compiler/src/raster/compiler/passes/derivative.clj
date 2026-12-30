@@ -99,3 +99,12 @@
 (register! 'raster.math/log
            {:jvp (fn [{:keys [bind]} [x] [dx] _] (bind 'raster.numeric// dx x))
             :vjp (fn [{:keys [bind]} [x] _ dz] [(bind 'raster.numeric// dz x)])})
+
+;; Both frontends expose the same scalar square root. Use the rounded
+;; primal as the coefficient, as in the inherited reverse template.
+(let [apply-seed (fn [{:keys [bind literal]} r seed]
+                   (bind 'raster.numeric// seed (bind 'raster.numeric/* (literal 2) r)))
+      rule {:jvp (fn [ctx _ [dx] r] (apply-seed ctx r dx))
+            :vjp (fn [ctx _ r dz] [(apply-seed ctx r dz)])}]
+  (doseq [op '[raster.numeric/sqrt raster.math/sqrt]]
+    (register! op rule)))
