@@ -4,6 +4,7 @@
   calls. Joinable calls exchange computed scalars through typed buffers."
   (:require [raster.compiler.backend.kernel :as kernel]
             [raster.compiler.ir.ordered :as ir]
+            [raster.compiler.ir.input-storage :as encoding]
             [raster.compiler.passes.execution :as execution]
             [raster.compiler.passes.reverse :as reverse]
             [raster.compiler.storage :as storage]))
@@ -75,47 +76,64 @@
     (check! (every? types inputs) :untyped inputs)
     [(assoc state :target target :inputs inputs :outputs outputs) interfaces]))
 
+(defn- annotate [linked encodings]
+  (check! (map? encodings) :input-storage encodings)
+  (reduce-kv (fn [state x storage]
+               (let [id [:input x] fact (get-in state [:types id])]
+                 (check! fact :input-storage x)
+                 (encoding/byte-count storage fact)
+                 (assoc-in state [:types id :storage] storage)))
+             linked encodings))
+
+(defn- convention [callee indirect encodings]
+  (if (or (seq indirect) (seq encodings))
+    {:leaf callee :resident-scalars indirect :input-storage encodings}
+    callee))
+
 (defn- variants
-  "A leaf can receive both a host argument and a computed scalar on
-  different calls. Share a module exactly where its port convention agrees."
-  [{:keys [calls types inputs outputs]} interfaces]
+  "Bind physical input conventions only after linking lexical aliases."
+  [{:keys [calls types inputs outputs]} interfaces resident?]
   (let [live (into (set outputs) (mapcat :args) calls)
-        resident (into #{} (comp (remove (set inputs)) (filter #(empty? (:shape (types %))))) live)]
+        resident (if resident?
+                   (into #{} (comp (remove (set inputs)) (filter #(empty? (:shape (types %))))) live)
+                   #{})]
     (mapv (fn [{:keys [callee args results]}]
             (let [{:keys [inputs outputs]} (interfaces callee)
                   ports (zipmap (concat inputs outputs) (concat args results))
-                  indirect (into #{} (keep (fn [[name id]] (when (resident id) name))) ports)]
-              (if (seq indirect) [callee indirect] callee)))
+                  indirect (into #{} (keep (fn [[name id]] (when (resident id) name))) ports)
+                  encodings (into {} (for [[name id] (zipmap inputs args)
+                                           :let [storage (:storage (types id))] :when storage]
+                                       [name storage]))]
+              (convention callee indirect encodings)))
           calls)))
 
-(defn- leaf [key]
-  (if (keyword? key) key (first key)))
+(defn- leaf [key] (get key :leaf key))
 
 (defn- specialize [artifacts interfaces conventions]
-  ;; Result buffers change the storage plan but never the generated
-  ;; signature. Only incoming scalar pointers need a different module.
+  ;; Result buffers change placement but leave the input ABI unchanged.
   (let [ports (into {} (for [k conventions] [k (:inputs (interfaces (leaf k)))]))
-        abi (into {} (for [[k inputs] ports
-                           :let [ptrs (when (vector? k) (filterv (second k) inputs))]]
-                       [k (if (seq ptrs) [(leaf k) ptrs] (leaf k))]))
+        abi (into {} (for [[k inputs] ports]
+                       [k (convention (leaf k) (into #{} (filter (set inputs)) (:resident-scalars k))
+                                      (:input-storage k))]))
+        schedule-for (fn [k] (merge (first (artifacts (leaf k)))
+                                    (when (map? k) (dissoc k :leaf))))
         modules (into {}
                       (for [id (distinct (vals abi))
-                            :let [[schedule module] (artifacts (leaf id))
+                            :let [module (second (artifacts (leaf id)))
                                   m (if (keyword? id) module
-                                        (kernel/module (assoc schedule :resident-scalars (set (second id)))
-                                                       (:target module) (:width module)))]]
+                                        (kernel/module (schedule-for id) (:target module) (:width module)))]]
                         (do (check! (not (:declined m)) :module m) [id m])))
         batches (into {}
-                      (for [k conventions
-                            :let [[schedule _ sizes cut] (artifacts (leaf k))
-                                  s (cond-> schedule (vector? k) (assoc :resident-scalars (second k)))]]
-                        [k (execution/plan s (modules (abi k)) sizes cut)]))]
+                      (for [k conventions :let [[_ _ sizes cut] (artifacts (leaf k))]]
+                        [k (execution/plan (schedule-for k) (modules (abi k)) sizes cut)]))]
     {:ports ports :abi abi :modules modules :batches batches
-     :resident-scalars? (boolean (some vector? conventions))}))
+     :leaves (zipmap conventions (map leaf conventions))
+     :resident-scalars? (boolean (some (comp seq :resident-scalars) conventions))}))
 
-(defn- demand [artifacts scope resident?]
-  (let [[{:keys [calls inputs outputs] :as linked} interfaces] (link artifacts scope)
-        choices (if resident? (variants linked interfaces) (mapv :callee calls))
+(defn- demand [artifacts scope resident? encodings]
+  (let [[state interfaces] (link artifacts scope)
+        {:keys [calls inputs outputs] :as linked} (annotate state encodings)
+        choices (variants linked interfaces resident?)
         {:keys [ports batches] :as physical} (specialize artifacts interfaces (distinct choices))
         place (fn [[calls bytes] i {:keys [args] :as call}]
                 (let [k (choices i)
@@ -174,8 +192,9 @@
   route computed rank-zero ports through buffers for joined execution.
   The default ordered convention copies scalar results out of workspace."
   ([artifacts scope] (prepare artifacts scope false))
-  ([artifacts scope resident?]
-   (let [[d physical] (demand artifacts scope resident?)
+  ([artifacts scope resident?] (prepare artifacts scope resident? {}))
+  ([artifacts scope resident? encodings]
+   (let [[d physical] (demand artifacts scope resident? encodings)
          calls (:calls d)
          last-use (reduce-kv (fn [m i {:keys [args results fresh]}]
                                (reduce #(assoc %1 %2 i) m (concat args results [(first fresh)])))
@@ -199,9 +218,10 @@
   "Reconstruct all ports and uses from the original trusted compilation.
   A different safe slot assignment is legal."
   ([candidate artifacts scope] (verify! candidate artifacts scope false))
-  ([candidate artifacts scope resident?]
+  ([candidate artifacts scope resident?] (verify! candidate artifacts scope resident? {}))
+  ([candidate artifacts scope resident? encodings]
    (check! (and (map? candidate) (not (sorted? candidate)) (map? (:slots candidate))) :layout nil)
-   (let [[d] (demand artifacts scope resident?)
+   (let [[d] (demand artifacts scope resident? encodings)
          layout {:slots (into {} (:slots candidate)) :capacities (:capacities candidate)}]
      (check! (= d (dissoc candidate :slots :capacities)) :stale nil)
      (merge d (replay! d layout)))))

@@ -3,7 +3,8 @@
   give each launch its ordered parameters, physical extent, work-group
   width and static shared bytes. Bind concrete sizes separately at call
   time. Neither operation loads a backend or inspects a device."
-  (:require [raster.compiler.ir.ordered :as ir]
+  (:require [raster.compiler.ir.input-storage :as storage]
+            [raster.compiler.ir.ordered :as ir]
             [raster.compiler.passes.schedule :as schedule]))
 
 (defn buffer?
@@ -31,8 +32,11 @@
         writes (concat (remove (or locals #{}) finals) (map place (if source (remove locals made) rows)) slots-written starts-written)
         read? (set reads) written? (set writes)]
     (vec (concat
-          (map-indexed (fn [i x] {:name x :c-name (str "b" i) :dtype (:dtype (values x))
-                                  :kind (cond (not (written? x)) :input (read? x) :inout :else :output)})
+          (map-indexed (fn [i x]
+                         (let [encoding (get-in schedule [:input-storage x])]
+                           (cond-> {:name x :c-name (str "b" i) :dtype (:dtype (values x))
+                                    :kind (cond (not (written? x)) :input (read? x) :inout :else :output)}
+                             encoding (assoc :storage encoding))))
                        (distinct (concat reads writes)))
           (map-indexed (fn [i x] {:name x :c-name (str "s" i) :dtype (:dtype (values x)) :kind :scalar})
                        (distinct (filter by-value? scalars)))
@@ -45,6 +49,11 @@
   "What is known of the kernels of a schedule for work-groups of `width` before
   emission. There is one entry per launch in program order."
   [{:keys [launches] :as schedule} width]
+  (let [{:keys [inputs values destinations]} (second (:program schedule))]
+    (doseq [[x encoding] (:input-storage schedule)]
+      (when-not (and (some #{x} inputs) (not (some #{x} (vals destinations))))
+        (throw (ex-info "Encoding requires a read-only input" {:declined :input-storage :input x})))
+      (storage/byte-count encoding (values x))))
   (mapv (fn [i {:keys [kind equation equations extent carries points] :as launch}]
           (let [one? (#{:sequential :nest} kind)
                 threads (cond one? 1 (#{:map :grid} kind) (get schedule :map-width width) :else width)

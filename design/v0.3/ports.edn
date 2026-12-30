@@ -117,8 +117,8 @@
            :sources [raster.compiler.passes.simplify]
            :tests [raster.compiler.passes.simplify-test raster.compiler.passes.differential-test]}
           {:owner :d1/schedule
-           :sources [raster.compiler.passes.schedule raster.compiler.passes.launch]
-           :tests [raster.compiler.passes.schedule-test]}
+           :sources [raster.compiler.passes.schedule raster.compiler.passes.launch raster.compiler.ir.input-storage]
+           :tests [raster.compiler.passes.schedule-test raster.compiler.passes.scope-test]}
           {:owner :d1/kernel
            :sources [raster.compiler.backend.kernel raster.compiler.backend.c-scalar raster.compiler.backend.c-nest]
            :tests [raster.compiler.passes.schedule-test]}

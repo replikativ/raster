@@ -33,6 +33,7 @@
                               "  return y != y || (fabs" s "(x) == " one " && isinf(y)) ? y - y : pow" s "(x, y); }\n")))
     :kernel "extern \"C\" __global__ void "
     :buffer #(str % "* ")
+    :float-from-bits #(str "__uint_as_float(" % ")")
     :shared "__shared__ "
     :inline "static __device__ inline "
     :barrier "__syncthreads();"
@@ -90,8 +91,7 @@
         {:keys [group item shared barrier]} dialect
         {:keys [destinations]} (second program)
         c-name (into {} (map (juxt :name identity)) parameters)
-        at (fn [x i] (let [{:keys [c-name kind]} (c-name (get destinations x x))]
-                       (if (= :scalar kind) c-name (str c-name "[" i "]"))))
+        at (fn [x i] (scalar/element dialect (c-name (get destinations x x)) i))
         scalar #(if (symbol? %) (at % 0) (scalar/literal dialect %))
         types (mapv (partial ir/read-dtype values) reads)
         index (fn [p] (if (= :right order) (str "n - 1 - (" p ")") p))
@@ -224,9 +224,9 @@
   Use schedule/device to assign work-items to the mapped prefix of a nest."
   [{:keys [launches permissions program] :as schedule} target width]
   (let [{:keys [prelude numbers kernel buffer inline] :as dialect} (with-functions (dialects target) permissions)
-        signature (fn [{:keys [c-name dtype kind]}]
+        signature (fn [{:keys [c-name dtype kind storage]}]
                     (str (when (= :input kind) "const ")
-                         (if (= :scalar kind) (str (name dtype) " ") (buffer (name dtype)))
+                         (if (= :scalar kind) (str (name dtype) " ") (buffer (if storage "unsigned char" (name dtype))))
                          c-name))]
     (try
       (when (some #(= :nest (:kind %)) launches)

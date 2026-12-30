@@ -7,6 +7,7 @@
   the places."
   (:require [raster.compiler.passes.launch :as launch]
             [raster.compiler.ir.ordered :as ir]
+            [raster.compiler.ir.input-storage :as storage]
             [raster.compiler.passes.schedule :as schedule]))
 
 (def ^:private alignment 64)
@@ -48,7 +49,7 @@
 
 (defn- derived
   "The part of a plan that is no choice: all but the places."
-  [{:keys [program values resident-scalars]} {:keys [kernels]} sizes cut]
+  [{:keys [program values resident-scalars input-storage]} {:keys [kernels]} sizes cut]
   (let [[_ {:keys [inputs]}] program
         size #(get sizes % %)
         elements (fn [{:keys [elements]}]
@@ -59,7 +60,9 @@
     {:launches (into [] (comp (map (fn [{:keys [extent] :as k}] (merge k (launch/sizes k (schedule/units size extent) cut))))
                               (filter (comp pos? :groups)))
                      kernels)
-     :bytes (update-vals values (fn [v] (* (elements v) (ir/element-bytes (:dtype v)))))
+     :bytes (merge (update-vals values (fn [v] (* (elements v) (ir/element-bytes (:dtype v)))))
+                   (into {} (for [[x encoding] input-storage]
+                              [x (storage/byte-count encoding (get-in (second program) [:values x]))])))
      :outputs own
      :outside (into (set inputs) own)}))
 

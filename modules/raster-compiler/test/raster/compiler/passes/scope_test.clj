@@ -350,3 +350,28 @@
     (is (= 2 (count (:batches p))))
     (is (= 1 (count (:modules p))))
     (is (graph-safe? p (execution/join p)))))
+
+(deftest frozen-input-representation
+  (let [program (fn [shape]
+                  (axes/program [] '[x] {'x [:float shape] 'y [:float shape]}
+                                [['e '[y] (list 'map {:axes [['i (first shape)] ['j (second shape)]]}
+                                                '[[x [i j]]] '(lambda [a] (region [] [(raster.numeric/+ a a)])))]] '[y]))
+        tree '{:inputs [x] :calls [[[u] :f [x]] [[v] :f [u]]] :outputs [v x x]}
+        artifacts {:f (artifact (program [2 32]))}
+        scaled {'x {:kind :scaled-int8 :block 32}}
+        bf {'x {:kind :bf16}}]
+    (doseq [join? [false true] [enc n] [[bf 128] [scaled 72]]]
+      (let [{:keys [layout modules] :as prepared} (scope/prepare artifacts tree join? enc)]
+        (is (= 2 (count modules)))
+        (is (= n (get-in layout [:external [:input 'x]])))
+        (is (= 256 (get-in layout [:external [1 'y]])))
+        (is (= layout (scope/verify! layout artifacts tree join? enc)))
+        (is (= :stale (reason scope/verify! layout artifacts tree join? {})))
+        (is (= :stale (reason scope/verify! layout artifacts tree join? {'x {:kind :scaled-int8 :block 4}})))
+        (is (= n (get-in (execution/join prepared) [:capacities [:input 'x]])))))
+    (doseq [n [16 31 33]]
+      (is (= :input-storage (reason scope/prepare {:f (artifact (program [2 n]))} tree true scaled))))
+    (doseq [encoding [{'z {:kind :bf16}} {'x {:kind :f16}} {'x {:kind :scaled-int8 :block 0}}
+                      {'x {:kind :bf16 :ignored true}} {'x nil}]]
+      (is (= :input-storage (reason scope/prepare artifacts tree true encoding))))
+    (is (= :input-storage (reason scope/prepare {:f (artifact (twice 2))} tree true bf)))))

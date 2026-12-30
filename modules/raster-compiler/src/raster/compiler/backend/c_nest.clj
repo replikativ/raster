@@ -124,8 +124,7 @@
         c-name (into {} (map (juxt :name identity)) parameters)
         ;; A number of one round has a name in its loop.
         numbers (volatile! {})
-        at (fn [x i] (let [{:keys [c-name kind]} (c-name (get destinations x x))]
-                       (if (= :scalar kind) c-name (str c-name "[" (or i 0) "]"))))
+        at (fn [x i] (scalar/element dialect (c-name (get destinations x x)) i))
         dtype (comp :dtype values)
         axes (into {} (mapcat (fn [[_ _ _ [_ attrs]]] (ir/axes-of attrs))) equations)
         index (into {} (map-indexed (fn [j i] [i (str "i" j)]))
