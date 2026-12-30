@@ -764,3 +764,10 @@ extends that local plan across repeated immutable steps. Its budget covers
 live allocation capacities including optional adjoint flags. The application
 supplies limits and the terminal cotangent. The compiler chooses checkpoints
 before upload, independently of timing and provider recording support.
+
+[Resource composition](resource-semantics.md#composition-across-lexical-scopes)
+now covers ordered nested calls and escaped derivative environments.
+One address space can share private slots across lexical scopes after
+their last consumers. The local command plan still owns intra-call
+workspace placement. The global layout has interpreter and owner tests.
+Provider binding must precede any claim of native cross-call reuse.

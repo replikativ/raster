@@ -128,6 +128,9 @@
           {:owner :d1/workspace
            :sources [raster.compiler.passes.workspace]
            :tests [raster.compiler.passes.workspace-test]}
+          {:owner :d2/scopes
+           :sources [raster.compiler.passes.scope]
+           :tests [raster.compiler.passes.scope-test]}
           {:owner :d2/execution
            :sources [raster.compiler.passes.execution]
            :tests [raster.compiler.passes.execution-test]}

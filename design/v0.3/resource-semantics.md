@@ -1,8 +1,8 @@
 # Resource semantics for functional numerical programs
 
-B0 design decision for B1, B2, C and D. The executable part is a finite
-reference model outside the runtime classpath. This introduces no surface
-syntax, execution policy or dependency on another language.
+B0 design decision for B1, B2, C and D. Finite reference models stay
+outside the runtime classpath. The [ordered composition pass](#composition-across-lexical-scopes)
+uses the compiler and the existing interval allocator.
 
 ## Decision
 
@@ -190,6 +190,193 @@ tile-local updates, the verifier extension with the three counterexamples
 and a shifted read as refusals, then the planner proposal. Scans,
 reductions into their own input, scatters and masked writes stay on
 separate storage until each has its own lane argument.
+
+## Composition across lexical scopes
+
+A logical value can have many readers. The right to replace a range is
+affine. An outstanding access is a cleanup obligation and has to be
+discharged. These three rules apply at every derivative level. A child
+scope may reuse its parent's scratch only after the last consumer of
+the old version has finished. An enclosing derivative can introduce
+that last consumer. Finalize storage after composing the derivatives,
+and check placement again when fusion or rematerialization changes uses.
+
+### Reference transitions
+
+[`b0.scope`](../../verified/b0/scope.clj) adds a tree of frames over a
+single region oracle. It is a finite reference, with one serialized
+authority. Frame names and handles only have meaning in its current state.
+
+* Entering a child moves an exclusive subrange, rotating its token. Each
+  captured read gets an independent lease. A parent can split a range
+  and admit siblings over disjoint destinations.
+* Reserving transfers the destination to the operation. The operation
+  protects reads independently of the leases used for admission.
+  Only a terminal event returns a fresh destination right. An uncertain
+  submission stays outstanding. A rejected reservation leaves old data
+  intact. A drained failure leaves its destination uninitialized.
+* Leaving requires no child, no outstanding operation and a single
+  reassembled destination. Transfer the right and fork exported leases
+  into the parent before dropping local leases. Duplicate exports have
+  independent release obligations. Invalid transitions refuse atomically.
+  An escaped pullback can be called repeatedly until its environment is
+  released. Its submitted calls must still drain.
+* The oracle declines early exit with pending work. A future asynchronous
+  executor would need a checked handoff of those obligations to a longer
+  lived owner before permitting that exit.
+
+[Ansatz lemmas](../../verified/scope_proofs.clj) cover the arithmetic of
+reader counts at escape, continued exclusion by a retained or pending
+reader, and strict separation of inclusive use intervals. The comparison
+runs the count projection over 72 actual import/export combinations.
+This assumes truthful completion evidence and correct counting of
+authority. Neither the allocator nor the full transitions are proved.
+
+### Ordered compiler pass
+
+[`passes.scope`](../../modules/raster-compiler/src/raster/compiler/passes/scope.clj)
+plans a finite tree of immutable ordered calls in one address space.
+A scope has formal arguments, ordered calls and results. Each call
+binds fresh local names, invokes either another lexical scope or an
+artifact, and supplies arguments by name. For example, given a compiled
+unary operation named `:f`,
+
+```clojure
+(def pair '{:inputs [x]
+            :calls [[[a] :f [x]] [[b] :f [a]]]
+            :outputs [b a]})
+(def tree {:inputs '[x]
+           :calls [['[a b] pair '[x]] ['[c d] pair '[a]] ['[e] :f '[b]]]
+           :outputs '[e c x e]})
+(def artifacts {:f [schedule module sizes cut]})
+(def layout (scope/plan artifacts tree))
+(scope/verify! layout artifacts tree)
+```
+
+1. Each artifact uses the existing checked local
+   [execution plan](execution.md#compiled-local-batches). It accounts for
+   one opaque workspace and every distinct fresh result. Inputs and
+   outputs unify at the concrete carrier and shape. Reject untyped root
+   arguments, unknown names, ambiguous bindings, mixed targets and
+   declared writes. Scalar arguments cross calls by value. Scalar
+   results leave their local workspace before the next call.
+2. Expand names lexically. Every call receives a distinct path and each
+   fresh definition an identity. Returning an input or naming a result
+   twice preserves its identity. Root array inputs and exported arrays
+   stay outside private storage. An inner export used only by another
+   child stays eligible for global reuse.
+3. For each call, reserve all fresh storage before reading any input.
+   Extend every operand, destination and workspace through the last
+   reservation of that call. The existing best-fit
+   [interval allocator](../../modules/raster-compiler/src/raster/compiler/storage.clj)
+   assigns whole slots across scopes. Reuse starts strictly after the
+   last consumer. Each leaf still uses its own checked workspace offsets.
+4. Rebuild demand from the trusted tree and artifacts. Replay ownership
+   of each proposed slot, with all simultaneous writes installed before
+   checking reads and destinations. A stale read, colliding destinations
+   or insufficient capacity invalidates the assignment. The verifier
+   returns reconstructed call data. A layout carries no executable or
+   device identity. The runtime must bind the same compiled artifacts and
+   check actual generations, capacities, aliases and completion order.
+
+The budget of a fully preallocated instance includes each root in
+`:external` and each entry of `:capacities` once, after provider rounding.
+The private allocator reserves at least one byte even for an empty buffer.
+A full allocation can be pinned by a small borrowed view. On binding an
+external view, charge its actual physical root once across aliases. The
+logical interface sizes cannot establish the total physical peak by
+themselves. Include staging, concurrent invocations and other resident
+state separately. Private slots are a feasible assignment for the given
+order. Minimum memory is not guaranteed.
+
+### AD environments and implicit differentiation
+
+`scope/pullbacks` takes a concrete program, reverse options, a pull count
+and an escape flag. It builds alternatives directly from
+`reverse/delayed-options`. Bind every dimension before the split. Even
+a vector sum can have a backward call whose only input is a scalar seed,
+which says nothing about the gradient length.
+
+The forward child exports exactly the needed borrowed inputs, retained
+results and private saves alongside its ordinary results. Each pull gets
+its own seeds and shares these versions. Exporting the environment
+keeps the captures alive after the last scheduled call. A zero-pull
+escape describes a delayed pullback. Replaying can extend the lifetime
+of inputs. Compare the capacities of both complete plans, including
+escaping roots, before choosing between them.
+
+The [inherited fixed-point rule](../../src/raster/ad/fixed_point.clj)
+differentiates an accepted solution on a differentiable, isolated branch.
+For z* = g(z*, θ), the implicit pullback at seed v solves
+
+```
+(I - D_z g(z*, θ)ᵀ) λ = v
+dθ = D_θ g(z*, θ)ᵀ λ
+```
+
+This is a different mathematical contract from differentiating a finite
+iteration. Never substitute it based on memory pressure. Require an
+accepted primal, a nonsingular linearization and a checked adjoint solve.
+Preserve the chosen solution, parameter versions and any required
+linearization, preconditioner or control data through every consumer.
+The primal iteration history can die unless another consumer demands it.
+Storage for the adjoint depends on the linear solver. A contraction
+iteration can use constant workspace while a growing Krylov basis can
+require more. An outer derivative must account for dependence on z*.
+
+The [tests](../../modules/raster-compiler/test/raster/compiler/passes/scope_test.clj)
+use known fixed points of two contractions and compare repeated
+applications of their generated VJPs with analytic derivatives. The
+coupled case g(z, θ) = (θ₀ + z₁/2, θ₁) distinguishes the Jacobian from
+its transpose. For seed (1, 2) the parameter cotangent is (1, 2.5).
+The 8- and 64-step plans have the same private capacities.
+This tests storage for a particular adjoint algorithm. General vector
+solving and automatic implicit-rule registration in the new path
+remain open.
+
+Additional cases cover nested reverse transforms, multiple seeds,
+retained and replayed captures, a frozen matrix with a rank-one update,
+two Adam steps differentiated against central differences, corrupted
+layouts, and admission by the runtime interval owner. These tests use
+the ordered interpreter at call boundaries. Device command generation
+contributes the local storage requirements. A provider consuming the
+global slot plan, arbitrary asynchronous interleavings and cross-call
+donation remain integration work.
+
+### Reproduction
+
+```sh
+clojure -Srepro -Sdeps '{:paths ["verified"]}' -M -m b0.scope-check
+clojure -Srepro -J-Xss16m -J-Xmx3g -Sdeps '{:paths ["verified"] :deps {org.replikativ/ansatz {:mvn/version "0.2.686"}}}' -M verified/scope_proofs.clj
+(cd modules/raster-compiler && clojure -Srepro -J-Xss8m -M:test -n raster.compiler.passes.scope-test)
+```
+
+To inspect storage interactively, start a REPL in `modules/raster-compiler`
+with `clojure -Srepro -J-Xss8m -Sdeps '{:paths ["src" "test"]}' -M`.
+This example plans two pulls of the
+derivative of a nonlinear recurrence.
+
+```clojure
+(require '[raster.compiler.passes.scope :as scope]
+         '[raster.compiler.passes.scope-test :as fixture]
+         '[raster.compiler.passes.reverse :as reverse]
+         '[raster.compiler.passes.reverse-test :as r])
+(let [p (reverse/vjp (r/recurrence 128 :left))]
+  (for [escape? [false true]
+        {:keys [mode programs scope]} (scope/pullbacks p {} 2 escape?)
+        :let [artifacts (update-vals programs fixture/artifact)
+              {:keys [bytes outputs external capacities]} (scope/plan artifacts scope)]]
+    [mode escape? {:private (reduce + capacities)
+                   :external (reduce + (vals external))
+                   :exported (reduce + (vals (select-keys bytes outputs)))}]))
+```
+
+On this fixture both strategies reserve 33,792 logical bytes including
+external arrays. When the environment escapes, retain exports 13,312
+bytes and replay exports 11,264. Exported roots are already in the
+external budget. The difference matters when a caller keeps many
+environments alive. These figures exclude provider overhead and the
+cost of recomputation.
 
 ## Cross-project contract
 

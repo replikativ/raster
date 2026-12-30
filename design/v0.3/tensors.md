@@ -193,6 +193,13 @@ products can use their instructions freely. The report says what was used and wh
 
 ## 5. Derivatives
 
+The [nested scope contract](resource-semantics.md#composition-across-lexical-scopes)
+covers delayed and repeated derivatives and the distinct storage needs
+of implicit fixed-point differentiation. The ordered derivative registry
+now handles both Raster square-root operations with the inherited rule
+`seed / (2 * result)` in the result carrier. This uses the rounded primal
+and preserves IEEE behavior at the boundary, including signed zero.
+
 **Forward mode.** A missing derivative contribution differs from a numeric
 zero. Multiplying a zero seed by infinity can produce NaN. A missing term
 must not enter the derivative sum. At a fold, infer whether each tangent is
