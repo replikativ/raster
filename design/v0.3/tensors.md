@@ -408,7 +408,7 @@ This experiment measures the synchronous resident runner. It does not yet select
 ```clojure
 (require '[raster.gpu.device :as device] '[raster.gpu.device-tuning :as tune])
 (with-open [gpu (device/open)]
-  (let [found (tune/search gpu program host-args {:rounds 12})]
+  (let [found (tune/search gpu program host-args {:rounds 12 :search-tiles? true})]
     (tune/keep! found)
     (:choice found)))
 ```
@@ -536,7 +536,10 @@ timed call. This measures the pullback for one step. For eight 256 × 256
 planes the ordered median was 11.72 ms and 11.86 ms in two runs. With
 `:reassociate` it was 0.63 ms and 0.74 ms. The largest absolute rate
 gradient error against a separate FP64 stencil on the same inputs was
-0.00119 ordered and 0.0000452 grouped. This is a measurement on one
+0.00119 ordered and 0.0000452 grouped. These timings came from a warm
+REPL. Repeating in a separate JVM with other tests active gave ordered
+medians of 13.02 and 12.63 ms and grouped medians of 1.20 and 1.15 ms.
+The rate errors were identical across these runs. This is one
 cancellation-sensitive input. Neither accuracy nor speedup is guaranteed.
 The primal and field cotangents matched bitwise. Short folds retained the
 ordered kernel. The width threshold is an initial heuristic.
