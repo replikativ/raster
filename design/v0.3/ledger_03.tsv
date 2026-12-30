@@ -19,6 +19,7 @@ archive	raster.abm.firms.differentiable	347				application code
 archive	raster.vk.frame	314				application code
 archive	raster.vk.compute	261				application code
 gpu	raster.gpu.device	256	0	0	0	new in 0.3: arrays on a device and calls of ordered programs (D2)
+gpu	raster.tuning	105	0	0	0	new in 0.3: choices of loops measured and kept. Moves to the compiler with gpu.measurement and gpu.tuning-cache, which need no device
 archive	raster.vk.mem	255				application code
 archive	raster.render.shader	246				application code
 archive	raster.vk.window	240				application code

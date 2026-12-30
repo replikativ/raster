@@ -451,6 +451,43 @@
                           (is (= want got) (pr-str seed label extents permissions (map :tree groups)))))]]
      (count results))))
 
+(deftest other-choices
+  (let [tree (fn [choice] (map :tree (nest/plan layer nil choice)))]
+    (testing "Each fold by itself, or a mapped axis inside"
+      (is (= '[[:for [t0 n] :up [:for [t1 m] :up [:fold e] [:point f]] [:fold g]]] (first (tree '{:folds {e :points}}))))
+      (is (= (tree nil) (tree {}) (tree '{:folds {e :rows}}))))
+    (testing "An equation that joins no other"
+      (is (= [2 '[[:for [t3 n] :up [:for [t4 m] :up [:point f]] [:fold g]]]] ((juxt count second) (tree '{:apart #{f}})))))
+    (testing "Sizes of tiles need no facts of a machine"
+      (is (= (map :tree (nest/plan layer small)) (tree '{:folds {e {:rows 2 :columns 4 :depth 2 :height 4}}})))
+      (is (= '[c] (keep #(when (= :copy (first %)) (first (second %))) (filter vector? (tree-seq vector? seq (first (tree '{:folds {e {:rows 2 :columns 4 :depth 2 :height 4 :pack? false}}}))))))))
+    (testing "What cannot be followed"
+      (doseq [[at choice] '{x {:folds {x :rows}} f {:folds {f :rows}} e {:folds {e {:rows 2}}} g {:folds {g {:rows 2 :columns 4 :depth 2 :height 4}}} y {:apart #{y}} :fold {:fold {}}
+                           :apart {:apart [f]} :folds {:folds [[e :rows]]}}]
+        (is (= [:choice at] (try (tree choice) (catch clojure.lang.ExceptionInfo e ((juxt :reason :at) (ex-data e))))))))
+    (testing "The row loop has one block height, unless the two folds are kept apart"
+      (let [p (:chain folds) sizes (nest/tile-sizes small [:double])
+            conflict {:folds {'e sizes 'f (assoc sizes :height 8)}}
+            height #(get-in % [:tree 0 1 2])]
+        (is (= [4] (map height (nest/plan p small {:folds {'f sizes}}))))
+        (is (= [:choice 'f] (try (nest/plan p small conflict) (catch clojure.lang.ExceptionInfo e ((juxt :reason :at) (ex-data e))))))
+        (is (= [4 8] (map height (nest/plan p small (assoc conflict :apart '#{f})))))))
+    (testing "A missing vector fact leaves the other choices available for explicit tiles"
+      (let [choice {:folds {'e (nest/tile-sizes small [:double])}}
+            ways (fn [target] (set (map (comp second first) (nest/choices layer target choice))))]
+        (is (contains? (ways {:vector-registers 16 :vector-bytes 32}) :shape))
+        (doseq [target [{:vector-registers 16} {:vector-bytes 32}]]
+          (is (= (ways nil) (ways target)))
+          (is (contains? (ways target) :depth)))))
+    (testing "One step from a choice"
+      (is (= '[[e :loops] [e :loops] [e :rows] [e :rows] [e :depth] [e :depth] [e :height] [e :height] [e :pack] [g :loops] [f :apart] [g :apart]] (map (comp (partial take 2) first) (nest/choices layer small nil))))
+      (is (= '[[e :loops] [g :loops] [f :apart] [g :apart]] (map (comp (partial take 2) first) (nest/choices layer nil nil))))
+      (is (= '#{} (:apart (second (last (nest/choices layer nil '{:apart #{g}})))))))
+    (testing "All of them give the bits of the equations"
+      (doseq [[label program] folds [change choice] (nest/choices program small nil) seed (range 3)
+              :let [r (java.util.Random. seed) args (random-arguments r program (zipmap (:sizes (second program)) (repeatedly #(pick r [1 2 3 5]))))]]
+        (is (= (outcome #(map ir/data (ir/interpret program args))) (outcome #(map ir/data (nest/interpret program (nest/plan program small choice) args)))) (pr-str label change seed))))))
+
 (deftest compiled-trees
   (println "compiled trees:" (check-compiled (range 28)))
   (testing "Loops of a caller that compute something else"

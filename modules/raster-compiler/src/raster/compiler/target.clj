@@ -39,4 +39,9 @@
 
 (def ^:private facts (delay (let [{l1 1 l2 2} (caches)] (cond-> (or (vectors) {}) l1 (assoc :l1 l1) l2 (assoc :l2 l2)))))
 
+(defn processor "The architecture and model for a measurement. Architecture alone does not identify a processor." []
+  (let [model (some #(second (re-matches #"model name\s*:\s*(.*)" %)) (lines "/proc/cpuinfo"))]
+    (when-not (str/blank? model)
+      {:arch (System/getProperty "os.arch") :cpu model})))
+
 (defn host "The facts of this machine, as far as it tells them." [] @facts)

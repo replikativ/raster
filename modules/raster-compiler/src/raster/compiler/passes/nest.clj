@@ -294,18 +294,19 @@
                  (filter (comp seq second) accesses))))
 
 (defn- inside
-  "The mapped axis that runs inside of the folded ones, if its elements are next to each other in memory and those of the folded axis are not."
-  [[_ _ [y] [kind {:keys [axes over]} reads]]]
+  "The mapped axis that runs inside of the folded ones, if its elements are next to each other in memory and those of the folded axis are not, or if a choice says so."
+  [folds [_ id [y] [kind {:keys [axes over]} reads]]]
   (when (and (= 'reduce kind) (seq axes))
     (let [accesses (filter vector? reads)
           cost (fn [[x]] (strides x (cons [y (mapv first axes)] accesses)))
           best (apply min-key cost (rseq axes))]
-      (when (< (cost best) (strides (first (peek over)) accesses)) best))))
+      (case (get folds id) :rows best :points nil
+        (when (< (cost best) (strides (first (peek over)) accesses)) best)))))
 
 (defn- nodes
   "The nodes of an equation that is in the loops of the names `done` already."
-  [[_ id _ [kind {:keys [axes over order]}] :as eq] done]
-  (let [in (inside eq)
+  [folds [_ id _ [kind {:keys [axes over order]}] :as eq] done]
+  (let [in (inside folds eq)
         around (fn [axes order nodes] (reduce (fn [nodes axis] [(into [:for axis order] nodes)]) nodes (reverse axes)))
         left (remove (comp done first) axes)]
     (case kind
@@ -331,11 +332,11 @@
 (defn- fitting
   "The equation with the names of those loops of the group in which it can be, and how many these are, or nil. In a loop of a value that it reads,
   it may read only what this round gives: the place has the loop's axis where the value has it."
-  [{:keys [equations tree]} [_ _ _ [kind {:keys [axes identities to]} reads] :as eq]]
+  [folds {:keys [equations tree]} [_ _ _ [kind {:keys [axes identities to]} reads] :as eq]]
   (let [dimensions (into {} (for [[_ _ ys [kind {:keys [axes]}]] equations, y ys] [y (if (= 'scatter-add kind) [] (mapv first axes))]))
         mine (filter #(and (vector? %) (dimensions (first %))) reads)
         extent (into {} axes)
-        in (first (inside eq))
+        in (first (inside folds eq))
         ;; The axis of the equation that is the loop over i.
         own (fn [[i n]]
               (let [[x & more] (distinct (map (fn [[y at]] (let [d (.indexOf ^java.util.List (dimensions y) i)] (when-not (neg? d) (nth at d)))) mine))]
@@ -362,21 +363,28 @@
 ;; Tiles
 ;; ================================================================
 
+(defn- tile-shapes
+  "The :rows and :columns, one element of `bytes` each, for which the registers have room: those of `tile-sizes`, the one with the most products for each load and store first."
+  [{:keys [vector-bytes vector-registers]} carries bytes]
+  (when (and vector-bytes vector-registers)
+    (let [lanes (quot vector-bytes bytes)]
+      (when (< 1 lanes)
+        (sort-by (fn [{:keys [rows columns]}] [(- (/ (* rows columns) (+ rows columns))) rows])
+                 (for [vectors (range 2 vector-registers)
+                       :let [rows (quot (- vector-registers vectors 2) (* vectors carries))] :when (< 1 rows)]
+                   {:rows rows :columns (* vectors lanes)}))))))
+
 (defn tile-sizes
   "The sizes of the tiles of a fold with these carries on a `target` (`raster.compiler.target`), or nil if it lacks a fact:
     :rows :columns  of the results that are in registers during the steps. The columns are whole vectors, at least two of them, and
                     beside the carries there is room for one row of what they multiply, one number and one product
     :depth          the steps between a load of these and a store. What they read of one block of columns takes half of the first cache
     :height         the rows for which a block of steps reads the same columns again. What they read by rows fits in the second one"
-  [{:keys [vector-bytes vector-registers l1 l2]} dtypes]
-  (when (and vector-bytes vector-registers l1 l2)
-    (let [bytes (apply max (map ir/element-bytes dtypes)) lanes (quot vector-bytes bytes)
-          shapes (for [vectors (range 2 vector-registers)
-                       :let [rows (quot (- vector-registers vectors 2) (* vectors (count dtypes)))] :when (< 1 rows)]
-                   {:rows rows :columns (* vectors lanes)})]
-      (when (and (< 1 lanes) (seq shapes))
-        (let [{:keys [rows columns] :as shape} (apply max-key (fn [{:keys [rows columns]}] (/ (* rows columns) (+ rows columns))) (reverse shapes))
-              depth (max 1 (quot l1 (* 2 columns bytes)))]
+  [{:keys [l1 l2] :as target} dtypes]
+  (when (and l1 l2)
+    (let [bytes (apply max (map ir/element-bytes dtypes))]
+      (when-let [{:keys [rows columns] :as shape} (first (tile-shapes target (count dtypes) bytes))]
+        (let [depth (max 1 (quot l1 (* 2 columns bytes)))]
           (assoc shape :depth depth :height (* rows (max 1 (quot l2 (* depth bytes rows))))))))))
 
 (defn- serves-many?
@@ -387,7 +395,7 @@
 
 (defn- tile
   "The nodes of a fold in tiles. The caller has the loops over i and j, and whether i is in a block already."
-  [{:keys [rows columns depth height]} fresh [_ id ys [_ {:keys [axes over order]} reads] :as eq] i j in-block?]
+  [{:keys [rows columns depth height pack?] :or {pack? true}} fresh [_ id ys [_ {:keys [axes over order]} reads] :as eq] i j in-block?]
   (let [[l] over way (if (= :right order) :down :up) at (mapv first axes)
         block (fn [axis t order nodes] [(into [:block [(fresh) (first axis) t] order] nodes)])
         within (fn [[y axes] mode nodes] [(into [:copy [y axes] mode] nodes)])
@@ -396,7 +404,7 @@
         elements (filter vector? reads)
         ;; What has its columns in other lines at each step.
         packed (for [[y & more :as r] (distinct elements)
-                     :when (and (in? j r) (in? l r) (not (in? i r)) (= 1 (count (distinct (map rewrite/exact (filter #(= y (first %)) elements)))))
+                     :when (and pack? (in? j r) (in? l r) (not (in? i r)) (= 1 (count (distinct (map rewrite/exact (filter #(= y (first %)) elements)))))
                                 (not-any? #{y} (mapcat ir/tables (mapcat #(if (vector? %) (second %) [%]) reads))))]
                  [y (into [] (filter (set (mapcat ir/index-names (first more)))) (map first [l j]))])
         steps [(into [:for l way] (loops [[:step id]] i j))]
@@ -405,14 +413,16 @@
                     (block l depth way (block j columns :up (reduce (fn [nodes copy] (within copy :in nodes)) (block i rows :up kernel) packed))))]
     (if in-block? nodes (block i height :up nodes))))
 
+(defn- useful-tiles
+  "The sizes of the tiles for a fold in the loops over i and j, or nil if they are of no use there."
+  [target {:keys [destinations]} [_ _ ys [_ {:keys [over dtypes]}] :as eq] i j]
+  (when (and (= 1 (count over)) (= (count ys) (count dtypes)) (serves-many? eq i j) (not-any? (set (keys destinations)) ys))
+    (tile-sizes target dtypes)))
+
 (defn- tiled
-  "The nodes with the first fold of each loop in tiles for which these are of use."
-  [target fresh {:keys [values destinations]} equations nodes in-block?]
+  "The nodes with the first eligible fold of each loop in tiles. Folds sharing the row loop inherit its block height."
+  [sizes fresh equations nodes block-height]
   (let [equation (into {} (map (juxt second identity)) equations)
-        sizes (fn [id i j]
-                (let [[_ _ ys [_ {:keys [over dtypes]}] :as eq] (equation id)]
-                  (when (and (= 1 (count over)) (= (count ys) (count dtypes)) (serves-many? eq (first i) (first j)) (not-any? (set (keys destinations)) ys))
-                    (tile-sizes target dtypes))))
         ;; [loop over j, its fold, what else is in this loop], if the node is that.
         whole (fn [[tag j _ [leaf id] & more]] (when (and (= :for tag) (= :fold leaf)) [j id more]))
         parted (fn [[tag j _ [leaf id] & more] [_ _ _ [_ j* _ step]]] (when (and (= :for tag) (= :start leaf) (nil? more) (= j j*) (= step [:step id])) [j id nil]))]
@@ -422,41 +432,101 @@
                 (let [[k [j id more] size used]
                       (first (for [k (range (count nodes))
                                    :let [a (nth nodes k) b (nth nodes (inc k) nil) [found used] (if-let [w (whole a)] [w 1] [(when b (parted a b)) 2])
-                                         size (when found (sizes (second found) i (first found)))]
+                                         size (when found (sizes (equation (second found)) (first i) (ffirst found) block-height))]
                                    :when size]
                                [k found size used]))
-                      again (fn [nodes] (when (seq nodes) (tiled target fresh {:values values :destinations destinations} equations [(into [tag i order] nodes)] true)))]
+                      again (fn [nodes] (when (seq nodes) (tiled sizes fresh equations [(into [tag i order] nodes)] (or block-height (:height size)))))]
                   (if-not size
-                    [(into [tag i order] (tiled target fresh {:values values :destinations destinations} equations nodes in-block?))]
+                    [(into [tag i order] (tiled sizes fresh equations nodes nil))]
                     (let [before (take k nodes) after (concat (when more [(into [:for j :up] more)]) (drop (+ k used) nodes))
-                          [block :as made] (tile size fresh (equation id) i j in-block?)
+                          [block :as made] (tile size fresh (equation id) i j block-height)
                           around (fn [made] (concat (when (seq before) [(into [tag i order] before)]) made (again after)))]
-                      (if in-block? (around made) [(into (subvec block 0 3) (around (subvec block 3)))]))))))
+                      (if block-height (around made) [(into (subvec block 0 3) (around (subvec block 3)))]))))))
             nodes)))
 
 (defn plan
   "The groups of a valid program in the order in which they run, each checked. An equation joins the group of the
   last one whose values it reads, if it can be in a loop of it. The axis inside is one whose elements are next to each other in memory.
-  With the facts of a `target` (`raster.compiler.target`), folds that use what they read more than once are in tiles."
+  With the facts of a `target` (`raster.compiler.target`), folds that use what they read more than once are in tiles.
+
+  A `choice` is data that says something else for some equations, by their names:
+    :folds {e way}  :points, each fold by itself, :rows, a mapped axis inside of the folded ones, or the sizes of its tiles
+                    {:rows :columns :depth :height} (`tile-sizes`), with :pack? false if what is read by columns stays where it is
+    :apart #{e …}   these join no loops of what they read
+  One that cannot be followed is refused. Tiled folds sharing a row block must agree on its height."
   ([program] (plan program nil))
-  ([[_ {:keys [destinations sizes] :as facts} body :as program] target]
-   (let [counter (volatile! -1)
+  ([program target] (plan program target nil))
+  ([[_ {:keys [destinations sizes] :as facts} body :as program] target choice]
+   (let [fail! (fn [e] (throw (ex-info "A choice that cannot be followed" {:reason :choice :at e})))
+         kinds (into {} (map (fn [[_ id _ [kind]]] [id kind])) body)
+         _ (when-not (or (nil? choice) (map? choice)) (fail! choice))
+         {:keys [folds apart]} choice
+         _ (when (and (contains? choice :apart) (not (set? apart))) (fail! :apart))
+         _ (when (and (contains? choice :folds) (not (map? folds))) (fail! :folds))
+         _ (doseq [k (keys choice)] (when-not (#{:folds :apart} k) (fail! k)))
+         _ (doseq [e apart] (when-not (kinds e) (fail! e)))
+         _ (doseq [[e way] folds]
+             (when-not (and (= 'reduce (kinds e))
+                            (or (#{:points :rows} way)
+                                (and (map? way)
+                                     (every? pos-int? (map way [:rows :columns :depth :height]))
+                                     (boolean? (get way :pack? true))
+                                     (every? #{:rows :columns :depth :height :pack?} (keys way)))))
+               (fail! e)))
+         followed (volatile! (into #{} (keep (fn [[_ id _ [_ {:keys [axes]}]]] (when (or (= :points (get folds id)) (and (= :rows (get folds id)) (seq axes))) id))) body))
+         tiles (fn [[_ id :as eq] i j block-height]
+                 (let [way (get folds id)]
+                   (cond (map? way) (do (when (and block-height (not= block-height (:height way))) (fail! id))
+                                        (vswap! followed conj id)
+                                        way)
+                         (nil? way) (useful-tiles target facts eq i j))))
+         counter (volatile! -1)
          fresh (fn [] (first (remove (set sizes) (repeatedly #(symbol (str "t" (vswap! counter inc)))))))
          made (fn [groups] (into {} (for [[g {:keys [equations]}] (map-indexed vector groups), [_ _ ys] equations, y ys] [y g])))
          groups
          (reduce (fn [groups [_ _ _ [_ attrs] :as eq]]
                    (let [owner (made groups) sources (sort (distinct (keep owner (ir/operands eq)))) g (peek (vec sources))
                          eq* (renamed (into {} (map (fn [[i]] [i (fresh)])) (ir/axes-of attrs)) eq)
-                         [joined k] (when (and g (empty? destinations)) (fitting (groups g) eq*))]
+                         [joined k] (when (and g (empty? destinations) (not (contains? apart (second eq)))) (fitting folds (groups g) eq*))]
                      (if joined
                        (let [done (set (map first (take k (spine (:tree (groups g))))))]
-                         (update groups g (fn [group] (-> group (update :equations conj joined) (update :tree hung k (nodes joined done))))))
-                       (conj groups {:equations [eq*] :tree (nodes eq* #{})}))))
-                 [] body)]
-     (verify! program (mapv (fn [{:keys [equations] :as group}]
-                              (let [group (cond-> group target (update :tree #(vec (tiled target fresh facts equations % false))))]
-                                (assoc group :private (privates program group))))
-                            groups)))))
+                         (update groups g (fn [group] (-> group (update :equations conj joined) (update :tree hung k (nodes folds joined done))))))
+                       (conj groups {:equations [eq*] :tree (nodes folds eq* #{})}))))
+                 [] body)
+         groups (mapv (fn [{:keys [equations] :as group}]
+                        (let [group (update group :tree #(vec (tiled tiles fresh equations % nil)))]
+                          (assoc group :private (privates program group))))
+                      groups)]
+     (when-let [e (some #(when-not (@followed %) %) (keys folds))] (fail! e))
+     (verify! program groups))))
+
+(defn choices
+  "The choices with one change to `choice` that give other groups for this program on this target, each as [change choice]. A change is [equation what way]. For tiles it takes
+  the sizes of the default or of the choice and changes one of them."
+  [[_ facts body :as program] target choice]
+  (let [;; What `useful-tiles` says for any two of its axes.
+        tiles (fn [[_ _ _ [_ {:keys [axes]}] :as eq]] (first (for [[i] axes [j] axes :when (not= i j) :let [sizes (useful-tiles target facts eq i j)] :when sizes] sizes)))
+        near (fn [[_ _ _ [_ {:keys [dtypes]}]] {:keys [rows depth height] :as sizes}]
+               (let [;; Whole tiles in a block of rows.
+                     whole (fn [sizes] (update sizes :height #(* (:rows sizes) (max 1 (quot % (:rows sizes))))))]
+                 (concat (for [r [(dec rows) (inc rows)] :when (pos? r)] [:rows (whole (assoc sizes :rows r))])
+                         (for [shape (tile-shapes target (count dtypes) (apply max (map ir/element-bytes dtypes)))] [:shape (whole (merge sizes shape))])
+                         (for [d [(quot depth 2) (* 2 depth)] :when (pos? d)] [:depth (assoc sizes :depth d)])
+                         (for [h [(quot height 2) (* 2 height)] :when (pos? h)] [:height (whole (assoc sizes :height h))])
+                         [[:pack (assoc sizes :pack? (false? (:pack? sizes)))]])))
+        now (plan program target choice)
+        changes (concat
+                 (for [[_ id _ [kind] :as eq] body :when (= 'reduce kind)
+                       :let [way (get-in choice [:folds id]) default (tiles eq) sizes (cond (map? way) way (nil? way) default)]
+                       [what way*] (concat [[:loops :points] [:loops :rows]] (when default [[:loops default]]) (when sizes (near eq sizes)))]
+                   [[id what way*] (assoc-in choice [:folds id] way*)])
+                 (for [[_ id] body :let [apart (set (:apart choice))]]
+                   [[id :apart (not (apart id))] (assoc choice :apart (if (apart id) (disj apart id) (conj apart id)))]))]
+    (second
+     (reduce (fn [[seen found] [change choice]]
+               (let [groups (try (plan program target choice) (catch clojure.lang.ExceptionInfo e (when-not (:reason (ex-data e)) (throw e))))]
+                 (if (or (nil? groups) (seen groups)) [seen found] [(conj seen groups) (conj found [change choice])])))
+             [#{now} []] changes))))
 
 ;; ================================================================
 ;; What a tree computes

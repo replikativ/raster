@@ -13,7 +13,8 @@
   C works on the Java arrays themselves. The garbage collector waits meanwhile,
   so a long computation is cut into calls of about `step-elements`. A group is
   not cut further, and neither is the combination of all groups."
-  (:require [raster.compiler.backend.c :as c]
+  (:require [clojure.string :as str]
+            [raster.compiler.backend.c :as c]
             [raster.compiler.backend.kernel :as kernel]
             [raster.compiler.ir.ordered :as ir]
             [raster.compiler.passes.fusion :as fusion]
@@ -46,6 +47,23 @@
   240)
 
 (defn- compiler [] (or (System/getenv "RASTER_CC") "cc"))
+
+(defn- version [command]
+  ;; The executable behind cc can change while a REPL is running.
+  (try
+    (let [^java.util.List argv [command "--version"]
+          process (.start (.redirectErrorStream (ProcessBuilder. argv) true))
+          output (slurp (.getInputStream process))]
+      (when (and (zero? (.waitFor process)) (not (str/blank? output))) output))
+    (catch java.io.IOException _ nil)))
+
+(defn toolchain
+  "The identity for persistent tuning, or nil if the processor or compiler is unknown."
+  []
+  (when-let [processor (target/processor)]
+    (let [command (compiler)]
+      (when-let [v (version command)]
+        (assoc processor :compiler command :version v :flags flags)))))
 
 (defn- build
   "The path of the library of a C text in the directory `dir`, or a decline."
@@ -241,24 +259,36 @@
               (if (= 1 (count results)) (result 0) (mapv result (range (count results))))))
           (finally (.addFirst rooms w)))))))
 
+(defn sizes
+  "{size n} of a call with these arguments."
+  [program args]
+  (let [[_ {:keys [inputs where] facts :values}] program given (filterv #(seq (:shape (facts %))) inputs)]
+    (sizes-of facts where given (mapv #(java.lang.reflect.Array/getLength (nth args (.indexOf ^java.util.List inputs %))) given)
+              (zipmap (ir/given-sizes program) (drop (count inputs) args)))))
+
+(defn lower
+  "What `compile-program` gives to the C compiler, {:schedule :module :cut}, or the decline of a pass."
+  [program {:keys [permissions cut target choice loops] :or {permissions schedule/default-permissions cut schedule/default-cut target (target/host)}}]
+  (let [{:keys [width] :as cut} (schedule/check-cut cut)
+        schedule (or (ir/declined-extent (ir/validate! program))
+                     (schedule/schedule (fusion/fuse (simplify/simplify program)) permissions {:target target :choice choice :loops loops}))
+        module (if (:declined schedule) schedule (c/module schedule width))]
+    (if (:declined module) module {:schedule schedule :module module :cut cut})))
+
 (defn compile-program
   "The function of a valid ordered program, compiled for every size, or the
   decline of a pass as data, or `:compiler` when the machine has no C compiler
   (`cc`, or the one that RASTER_CC names). `permissions` is that of
   `schedule/schedule`, and `cut` is that of `schedule/blocks`, on which
   the numbers depend when a fold was grouped by permission. `target` has the facts by which loops are put in tiles, by default those of this
-  machine, whose instructions the C compiler uses. `loops` is that of `schedule/schedule`, with which a caller can write other loops. The numbers
-  depend on neither. The metadata has the
+  machine, whose instructions the C compiler uses. `choice` and `loops` are those of `schedule/schedule`, with which a caller can change these loops or write others. The numbers
+  depend on none of the three. The metadata has the
   :schedule with its :decisions, the :functions that are called
   (`kernel/with-functions`), and the :source."
-  [program {:keys [permissions cut target loops] :or {permissions schedule/default-permissions cut schedule/default-cut target (target/host)}}]
-  (let [{:keys [width] :as cut} (schedule/check-cut cut)
-        and-then (fn [x f] (if (:declined x) x (f x)))
-        schedule (or (ir/declined-extent (ir/validate! program))
-                     (schedule/schedule (fusion/fuse (simplify/simplify program)) permissions {:target target :loops loops}))
-        module (and-then schedule #(c/module % width))
-        slots (and-then module #(+ (* 3 (+ 2 (count (:arrays %)))) (* 2 (+ 3 (count (:numbers %))))))
-        run (cond (map? slots) slots
+  [program options]
+  (let [{:keys [schedule module cut] :as lowered} (lower program options)
+        slots (+ (* 3 (+ 2 (count (:arrays module)))) (* 2 (+ 3 (count (:numbers module)))))
+        run (cond (:declined lowered) lowered
                   (< argument-slots slots) {:declined :arguments :arrays (count (:arrays module)) :numbers (count (:numbers module))}
                   :else (entry module (:values schedule)))]
     (if (:declined run)

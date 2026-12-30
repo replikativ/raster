@@ -193,6 +193,7 @@
   "The device schedule of a valid program, or a decline as data. `permitted` is a
   set of `permissions`. The options:
     :target  facts of the machine (`raster.compiler.target`), nil for none,
+    :choice  what the loops of some equations are instead of the default (`nest/plan`),
     :loops   a function of the program and its groups (`nest/plan`), which gives the groups to use. `nest/verify!` refuses them
              if they compute something else.
   Returns {:program :permissions :target :groups :launches :values :decisions}, the program and its groups as they are computed.
@@ -204,7 +205,7 @@
   `:order` when it lacks the permission, `:carry-dependence` when its steps
   do not compose. `:fused` is the number of sums that took a product, and `:program` has them so."
   ([program permitted] (schedule program permitted nil))
-  ([program permitted {:keys [target loops]}]
+  ([program permitted {:keys [target choice loops]}]
    (check-permissions permitted)
    (let [[tag {:keys [values] :as facts} body outputs :as program] (ir/validate! program)]
      (try
@@ -218,7 +219,7 @@
              ;; Why a fold is in order follows from the source.
              own (into own (for [[id [eq]] contracted :when (ir/line eq) :let [[{:keys [reason]}] (own id)]]
                              [id (mapv #(cond-> % reason (assoc :reason reason)) (launches values permitted eq))]))
-             groups (nest/plan program target)
+             groups (nest/plan program target choice)
              given (if loops (nest/verify! program (vec (loops program groups))) groups)
              ;; A group whose equations all have one axis has a launch for each, unless a caller wrote its loops.
              each (into [] (mapcat (fn [{:keys [equations] :as group}]

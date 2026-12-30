@@ -599,7 +599,8 @@ These are for clang 22. gcc 15 is between a tenth faster and a third slower. The
 choice, leaves the plain loop there. OpenBLAS takes 0.7 ms for the first row. Not there yet: tiles on the JVM and for folds over several axes, packing of the
 rows of `a` (aᵀ b takes a tenth to a third longer), and a call is not cut within a block of rows, which takes 6 ms for 1000 × 1000.
 
-`(native/compile-program program {:loops (fn [program groups] …)})` lets a caller write other loops. They are checked by the same rules, and refused with a reason if they compute
+`{:choice {:folds {e {:rows 5 :columns 8 :depth 256 :height 125}}}}` changes the loops of one equation, and `raster.tuning` [finds such choices by measurements](tensors.md#6-schedules). For the products above it
+found the default the best for `float`, and 4 or 5 rows an eighth faster for `double`; for aᵀ b half the depth takes a tenth less. `{:loops (fn [program groups] …)}` lets a caller write all loops. They are checked by the same rules, and refused with a reason if they compute
 something else. `nest-test` changes trees of fixed and of random programs at random and compares the bits of those that the checker accepts, all in the interpreter
 and a part of them in C. This does not find every mistake of the checker: `what-a-copy-gets` has those that a review found and the random trees did not.
 

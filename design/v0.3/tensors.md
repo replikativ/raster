@@ -260,9 +260,28 @@ trusts neither the pass nor the person that wrote it:
 
 `workspace/verify!` checks a part of 2 and 4 today, and relies on the schedule for 1.
 
-**At the REPL.** `candidates` lists the schedules that pass the checker, `measure` runs them and compares their
-results, and `keep` stores the choice with the program, the sizes, the device and the
-permissions it holds for. The choice is data, so a person or an agent can change one step and ask again.
+**At the REPL.** Built 2026-12-28 for C in [`raster.tuning`](../../src/raster/tuning.clj). A choice is data that says what the loops of some equations are instead of the default,
+`{:folds {e {:rows 5 :columns 8 :depth 256 :height 125}} :apart #{f}}`, so a person or an agent can change one step and ask again:
+
+```clojure
+(def edits (tuning/candidates program options))
+(def choices (into [{}] (map :choice) edits))    ; start with the default
+(tuning/measure program args options choices)     ; their times, in turns, and that the bits are the same
+(def found (tuning/search program args options))  ; steps to better ones, as long as there are any
+(tuning/keep! program args options found)
+(native/compile-program program (assoc options :choice (tuning/kept program args options)))
+```
+
+Each requested edit must take effect or be declined. `:apart` is a set of equation names.
+Folds that share an outer block must agree on its height. Put the later fold in `:apart` to choose its height independently.
+An incomplete hardware description can limit the changes suggested. It cannot weaken validation.
+
+Compare values outside the timed region, including their carriers, shapes and raw floating-point bits.
+A hash is insufficient. A trial must preserve argument identity even when it takes a private copy of writable inputs.
+Equality on the supplied inputs is an additional check on execution. Every schedule still goes through the loop checker.
+
+What is kept holds for the C text of the default (so for the program, the permissions, the facts of the target and the compiler as it is), the sizes, the C compiler and the processor. If the compiler version or CPU identity is unknown, search still works, `keep!` refuses and `kept` returns nil. The compiler itself neither
+measures nor looks for it. Not there yet: an estimate that orders the candidates, choices of the groups of a fold and of whole libraries, and devices.
 
 ### One tree of loops
 
@@ -328,9 +347,9 @@ For GPUs 0.2 has more than the new route, and nothing of it is given up:
 | 0.2 | In the new route |
 |---|---|
 | A description of a device from its driver, a catalogue and measurements, each fact with its origin (`compiler/core/hardware`, `runtime/hardware`) | The widest group and the size of shared memory are checked. The rest is still to become facts of `target` |
-| An estimate of the time from operations, bytes and launches (`roofline-time-ns`) for schedules, and the balance of computing and memory in fusion | None. It will order the candidates, and never exclude one that is legal |
+| An estimate of the time from operations, bytes and launches (`roofline-time-ns`) for schedules, and the balance of computing and memory in fusion | None yet. It will order the candidates, and never exclude one that is legal |
 | Tiles and candidates from the registers and the matrix unit (`derive-gemm-tile`, `gemm-tile-candidates`) | On the CPU. For a GPU they come with its node of the tree |
-| Alternatives measured, the winner stored with device, driver, source, sizes and numerical mode (`gpu/dispatch-tuning`, `gpu/program-tuning`) | `measure` and `keep`, over trees and for the CPU as well |
+| Alternatives measured, the winner stored with device, driver, source, sizes and numerical mode (`gpu/dispatch-tuning`, `gpu/program-tuning`) | `raster.tuning` over trees, on the CPU. Devices follow with their node of the tree |
 
 Two gaps are old: bandwidth and peak operations are measured on the CPU only (`runtime/microbench`), for a GPU they come from the catalogue; and a choice was measured for one kernel at a
 time. In the new route a candidate is the schedule of the whole program, so that a measurement also sees what fusion, copies and launches cost together.
@@ -418,7 +437,7 @@ Forces between particles stay a small test.
    the JVM and in C (done, [compiler passes](compiler-passes.md#loops-over-several-axes)), staging (done for the JVM,
    section 2), with relations of sizes, positions as numbers and in tests, borders, parts of longer arrays and inner parts of a plane.
 3. Derivatives (done, section 5), then fusion: a map in its only reader (done), and loops that equations share, as steps of a schedule.
-4. The checker (done), also for loops that a caller writes (`:loops`). Tiles and packing on the CPU and the permission `:contract` (done). Then `candidates`, `measure` and `keep`, with facts of
+4. The checker (done), also for loops that a caller writes (`:loops`). Tiles and packing on the CPU and the permission `:contract` (done). `candidates`, `measure`, `search` and `keep!` on the CPU (done). Then the same with facts of
    GPUs as in section 6, and CUDA for several axes.
 5. The diffusion ensemble with its gradient. It uses 2 to 4 and needs a loop over time.
 6. `int8`, BLAS as a candidate, tables with several axes, segments, the model of firms.
