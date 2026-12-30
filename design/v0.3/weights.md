@@ -6,7 +6,8 @@ supports ordered Float and Double arithmetic separately. Its CPU projection cons
 F16, BF16 and signed Q8 training rows directly in the forward and backward
 passes. The [downstream checks](downstream.md) add a mapped CPU
 projection with LoRA and an OpenCL base projection with scoped resident
-weights. Canonical GGML blocks, asynchronous execution and full model
+weights. The [resident MLP check](downstream.md#resident-mlp-training) exercises
+CUDA training on the new scope path. Canonical GGML blocks, asynchronous execution and full model
 tests remain open.
 
 ## Contracts to establish during C1–C3
@@ -41,6 +42,41 @@ error measurement. Cache packed data by source content, tensor and slice,
 logical transform, numerical policy, codec and layout revision, and target
 constraints. Include model configuration and alias relationships in model
 identity. Replacing a shard or a scale must invalidate dependent artifacts.
+
+## Encoded inputs in immutable scopes
+
+An immutable device scope accepts `:input-storage`, a map from root
+argument names to [physical record layouts](../../modules/raster-compiler/src/raster/compiler/ir/input_storage.clj).
+Omitting an input preserves dense storage. Bind an encoded argument
+with `(device/put-encoded gpu encoding bytes)`. A handle keeps the
+layout and its physical byte length. Fetch returns the raw bytes.
+A layout mismatch is an error even for identical byte counts. Returning
+an encoded root forks its read lease and preserves the encoding.
+
+| Physical record | Logical read at linear offset i |
+|---|---|
+| `{:kind :bf16}` | Read the little-endian 16 bits at 2i, shift left by 16, reinterpret as FP32 |
+| `{:kind :scaled-int8 :block n}` | In record floor(i/n), read one little-endian FP32 scale followed by n signed octets. Multiply the scale by coefficient i mod n in FP32. |
+
+These records require concrete nonscalar FP32 inputs. Each row must
+contain whole records. A transpose changes the logical index into the
+original row-major plane. It never changes which scale a coefficient
+uses. Byte loads avoid alignment assumptions on the scale. The device
+emitter currently supports these reads on CUDA. There are no implicit
+conversions, padding, model-specific names or writes into encoded
+planes. The checkpoint client selects the representation and owns any
+lossy conversion. The compiler cannot infer a file codec from the shape.
+
+After differentiation and lexical linking, `scope/prepare` propagates
+each root representation through aliases. Its fourth argument and the
+fifth argument of `scope/verify!` are the same root encoding map. Each
+distinct input ABI gets its own module. Ordered execution, automatic
+fallback and graph replay preserve that choice. Workspace checks and
+reservations use physical spans. The logical FP32 program can use the
+same frozen value in forward and transposed derivative contractions.
+Asking for a derivative with respect to a decoded logical input would
+give an FP32 cotangent. There is no derivative through packing or rounding.
+The training client requests gradients only for activations and adapters.
 
 ## Inherited evidence to preserve
 

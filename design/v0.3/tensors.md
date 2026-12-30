@@ -97,9 +97,12 @@ An array may be longer than what is used of it, as a cache of keys and values is
 an axis may be smaller than the dimension it reads. The entry checks that it is not greater. The gradient of such an
 array has its whole shape, with 0.0 in the part that is not read.
 
-A quantized matrix is a value with several buffers: codes `int8 [m b 32]` and scales `[m b]`. Its
-meaning is written as equations over them. No pass knows the format. This needs `int8` and
-`int32` as carriers of a region, with their own rules for overflow.
+A program that computes on codes and scales directly needs multiple operands, for
+example `int8 [m b 32]` codes and `[m b]` scales. General integer arithmetic on these
+needs `int8` and `int32` as region carriers with rules for overflow. For frozen inputs
+whose only use is a decoded FP32 read, [physical input storage](weights.md#encoded-inputs-in-immutable-scopes)
+can instead describe interleaved records. Arithmetic and AD retain the FP32 interface.
+The physical load implements the decode. Model-specific quantization policy stays outside the passes.
 
 ## 3. Equations
 

@@ -76,11 +76,91 @@ no estimate for full decoder latency or performance against vendor GEMM.
 | 3 | 27.97 | 2.13 |
 | 1 with changed input | 28.14 | 1.88 |
 
-Before cut-over, establish cross-kernel reuse and asynchronous retirement,
-full adapter forward and backward
-execution, and a complete decoder with cache parity. Obtain the actual
+Before cut-over, establish asynchronous retirement and a complete
+decoder with cache parity. Obtain the actual
 finetune-rstr checkout and run its training and resume tests. The local
 adapter comes from a separate training pilot.
+
+## Resident MLP training
+
+From the Raster checkout with CUDA, NVRTC, JDK 25 and the sibling
+checkpoint reader available, run either of these commands.
+
+```bash
+design/v0.3/check-gemma-training
+design/v0.3/check-gemma-training "$MODEL_SAFETENSORS" "$ADAPTER_DIR"
+```
+
+The first uses small generated projections with non-unit adapter scale.
+The second expects absolute paths to a single BF16 Gemma 4 text checkpoint
+and a matching adapter directory containing `adapter_config.json` and
+`adapter_model.safetensors`. The [reader](gemma_checkpoint.clj) checks
+shapes, dtypes and standard uniform LoRA scaling. The caller supplies
+the pairing. Mappings live only until the selected host arrays are copied.
+The [script](check-gemma-training) compiles the Java reference in a
+temporary directory and uses the Raster test classpath.
+
+[The program](gated_adapter.clj) applies a frozen projection and an
+additive low-rank update to each of gate, up and down. It computes
+`down(GELU(gate(x)) * up(x))` with the tanh approximation. It composes
+the MLPs from layers 0 and 1 directly, then differentiates the complete
+stack with a squared error seed of 0.5 / batch. Each case uses two
+alternating synthetic minibatches of two rows. It omits attention,
+normalization, residuals, token prediction and data loading. The stacked
+case checks gradient flow across MLPs in isolation.
+
+The [driver](gemma_training.clj) checks predictions, loss, input
+cotangents and every adapter cotangent against [independent Java
+loops](GemmaOracle.java), followed by the first Adam update. It limits
+max absolute error divided by max(reference peak magnitude, 1e-12)
+to 1e-4 per forward or gradient array and 1e-3 per optimizer array.
+All 16 automatic updates must reach the same final state as ordered
+CUDA execution, bit for bit. A host round trip of all factors, moments
+and beta powers must reproduce step 17. Frozen bytes must be unchanged.
+This checks an in-memory continuation on one device. The downstream
+file format for optimizer state and data position remains untested.
+
+The scaled-byte case explicitly requantizes the BF16 weights. Each
+32-value record uses a float scale of max absolute value / 127 (one
+for an all-zero record) and nearest-even codes clamped to ±127. The
+oracle expands the records on the CPU for comparison. Kernels decode
+individual operands during use. No full FP32 base is needed on the GPU.
+This is a separate experiment from GGML Q8_0, NF4 and double quantization.
+
+With the Gemma 4 12B revision above and the pilot rank-16 adapter,
+each MLP uses two 15,360 × 3,840 matrices and one 3,840 × 15,360.
+The RTX 3080 Ti ran all three cases under JDK 25. Each first automatic
+step used exactly the additional pool capacity predicted by the plan.
+Peak counts include both resident minibatches, the frozen base, initial
+state and step capacity. Driver memory and unused pool storage are excluded.
+
+| MLPs and storage | Launches | Frozen bytes | Additional bytes | Peak in-use bytes | Largest relative error in output or gradients |
+|---|---:|---:|---:|---:|---:|
+| One BF16 | 43 | 353,894,400 | 15,514,624 | 380,591,360 | 4.30e-7 |
+| One scaled int8 | 43 | 199,065,600 | 15,514,624 | 225,762,560 | 5.63e-7 |
+| Two BF16 | 81 | 707,788,800 | 30,659,840 | 760,690,176 | 1.85e-6 |
+
+The largest first-step optimizer error was 8.65e-5. Relative output
+change from **requantization** was 0.003926 on the first minibatch.
+This is separate from error against the same decoded reference. All
+twelve factors changed in the stacked case. In each case all eleven
+measured automatic steps replayed without host transfers. Ordered
+execution downloaded three scalars per step.
+
+The driver times updates 6 through 16 including input binding, execution,
+the wait and retiring prior state. Automatic runs first. Two processes
+under concurrent load gave these median wall times in milliseconds.
+
+| MLPs and storage | Auto run 1 | Ordered run 1 | Auto run 2 | Ordered run 2 |
+|---|---:|---:|---:|---:|
+| One BF16 | 23.27 | 58.14 | 32.46 | 41.99 |
+| One scaled int8 | 19.72 | 47.21 | 17.23 | 25.08 |
+| Two BF16 | 29.88 | 90.08 | 26.91 | 36.59 |
+
+The second process released the saved final state before timing ordered
+execution. Earlier REPL probes measured 17.71 ms for one BF16 MLP and
+24.84 ms for scaled int8. The storage reduction is reproducible. Timing
+variance precludes ranking the encodings or estimating full decoder speed.
 
 ## Neighbor and clustering libraries
 

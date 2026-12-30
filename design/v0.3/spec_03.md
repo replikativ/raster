@@ -779,3 +779,10 @@ Only public scalar results require a copy after completion. Recording
 reuse never transfers ownership or bypasses current admission. The
 [adapter probe](execution.md#training-with-changing-state) exercises
 these rules across repeated updates to parameters and optimizer state.
+
+[Read-only input storage](weights.md#encoded-inputs-in-immutable-scopes)
+specializes a leaf on its physical input representations after AD.
+The [checkpoint training check](downstream.md#resident-mlp-training)
+composes multiple gated MLPs before taking one reverse derivative. The
+current CUDA path consumes BF16 and scaled signed bytes as FP32 values.
+Other targets and model-level codec selection remain separate work.

@@ -35,7 +35,7 @@
                                    '(lambda [acc e] (region [] [(raster.numeric/+ acc e)])))]]
              '[total])))
 
-(defn- adam [m n]
+(defn adam [m n]
   (let [shape [m n]]
     (program '[x g m v cm cv]
              {'x shape 'g shape 'm shape 'v shape 'cm [] 'cv [] 'y shape 'mm shape 'vv shape}
