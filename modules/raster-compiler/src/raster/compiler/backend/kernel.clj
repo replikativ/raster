@@ -288,7 +288,7 @@
   (mapv (fn [i {:keys [kind equation equations extent slots points] :as launch}]
           (let [one? (#{:sequential :nest} kind)]
             {:name (str "k" i) :kind kind :equations (or equations [equation]) :extent extent :points (or points [[]])
-             :width (if one? 1 width) :parameters (parameters schedule launch)
+             :width (cond one? 1 (= kind :map) (get schedule :map-width width) :else width) :parameters (parameters schedule launch)
              :shared-bytes (if one? 0 (* width (transduce (map #(ir/element-bytes (:dtype (values %)))) + slots)))}))
         (range) launches))
 
@@ -313,7 +313,7 @@
                                 (seq (ir/given-sizes program)) {:declined :free-size :sizes (ir/given-sizes program)})]
         (throw (ex-info "Not for a device" declined)))
       (let [kernels (kernels schedule width)
-            text (str/join "\n" (for [[{:keys [name parameters]} launch] (map vector kernels launches)]
+            text (str/join "\n" (for [[{:keys [name parameters width]} launch] (map vector kernels launches)]
                                   (str kernel name "(" (str/join ", " (map signature parameters)) ") {\n"
                                        (str/join "\n" (body schedule width dialect parameters launch)) "\n}\n")))
             called (called dialect)]

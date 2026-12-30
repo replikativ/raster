@@ -26,6 +26,10 @@
         architecture (str "compute_" (apply str compute-capability))]
     {:target :cuda-c
      :facts (dissoc state :context :stream)
+     :toolchain #(when (nvrtc/available?)
+                   {:nvrtc-version (nvrtc/version)
+                    :compiler-options (nvrtc/compiler-options architecture [])
+                    :virtual-header-version nvrtc/virtual-header-version})
      :compile (fn [source names]
                 (when (seq names)
                   (let [module (native! :module-load (:ptx (nvrtc/compile-ptx source "module" architecture)))]

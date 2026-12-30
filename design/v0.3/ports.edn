@@ -102,7 +102,7 @@
                    raster.compiler.passes.stage-literal-test]}
           {:owner :c1/nest
            :sources [raster.compiler.passes.nest raster.compiler.target]
-           :tests [raster.compiler.passes.nest-test]}
+           :tests [raster.compiler.passes.nest-test raster.compiler.target-test]}
           {:owner :c1/fused
            :sources [raster.compiler.passes.fused]
            :tests [raster.compiler.passes.fused-test]}

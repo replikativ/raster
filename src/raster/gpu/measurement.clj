@@ -4,7 +4,21 @@
    This namespace never launches a kernel and never chooses a schedule. A backend-facing caller
    supplies `sample-fn`, which returns one duration in nanoseconds under its explicit clock label. Keeping sampling,
    selection, and execution separate makes autotuning an explicit offline operation and prevents
-   compilation from acquiring hidden device side effects.")
+   compilation from acquiring hidden device side effects."
+  (:import [java.lang.foreign MemorySegment]))
+
+(defn same-bits?
+  "Compare ordered-program outputs without canonicalizing signed zero or NaNs."
+  [x y]
+  (and (= (class x) (class y))
+       (condp instance? x
+         clojure.lang.IPersistentVector (and (= (count x) (count y)) (every? true? (map same-bits? x y)))
+         float/1 (= -1 (.mismatch (MemorySegment/ofArray ^float/1 x) (MemorySegment/ofArray ^float/1 y)))
+         double/1 (= -1 (.mismatch (MemorySegment/ofArray ^double/1 x) (MemorySegment/ofArray ^double/1 y)))
+         long/1 (java.util.Arrays/equals ^long/1 x ^long/1 y)
+         Float (= (Float/floatToRawIntBits x) (Float/floatToRawIntBits y))
+         Double (= (Double/doubleToRawLongBits x) (Double/doubleToRawLongBits y))
+         (= x y))))
 
 (defrecord Measurement
            [min-ns

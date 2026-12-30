@@ -341,3 +341,30 @@
       (let [f (load! gpu in-place #{}) x (device/put gpu (double-array 0))]
         (is (= {:reason :alias :destination 'x :input 'y} (refusal f x x)))
         (is (= 0 (alength ^doubles (device/fetch x))))))))
+
+(deftest independent-width-and-driver-admission
+  (let [{:keys [provider events]} (fake)
+        facts {:max-workgroup-size 64 :max-block-dimensions [16 8 1] :max-grid-dimensions [2 1 1]}
+        cut {:width 8 :limit 3}]
+    (with-open [gpu (device/open (assoc provider :facts facts) cut)]
+      (is (= facts (:limits (device/profile gpu {:max-workgroup-size 1024}))))
+      (doseq [w [false 0 1.5 17]]
+        (is (= :width (:declined (device/load gpu doubled {:map-width w})))))
+      (is (empty? @events))
+      (let [f (device/load gpu doubled {:map-width 4})
+            x (device/put gpu (double-array 9))
+            before @events]
+        (is (= [4] (mapv :width (:kernels (meta f)))))
+        (is (= :grid (:reason (refusal f x x))))
+        (is (= before @events))
+        (is (device/release! x)))))
+  (on-device {:width 16 :limit 3}
+    (fn [gpu]
+      (let [f (device/load gpu doubled {:map-width 32})
+            xs (mapv double (range 97))]
+        (is (= [(mapv #(* 2.0 %) xs) xs] (call gpu f doubled [xs xs])))
+        (is (= 16 (:width (device/cut gpu)))))
+      (let [opts {:permissions #{:reassociate :target-functions} :map-width 32}
+            kernels (get-in (device/lower gpu (training/step :float) opts) [:module :kernels])]
+        (is (some #(= :blocks (:kind %)) kernels))
+        (is (every? #(= 16 (:width %)) (filter #(#{:blocks :rows :combine} (:kind %)) kernels)))))))

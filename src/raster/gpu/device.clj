@@ -23,6 +23,8 @@
             [raster.compiler.passes.schedule :as schedule]
             [raster.compiler.passes.simplify :as simplify]
             [raster.compiler.passes.workspace :as workspace]
+            [raster.compiler.target :as target]
+            [raster.runtime.hardware-catalogue :as catalogue]
             [raster.runtime.owner :as owner])
   (:import [java.lang.foreign Arena MemorySegment]))
 
@@ -71,12 +73,31 @@
 
 (defn- refuse! [reason data] (throw (ex-info "Refused by the device" (assoc data :reason reason))))
 
+(defn cut "The fixed partition of cooperative folds on this device." [^Device device] (.-cut device))
+
+(defn toolchain
+  "The provider's compiler identity for explicit tuning only. Unknown disables persistence."
+  [^Device device]
+  (when-let [identify (:toolchain (.-provider device))] (identify)))
+
+(defn profile
+  "Portable facts of this device, optionally including explicit measured rates.
+  A model substring can designate a different chip. Use only exact catalogue matches."
+  ([device] (profile device nil))
+  ([^Device device measured]
+   (let [{:keys [target facts]} (.-provider device)]
+     (target/device-profile target facts (get catalogue/gpu-catalogue (:name facts)) measured))))
+
+(defn- width-limit [{:keys [max-workgroup-size max-block-dimensions]}]
+  (let [limits (keep identity [max-workgroup-size (first max-block-dimensions)])]
+    (when (seq limits) (apply min limits))))
+
 (defn open
   "A device from `provider`, by default the first CUDA device. `cut` says
   how a fold is cut for work-groups (`schedule/blocks`), whose width is one of the device."
   ([] (open ((requiring-resolve 'raster.gpu.cuda-provider/open)) schedule/default-cut))
   ([provider cut]
-   (let [{:keys [width]} (schedule/check-cut cut) most (:max-workgroup-size (:facts provider))]
+   (let [{:keys [width]} (schedule/check-cut cut) most (width-limit (:facts provider))]
      (when (and most (< most width)) (refuse! :cut {:cut cut :max-workgroup-size most}))
      (Device. provider (owner/owner {}) (atom {:addresses {} :free {} :next 0 :modules []}) cut))))
 
@@ -227,6 +248,10 @@
         {:keys [launches bytes offsets] own :outputs room :workspace}
         (or (get @plans sizes)
             (get (swap! plans assoc sizes (workspace/plan schedule module sizes (.-cut device))) sizes))
+        max-grid (first (:max-grid-dimensions (:facts (.-provider device))))
+        _ (when max-grid
+            (doseq [{:keys [name groups]} launches :when (> groups max-grid)]
+              (refuse! :grid {:kernel name :groups groups :limit max-grid})))
         written (set (vals destinations))
         {:keys [launch wait]} (.-provider device)
         memory (.-memory device)
@@ -278,34 +303,45 @@
         (if (next results) results (first results)))
       (finally (run! (partial give-root! device) @taken)))))
 
+(defn lower
+  "Plan the device program without compilation or allocation. The optional
+  :map-width changes only independent work, never the partition of a fold."
+  [^Device device program {:keys [permissions map-width] :or {permissions schedule/default-permissions}}]
+  (let [{:keys [target facts]} (.-provider device)
+        width (:width (cut device))
+        independent (if (nil? map-width) width map-width)
+        most (width-limit facts)]
+    (if (or (not (pos-int? independent)) (and most (> independent most)))
+      {:declined :width :width independent :max-workgroup-size most}
+      (let [program (fusion/fuse (simplify/simplify program))
+            [_ {:keys [destinations]} _ outputs] program
+            unreturned (first (remove (set outputs) (keys destinations)))
+            schedule (assoc (schedule/schedule program permissions {:target {:fused? (= :cuda-c target)}}) :map-width independent)
+            module (if (:declined schedule) schedule (kernel/module schedule target width))
+            shared (reduce max 0 (map :shared-bytes (:kernels module)))
+            room (:shared-local-memory facts)]
+        (cond
+          (:declined module) module
+          unreturned {:declined :destination :rule :not-returned :at unreturned}
+          (and room (< room shared)) {:declined :width :width width :shared-bytes shared :shared-local-memory room}
+          :else {:program program :schedule schedule :module module})))))
+
 (defn load
-  "The function of an ordered program on the device, compiled for every size, or
-  the decline of a pass as data. It takes arrays of the device and numbers, and
-  gives them. `permissions` is that of `schedule/schedule`. The metadata has the
-  :schedule with its :decisions, the :functions that are called
-  (`kernel/with-functions`), and the :source."
-  [^Device device program {:keys [permissions] :or {permissions schedule/default-permissions}}]
-  (let [program (fusion/fuse (simplify/simplify program))
-        [_ {:keys [destinations]} _ outputs] program
-        unreturned (first (remove (set outputs) (keys destinations)))
-        {:keys [target compile unload facts]} (.-provider device)
-        width (:width (.-cut device))
-        schedule (schedule/schedule program permissions {:target {:fused? (= :cuda-c target)}})
-        {:keys [source kernels] :as module} (if (:declined schedule) schedule (kernel/module schedule target width))
-        shared (reduce max 0 (map :shared-bytes kernels))
-        room (:shared-local-memory facts)]
-    (cond
-      (:declined module) module
-      ;; Arrays of the device are values: what a call has written it must return.
-      unreturned {:declined :destination :rule :not-returned :at unreturned}
-      (and room (< room shared)) {:declined :width :width width :shared-bytes shared :shared-local-memory room}
-      :else
+  "Compile a program for this device or return the decline of a pass.
+  Takes the options of `lower`. The returned function takes resident arrays
+  and numbers. Its metadata describes the schedule, kernels, cut and source."
+  [^Device device program options]
+  (let [{:keys [compile unload]} (.-provider device)
+        {:keys [module schedule] :as plan} (lower device program options)
+        {:keys [source kernels]} module]
+    (if (:declined plan)
+      plan
       (operation device
         #(let [{:keys [widths] :as loaded} (compile source (mapv :name kernels))
                ;; A kernel with many registers runs in smaller groups only.
-               most (some (fn [{:keys [name width]}] (when (< (get widths name width) width) (widths name))) kernels)
-               p {:program program :schedule schedule :module module :loaded loaded :plans (atom {})}]
+               most (some (fn [{:keys [name width]}] (when (< (get widths name width) width) [width (widths name)])) kernels)
+               p (assoc plan :loaded loaded :plans (atom {}))]
            (if most
-             (do (unload loaded) {:declined :width :width width :max-workgroup-size most})
+             (do (unload loaded) {:declined :width :width (first most) :max-workgroup-size (second most)})
              (do (swap! (.-state device) update :modules conj loaded)
-                 (with-meta (fn [& args] (operation device (fn [] (call device p args)))) {:schedule schedule :functions (:functions module) :source source}))))))))
+                 (with-meta (fn [& args] (operation device (fn [] (call device p args)))) {:schedule schedule :functions (:functions module) :source source :kernels kernels :cut (cut device)}))))))))

@@ -346,10 +346,39 @@ For GPUs 0.2 has more than the new route, and nothing of it is given up:
 
 | 0.2 | In the new route |
 |---|---|
-| A description of a device from its driver, a catalogue and measurements, each fact with its origin (`compiler/core/hardware`, `runtime/hardware`) | The widest group and the size of shared memory are checked. The rest is still to become facts of `target` |
-| An estimate of the time from operations, bytes and launches (`roofline-time-ns`) for schedules, and the balance of computing and memory in fusion | None yet. It will order the candidates, and never exclude one that is legal |
+| A description of a device from its driver, a catalogue and measurements, each fact with its origin (`compiler/core/hardware`, `runtime/hardware`) | `target/device-profile` retains the origin of each fact. The driver sets the limits. |
+| An estimate of the time from operations, bytes and launches (`roofline-time-ns`) for schedules, and the balance of computing and memory in fusion | `target/estimate-ns` for supplied work counts. Width search measures every candidate. |
 | Tiles and candidates from the registers and the matrix unit (`derive-gemm-tile`, `gemm-tile-candidates`) | On the CPU. For a GPU they come with its node of the tree |
 | Alternatives measured, the winner stored with device, driver, source, sizes and numerical mode (`gpu/dispatch-tuning`, `gpu/program-tuning`) | `raster.tuning` over trees, on the CPU. Devices follow with their node of the tree |
+
+**Device choices.** The compiler accepts a description of a machine as a value.
+`device/profile` combines driver facts, an exact catalogue entry when available,
+and explicit measured rates. A measurement overrides only a performance estimate.
+In particular a rate never authorizes a wider group or a larger allocation.
+A missing rate or work estimate is unknown. Candidate widths start from the current setting,
+then try whole warps within the driver limits. The loaded kernel may impose a tighter limit.
+For a grid that does not fit, reject before reserving any storage.
+
+`device/load` accepts `:map-width` for independent work. Cooperative folds retain their
+original cut, so changing this width cannot change the order of a reduction.
+The first experiment varies a single width across the independent launches.
+It does not choose fusion, the partition of reductions or a library implementation.
+This experiment measures the synchronous resident runner. It does not yet select a LinkPlan or use the distributed executor. The cache requires device and compiler identity, including NVRTC version, options and virtual headers for CUDA. Use a dedicated device scope to release all compiled variants together:
+
+```clojure
+(require '[raster.gpu.device :as device] '[raster.gpu.device-tuning :as tune])
+(with-open [gpu (device/open)]
+  (let [found (tune/search gpu program host-args {:rounds 12})]
+    (tune/keep! found)
+    (:choice found)))
+```
+
+Search accepts read-only programs. Upload inputs once, check output bits before
+timing, then measure synchronized calls including workspace management and scalar
+downloads. Array downloads and the release of the returned values are outside the
+clock. Compare the winner with the starting width again before recommending it.
+Neither compilation nor a normal call reads the tuning cache. A caller can pass
+`(tune/kept gpu program host-args options)` merged into the load options.
 
 Two gaps are old: bandwidth and peak operations are measured on the CPU only (`runtime/microbench`), for a GPU they come from the catalogue; and a choice was measured for one kernel at a
 time. In the new route a candidate is the schedule of the whole program, so that a measurement also sees what fusion, copies and launches cost together.

@@ -132,6 +132,12 @@
                   bytes)]
     (String. ^bytes content StandardCharsets/UTF_8)))
 
+(defn compiler-options
+  "The options passed to NVRTC, also used to identify a tuning result."
+  [virtual-architecture include-paths]
+  (into [(str "--gpu-architecture=" virtual-architecture) "--std=c++17" "--fmad=false"]
+        (map #(str "--include-path=" %) include-paths)))
+
 (defn compile-ptx
   "Compile generated CUDA C++ source for a virtual architecture such as `compute_80`.
    Returns PTX bytes, the compiler log and the complete executable option identity.
@@ -155,9 +161,7 @@
     (let [program-pointer (.allocate arena ValueLayout/ADDRESS)
           src (.allocateFrom arena source)
           name (.allocateFrom arena kernel-name)
-          options (into [(str "--gpu-architecture=" virtual-architecture) "--std=c++17"
-                         "--fmad=false"]
-                        (map #(str "--include-path=" %) include-paths))
+          options (compiler-options virtual-architecture include-paths)
           option-pointer (pointer-array arena options)
           header-pointer (pointer-array arena (mapv second c-headers))
           header-name-pointer (pointer-array arena (mapv first c-headers))]

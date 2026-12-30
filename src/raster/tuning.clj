@@ -14,8 +14,7 @@
             [raster.compiler.passes.nest :as nest]
             [raster.gpu.measurement :as measurement]
             [raster.gpu.tuning-cache :as cache])
-  (:import [java.lang.foreign MemorySegment]
-           [java.util IdentityHashMap]))
+  (:import [java.util IdentityHashMap]))
 
 (defn- accepted! [x] (if (:declined x) (throw (ex-info "The program is declined" x)) x))
 
@@ -41,17 +40,6 @@
   (let [copies (IdentityHashMap.)]
     (mapv #(.computeIfAbsent copies % copied) args)))
 
-(defn- same-bits? [x y]
-  (and (= (class x) (class y))
-       (condp instance? x
-         clojure.lang.IPersistentVector (and (= (count x) (count y)) (every? true? (map same-bits? x y)))
-         float/1 (= -1 (.mismatch (MemorySegment/ofArray ^float/1 x) (MemorySegment/ofArray ^float/1 y)))
-         double/1 (= -1 (.mismatch (MemorySegment/ofArray ^double/1 x) (MemorySegment/ofArray ^double/1 y)))
-         long/1 (java.util.Arrays/equals ^long/1 x ^long/1 y)
-         Float (= (Float/floatToRawIntBits x) (Float/floatToRawIntBits y))
-         Double (= (Double/doubleToRawLongBits x) (Double/doubleToRawLongBits y))
-         (= x y))))
-
 (defn- middle [xs] (nth (sort xs) (quot (count xs) 2)))
 
 (defn measure
@@ -68,7 +56,7 @@
          observe (fn [f] (let [xs (arguments)] [(apply f xs) xs]))
          _ (let [baseline (observe (first functions))]
              (doseq [[choice f] (map vector (next choices) (next functions))]
-               (when-not (same-bits? baseline (observe f))
+               (when-not (measurement/same-bits? baseline (observe f))
                  (throw (ex-info "A choice gives other numbers" {:reason :numbers :choice choice})))))
          ;; A time is that of at least two milliseconds.
          calls (if writes? 1 (max 1 (long (/ 2e6 (max 1.0 (apply min (repeatedly 3 #(time-of (first functions) 1))))))))

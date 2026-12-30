@@ -45,3 +45,58 @@
       {:arch (System/getProperty "os.arch") :cpu model})))
 
 (defn host "The facts of this machine, as far as it tells them." [] @facts)
+
+(def ^:private rates [:memory-bandwidth-gb-s :peak-flops-sp :peak-flops-dp :launch-ns])
+
+(defn- finite-positive? [x]
+  (and (number? x) (Double/isFinite (double x)) (pos? (double x))))
+
+(defn device-profile
+  "Construct a portable device description from data supplied by the caller.
+  Only the driver supplies limits and identity. The catalogue (one matching
+  entry from raster.runtime.hardware-catalogue) supplies estimates, and
+  measurements override rates only. Each retained key has an origin.
+  Neither native handles nor transient free memory belong in the profile."
+  [dialect driver catalogue measured]
+  (let [limits (select-keys driver [:max-workgroup-size :max-block-dimensions :max-grid-dimensions :shared-local-memory])
+        identity (select-keys driver [:name :driver-api-version :compute-capability :total-memory-bytes])
+        estimates (fn [m] (into {} (filter (comp finite-positive? val)) (select-keys m rates)))
+        hints (fn [m] (merge (into {} (filter (comp pos-int? val)) (select-keys m [:warp-size :multiprocessor-count]))
+                             (estimates m)))
+        catalogued (hints (assoc catalogue :multiprocessor-count (or (:multiprocessor-count catalogue) (:sm-count catalogue))))
+        probed (merge identity (hints driver))
+        calibrated (estimates measured)
+        origins (fn [m source] (zipmap (keys m) (repeat source)))]
+    {:dialect dialect :limits limits :facts (merge catalogued probed calibrated)
+     :origins (merge (origins catalogued :catalogue) (origins (merge probed limits) :driver) (origins calibrated :measured))}))
+
+(defn candidate-widths
+  "Widths to try for a one-dimensional map. Keep the baseline first when it
+  fits. Suggest whole warps only within a known limit. Kernel-specific
+  admission still applies after compilation."
+  [{:keys [limits facts]} baseline-width]
+  (let [caps (keep identity [(:max-workgroup-size limits) (first (:max-block-dimensions limits))])
+        cap (when (seq caps) (apply min caps))
+        warp (:warp-size facts)]
+    (into [] (comp (filter #(and (pos-int? %) (or (nil? cap) (<= % cap)))) (distinct))
+          (cons baseline-width (when (and cap warp) (map #(*' warp %) [1 2 4 8 16 32]))))))
+
+(defn estimate-ns
+  "A roofline estimate for ranking schedules. Memory traffic (decimal GB/s,
+  i.e. bytes/ns) overlaps arithmetic. Sum the two precisions' compute times
+  and add the launch overhead outside the overlap. Omitted work is zero.
+  Return nil for invalid counts or a missing rate needed for nonzero work."
+  [{:keys [facts]} {:keys [bytes flops-sp flops-dp launches]
+                    :or {bytes 0 flops-sp 0 flops-dp 0 launches 0}}]
+  (let [time (fn [n rate scale]
+               (let [x (get facts rate)]
+                 (cond (zero? n) 0.0
+                       (finite-positive? x) (* scale (/ (double n) (double x))))))
+        latency (:launch-ns facts)]
+    (when (every? #(and (number? %) (<= 0 %) (Double/isFinite (double %))) [bytes flops-sp flops-dp launches])
+      (let [memory (time bytes :memory-bandwidth-gb-s 1.0)
+            single (time flops-sp :peak-flops-sp 1e9)
+            double-time (time flops-dp :peak-flops-dp 1e9)]
+        (when (and memory single double-time (or (zero? launches) (finite-positive? latency)))
+          (let [ns (+ (max memory (+ single double-time)) (if (zero? launches) 0.0 (* (double latency) (double launches))))]
+            (when (Double/isFinite ns) ns)))))))
