@@ -2,10 +2,9 @@
 
 Draft of 2026-12-28 for review. Equations with axes and index maps are those of `ir/ordered` since the same day, without
 extents that depend on axes, remainders, `:skip`, `search` and loops, and with `scatter-add` alone of the scatters. The rest is a design.
-The source form is there too, for the JVM. All of section 3 runs in a small interpreter,
+Staging accepts tensor source. Direct source dispatch is on the JVM. All of section 3 runs in a small interpreter,
 [tensor_probe.clj](tensor_probe.clj), with the programs of section 8 in
-[tensor_examples.clj](tensor_examples.clj). Derivatives in them are written by hand, and schedules (sections 6 and 7)
-are on paper only. The one measurement is marked. This replaces the row "Rank 2 and contraction, with BLAS as
+[tensor_examples.clj](tensor_examples.clj). Those examples have handwritten derivatives. Sections 5 and 6 distinguish the compiled subset from the proposed extensions. This replaces the row "Rank 2 and contraction, with BLAS as
 a registered intrinsic" of [C1 slice 4](package_C1_array_programs.md#slices): BLAS
 becomes one candidate among schedules.
 
@@ -291,11 +290,11 @@ Folds that share an outer block must agree on its height. Put the later fold in 
 An incomplete hardware description can limit the changes suggested. It cannot weaken validation.
 
 Compare values outside the timed region, including their carriers, shapes and raw floating-point bits.
-A hash is insufficient. A trial must preserve argument identity even when it takes a private copy of writable inputs.
+A hash is insufficient. Compare every written destination even if it is absent from the return value. A trial must preserve argument identity even when it takes a private copy of writable inputs.
 Equality on the supplied inputs is an additional check on execution. Every schedule still goes through the loop checker.
 
 What is kept holds for the C text of the default (so for the program, the permissions, the facts of the target and the compiler as it is), the sizes, the C compiler and the processor. If the compiler version or CPU identity is unknown, search still works, `keep!` refuses and `kept` returns nil. The compiler itself neither
-measures nor looks for it. Not there yet: an estimate that orders the candidates, choices of the groups of a fold and of whole libraries, and devices.
+measures nor looks for it. Not there yet: an estimate that orders the candidates, choices of the groups of a fold and of whole libraries. The device search below varies independent work only.
 
 ### One tree of loops
 
@@ -322,7 +321,7 @@ computations of the equations as leaves.
 * **Tiles and packing** are two more nodes (built 2026-12-28, printed by C). `[:block [b i 6] …]` runs over the blocks of 6 elements of the axis i, and a loop over i in it stays in
   the block. `[:copy [y [l j]] mode …]` puts the part of y that the loops and blocks around it leave into an array of its own, with its axes in this order; with the mode `:back` it is
   written back. A copy is refused where an element of it may not exist: an equation says that it does only if it has a point there, so an axis outside of the copy that may be empty counts. A
-  copy at the top of a tree is made once, and what is in it is not cut into several calls. So packing is a copy of what is read, and results in registers are a copy of what is written. Groups of a device will be a further node, a loop that work-items run.
+  copy at the top of a tree is made once, and what is in it is not cut into several calls. So packing is a copy of what is read, and results in registers are a copy of what is written. The device schedule maps a checked prefix to a grid and keeps the leaf.
 
 ```clojure
 ;; c = a b in tiles of 6 rows and 16 columns
@@ -363,7 +362,11 @@ For GPUs 0.2 has more than the new route, and nothing of it is given up:
 | A description of a device from its driver, a catalogue and measurements, each fact with its origin (`compiler/core/hardware`, `runtime/hardware`) | `target/device-profile` retains the origin of each fact. The driver sets the limits. |
 | An estimate of the time from operations, bytes and launches (`roofline-time-ns`) for schedules, and the balance of computing and memory in fusion | `target/estimate-ns` for supplied work counts. Width search measures every candidate. |
 | Tiles and candidates from the registers and the matrix unit (`derive-gemm-tile`, `gemm-tile-candidates`) | On the CPU. For a GPU they come with its node of the tree |
-| Alternatives measured, the winner stored with device, driver, source, sizes and numerical mode (`gpu/dispatch-tuning`, `gpu/program-tuning`) | `raster.tuning` over trees, on the CPU. Devices follow with their node of the tree |
+| Alternatives measured, the winner stored with device, driver, source, sizes and numerical mode (`gpu/dispatch-tuning`, `gpu/program-tuning`) | `raster.tuning` over trees, on the CPU. `raster.gpu.device-tuning` for independent launch widths |
+
+**Device grids.** The [CUDA schedule](compiler-passes.md#device-schedules) covers rectangular maps and per-point ordered scans and reductions.
+The host supplies flat resident arrays followed by dimensions that cannot be read from vector lengths.
+Check shapes, relations and driver grid limits before taking workspace. Dimension products can end in a zero even after large leading factors.
 
 **Device choices.** The compiler accepts a description of a machine as a value.
 `device/profile` combines driver facts, an exact catalogue entry when available,
@@ -480,9 +483,8 @@ Forces between particles stay a small test.
    the JVM and in C (done, [compiler passes](compiler-passes.md#loops-over-several-axes)), staging (done for the JVM,
    section 2), with relations of sizes, positions as numbers and in tests, borders, parts of longer arrays and inner parts of a plane.
 3. Derivatives (done, section 5), then fusion: a map in its only reader (done), and loops that equations share, as steps of a schedule.
-4. The checker (done), also for loops that a caller writes (`:loops`). Tiles and packing on the CPU and the permission `:contract` (done). `candidates`, `measure`, `search` and `keep!` on the CPU (done). Then the same with facts of
-   GPUs as in section 6, and CUDA for several axes.
-5. The diffusion ensemble with its gradient. It uses 2 to 4 and needs a loop over time.
+4. The checker (done), also for loops that a caller writes (`:loops`). Tiles and packing on the CPU and the permission `:contract` (done). `candidates`, `measure`, `search` and `keep!` on the CPU (done). GPU profiles, measured independent widths and multidimensional CUDA grids are in section 6. General cooperative tiling and device placement remain open.
+5. [Diffusion acceptance test](../../test/raster/gpu/device_tensor_test.clj). A staged reflecting stencil over three planes runs four times on resident arrays. Compare every value against a host loop, check conservation, and compare the accumulated reverse gradient of each rate with central differences. The host drives the time loop, retains the states and adds the rate derivatives. Compiled time recurrence and checkpoint placement remain open.
 6. `int8`, BLAS as a candidate, tables with several axes, segments, the model of firms.
 
 The plan of section 7 starts with step 2, as places of buffers are a part of each schedule.

@@ -120,7 +120,7 @@
            :sources [raster.compiler.passes.schedule]
            :tests [raster.compiler.passes.schedule-test]}
           {:owner :d1/kernel
-           :sources [raster.compiler.backend.kernel]
+           :sources [raster.compiler.backend.kernel raster.compiler.backend.c-scalar raster.compiler.backend.c-nest]
            :tests [raster.compiler.passes.schedule-test]}
           {:owner :d1/native
            :sources [raster.compiler.backend.c raster.compiler.native]

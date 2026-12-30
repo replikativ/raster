@@ -126,29 +126,6 @@
     (when-not fits? (refuse! "Not an argument of the program" {:reason :argument :input id :class (class x)}))
     (if (seq shape) x (ir/literal dtype x))))
 
-(defn- sizes-of
-  "The sizes of a program from the lengths of its arrays and those that are `given`. Every length is checked."
-  [facts where arrays lengths given]
-  (doseq [[d n] given]
-    (when-not (< -1 n ir/most-elements) (refuse! "Not a size" {:reason :size :size d :given n})))
-  (let [wide? #(next (:shape (facts %)))
-        check! (fn [size expected n inputs]
-                 (when-not (= expected n)
-                   (refuse! "Array length differs from the program size" {:reason :size :size size :lengths [expected n] :inputs inputs})))
-        [sizes] (reduce (fn [[sizes from] [id n]]
-                          (let [[d] (:shape (facts id))]
-                            (check! d (if (symbol? d) (get sizes d n) d) n (filterv some? [(from d) id]))
-                            [(cond-> sizes (symbol? d) (assoc d n)) (cond-> from (symbol? d) (update d #(or % id)))]))
-                        [given {}] (remove (comp wide? first) (map vector arrays lengths)))
-        elements (fn [shape] (ir/elements (map #(get sizes % %) shape)))]
-    (doseq [shape (distinct (map :shape (vals facts)))]
-      (when-not (< (elements shape) ir/most-elements) (refuse! "More elements than an array may have" {:reason :size :size shape})))
-    (doseq [[id n] (map vector arrays lengths) :when (wide? id) :let [{:keys [shape]} (facts id)]]
-      (check! shape (elements shape) n [id]))
-    (when-let [relation (ir/broken-relation where sizes)]
-      (refuse! "The sizes are not as the program needs them" {:reason :size :size relation}))
-    sizes))
-
 (defrecord ^:private Frame [^long/1 lengths ^long/1 given ^objects new ^long workspace table offsets ^objects calls])
 
 (defn- frame
@@ -208,7 +185,7 @@
                      (if (and f (same? f values numbers))
                        f
                        (let [lengths (mapv #(java.lang.reflect.Array/getLength %) (take given# values))
-                             sizes (sizes-of facts where given lengths (zipmap asked numbers))]
+                             sizes (ir/flat-sizes facts where given lengths (zipmap asked numbers))]
                          (vreset! latest (or (@frames sizes)
                                              (get (swap! frames assoc sizes (frame module schedule cut sizes lengths numbers)) sizes)))))))
         ;; Workspaces that no call uses: one for each call that ran beside others.
@@ -263,7 +240,7 @@
   "{size n} of a call with these arguments."
   [program args]
   (let [[_ {:keys [inputs where] facts :values}] program given (filterv #(seq (:shape (facts %))) inputs)]
-    (sizes-of facts where given (mapv #(java.lang.reflect.Array/getLength (nth args (.indexOf ^java.util.List inputs %))) given)
+    (ir/flat-sizes facts where given (mapv #(java.lang.reflect.Array/getLength (nth args (.indexOf ^java.util.List inputs %))) given)
               (zipmap (ir/given-sizes program) (drop (count inputs) args)))))
 
 (defn lower

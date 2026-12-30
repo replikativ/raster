@@ -663,6 +663,30 @@
   [dimensions]
   (reduce (fn [p d] (min most-elements (* p d))) 1 dimensions))
 
+(defn flat-sizes
+  "The sizes of a program from the lengths of its arrays and those that are `given`. Every length is checked."
+  [facts where arrays lengths given]
+  (let [refuse! (fn [message data] (throw (ex-info message data)))]
+    (doseq [[d n] given]
+      (when-not (and (int? n) (< -1 n most-elements)) (refuse! "Not a size" {:reason :size :size d :given n})))
+    (let [wide? #(next (:shape (facts %)))
+          check! (fn [size expected n inputs]
+                   (when-not (= expected n)
+                     (refuse! "Array length differs from the program size" {:reason :size :size size :lengths [expected n] :inputs inputs})))
+          [sizes] (reduce (fn [[sizes from] [id n]]
+                            (let [[d] (:shape (facts id))]
+                              (check! d (if (symbol? d) (get sizes d n) d) n (filterv some? [(from d) id]))
+                              [(cond-> sizes (symbol? d) (assoc d n)) (cond-> from (symbol? d) (update d #(or % id)))]))
+                          [given {}] (remove (comp wide? first) (map vector arrays lengths)))
+          elements (fn [shape] (elements (map #(get sizes % %) shape)))]
+      (doseq [shape (distinct (map :shape (vals facts)))]
+        (when-not (< (elements shape) most-elements) (refuse! "More elements than an array may have" {:reason :size :size shape})))
+      (doseq [[id n] (map vector arrays lengths) :when (wide? id) :let [{:keys [shape]} (facts id)]]
+        (check! shape (elements shape) n [id]))
+      (when-let [relation (broken-relation where sizes)]
+        (refuse! "The sizes are not as the program needs them" {:reason :size :size relation}))
+      sizes)))
+
 (defn checks-index?
   "Whether an equation reads or writes at a place that a table gives."
   [[_ _ _ [_ {:keys [to]} reads]]]

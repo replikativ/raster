@@ -368,3 +368,18 @@
             kernels (get-in (device/lower gpu (training/step :float) opts) [:module :kernels])]
         (is (some #(= :blocks (:kind %)) kernels))
         (is (every? #(= 16 (:width %)) (filter #(#{:blocks :rows :combine} (:kind %)) kernels)))))))
+
+(deftest flat-tensor-admission
+  (let [{:keys [provider events]} (fake)]
+    (with-open [gpu (device/open provider {:width 8 :limit 4})]
+      (let [f (device/load gpu axes/smooth {})
+            x (device/put gpu (double-array 6))
+            before @events]
+        (is (fn? f))
+        (doseq [dims [[] [2] [2 3 4]]]
+          (is (= :arity (:reason (apply refusal f x dims)))))
+        (doseq [dims [[2 2] [0 3] [-2 -3] [2 3.0] [2147483648 0] [65536 65536]]]
+          (is (= :size (:reason (apply refusal f x dims))) (pr-str dims)))
+        (is (= :nest (:declined (device/load gpu axes/binned {}))))
+        (is (= @events before))
+        (device/release! x)))))

@@ -8,6 +8,8 @@
   the schedule (`with-functions`)."
   (:require [clojure.java.io :as io]
             [clojure.string :as str]
+            [raster.compiler.backend.c-scalar :as scalar]
+            [raster.compiler.backend.c-nest :as c-nest]
             [raster.compiler.backend.intrinsics :as intrinsics]
             [raster.compiler.ir.ordered :as ir]
             [raster.compiler.ir.scalar-op :as scalar-op]
@@ -48,18 +50,6 @@
                           (format "__int_as_float(0x%08x)" (Float/floatToIntBits x))
                           (format "__longlong_as_double(0x%016xLL)" (Double/doubleToLongBits x))))}})
 
-(defn literal
-  "The C text of a number."
-  [{:keys [bits]} x]
-  (let [dtype (ir/literal-dtype x)]
-    (cond (= :long dtype) (if (= Long/MIN_VALUE x)
-                            ;; C has no such literal: its digits are too great before the sign.
-                            "(-9223372036854775807LL - 1LL)"
-                            (str "(" x "LL)"))
-          (not (Double/isFinite x)) (bits dtype x)
-          (= :float dtype) (str "(" (Float/toHexString x) "f)")
-          :else (str "(" (Double/toHexString x) ")"))))
-
 (defn with-functions
   "The dialect with `:function`, which gives the C name for an operation, its C
   function and its carrier. `:called` is a volatile set of what it said of the
@@ -92,38 +82,6 @@
   [{:keys [called]}]
   (vec (sort-by (juxt :op :dtype) @called)))
 
-(defn- operation
-  "The C expression of an operation on C atoms."
-  [{:keys [function]} op dtype args]
-  (let [{:keys [key]} (scalar-op/operation op)
-        {:keys [kind] c :op} (when-not (#{:min :max} key) (intrinsics/op->c-lowering op false))
-        call #(str % "(" (str/join ", " args) ")")]
-    (cond (#{:min :max} key) (call (intrinsics/c-floating-extremum-name key dtype))
-          (= :infix kind) (str (first args) " " c " " (second args))
-          (and (= :fn kind) (re-matches #"\w+" c)) (call (function op c dtype))
-          (= :fn kind) (call c)
-          :else (throw (ex-info "Operation without a C form" {:declined :method :op op :dtype dtype})))))
-
-(defn writer
-  "Collects lines. `:fresh` names a new local, `:bind` defines one."
-  []
-  (let [lines (volatile! []) n (volatile! -1)
-        line (fn [& xs] (vswap! lines conj (apply str xs)) nil)
-        fresh (fn [] (str "v" (vswap! n inc)))]
-    {:lines lines :line line :fresh fresh
-     :bind (fn [dtype x] (let [v (fresh)] (line "const " (name dtype) " " v " = " x ";") v))}))
-
-(defn emit-region
-  "Write the locals of a region over C atoms; return those of its results."
-  [dialect {:keys [bind]} f dtypes args]
-  (ir/region f dtypes args
-             {:constant (partial literal dialect)
-              :apply (fn [op args dtype] (bind dtype (operation dialect op dtype args)))
-              :convert (fn [{:keys [to]} x] (bind to (str "(" (name to) ")" x)))
-              :compare (fn [op [a b] _]
-                         {:test (str a " " (:op (intrinsics/op->c-lowering op false)) " " b)})
-              :select (fn [flag yes no dtype] (bind dtype (str (or (:test flag) (str flag " != 0")) " ? " yes " : " no)))}))
-
 (defn- parameters
   "The parameters of a launch in order: a buffer once per storage, then scalar
   inputs by value, then what the caller computes from the size."
@@ -150,24 +108,24 @@
           (map-indexed (fn [i x] {:name x :c-name (str "s" i) :dtype (:dtype (values x)) :kind :scalar})
                        (distinct (filter by-value? scalars)))
           (map (fn [x] {:name x :c-name (name x) :dtype :long :kind :scalar})
-               (case kind (:map :sequential) [:n] :combine [:blocks] :nest [] [:n :chunk]))
+               (case kind (:map :sequential :grid) [:n] :combine [:blocks] :nest [] [:n :chunk]))
           (when source
             (map-indexed (fn [i size] {:name [:size size] :c-name (str "n" i) :dtype :long :kind :scalar}) (ir/sizes program)))))))
 
 (defn- body
   [{:keys [program values]} width dialect parameters
    {:keys [kind order reads step rows finals identities dtypes slots starts carries strided?] f :region}]
-  (let [{:keys [lines line bind] :as w} (writer)
+  (let [{:keys [lines line bind] :as w} (scalar/writer)
         {:keys [group item shared barrier]} dialect
         {:keys [destinations]} (second program)
         c-name (into {} (map (juxt :name identity)) parameters)
         at (fn [x i] (let [{:keys [c-name kind]} (c-name (get destinations x x))]
                        (if (= :scalar kind) c-name (str c-name "[" i "]"))))
-        scalar #(if (symbol? %) (at % 0) (literal dialect %))
+        scalar #(if (symbol? %) (at % 0) (scalar/literal dialect %))
         types (mapv (partial ir/read-dtype values) reads)
         index (fn [p] (if (= :right order) (str "n - 1 - (" p ")") p))
         open (fn [& xs] (apply line (concat xs [" {"]))) close #(line "}")
-        emit (partial emit-region dialect w)
+        emit (partial scalar/emit-region dialect w)
         ;; The operands of the element i.
         operands (fn [] (mapv (fn [r d] (if (ir/rank-zero? r) (scalar (first r)) (bind d (if (vector? r) (at (first r) "i") "i")))) reads types))
         store (fn [names xs i] (doseq [[x v] (map vector names xs)] (line (at x i) " = " v ";")))
@@ -288,7 +246,7 @@
   (mapv (fn [i {:keys [kind equation equations extent slots points] :as launch}]
           (let [one? (#{:sequential :nest} kind)]
             {:name (str "k" i) :kind kind :equations (or equations [equation]) :extent extent :points (or points [[]])
-             :width (cond one? 1 (= kind :map) (get schedule :map-width width) :else width) :parameters (parameters schedule launch)
+             :width (cond one? 1 (#{:map :grid} kind) (get schedule :map-width width) :else width) :parameters (parameters schedule launch)
              :shared-bytes (if one? 0 (* width (transduce (map #(ir/element-bytes (:dtype (values %)))) + slots)))}))
         (range) launches))
 
@@ -300,7 +258,7 @@
   :shared-bytes :parameters}. `:points` has, for each thing that one unit of the extent computes, the dimensions of its loops. The arrays in shared memory are declared in the
   source, and `:shared-bytes` says what they take. A parameter has the :name of one of the
   schedule's values, or :n, :chunk or :blocks for a number that `sizes` gives.
-  A program with values of several axes or with loops over such is declined."
+  Use schedule/device to assign work-items to the mapped prefix of a nest."
   [{:keys [launches permissions program] :as schedule} target width]
   (let [{:keys [prelude numbers kernel buffer inline] :as dialect} (with-functions (dialects target) permissions)
         signature (fn [{:keys [c-name dtype kind]}]
@@ -308,14 +266,16 @@
                          (if (= :scalar kind) (str (name dtype) " ") (buffer (name dtype)))
                          c-name))]
     (try
-      (when-let [declined (cond (some :source launches) {:declined :nest :equations (into [] (mapcat :equations) launches)}
-                                (some #(next (:shape %)) (vals (:values (second program)))) {:declined :rank}
-                                (seq (ir/given-sizes program)) {:declined :free-size :sizes (ir/given-sizes program)})]
-        (throw (ex-info "Not for a device" declined)))
+      (when (some #(= :nest (:kind %)) launches)
+        (throw (ex-info "A CPU loop tree needs a device schedule" {:declined :nest :equations (into [] (mapcat :equations) launches)})))
       (let [kernels (kernels schedule width)
             text (str/join "\n" (for [[{:keys [name parameters width]} launch] (map vector kernels launches)]
                                   (str kernel name "(" (str/join ", " (map signature parameters)) ") {\n"
-                                       (str/join "\n" (body schedule width dialect parameters launch)) "\n}\n")))
+                                       (str/join "\n" (if (= :grid (:kind launch))
+                                                         (c-nest/emit schedule dialect parameters
+                                                                      (fn [x] (throw (ex-info "Dynamic check on device" {:declined :index :value x})))
+                                                                      (assoc-in launch [:grid :width] width))
+                                                         (body schedule width dialect parameters launch))) "\n}\n")))
             called (called dialect)]
         {:target target :width width
          :source (str prelude (when (some (comp #{:source} :numbers) called) (str numbers @functions))
@@ -330,5 +290,5 @@
   `schedule/blocks`, with the width of the module. No launch is needed when `:groups` is 0."
   [{:keys [kind width]} n cut]
   (let [{:keys [chunk blocks]} (schedule/blocks n cut)]
-    {:groups (case kind :map (cond-> (quot n width) (pos? (rem n width)) inc) (:sequential :combine :nest) 1 blocks)
+    {:groups (case kind (:map :grid) (cond-> (quot n width) (pos? (rem n width)) inc) (:sequential :combine :nest) 1 blocks)
      :numbers {:n n :chunk chunk :blocks blocks}}))

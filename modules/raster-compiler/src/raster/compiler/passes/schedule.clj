@@ -185,14 +185,35 @@
               (if (keyword? planned) [(sequential eq planned)] planned)))))
 
 (defn units
-  "How many units a launch of this `:extent` has: a dimension, or [:parts dimension t], the blocks of t of its elements."
+  "How many units a launch of this `:extent` has: a dimension, [:parts dimension t] for blocks, or [:grid d …] for a mapped domain."
   [size extent]
-  (if (vector? extent) (let [[_ n t] extent] (quot (+ (size n) (dec t)) t)) (size extent)))
+  (if (vector? extent)
+    (case (first extent)
+      :grid (reduce *' (map size (rest extent)))
+      :parts (let [[_ n t] extent] (quot (+ (size n) (dec t)) t)))
+    (size extent)))
+
+(defn- grid-launch
+  "One work-item per point of a complete mapped domain. Retain the
+  checked leaf, including the entire ordered fold inside that point."
+  [{:keys [source] :as launch}]
+  (if-not source
+    launch
+    (let [{:keys [equations tree]} source
+          [[_ id _ [kind {:keys [axes over]}]] & others] equations
+          leaf [(if (= 'map kind) :point :fold) id]
+          expected (reduce (fn [body axis] [:for axis :up body]) leaf (reverse axes))]
+      (when (or others (not (#{'map 'scan 'reduce} kind))
+                (not= tree [expected]) (seq (:locals launch)))
+        (throw (ex-info "No independent mapped prefix" {:declined :nest :equations (:equations launch)})))
+      (assoc launch :kind :grid :extent (into [:grid] (map second axes))
+             :grid {:axes axes :leaf leaf} :points [(mapv second over)]))))
 
 (defn schedule
   "The device schedule of a valid program, or a decline as data. `permitted` is a
   set of `permissions`. The options:
     :target  facts of the machine (`raster.compiler.target`), nil for none,
+    :grid?   admit only nests with an independent mapped prefix and use one work-item per point,
     :choice  what the loops of some equations are instead of the default (`nest/plan`),
     :loops   a function of the program and its groups (`nest/plan`), which gives the groups to use. `nest/verify!` refuses them
              if they compute something else.
@@ -205,7 +226,7 @@
   `:order` when it lacks the permission, `:carry-dependence` when its steps
   do not compose. `:fused` is the number of sums that took a product, and `:program` has them so."
   ([program permitted] (schedule program permitted nil))
-  ([program permitted {:keys [target choice loops]}]
+  ([program permitted {:keys [target choice loops grid?]}]
    (check-permissions permitted)
    (let [[tag {:keys [values] :as facts} body outputs :as program] (ir/validate! program)]
      (try
@@ -223,7 +244,9 @@
              given (if loops (nest/verify! program (vec (loops program groups))) groups)
              ;; A group whose equations all have one axis has a launch for each, unless a caller wrote its loops.
              each (into [] (mapcat (fn [{:keys [equations] :as group}]
-                                     (if (and (every? ir/line equations) (some #{group} groups)) (map (comp own second) equations) [[(nest program group)]])))
+                                     (if (and (every? ir/line equations) (some #{group} groups))
+                                       (map (comp own second) equations)
+                                       [[(cond-> (nest program group) grid? grid-launch)]])))
                         given)
              shapes (into {} (comp cat (filter :source) (mapcat (fn [{{:keys [equations values]} :source}] (for [[_ _ ys] equations, y ys] [y (:shape (values y))])))) each)
              temporaries (for [{:keys [slots starts extent dtypes]} (apply concat each) [_ _ j :as x] (concat slots starts)]
@@ -236,6 +259,17 @@
                             (cond-> {:equation id :launches (mapv :kind ls)} (:reason l) (assoc :reason (:reason l)) n (assoc :fused n))))})
        (catch clojure.lang.ExceptionInfo e
          (if (:declined (ex-data e)) (ex-data e) (throw e)))))))
+
+(defn device
+  "A checked schedule with a launch boundary between equations. This
+  keeps cross-item temporaries in workspace, never a per-thread register.
+  One-dimensional cooperative folds retain their chosen partition."
+  [program permissions target map-width]
+  (let [body (nth (ir/validate! program) 2)
+        choice {:apart (set (map second body))
+                :folds (into {} (for [[_ id _ [kind]] body :when (= 'reduce kind)] [id :points]))}
+        planned (schedule program permissions {:target target :choice choice :grid? true})]
+    (cond-> planned (not (:declined planned)) (assoc :map-width map-width))))
 
 (def default-cut
   "The cut (`blocks`) of a program whose caller names none, on every target."
@@ -358,7 +392,7 @@
         [_ {bound :values} equations] (if (seq sizes) (ir/bind-sizes program sizes) program)
         source (into {} (map (juxt second identity)) equations)
         env (reduce (fn [env {:keys [kind equations] :as launch}]
-                      (if (= :nest kind)
+                      (if (#{:nest :grid} kind)
                         (reduce (fn [env id] (ir/execute algebra bound env (source id))) env equations)
                         (run values algebra cut size env launch)))
                     (zipmap inputs args) launches)]

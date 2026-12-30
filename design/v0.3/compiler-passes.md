@@ -184,11 +184,10 @@ must already have resolved the numerical operations.
   equation that reads by it. The transpose of such a read is a `scatter-add`, and a second one counts
   the contributions. This distinguishes an element that nobody read from one that
   received an explicit zero, even before a nonfinite product.
-* The interpreter, simplification, the forward pass and composition take every program. Fusion puts a map into its only reader over any axes, and composes further only
+* The interpreter and simplification cover the validated language. Forward mode has [presence and write restrictions](tensors.md#5-derivatives). Fusion puts a map into its only reader over any axes, and composes further only
   equations over one axis that read at their own place (`ir/line`, else the reason `:index-map`). The reverse pass takes them too, but for two
-  cases (below). The JVM and C compute the other equations in [trees of loops](#loops-over-several-axes), and CUDA declines
-  them (`:nest`, `:rank`, `:free-size`).
-  [The design](tensors.md) has the order in which they follow.
+  cases (below). The JVM and C print [trees of loops](#loops-over-several-axes).
+  CUDA takes the [independent mapped prefix](#device-schedules) of a checked tree.
 * The flag of a `select` is a number, where zero means the last operand, or a
   comparison of two terms of one carrier: `(select (raster.numeric/< x y) a b)`.
   A comparison is no value: no name, row or port holds one. Its operands can
@@ -399,10 +398,23 @@ recursive duplication of shared shifts during source generation.
 
 [`schedule`](../../modules/raster-compiler/src/raster/compiler/passes/schedule.clj)
 turns a fused program into launches: data that says what each one reads and
-writes, over how many elements, with its arithmetic still as regions. It knows
-no target. [`kernel/module`](../../modules/raster-compiler/src/raster/compiler/backend/kernel.clj)
+writes, over how many elements, with its arithmetic still as regions. Target facts can guide the choice and enable a permitted contraction. [`kernel/module`](../../modules/raster-compiler/src/raster/compiler/backend/kernel.clj)
 writes the source text of the launches in one C dialect, CUDA so far. Both are
 pure JVM code in `raster-compiler` (spec, 13).
+
+For several axes, `schedule/device` separates the residual equations after
+fusion. It accepts one complete mapped prefix in ascending order, with a
+single point or fold as its leaf. A `:grid` launch gives each work-item a
+row-major point, last axis fastest. The same `backend/c-nest` emits the leaf
+on the CPU and device. A fold keeps its order, with private carries and
+a loop over the full folded domain. A scalar fold has one mapped point.
+An empty mapped domain launches nothing. An empty folded domain still
+writes the initial values. Values that cross launches live in workspace or
+an input or output buffer. A scatter or an incompatible tree declines with
+`:nest`. A dynamic table check declines with `:index`.
+
+The following cooperative schedule applies to single-axis equations that
+read their own position.
 
 A `map` is one launch of independent work-items. A fold is parallel when its
 steps compose. The pass evaluates the region over names and finds, for each
@@ -471,7 +483,7 @@ needed before schedules can be edited or searched ([spec](spec_03.md#15-from-one
 
 An array on the device is a value. A program that writes an input in place uses
 the array up and gives the new one, and the old handle is refused from then on
-(`:released`). A call is also refused for arrays of unequal length (`:size`), one
+(`:released`). A call is also refused for lengths inconsistent with the declared shapes (`:size`), one
 array for two inputs of which one is written (`:alias`), and an input to be
 written whose bytes another handle holds as well (`:in-use`). A refused call
 changes nothing. A program that writes an input and does not return it is
@@ -621,8 +633,7 @@ copy of the loop in Java took 0.42 ns for each step there and 0.12 ns on JVM 27,
   them ([`ir/affine`](../../modules/raster-compiler/src/raster/compiler/ir/affine.clj)), derivatives, fusion and composition keep them, and each entry
   checks them (`{:reason :size}`).
 * A staged method takes tensors apart: their arrays are the inputs, and their dimensions the sizes. A call first checks the relations that
-  staging assumed (`:assumed`). Where one does not hold, it runs the method itself. CUDA declines such sizes
-  (`:free-size`).
+  staging assumed (`:assumed`). Where one does not hold, it runs the method itself. A loaded CUDA program takes explicit dimensions after the inputs in `ir/given-sizes` order and refuses invalid sizes before allocating outputs.
 
 `axes-test` compares the interpreter, simplification, the JVM and C bit for bit on products, stencils, tables and
 random programs of up to three equations, with empty axes and with tables that leave the range. `affine-test` compares

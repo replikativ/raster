@@ -49,7 +49,7 @@
   (let [[_ {:keys [inputs]}] program
         size #(get sizes % %)
         elements (fn [{:keys [elements]}]
-                   (if (= :blocks (first elements)) (:blocks (schedule/blocks (size (second elements)) cut)) (reduce * (map size elements))))
+                   (if (= :blocks (first elements)) (:blocks (schedule/blocks (size (second elements)) cut)) (reduce *' (map size elements))))
         own (own-outputs program)]
     {:launches (into [] (comp (map (fn [{:keys [extent] :as k}] (merge k (kernel/sizes k (schedule/units size extent) cut))))
                               (filter (comp pos? :groups)))

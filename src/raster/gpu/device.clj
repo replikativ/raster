@@ -211,22 +211,6 @@
         (and (instance? DeviceArray x) (identical? device (.-device ^DeviceArray x)) (= dtype (.-dtype ^DeviceArray x))) x
         :else (refuse! :argument {:input id :argument x})))
 
-(defn- sizes-of
-  "The size parameters, from the lengths of the arrays. Every length is checked, and every relation in `where`."
-  [inputs facts where args]
-  (let [[sizes]
-        (reduce (fn [[sizes from] [id x]]
-                  (let [[d] (:shape (facts id))]
-                    (if (nil? d)
-                      [sizes from]
-                      (let [length (.-length ^DeviceArray x) expected (if (symbol? d) (get sizes d length) d)]
-                        (when-not (= expected length)
-                          (refuse! :size {:size d :lengths [expected length] :inputs (filterv some? [(from d) id])}))
-                        [(cond-> sizes (symbol? d) (assoc d length)) (cond-> from (symbol? d) (update d #(or % id)))]))))
-                [{} {}] (map vector inputs args))]
-    (when-let [relation (ir/broken-relation where sizes)] (refuse! :size {:size relation}))
-    sizes))
-
 (defn- admit!
   "Refuse a handle that was given up or used up, and an array that is written
   and is another argument too, also when it is empty."
@@ -237,13 +221,18 @@
     (when (and (not= id d) (= (.-root a) (.-root ^DeviceArray (arrays d))))
       (refuse! :alias {:destination d :input id}))))
 
-(defn- call [^Device device {:keys [program schedule module loaded plans]} args]
+(defn- call [^Device device {:keys [program schedule module loaded plans input-facts]} args]
   (let [[_ {:keys [inputs destinations where] facts :values} _ outputs] program
-        _ (when-not (= (count inputs) (count args)) (refuse! :arity {:inputs inputs :arguments (count args)}))
+        dimensions (ir/given-sizes program)
+        _ (when-not (= (+ (count inputs) (count dimensions)) (count args))
+            (refuse! :arity {:inputs inputs :arguments (count args)}))
         array? #(seq (:shape (facts %)))
         given (zipmap inputs (map (fn [id x] (argument device id (facts id) x)) inputs args))
-        sizes (sizes-of inputs facts where (map given inputs))
-        arrays (into {} (filter (comp array? key)) given)
+        names (filterv array? inputs)
+        arrays (select-keys given names)
+        ;; A dead result may still impose a size constraint on the input domain.
+        sizes (ir/flat-sizes input-facts where names (mapv #(.-length ^DeviceArray (arrays %)) names)
+                             (zipmap dimensions (drop (count inputs) args)))
         _ (admit! device destinations arrays)
         {:keys [launches bytes offsets] own :outputs room :workspace}
         (or (get @plans sizes)
@@ -268,7 +257,7 @@
                    (launch loaded (mapv (fn [{:keys [parameters numbers] :as l}]
                                           [l (mapv (fn [{:keys [name dtype kind]}]
                                                      (if (= :scalar kind)
-                                                       [dtype (if-some [x (numbers name)] x (given name))]
+                                                       [dtype (if (vector? name) (sizes (second name)) (get numbers name (given name)))]
                                                        [:long (addresses name)]))
                                                    parameters)])
                                         launches))
@@ -311,25 +300,27 @@
         width (:width (cut device))
         independent (if (nil? map-width) width map-width)
         most (width-limit facts)]
-    (if (or (not (pos-int? independent)) (and most (> independent most)))
-      {:declined :width :width independent :max-workgroup-size most}
-      (let [program (fusion/fuse (simplify/simplify program))
-            [_ {:keys [destinations]} _ outputs] program
-            unreturned (first (remove (set outputs) (keys destinations)))
-            schedule (assoc (schedule/schedule program permissions {:target {:fused? (= :cuda-c target)}}) :map-width independent)
-            module (if (:declined schedule) schedule (kernel/module schedule target width))
-            shared (reduce max 0 (map :shared-bytes (:kernels module)))
-            room (:shared-local-memory facts)]
-        (cond
-          (:declined module) module
-          unreturned {:declined :destination :rule :not-returned :at unreturned}
-          (and room (< room shared)) {:declined :width :width width :shared-bytes shared :shared-local-memory room}
-          :else {:program program :schedule schedule :module module})))))
+    (or (ir/declined-extent (ir/validate! program))
+        (when (or (not (pos-int? independent)) (and most (> independent most)))
+          {:declined :width :width independent :max-workgroup-size most})
+        (let [program (fusion/fuse (simplify/simplify program))
+              [_ {:keys [destinations]} _ outputs] program
+              unreturned (first (remove (set outputs) (keys destinations)))
+              schedule (schedule/device program permissions {:fused? (= :cuda-c target)} independent)
+              module (if (:declined schedule) schedule (kernel/module schedule target width))
+              shared (reduce max 0 (map :shared-bytes (:kernels module)))
+              room (:shared-local-memory facts)]
+          (cond
+            (:declined module) module
+            unreturned {:declined :destination :rule :not-returned :at unreturned}
+            (and room (< room shared)) {:declined :width :width width :shared-bytes shared :shared-local-memory room}
+            :else {:program program :schedule schedule :module module})))))
 
 (defn load
   "Compile a program for this device or return the decline of a pass.
   Takes the options of `lower`. The returned function takes resident arrays
-  and numbers. Its metadata describes the schedule, kernels, cut and source."
+  and numbers followed by the dimensions in ir/given-sizes order. Tensor
+  storage is flat, last axis fastest. Metadata gives the schedule, kernels, cut and source."
   [^Device device program options]
   (let [{:keys [compile unload]} (.-provider device)
         {:keys [module schedule] :as plan} (lower device program options)
@@ -340,7 +331,7 @@
         #(let [{:keys [widths] :as loaded} (compile source (mapv :name kernels))
                ;; A kernel with many registers runs in smaller groups only.
                most (some (fn [{:keys [name width]}] (when (< (get widths name width) width) [width (widths name)])) kernels)
-               p (assoc plan :loaded loaded :plans (atom {}))]
+               p (assoc plan :loaded loaded :plans (atom {}) :input-facts (:values (second program)))]
            (if most
              (do (unload loaded) {:declined :width :width (first most) :max-workgroup-size (second most)})
              (do (swap! (.-state device) update :modules conj loaded)

@@ -1,6 +1,7 @@
 (ns raster.compiler.passes.workspace-test
   (:require [clojure.test :refer [deftest is]]
             [raster.compiler.backend.kernel :as kernel]
+            [raster.compiler.ir.axes-test :as axes]
             [raster.compiler.passes.fusion-test :as ft]
             [raster.compiler.passes.schedule :as schedule]
             [raster.compiler.passes.schedule-test :as st]
@@ -62,3 +63,13 @@
         plan (planned p #{} 100)]
     (is (nil? (reason plan)))
     (is (= :lost (reason (assoc-in plan [:offsets 't] (get-in plan [:offsets 's])))))))
+
+(deftest empty-grid-with-large-leading-axes
+  (let [p (axes/program '[n z] [] '{y [n n n z]}
+                        '[[e [y] (map {:axes [[i n] [j n] [k n] [l z]]} [] (lambda [] (region [] [1.0])))]] '[y])
+        s (schedule/device p #{} nil 8)
+        m (kernel/module s :cuda-c 8)
+        plan (workspace/plan s m '{n 3000000 z 0} cut)]
+    (is (= [:grid] (mapv :kind (:launches s)) (get-in s [:decisions 0 :launches])))
+    (is (= 0 (get-in plan [:bytes 'y]) (:workspace plan)))
+    (is (empty? (:launches plan)))))
