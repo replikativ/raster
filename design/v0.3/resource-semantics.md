@@ -258,11 +258,17 @@ unary operation named `:f`,
    one opaque workspace and every distinct fresh result. Inputs and
    outputs unify at the concrete carrier and shape. Reject untyped root
    arguments, unknown names, ambiguous bindings, mixed targets and
-   declared writes. Scalar arguments cross calls by value. Scalar
-   results leave their local workspace before the next call.
+   declared writes. The ordered convention passes scalars by value and
+   copies scalar results out of local workspace at call completion.
+   For joined execution, use `(:layout (scope/prepare artifacts tree true))`
+   and check with `(scope/verify! layout artifacts tree true)`. The
+   resident convention materializes a computed scalar when a subsequent
+   leaf takes it as an argument or when it escapes the root scope.
+   These rank-zero buffers follow the same rules as arrays through the
+   last consumer or final copy. Caller scalars still pass by value.
 2. Expand names lexically. Every call receives a distinct path and each
    fresh definition an identity. Returning an input or naming a result
-   twice preserves its identity. Root array inputs and exported arrays
+   twice preserves its identity. Root array inputs and exported buffers
    stay outside private storage. An inner export used only by another
    child stays eligible for global reuse.
 3. For each call, reserve all fresh storage before reading any input.

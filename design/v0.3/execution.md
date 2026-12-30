@@ -115,8 +115,8 @@ establish that they compute the same function.
 The runtime constructs plans internally. `verify!` reconstructs a
 canonical plan for inspection. It assumes a trusted schedule and module.
 The compiler does not verify machine code, provider ordering or physical
-disjointness of allocator returns. Recording lifetimes,
-independent queues and page routing remain separate gates.
+disjointness of allocator returns. Independent queues and page routing
+remain separate gates.
 
 ## Resident ordered scopes
 
@@ -158,8 +158,19 @@ installed. Compilation or width failure rolls back the whole group,
 attempting every unload once. The callable closes over the original
 batches and compiled modules. Metadata is for inspection.
 
+**Scalar ports.** Link lexical values before selecting storage. Caller
+scalars retain their by-value ABI. In a joined plan a computed scalar
+consumed by another call or exported from the root gets a rank-zero
+buffer. Its identity follows aliases. Unused scalar results can remain
+in local workspace. [Launch parameters](../../modules/raster-compiler/src/raster/compiler/passes/launch.clj)
+and workspace planning agree on which ports take addresses. Specialize
+each leaf module once per distinct set of indirect inputs. Changing
+only the destination of a scalar result changes the storage plan and
+leaves the compiled module reusable. The same function can consume
+a host argument on one call and a device result on another.
+
 **Budget.** Round each private slot and each distinct fresh exported
-array to the pool allocation unit, currently 256 bytes with a one-unit
+buffer to the pool allocation unit, currently 256 bytes with a one-unit
 minimum. Their sum is `:extra-bytes`. A smaller `:max-extra-bytes`
 declines with `:live-budget` and `:required` before provider compilation.
 The pool can satisfy the reservation with previously freed allocations.
@@ -194,10 +205,11 @@ examples agreed with their analytic gradients to within 1e-14.
 batch for at least two active launches when the provider supports it.
 Use `:ordered` to drain each call for reference, `:joined` to force a
 single stream batch, or `:graph` to require native recording. An explicit
-request declines when its preconditions fail. The default retains the
-ordered path for calls that consume or export a computed scalar. Scalar
-inputs supplied by the caller work in all modes. An unused scalar
-result needs no host copy. A zero-launch scope stays ordered.
+request declines when its preconditions fail. If materializing scalars
+exceeds the budget, automatic mode checks the ordered layout against
+the same budget. It can also retry installation in ordered mode after
+a clean rollback on a width refusal. Both choices precede submission.
+Fewer than two launches stay ordered in automatic mode.
 
 ### Joining and recording
 
@@ -220,22 +232,27 @@ a topological order. CUDA records the actual predecessor arrays with
 [cuGraphAddKernelNode](https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__GRAPH.html).
 The driver copies argument values at node addition. One stream wait
 after the graph launch covers every sink. Publication requires this
-completion. A failed preparation rejects the reservation. An ambiguous
+completion. Each distinct computed scalar requested by the caller is
+downloaded once after the drain. Repeated results reuse the host value.
+A failed transfer keeps its own read reservation until safe teardown.
+A failed preparation rejects the reservation. An ambiguous
 submission or wait retains both the reservation and any executable for
 teardown, without retry.
 
-**Cache.** A loaded scope has one private recording entry on its device.
-Automatic mode uses a joined stream on first use. On the next consecutive
-matching binding, it records if the provider supports the entire graph
-lifecycle. Subsequent matches replay. The signature covers physical
-allocation identities and scalar argument bits, including signed zeros.
+**Cache.** Each loaded scope remembers at most two binding signatures
+on its device. Automatic mode uses a joined stream on first use of each.
+On the next match it records if the provider supports the entire graph
+lifecycle. Subsequent matches replay. This accommodates a training
+loop that alternates between two sets of immutable input and output
+buffers. A third signature evicts the least recently used entry.
+The signature covers physical allocation identities and scalar
+argument bits, including signed zeros.
 It is local to the compiled modules, context, commands and layout.
 A pool root can reopen with a different generation at the same address.
 A recorded command stores only the address. A fresh reservation always
 authorizes the new generation and versions. Before a physical free, the
-device discards idle recordings. A changed signature replaces the old
-entry. Recording on the second hit is a heuristic. Short runs and changing
-bindings may be cheaper with `:joined`.
+device discards idle recordings. Recording on the second use is a
+heuristic. Short runs and changing bindings may be cheaper with `:joined`.
 
 **Measurement.** The [probe](scope_probe.clj) runs the two-element
 diagonal fixed-point adjoint for 64 iterations with 129 kernel launches
@@ -266,10 +283,64 @@ clojure -Srepro -J--enable-native-access=ALL-UNNAMED -J--add-modules=jdk.incubat
   -M design/v0.3/scope_probe.clj
 ```
 
-**Next boundary.** Scalar-producing calls that feed host arguments
-currently keep the whole scope ordered. Partitioning around these
-dependencies requires carrying leases across groups and checking any
-input overwritten later in the group. Independent queues require
+### Training with changing state
+
+The [adapter probe](adapter_probe.clj) uses an FP32 frozen linear layer
+`XW + (XA)B` and a fixed synthetic minibatch. Raster differentiates
+the sum of squared errors with respect to A and B with a seed of
+`0.5 / batch`. Each of four steps per invocation advances two powers
+of beta and shares the resulting scalar bias corrections across both
+Adam updates. No special training operators are involved. The
+[tests](../../test/raster/gpu/adapter_training_test.clj) check both
+factor gradients against direct matrix formulas on a small asymmetric
+case and Adam against independently weighted gradient history. They
+also compare twelve CUDA updates with ordered execution and check that
+the frozen base is unchanged.
+
+The probe runs both fixed inputs and feedback. In feedback, the next
+invocation takes both updated factors, four moment arrays and one
+two-element power vector. Each trial starts from the same initial
+values and runs 25 invocations (100 steps). A separate profiling call
+measures pool capacity. Each mode contributes 84 samples after dropping
+four warmup calls per trial across four rotating rounds. Timings cover
+submission, completion and, for feedback, retirement of the previous
+state. Compilation, initial uploads, output verification and final
+cleanup are outside the timed interval. All seven final arrays must be finite and bitwise equal
+to the ordered reference. The probe checks that all live pool bytes
+return to zero after each trial.
+
+Feedback medians in milliseconds for **four steps**, RTX 3080 Ti,
+warm JDK 25 REPL. The last two columns give additional in-use pool
+bytes measured during the profiling call. All three joined modes used
+the same pool capacity.
+
+| Batch × width × rank | Ordered | Joined | Graph | Auto | Ordered bytes | Joined bytes |
+|---|---:|---:|---:|---:|---:|---:|
+| 16 × 128 × 4 | 10.491 | 2.425 | 1.809 | 1.789 | 81,664 | 84,224 |
+| 64 × 512 × 8 | 10.097 | 2.577 | 2.169 | 2.265 | 1,037,568 | 1,054,464 |
+| 128 × 1024 × 16 | 12.830 | 3.794 | 3.646 | 3.614 | 4,146,432 | 4,212,480 |
+
+At each size ordered execution downloaded twelve scalars per invocation
+(the loss and both corrections per step). Joined submission eliminated
+all twelve transfers. Automatic mode replayed all 84 measured calls,
+including with feedback. Its fixed-input medians were 1.820, 2.058
+and 3.505 ms. Most of the time saved came from joining. The difference
+between joined and recorded execution shrank on the largest projection.
+
+Timing depends on host load. In a fresh JVM with concurrent tests the
+feedback medians for automatic mode were 2.475, 5.428 and 3.698 ms.
+At the middle size joined execution took 2.810 ms in that run. Treat
+recording on reuse as a heuristic. These results measure one synthetic
+layer on one GPU. They do not establish full-model throughput or
+compare contraction kernels against vendor libraries.
+
+```sh
+clojure -Srepro -J--enable-native-access=ALL-UNNAMED -J--add-modules=jdk.incubator.vector -J-Xss8m \
+  -Sdeps '{:paths ["src" "test" "modules/raster-core/src" "modules/raster-compiler/src" "modules/raster-compiler/test"]}' \
+  -M design/v0.3/adapter_probe.clj
+```
+
+**Next boundary.** Independent queues require
 completion evidence before reuse. Cross-device transfers require
 distinct evidence for source retirement and destination visibility.
 

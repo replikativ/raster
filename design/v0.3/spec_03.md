@@ -773,4 +773,9 @@ workspace placement. The [resident scope runner](execution.md#resident-ordered-s
 binds these slots under the interval owner, with an explicit limit on
 additional pool capacity. [Joined execution](execution.md#joining-and-recording)
 recomputes dependencies over physical slot ranges and reserves all roots
-until one final drain. Computed scalar boundaries retain ordered execution.
+until one final drain. Computed rank-zero arguments use the same lifetime
+and placement rules as arrays. Caller scalar arguments pass by value.
+Only public scalar results require a copy after completion. Recording
+reuse never transfers ownership or bypasses current admission. The
+[adapter probe](execution.md#training-with-changing-state) exercises
+these rules across repeated updates to parameters and optimizer state.
