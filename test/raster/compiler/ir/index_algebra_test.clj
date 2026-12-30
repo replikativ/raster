@@ -266,6 +266,16 @@
       (list 'clojure.core/int (tagged 'double '(clojure.core/* x 0.5)))
       (tagged 'int '(clojure.core/* n n))
       (tagged 'int '(clojure.core/* (clojure.core/int 65536) (clojure.core/int 65536)))))
+  (testing "an unused initializer must succeed over its whole input range"
+    (are [form] (nil? (ia/without-names form))
+      '(let* [x (int n)] i)
+      '(let* [x (int n) y x] i)
+      '(let* [x (clojure.core/+ n 1)] i)
+      '(let* [x (clojure.core/+ n 1 -1)] i)
+      '(let* [x (clojure.core/* n 2 0)] i)
+      '(let* [x (clojure.core/long 9223372036854775808N)] i)
+      '(let* [x (clojure.core/* 2 n)] i))
+    (is (= 'i (ia/without-names '(let* [x (int 5) y (clojure.core/+ x 1)] i)))))
   (testing "a name with two meanings stays"
     (are [form] (nil? (ia/without-names form))
       '(let* [x (clojure.core/+ x d)] x)

@@ -94,9 +94,8 @@
           :else true)))
 
 (defn- total?
-  "Whether `expression` is integer arithmetic that has a value for every value
-  of its names, the one that the ring gives. A checked operation counts as such
-  where it is `exact?`."
+  "Whether the legacy algebra admits this initializer on successful indices.
+  A checked operation can still throw. See erasable? for dead bindings."
   [expression]
   (let [operation (when (seq? expression) (descriptor/semantic-op expression))
         [_ divisor :as arguments] (when operation (descriptor/call-args expression))]
@@ -107,14 +106,33 @@
                                                (exact? expression))
           :else (and (some? (ring-operation expression)) (exact? expression)))))
 
+(defn- erasable?
+  "A discarded initializer must succeed for the entire input interval.
+  The weaker agreement on successful live indices in exact? is insufficient."
+  [x]
+  (if-not (seq? x)
+      (or (symbol? x) (<= Long/MIN_VALUE x Long/MAX_VALUE))
+      (let [op (descriptor/semantic-op x)
+            args (descriptor/call-args x)]
+        (and (every? erasable? args)
+             (cond
+               (descriptor/cast-op? op)
+               (scalar-range/contained-in-dtype? (interval (first args)) (keyword (descriptor/cast-result-tag op)))
+               (contains? quotients op) true ; positive literal divisor, checked by total?
+               ;; A later operand can bring a throwing prefix back into range.
+               :else (let [[operator operands] (ring-operation x)
+                           type (if (narrow? x) :int :long)]
+                       (every? #(scalar-range/contained-in-dtype? % type)
+                               (reductions #(scalar-range/arithmetic operator [%1 %2]) (map interval operands)))))))))
+
 (defn- bound-names [expression]
   (mapcat (fn [form] (when (and (seq? form) (form/let-head? (first form))) (take-nth 2 (second form))))
           (tree-seq coll? seq expression)))
 
 (defn without-names
   "Index arithmetic with the expressions of the names that it binds in their
-  place. nil unless each of them is `total?`, so that it may be evaluated any
-  number of times, and each name is bound once and read nowhere outside. The
+  place. Each name must be bound once and read nowhere outside. Require
+  `total?` for live terms and also `erasable?` for dead terms. The
   result may hold operations that are not `exact?`."
   [expression]
   (if (and (seq? expression) (form/let-head? (first expression)) (= 3 (count expression)))
@@ -125,7 +143,14 @@
                                       (let [init (util/subst-syms meanings init)]
                                         (if (total? init) (assoc meanings symbol init) (reduced nil))))
                                     {} (partition 2 bindings))]
-          (recur (util/subst-syms meanings result)))))
+          ;; Walk backwards so that a reference from another dead initializer
+          ;; does not count as a use. Check the substituted arithmetic.
+          (when (reduce (fn [used [x init]]
+                          (cond (contains? used x) (into used (util/free-syms init))
+                                (erasable? (meanings x)) used
+                                :else (reduced nil)))
+                        (set (util/free-syms result)) (reverse (partition 2 bindings)))
+            (recur (util/subst-syms meanings result))))))
     expression))
 
 (defn canonical-arithmetic
