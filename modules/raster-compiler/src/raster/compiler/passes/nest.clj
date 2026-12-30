@@ -284,14 +284,20 @@
 ;; The default for a CPU
 ;; ================================================================
 
+(defn access-stride
+  "Classify movement of one row-major address as the inner axis advances."
+  [x at]
+  (let [here? (fn [e] (some #{x} (ir/index-names e)))]
+    (cond (empty? at) :broadcast
+          (some here? (pop at)) :other
+          (not (here? (peek at))) :broadcast
+          (#{1 -1} (get (affine/linear (peek at)) x)) :unit
+          :else :other)))
+
 (defn- strides
   "How many of these reads and writes, as [value index-map], go over an array in steps that are longer than one element when x is the axis inside."
   [x accesses]
-  (count (filter (fn [[_ at]]
-                   (let [here? (fn [e] (some #{x} (ir/index-names e)))
-                         form (affine/linear (peek at))]
-                     (or (some here? (pop at)) (and (here? (peek at)) (not (#{1 -1} (get form x)))))))
-                 (filter (comp seq second) accesses))))
+  (count (for [[_ at] accesses :when (and (seq at) (= :other (access-stride x at)))] at)))
 
 (defn- inside
   "The mapped axis that runs inside of the folded ones, if its elements are next to each other in memory and those of the folded axis are not, or if a choice says so."

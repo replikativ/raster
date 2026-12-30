@@ -748,8 +748,11 @@ edited or searched, and they are part of the order in the design:
 
 The current search surface is narrower than arbitrary schedule editing.
 The CPU accepts checked loop choices. The synchronous CUDA experiment
-varies independent widths with fixed fold order and optional shared read
-tiles. Rebuild a schedule from those choices. Rewriting a compiled module
+varies independent widths and shared read depths while keeping fold order
+fixed across trials. With explicit `:reassociate`, the reduction schedule
+may choose between a grid and a block tree per mapped point. The choice
+depends on the checked access pattern, state size, fixed cut and bound
+dimensions. The independent width and timing results do not decide it. Rebuild a schedule from those choices. Rewriting a compiled module
 in place or asynchronously reusing its workspace is outside this contract.
 See [device schedules](compiler-passes.md#device-schedules) and the
 [diffusion experiment](tensors.md#9-order-of-work).

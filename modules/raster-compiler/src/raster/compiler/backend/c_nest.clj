@@ -71,6 +71,47 @@
     (line barrier)
     (line "}")))
 
+(defn- access
+  "Use the same index proofs, offsets and boundary values for ordered and cooperative reads."
+  [dialect {:keys [bind line]} axes values where number extent in-block at scalar copied wrong]
+  (let [dtype (comp :dtype values)
+        backend {:axes axes :values values :where where :atom number :extent extent :sure in-block
+                 :op (fn [op a b] (str "(" a " " op " " b ")"))
+                 :bind (partial bind :long)
+                 :load (fn [x offset] (bind (dtype x) (at x offset)))
+                 :within (fn [a b] (str "0 <= " a " && " a " < " b))
+                 :small (fn [a] (str "-" ir/most-elements "L < " a " && " a " < " ir/most-elements "L"))
+                 :check (fn [condition x] (line "if (!(" condition ")) return " (wrong x) ";"))}
+        offset (fn [x at] (:offset (places/place backend x at false)))
+        operand (fn [r d]
+                  (cond (and (vector? r) (copied (first r))) (bind d (copied (first r)))
+                        (ir/rank-zero? r) (scalar (first r))
+                        (not (vector? r)) (bind d (places/index backend r))
+                        (= 2 (count r)) (bind d (at (first r) (offset (first r) (second r))))
+                        :else (let [{:keys [offset inside]} (places/place backend (first r) (second r) true)]
+                                (bind d (if (seq inside)
+                                          (str "(" (str/join " && " inside) ") ? " (at (first r) offset) " : " (scalar/literal dialect (nth r 2)))
+                                          (at (first r) offset))))))]
+    {:offset offset :operand operand}))
+
+(defn group-operands
+  "Decode the row-major mapped point and folded position of a block lane."
+  [dialect {:keys [line] :as w} [_ {:keys [values where]}] c-name at scalar
+   {:keys [axes over] :as domain} reads types]
+  (let [all (ir/axes-of domain)
+        index (zipmap (map first all) (map #(str "i" %) (range)))
+        extent (fn [x] (if (integer? x) (str x "L") (:c-name (c-name [:size x]))))
+        number #(or (index %) (extent %))
+        wrong #(throw (ex-info "Dynamic check on device" {:declined :index :value %}))
+        {:keys [operand]} (access dialect w all values where number extent #{} at scalar (constantly nil) wrong)]
+    (doseq [[coord axes] [["segment" axes] ["i" over]] :when (seq axes)]
+      (line "long q_" coord " = " coord ";")
+      (doseq [[x d] (reverse axes)]
+        (let [n (extent (if (= d 0) 1 d))]
+          (line "const long " (index x) " = q_" coord " % " n ";")
+          (line "q_" coord " /= " n ";"))))
+    (mapv operand reads types)))
+
 (defn emit
   "The lines of a group of equations (`raster.compiler.passes.nest`): its loops, as the tree says. The last node at the top is cut
   into units, and gets those `from` to `to`. What is before it runs with the first ones. The loops under a copy that is written back are there up to three times: for
@@ -134,23 +175,8 @@
         (fn [scope tag [_ _ results [_ {:keys [over identities dtypes order] :as attrs} reads f] :as eq] extra]
           (let [k (count identities)
                 types (ir/parameter-dtypes values eq)
-                backend {:axes (or (:domain extra) (ir/axes-of attrs)) :values values :where where :atom number :extent extent :sure in-block
-                         :op (fn [op a b] (str "(" a " " op " " b ")"))
-                         :bind (partial bind :long)
-                         :load (fn [x offset] (bind (dtype x) (at x offset)))
-                         :within (fn [a b] (str "0 <= " a " && " a " < " b))
-                         :small (fn [a] (str "-" ir/most-elements "L < " a " && " a " < " ir/most-elements "L"))
-                         :check (fn [condition x] (line "if (!(" condition ")) return " (wrong x) ";"))}
-                offset (fn [x at] (:offset (places/place backend x at false)))
-                operand (fn [r d]
-                          (cond (and (vector? r) (copied scope (first r))) (bind d (copied scope (first r)))
-                                (ir/rank-zero? r) (scalar (first r))
-                                (not (vector? r)) (bind d (places/index backend r))
-                                (= 2 (count r)) (bind d (at (first r) (offset (first r) (second r))))
-                                :else (let [{:keys [offset inside]} (places/place backend (first r) (second r) true)]
-                                        (bind d (if (seq inside)
-                                                  (str "(" (str/join " && " inside) ") ? " (at (first r) offset) " : " (scalar/literal dialect (nth r 2)))
-                                                  (at (first r) offset))))))
+                {:keys [operand offset]} (access dialect w (or (:domain extra) (ir/axes-of attrs)) values where
+                                                 number extent in-block at scalar (partial copied scope) wrong)
                 point (fn [carries shared]
                         (let [load #(or (get shared %1) (operand %2 %3))]
                           (scalar/emit-region dialect w f types (into (vec carries) (mapv load (range) reads (subvec types k))))))

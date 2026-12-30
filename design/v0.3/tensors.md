@@ -202,10 +202,10 @@ flag only when needed. Expose an absent result as positive zero at the public
 port. This rule also applies when a literal is named or a producer is fused.
 
 This can cost an extra tensor or a second scatter. Operations with more than
-two independent presence flags decline with `:derivative`. A presence carry
-can stop the parallel fold recognizer even with `:reassociate`. Recovering
-that parallelism needs a composition rule for optional contributions that
-preserves empty inputs, signed zero and non-finite cases.
+two independent presence flags decline with `:derivative`. The scheduler now composes an optional seed when
+each step supplies a contribution and sets presence to one. If presence
+itself depends on the step, this rule does not apply. See the
+[composition laws](compiler-passes.md#device-schedules).
 
 Built 2026-12-28 in [`transpose`](../../modules/raster-compiler/src/raster/compiler/passes/transpose.clj). Reverse AD exchanges reading and
 writing. At one point, the region has a cotangent for each number that it reads. An element gets the sum of those of all points that read it,
@@ -492,7 +492,12 @@ and the cost of what is recomputed.
 The second is the model of firms that Raster has (`raster.abm.firms`), as it needs what the first does not. It comes in three steps:
 
 1. A period with a fixed set of firms: reads of neighbours through a table, totals per firm by `scatter-add`, a
-   smooth choice between firms, and the gradient through several periods. `firms_gradient_test` has the numbers to compare.
+   smooth choice between firms, and the gradient through several periods.
+   The legacy `trajectory-loss` reuses initial efforts and its tests largely
+   check finiteness. For a reference, require an explicit transition returning
+   next efforts and utility, a distinct second period, and agreement of
+   JVP, VJP and central differences. Differentiate the bounded solver and
+   the converged interior solution under separate contracts.
 2. The whole model, in which firms begin and end: segments of changing length, compaction, random numbers.
 3. `city-rstr`, a simulation outside of this repository with inference of its parameters.
 
@@ -512,6 +517,18 @@ Forces between particles stay a small test.
    Saving every fourth state yields the same terminal values and rate gradients to the bit. It takes 12 extra forward steps and peaks at 7 live forward states including the current output, against 18 for full retention.
    These are counts of live state handles. The pool keeps released allocations, and seeds, pullback outputs and workspace are separate. The host drives the time loop and adds the rate derivatives. Compiled time recurrence and automatic checkpoint placement remain open.
 6. `int8`, BLAS as a candidate, tables with several axes, segments, the model of firms.
+
+[Diffusion timing experiment](diffusion_bench.clj), RTX 3080 Ti, FP32,
+41 interleaved synchronous samples per variant after 12 warmup rounds.
+Inputs stay resident. Compilation, fetch and release are outside the
+timed call. This measures the pullback for one step. For eight 256 × 256
+planes the ordered median was 11.72 ms and 11.86 ms in two runs. With
+`:reassociate` it was 0.63 ms and 0.74 ms. The largest absolute rate
+gradient error against a separate FP64 stencil on the same inputs was
+0.00119 ordered and 0.0000452 grouped. This is a measurement on one
+cancellation-sensitive input. Neither accuracy nor speedup is guaranteed.
+The primal and field cotangents matched bitwise. Short folds retained the
+ordered kernel. The width threshold is an initial heuristic.
 
 The plan of section 7 starts with step 2, as places of buffers are a part of each schedule.
 

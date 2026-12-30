@@ -545,10 +545,18 @@
                 :else (require! false :index (or (first tables) x))))))
     (indexer shapes env slot r)))
 
-(defn- points
+(defn points
   "The points of the axes in order, the last one fastest."
   [axes]
-  (reduce (fn [ps [_ n]] (for [p ps i (range n)] (conj p i))) [[]] axes))
+  (if (some (comp zero? second) axes) []
+      (reduce (fn [ps [_ n]] (for [p ps i (range n)] (conj p i))) [[]] axes)))
+
+(defn operands-at
+  "Given bound values and a checked leaf, read its operands at a logical point."
+  [values env [_ _ _ [_ attrs reads]]]
+  (let [slot (zipmap (map first (axes-of attrs)) (range))
+        fetch (mapv (partial reader (update-vals values :shape) env slot) reads)]
+    (fn [point] (mapv #(% point) fetch))))
 
 (defn execute
   "`env` with the results of one equation. The shapes of `values` have no size."
@@ -556,16 +564,17 @@
   (let [shapes (update-vals values :shape)
         slot (zipmap (map first (axes-of attrs)) (range))
         dtypes (parameter-dtypes values eq)
-        fetch (mapv (partial reader shapes env slot) reads)
-        row (fn [carry p] (region lambda dtypes (into carry (map #(% p)) fetch) algebra))
+        fetch (operands-at values env eq)
+        row (fn [carry p] (region lambda dtypes (into carry (fetch p)) algebra))
         columns (fn [rows n] (mapv (fn [j] (mapv #(nth % j) rows)) (range n)))
         k (count identities)
         put (fn [env names columns] (into env (map (fn [x xs] [x (tensor (shapes x) xs)]) names columns)))
-        steps (points over)
+        mapped (points axes)
+        steps (when (seq mapped) (points over))
         steps (if (= :right order) (reverse steps) steps)
         initial (mapv #(if (symbol? %) (env %) %) identities)]
     (case kind
-      map (put env results (columns (mapv (partial row []) (points axes)) (count results)))
+      map (put env results (columns (mapv (partial row []) mapped) (count results)))
       scatter-add
       (let [[y] results {:keys [dtype shape]} (values y)
             zero ((get algebra :constant identity) (literal dtype 0))
@@ -575,11 +584,11 @@
                         (let [place (place-in shape (map #(% p) at))]
                           (require! place :index (or (first (mapcat tables to)) y))
                           (update xs place #((:apply algebra) scalar-op/accumulation [% (first (row [] p))] dtype))))
-                      (vec (repeat (elements shape) zero)) (points axes))]))
+                      (vec (repeat (elements shape) zero)) mapped)]))
       (let [runs (mapv (fn [p]
                          (reduce (fn [[carry rows] q] (let [out (row carry (into p q))] [(subvec out 0 k) (conj rows (subvec out k))]))
                                  [initial []] steps))
-                       (points axes))
+                       mapped)
             rows (mapcat (fn [[_ rows]] (if (= :right order) (rseq rows) rows)) runs)]
         (-> env
             (put (take k results) (columns (map first runs) k))

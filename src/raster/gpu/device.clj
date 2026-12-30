@@ -307,7 +307,8 @@
         (let [program (fusion/fuse (simplify/simplify program))
               [_ {:keys [destinations]} _ outputs] program
               unreturned (first (remove (set outputs) (keys destinations)))
-              schedule (schedule/device program permissions {:fused? (= :cuda-c target)} independent tiles)
+              machine {:fused? (= :cuda-c target) :group-width width :shared-local-memory (:shared-local-memory facts)}
+              schedule (schedule/device program permissions machine independent tiles)
               module (if (:declined schedule) schedule (kernel/module schedule target width))
               shared (reduce max 0 (map :shared-bytes (:kernels module)))
               room (:shared-local-memory facts)]

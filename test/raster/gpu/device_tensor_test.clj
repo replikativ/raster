@@ -6,7 +6,9 @@
             [raster.compiler.ir.axes-test :as axes]
             [raster.compiler.ir.ordered :as ir]
             [raster.compiler.passes.loops-test :as lt]
+            [raster.compiler.passes.forward :as forward]
             [raster.compiler.passes.reverse :as rev]
+            [raster.compiler.passes.schedule :as schedule]
             [raster.compiler.passes.stage :as stage]
             [raster.core :refer [deftm]]
             [raster.gpu.device :as d]
@@ -157,3 +159,45 @@
            y (f x)]
        (is (= (lt/bits [[-0.0 -0.0 -0.0 -0.0 -0.0]]) (lt/bits [(d/fetch y)])))
        (run! d/release! [x y])))))
+
+(deftest cooperative-diffusion-pullback
+  (on-device
+   (fn [gpu]
+     (let [p (rev/vjp (:program (stage/stage #'step-plane {:dtype :float})))
+           f (d/load gpu p {:permissions #{:reassociate}})
+           plan (:schedule (meta f))]
+       (is (some :domain (:launches plan)))
+       ;; Distinct planes, boundary reads, an incomplete round and multiple
+       ;; groups per plane. Compare the exact tree, including rounding.
+       (doseq [[b r c :as dims] [[0 2 3] [3 2 0] [2 1 1] [3 5 7] [2 65 67]]
+               :let [cells (* b r c)
+                     data (fn [f] (ir/tensor dims (mapv #(float (f (double %))) (range cells))))
+                     xs [(data #(Math/sin %)) (mapv #(float (* 0.05 %)) (range b)) (data #(Math/cos %))]
+                     ref (schedule/interpret plan xs (d/cut gpu) nil)
+                     args (mapv #(if (number? %) % (d/put gpu %)) (lt/native p xs))
+                     out (apply f args)]]
+         (try (is (= (lt/bits (mapv ir/data ref)) (lt/bits (mapv d/fetch out))) dims)
+              (finally (run! d/release! (remove number? (concat args out))))))))))
+
+(deftest optional-tangent-of-a-row-sum
+  (on-device
+   (fn [gpu]
+     (let [p (forward/jvp
+              (axes/program '[n k] '[u] '{u [n k] s [n]}
+                            '[[e [s] (reduce {:axes [[i n]] :over [[j k]] :order :right :identities [7.0] :dtypes [:double]}
+                                             [[u [i j]]] (lambda [c x] (region [] [(raster.numeric/+ c x)])))]] '[s]))]
+       (doseq [permissions [#{} #{:reassociate}]
+               :let [f (d/load gpu p {:permissions permissions})
+                     plan (:schedule (meta f))]]
+         (is (fn? f))
+         (when (permissions :reassociate)
+           (is (some :presence (get-in plan [:launches 0 :carries]))))
+         ;; The synthetic flag remains private even on the ordered path.
+         (doseq [k [0 1 256 257 4101]
+                 :let [data #(ir/tensor [3 k] (vec %))
+                       xs [(data (repeat (* 3 k) 1.0))
+                           (data (mapcat #(repeat k %) [-0.0 ##Inf 1.0]))]
+                       args (mapv #(if (number? %) % (d/put gpu %)) (lt/native p xs))
+                       out (apply f args)]]
+           (try (is (= (lt/bits (mapv ir/data (ir/interpret p xs))) (lt/bits (mapv d/fetch out))) [permissions k])
+                (finally (run! d/release! (remove number? (concat args out)))))))))))

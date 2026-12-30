@@ -9,7 +9,7 @@
 (defn- parameters
   "The parameters of a launch in order: a buffer once per storage, then scalar
   inputs by value, then what the caller computes from the size."
-  [{:keys [program values]} {:keys [kind reads rows finals slots starts identities source locals]}]
+  [{:keys [program values]} {:keys [kind reads rows finals slots starts identities source locals domain]}]
   (let [[_ {:keys [inputs destinations] facts :values}] program
         by-value? #(and (some #{%} inputs) (empty? (:shape (facts %))))
         place #(get destinations % %)
@@ -21,9 +21,9 @@
                   (concat (map first (filter ir/rank-zero? reads)) (filter symbol? identities)))
         [slots-read slots-written starts-read starts-written]
         (case kind :blocks [[] slots [] []] :combine [slots [] [] starts] :rows [[] [] starts []] [[] [] [] []])
-        reads (concat (map place (if source (filter #(seq (:shape (facts %))) needed) (map first (filter ir/element? reads))))
+        reads (concat (map place (if source (filter #(seq (:shape (facts %))) needed) (map first (filter #(and (vector? %) (seq (second %))) reads))))
                       (remove by-value? scalars) slots-read starts-read)
-        writes (concat finals (map place (if source (remove locals made) rows)) slots-written starts-written)
+        writes (concat (remove (or locals #{}) finals) (map place (if source (remove locals made) rows)) slots-written starts-written)
         read? (set reads) written? (set writes)]
     (vec (concat
           (map-indexed (fn [i x] {:name x :c-name (str "b" i) :dtype (:dtype (values x))
@@ -32,15 +32,15 @@
           (map-indexed (fn [i x] {:name x :c-name (str "s" i) :dtype (:dtype (values x)) :kind :scalar})
                        (distinct (filter by-value? scalars)))
           (map (fn [x] {:name x :c-name (name x) :dtype :long :kind :scalar})
-               (case kind (:map :sequential :grid) [:n] :combine [:blocks] :nest [] [:n :chunk]))
-          (when source
+               (case kind (:map :sequential :grid) [:n] :combine [:blocks] :nest [] (cond-> [:n :chunk] domain (conj :blocks))))
+          (when (or source (and domain (= kind :blocks)))
             (map-indexed (fn [i size] {:name [:size size] :c-name (str "n" i) :dtype :long :kind :scalar}) (ir/sizes program)))))))
 
 (defn kernels
   "What is known of the kernels of a schedule for work-groups of `width` before
   emission. There is one entry per launch in program order."
-  [{:keys [launches values] :as schedule} width]
-  (mapv (fn [i {:keys [kind equation equations extent slots points] :as launch}]
+  [{:keys [launches] :as schedule} width]
+  (mapv (fn [i {:keys [kind equation equations extent carries points] :as launch}]
           (let [one? (#{:sequential :nest} kind)
                 threads (cond one? 1 (#{:map :grid} kind) (get schedule :map-width width) :else width)
                 tile (get-in launch [:grid :tile])]
@@ -49,14 +49,17 @@
              :extent (if tile (into [:strips threads] (rest extent)) extent)
              :width threads :parameters (parameters schedule launch)
              :shared-bytes (or (:bytes tile)
-                               (if one? 0 (* width (transduce (map #(ir/element-bytes (:dtype (values %)))) + slots))))}))
+                               (if one? 0 (schedule/shared-bytes width carries)))}))
         (range) launches))
 
 (defn sizes
   "What a launch of a kernel over n elements needs: its number of work-groups, and the
   numbers of its parameters :n, :chunk and :blocks. `cut` is that of
   `schedule/blocks`, with the width of the module. No launch is needed when `:groups` is 0."
-  [{:keys [kind width]} n cut]
-  (let [{:keys [chunk blocks]} (schedule/blocks n cut)]
-    {:groups (case kind (:map :grid) (cond-> (quot n width) (pos? (rem n width)) inc) (:sequential :combine :nest) 1 blocks)
-     :numbers {:n n :chunk chunk :blocks blocks}}))
+  [{:keys [kind width]} units cut]
+  (if-let [{:keys [n segments]} (schedule/partition-for kind units cut)]
+    (let [{:keys [chunk blocks]} (schedule/blocks n cut)]
+      {:groups (case kind (:map :grid) (cond-> (quot n width) (pos? (rem n width)) inc)
+                     (:sequential :combine :nest) segments (*' segments blocks))
+       :numbers {:n n :chunk chunk :blocks blocks}})
+    {:groups 0}))

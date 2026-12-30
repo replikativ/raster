@@ -423,8 +423,35 @@ active lanes compute the step and write outputs. The second barrier finishes
 all uses before any lane can overwrite a shared slot. A reverse-order fold
 visits the same positions in the same order as its untiled form.
 
-The following cooperative schedule applies to single-axis equations that
-read their own position.
+**Cooperative reductions over mapped points.** A read-only reduction may
+use the same block tree independently at each point when `:reassociate` is
+allowed. The final folded coordinate must move at least one read by a
+unit stride. Other reads must move by a unit stride or broadcast. Tables,
+explicitly tiled grids and steps without composition laws stay outside this
+choice. The compiler checks the shared bytes of every state component
+against available memory. The ordered grid and the cooperative kernels
+use the same checked index maps and boundary values. A private carry, such
+as a derivative's presence flag, needs no result array.
+
+The descriptor `[:segments mapped-dimensions folded-dimensions]` denotes
+a rectangular family of folds. The module contains three kernels. At
+shape binding `schedule/partition-for` chooses exactly one of two paths.
+
+* Use the ordered grid for at most one group width of steps, or if the
+  folded length or partial-state count would exceed the array limit.
+  This path allocates no partial states.
+* Otherwise each mapped point owns a consecutive range of blocks. Decode
+  the block number into a point and a block within that point, flattening
+  each domain last-axis-fastest. The combine launch reads only that range
+  and writes one tuple per point. Right folds reverse the folded domain
+  alone. Inactive lanes supply no numerical padding.
+
+The schedule interpreter, launch binder and workspace planner share this
+choice. The threshold uses the fixed cooperative cut. Changing independent
+map width cannot change rounding. Multidimensional scans remain ordered.
+
+**Composition laws.** These apply both to the grouped reductions above
+and to single-axis equations that read their own position.
 
 A `map` is one launch of independent work-items. A fold is parallel when its
 steps compose. The pass evaluates the region over names and finds, for each

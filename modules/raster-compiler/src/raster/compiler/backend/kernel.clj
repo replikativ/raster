@@ -85,7 +85,7 @@
 
 (defn- body
   [{:keys [program values]} width dialect parameters
-   {:keys [kind order reads step rows finals identities dtypes slots starts carries strided?] f :region}]
+   {:keys [kind order reads step rows finals identities dtypes slots starts carries strided? domain locals] f :region}]
   (let [{:keys [lines line bind] :as w} (scalar/writer)
         {:keys [group item shared barrier]} dialect
         {:keys [destinations]} (second program)
@@ -98,8 +98,11 @@
         open (fn [& xs] (apply line (concat xs [" {"]))) close #(line "}")
         emit (partial scalar/emit-region dialect w)
         ;; The operands of the element i.
-        operands (fn [] (mapv (fn [r d] (if (ir/rank-zero? r) (scalar (first r)) (bind d (if (vector? r) (at (first r) "i") "i")))) reads types))
-        store (fn [names xs i] (doseq [[x v] (map vector names xs)] (line (at x i) " = " v ";")))
+        operands (fn []
+                   (if domain
+                     (c-nest/group-operands dialect w program c-name at scalar domain reads types)
+                     (mapv (fn [r d] (if (ir/rank-zero? r) (scalar (first r)) (bind d (if (vector? r) (at (first r) "i") "i")))) reads types)))
+        store (fn [names xs i] (doseq [[x v] (map vector names xs) :when (not (contains? locals x))] (line (at x i) " = " v ";")))
         define (fn [prefix dtypes xs] (mapv (fn [j d x] (let [v (str prefix j)] (line (name d) " " v " = " x ";") v)) (range) dtypes xs))
         ;; All at once: an x may be the old value of another name.
         assign (fn [dtypes names xs]
@@ -113,7 +116,8 @@
         as (mapv #(str "a" %) slot-ids)
         shared-cells (fn [] (doseq [[j d] (map-indexed vector per-slot)] (line shared (name d) " w" j "[" width "];")))
         items (fn []
-                (line "const long g = " group ", t = " item ";")
+                (when domain (line "const long segment = " group " / blocks;"))
+                (line "const long g = " group (when domain " % blocks") ", t = " item ";")
                 (line "const long lo = g * " width " * chunk;")
                 (line "const long m = n - lo < " width " * chunk ? n - lo : " width " * chunk;")
                 (shared-cells))
@@ -161,7 +165,7 @@
                 (open "if (t < active)") (publish as) (close)
                 (line barrier)
                 (tree)
-                (open "if (t == 0)") (store slots (map #(cell % 0) slot-ids) "g") (close))
+                (open "if (t == 0)") (store slots (map #(cell % 0) slot-ids) group) (close))
             (do (open-round)
                 (open "if (t < active)") (publish (element)) (close)
                 (line barrier)
@@ -170,21 +174,21 @@
                 (open "if (t == 0 && r == 0)") (assign per-slot as (cells 0)) (close)
                 (line barrier)
                 (close)
-                (open "if (t == 0)") (store slots as "g") (close))))
+                (open "if (t == 0)") (store slots as group) (close))))
       :combine
       ;; One work-item combines in order. The group fetches the states for it.
       (let [_ (line "const long t = " item ";")
             _ (shared-cells)
             cs (define "c" dtypes (map scalar identities))]
         (open "for (long r = 0; r < blocks; r += " width ")")
-        (open "if (r + t < blocks)") (publish (mapv #(bind %2 (at %1 "r + t")) slots per-slot)) (close)
+        (open "if (r + t < blocks)") (publish (mapv #(bind %2 (at %1 (if domain (str group " * blocks + r + t") "r + t"))) slots per-slot)) (close)
         (line barrier)
         (open "for (long g = r; t == 0 && g < blocks && g < r + " width "; ++g)")
         (store starts cs "g")
         (assign dtypes cs (applied cs (cells "g - r")))
         (close)
         (line barrier) (close)
-        (open "if (t == 0)") (store finals cs 0) (close))
+        (open "if (t == 0)") (store finals cs (if domain group 0)) (close))
       :rows
       (let [_ (items)
             cs (define "c" dtypes (map #(at % "g") starts))

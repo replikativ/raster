@@ -2,6 +2,7 @@
   (:require [clojure.test :refer [deftest is]]
             [raster.compiler.backend.kernel :as kernel]
             [raster.compiler.ir.axes-test :as axes]
+            [raster.compiler.ir.ordered :as ir]
             [raster.compiler.passes.fusion-test :as ft]
             [raster.compiler.passes.schedule :as schedule]
             [raster.compiler.passes.schedule-test :as st]
@@ -90,3 +91,33 @@
     (doseq [stale [(assoc s :map-width 3) (schedule/device axes/product #{} nil 4)]]
       (is (= :kernels (try (workspace/verify! p stale m sizes cut) nil
                            (catch clojure.lang.ExceptionInfo e (:reason (ex-data e)))))))))
+
+(deftest tile-discovery
+  (is (= {'e 8} (schedule/tile-options (schedule/device axes/product #{} nil 4))))
+  (is (empty? (schedule/tile-options (schedule/device axes/product #{} nil 4 {'e 4}))))
+  ;; Only the left operand has unit stride along the reduction.
+  (is (= :grid (-> (schedule/device axes/product #{:reassociate} nil 4) :launches first :kind))))
+
+(deftest one-partition-per-mapped-point
+  (let [p (axes/program '[n m k] '[u start] '{u [n m k] start [] y [n]}
+                        '[[e [y] (reduce {:axes [[i n]] :over [[j m] [l k]] :order :right
+                                          :identities [start] :dtypes [:double]}
+                                         [[u [i j (+ l 1)] -1.0]]
+                                         (lambda [x a] (region [] [(raster.numeric/+ x a)])))]] '[y])
+        s (schedule/device p #{:reassociate} nil 4)
+        module (kernel/module s :cuda-c 8)]
+    (is (= [:blocks :combine :grid] (mapv :kind (:launches s))))
+    (doseq [[room kinds] [[63 [:grid]] [64 [:blocks :combine :grid]]]]
+      (let [target {:group-width 8 :shared-local-memory room}]
+        (is (= kinds (mapv :kind (:launches (schedule/device p #{:reassociate} target 4)))))))
+    (is (= [:grid] (mapv :kind (:launches (schedule/device p #{} nil 4)))))
+    (doseq [[n m k] [[0 3 5] [0 100000 100000] [3 0 4] [2 4 0] [3 1 1] [1 1 8] [4 3 5] [5 9 11]]
+            :let [xs [(ir/tensor [n m k] (mapv double (range (* n m k)))) 3.0]
+                  plan (workspace/plan s module {'n n 'm m 'k k} cut)
+                  blocks (if (> (* m k) (:width cut)) (* n (:blocks (schedule/blocks (* m k) cut))) 0)]]
+      (is (= (ir/interpret p xs) (schedule/interpret s xs cut nil)))
+      (is (= (* 8 blocks) (get-in plan [:bytes [:block 'e 0 0]])))
+      (is (= (cond (zero? n) [] (zero? blocks) [1] :else [blocks n]) (mapv :groups (:launches plan)))))
+    (is (= {:n 2 :segments 1}
+           (schedule/partition-for :grid {:segments 2 :n 10000000000} cut)))
+    (is (nil? (schedule/partition-for :blocks {:segments 1000000000 :n 128} cut)))))

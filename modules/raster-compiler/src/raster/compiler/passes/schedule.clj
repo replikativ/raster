@@ -135,7 +135,10 @@
   "The launches of a fold whose steps compose, or a keyword that says why not."
   [values permitted [_ id results [_ attrs reads f] :as eq]]
   (let [{:keys [order identities dtypes]} attrs
-        extent (ir/line eq) reads (mapv ir/at-i reads)
+        line (ir/line eq)
+        domain (when-not line (select-keys attrs [:axes :over]))
+        extent (or line [:segments (mapv second (:axes attrs)) (mapv second (:over attrs))])
+        reads (if line (mapv ir/at-i reads) reads)
         k (count identities)
         {:keys [locals params] outs :results} (analyze values eq)
         raw (subvec outs 0 k)
@@ -158,12 +161,13 @@
             rules (mapv laws steps dtypes)
             slots (vec (for [[j {:keys [state]}] (map-indexed vector rules) s (range (count state))] [:block id j s]))
             starts (if scan? (mapv #(vector :start id %) (range k)) [])
-            common {:equation id :extent extent :order order :reads [] :rows [] :dtypes dtypes
+            common (cond-> {:equation id :extent extent :order order :reads [] :rows [] :dtypes dtypes
                     :slots slots :starts starts
                     :carries (mapv (fn [{:keys [state compose apply]} dtype {:keys [presence]}]
                                      (cond-> {:compose compose :apply apply :dtype dtype :width (count state)}
                                        presence (assoc :presence presence)))
                                    rules dtypes steps)}
+                     domain (assoc :domain domain))
             element #(list 'lambda params (list 'region locals (into (into [] (mapcat :state) rules) %)))]
         (cond-> [(assoc common :kind :blocks :reads reads :rows (if scan? [] rows)
                         :region (element (if scan? [] (subvec outs k)))
@@ -202,11 +206,41 @@
       :else (let [planned (parallel-fold values permitted eq)]
               (if (keyword? planned) [(sequential eq planned)] planned)))))
 
+(defn- contiguous?
+  "Last folded coordinate advances at least one input by a unit stride.
+  All other input addresses must be invariant or unit stride as well."
+  [axis reads]
+  (let [strides (set (for [[_ at] (filter vector? reads)] (nest/access-stride axis at)))]
+    (and (strides :unit) (not (strides :other)))))
+
+(defn shared-bytes
+  "One cell per state component per lane in a cooperative fold."
+  [width carries]
+  (*' width (transduce (map (fn [c] (* (:width c) (ir/element-bytes (:dtype c))))) + carries)))
+
+(defn- grouped
+  "Use the same state algebra and cut independently on each mapped point."
+  [values permitted {:keys [group-width shared-local-memory]} [_ _ _ [kind {:keys [over]} reads] :as eq]]
+  (when (and (= 'reduce kind) (permitted :reassociate) (seq over)
+             (not (ir/checks-index? eq)) (contiguous? (first (peek over)) reads))
+    (let [plan (parallel-fold values permitted eq)]
+      (when (and (vector? plan)
+                 (or (not (and group-width shared-local-memory))
+                     (<= (shared-bytes group-width (:carries (first plan))) shared-local-memory)))
+        plan))))
+
 (defn units
-  "How many units a launch of this `:extent` has: a dimension, [:parts dimension t] for blocks, or [:grid d …] for a mapped domain, or [:strips width d …] with its last axis padded to a group."
+  "How many units a launch of this `:extent` has: a dimension, [:parts dimension t] for blocks, or [:grid d …] for a mapped domain, or [:strips width d …] with its last axis padded to a group.
+  [:segments axes over] yields the numbers of points and steps separately."
   [size extent]
   (if (vector? extent)
     (case (first extent)
+      :segments (let [[_ axes over] extent
+                      segments (reduce *' (map size axes))
+                      n (if (zero? segments) 0 (reduce *' (map size over)))]
+                  (when (>= segments ir/most-elements)
+                    (throw (ex-info "Reduction domain too large" {:reason :size :segments segments :n n})))
+                  {:segments segments :n n})
       :grid (reduce *' (map size (rest extent)))
       :strips (let [[_ width & dims] extent
                     n (size (last dims))
@@ -226,7 +260,7 @@
           leaf [(if (= 'map kind) :point :fold) id]
           expected (reduce (fn [body axis] [:for axis :up body]) leaf (reverse axes))]
       (when (or others (not (#{'map 'scan 'reduce} kind))
-                (not= tree [expected]) (seq (:locals launch)))
+                (not= tree [expected]))
         (throw (ex-info "No independent mapped prefix" {:declined :nest :equations (:equations launch)})))
       (assoc launch :kind :grid :extent (into [:grid] (map second axes))
              :grid {:axes axes :leaf leaf} :points [(mapv second over)]))))
@@ -235,7 +269,8 @@
   "The device schedule of a valid program, or a decline as data. `permitted` is a
   set of `permissions`. The options:
     :target  facts of the machine (`raster.compiler.target`), nil for none,
-    :grid?   admit only nests with an independent mapped prefix and use one work-item per point,
+    :grid?   require independent mapped points, allowing grouped folds when apart,
+    :tiles   reserve these grids for ordered tiling,
     :choice  what the loops of some equations are instead of the default (`nest/plan`),
     :loops   a function of the program and its groups (`nest/plan`), which gives the groups to use. `nest/verify!` refuses them
              if they compute something else.
@@ -248,11 +283,18 @@
   `:order` when it lacks the permission, `:carry-dependence` when its steps
   do not compose. `:fused` is the number of sums that took a product, and `:program` has them so."
   ([program permitted] (schedule program permitted nil))
-  ([program permitted {:keys [target choice loops grid?]}]
+  ([program permitted {:keys [target choice loops grid? tiles]}]
    (check-permissions permitted)
    (let [[tag {:keys [values] :as facts} body outputs :as program] (ir/validate! program)]
      (try
-       (let [own (into {} (for [[_ id :as eq] body :when (ir/line eq)] [id (launches values permitted eq)]))
+       (let [segments? (and grid? (not loops) (empty? (:destinations facts)))
+             own (into {} (for [[_ id :as eq] body
+                                :let [plan (if (ir/line eq)
+                                             (launches values permitted eq)
+                                             (when (and segments? (contains? (:apart choice) id)
+                                                        (not (contains? tiles id)))
+                                               (grouped values permitted target eq)))]
+                                :when plan] [id plan]))
              ;; A fold in groups keeps its steps: its states are combined by the sum that a fused step would hide.
              contracted (into {} (for [[_ id :as eq] (when (and (permitted :contract) (:fused? target)) body)
                                        :when (not-any? (comp #{:blocks} :kind) (own id))
@@ -264,10 +306,20 @@
                              [id (mapv #(cond-> % reason (assoc :reason reason)) (launches values permitted eq))]))
              groups (nest/plan program target choice)
              given (if loops (nest/verify! program (vec (loops program groups))) groups)
-             ;; A group whose equations all have one axis has a launch for each, unless a caller wrote its loops.
+             ;; A guarded reduction has two possible paths in one module.
+             ;; They share an extent. Binding the shape selects one path.
+             plans (fn [group [_ id]]
+                     (let [[{:keys [domain extent]} :as plan] (own id)]
+                       (if domain
+                         (let [ordered (grid-launch (nest program group))]
+                           ;; A private final (for example a presence flag) is
+                           ;; live within the fold but has no array to store.
+                           (conj (mapv #(assoc % :locals (:locals ordered)) plan)
+                                 (assoc ordered :extent extent)))
+                         plan)))
              each (into [] (mapcat (fn [{:keys [equations] :as group}]
-                                     (if (and (every? ir/line equations) (some #{group} groups))
-                                       (map (comp own second) equations)
+                                     (if (and (every? (comp own second) equations) (some #{group} groups))
+                                       (map (partial plans group) equations)
                                        [[(cond-> (nest program group) grid? grid-launch)]])))
                         given)
              shapes (into {} (comp cat (filter :source) (mapcat (fn [{{:keys [equations values]} :source}] (for [[_ _ ys] equations, y ys] [y (:shape (values y))])))) each)
@@ -303,7 +355,7 @@
   [{:keys [program launches]}]
   (when-not (seq (:destinations (second program)))
     (into {} (for [{:keys [grid equations] :as l} launches
-                   :when (and grid (nil? (:tile grid)))
+                   :when (and grid (nil? (:tile grid)) (= :grid (first (:extent l))))
                    :let [option (shared-ports l)] :when option]
                [(first equations) (:bytes-per-step option)]))))
 
@@ -322,7 +374,7 @@
    (let [[_ {:keys [destinations]} body] (ir/validate! program)
          choice {:apart (set (map second body))
                  :folds (into {} (for [[_ id _ [kind]] body :when (= 'reduce kind)] [id :points]))}
-         planned (schedule program permissions {:target target :choice choice :grid? true})
+         planned (schedule program permissions {:target target :choice choice :grid? true :tiles (when (map? tiles) tiles)})
          grids (into #{} (keep #(when (:grid %) (first (:equations %)))) (:launches planned))]
      (cond
        (:declined planned) planned
@@ -360,6 +412,21 @@
         block (* width chunk)]
     {:chunk chunk :block block :blocks (up n block)}))
 
+(defn partition-for
+  "Bind a launch to a shape. A short fold uses the original ordered grid.
+  A longer one uses blocks if the temporary columns are addressable.
+  The choice depends only on the reduction cut, never on independent width.
+  Return nil for the inactive path, including its temporary storage."
+  [kind units cut]
+  (if-not (map? units)
+    {:n units :segments 1}
+    (let [{:keys [n segments]} units
+          grouped? (and (< (:width cut) n ir/most-elements)
+                        (< (*' segments (:blocks (blocks n cut))) ir/most-elements))]
+      (if (= kind :grid)
+        (when-not grouped? {:n segments :segments 1})
+        (when grouped? units)))))
+
 ;; What the launches compute, as the emitted kernels do it.
 
 (defn- evaluate [algebra f dtype args] (ir/region f (vec (repeat (count args) dtype)) args algebra))
@@ -384,12 +451,13 @@
 (defn- run
   "The values with the results of one launch. `cut` is the `:width` and `:limit`."
   [values algebra cut size env
-   {:keys [kind extent order reads region step rows finals identities dtypes slots starts carries strided?]}]
+   {:keys [kind extent order reads region step rows finals identities dtypes slots starts carries strided? fetch]}]
   (let [n (size extent)
         {:keys [block] groups :blocks} (blocks n cut)
         types (mapv (partial ir/read-dtype values) reads)
         at (fn [p] (let [i (if (= :right order) (- n 1 p) p)]
-                     (mapv (fn [r] (cond (ir/element? r) (nth (env (first r)) i) (ir/rank-zero? r) (env (first r)) :else i)) reads)))
+                     (if fetch (fetch i)
+                         (mapv (fn [r] (cond (ir/element? r) (nth (env (first r)) i) (ir/rank-zero? r) (env (first r)) :else i)) reads))))
         compose (fn [a b] (per-carry carries (fn [c a b] (evaluate algebra (:compose c) (:dtype c) (into (vec a) b))) a b))
         applied (partial apply-carries carries (fn [c args] (evaluate algebra (:apply c) (:dtype c) args)))
         put (fn [env names columns] (into env (map vector names columns)))
@@ -453,6 +521,25 @@
                              [(mapv #(nth (env %) g) starts) []] (rounds g))))]
         (put env rows (columns rows (mapcat group (range groups))))))))
 
+(defn- run-segments
+  "The same block tree within each point. Keep the interpreter's partial
+  columns indexed by point until the matching combine reads them."
+  [values algebra cut env [_ _ _ [_ {:keys [axes over]}] :as eq]
+   {:keys [kind slots finals] :as launch}]
+  (let [points (ir/points axes)
+        steps (when (and (seq points) (= kind :blocks)) (vec (ir/points over)))
+        fetch (when steps (ir/operands-at values env eq))
+        n (if (seq points) (reduce *' (map second over)) 0)
+        results (mapv (fn [j point]
+                        (let [env (if fetch env (reduce #(assoc %1 %2 (nth (env %2) j)) env slots))]
+                          (run values algebra cut identity env
+                               (assoc launch :extent n :fetch (when fetch #(fetch (into point (steps %))))))))
+                      (range) points)]
+    (reduce (fn [env x]
+              (let [xs (mapv #(get % x) results)]
+                (assoc env x (if (= kind :blocks) xs (ir/tensor (:shape (values x)) xs)))))
+            env (if (= kind :blocks) slots finals))))
+
 (defn interpret
   "Run the schedule on interpreter arguments (`ir/interpret`): the same launches,
   blocks and order of composition as the kernels. `cut` has the group `:width`
@@ -465,8 +552,10 @@
         [_ {bound :values} equations] (if (seq sizes) (ir/bind-sizes program sizes) program)
         source (into {} (map (juxt second identity)) equations)
         env (reduce (fn [env {:keys [kind equations] :as launch}]
-                      (if (#{:nest :grid} kind)
-                        (reduce (fn [env id] (ir/execute algebra bound env (source id))) env equations)
-                        (run values algebra cut size env launch)))
+                      (cond
+                        (not (partition-for kind (units size (:extent launch)) cut)) env
+                        (:domain launch) (run-segments bound algebra cut env (source (:equation launch)) launch)
+                        (#{:nest :grid} kind) (reduce (fn [env id] (ir/execute algebra bound env (source id))) env equations)
+                        :else (run values algebra cut size env launch)))
                     (zipmap inputs args) launches)]
     (mapv env outputs)))
