@@ -252,6 +252,18 @@
   [o lease]
   (contains? (:leases @o) lease))
 
+(defn placement
+  "Snapshot the generation and capacity of each named open root. Nil if
+  any is unavailable. This grants no access. Pass the snapshot as :roots
+  in the expected placement of reserve! to detect reuse before admission."
+  [o ids]
+  (when (or (sequential? ids) (set? ids))
+    (let [memory (:memory @o)]
+      (reduce (fn [out id]
+                (let [{:keys [open? generation size]} (memory id)]
+                  (if open? (assoc out id [generation size]) (reduced nil))))
+              {} ids))))
+
 (defn fork! [o lease]
   (when (token? lease)
    (commit! o (fn [s] (when-let [[id span] (get-in s [:leases lease])]

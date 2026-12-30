@@ -743,3 +743,20 @@
   (let [{:keys [fail error]} (run-tests 'raster.runtime.owner-test)]
     (shutdown-agents)
     (System/exit (+ fail error))))
+
+(deftest placement-is-evidence-only-for-this-generation
+  (let [o (o/owner {:a 16 :b 8})
+        before (o/placement o [:a :b])
+        ws [[:a [0 12]]]
+        reserve #(o/reserve! o [] ws {:reads [] :writes ws :roots %})]
+    (is (= {:a [0 16] :b [0 8]} before))
+    (is (nil? (o/placement o 42)))
+    (is (o/close! o :a))
+    (is (nil? (o/placement o [:b :a])))
+    (is (o/reopen! o :a))
+    (is (nil? (reserve before)))
+    (is (nil? (reserve {:a [1 12]})))
+    (let [op (reserve (o/placement o [:a]))]
+      (is (some? op))
+      (o/signal! o op :reject)
+      (is (o/close! o :a)))))
