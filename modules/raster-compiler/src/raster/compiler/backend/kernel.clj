@@ -14,7 +14,7 @@
             [raster.compiler.ir.ordered :as ir]
             [raster.compiler.ir.scalar-op :as scalar-op]
             [raster.compiler.passes.launch :as launch]
-            [raster.compiler.passes.schedule :refer [per-carry]]))
+            [raster.compiler.passes.schedule :refer [per-carry apply-carries]]))
 
 (def functions
   "The text of the functions that give the numbers of the source on every target."
@@ -107,8 +107,7 @@
         k (count dtypes)
         per-slot (vec (mapcat #(repeat (:width %) (:dtype %)) carries))
         compose (fn [a b] (vec (per-carry carries (fn [c a b] (emit (:compose c) (repeat (:dtype c)) (into (vec a) b))) a b)))
-        applied (fn [xs a] (vec (per-carry (mapv #(assoc %1 :x %2) carries xs)
-                                           (fn [c a] (emit (:apply c) (repeat (:dtype c)) (into [(:x c)] a))) a)))
+        applied (partial apply-carries carries (fn [c args] (emit (:apply c) (repeat (:dtype c)) args)))
         cell (fn [j t] (str "w" j "[" t "]"))
         slot-ids (range (count slots))
         as (mapv #(str "a" %) slot-ids)

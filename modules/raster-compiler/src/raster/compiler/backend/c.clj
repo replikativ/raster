@@ -12,7 +12,7 @@
             [raster.compiler.backend.c-nest :as c-nest]
             [raster.compiler.backend.c-scalar :as scalar]
             [raster.compiler.passes.launch :as launch]
-            [raster.compiler.passes.schedule :refer [per-carry]]
+            [raster.compiler.passes.schedule :refer [per-carry apply-carries]]
             [raster.compiler.passes.workspace :as workspace]))
 
 (def library-functions
@@ -83,8 +83,7 @@
         k (count dtypes)
         per-slot (vec (mapcat #(repeat (:width %) (:dtype %)) carries))
         compose (fn [a b] (vec (per-carry carries (fn [c a b] (emit (:compose c) (repeat (:dtype c)) (into (vec a) b))) a b)))
-        applied (fn [xs a] (vec (per-carry (mapv #(assoc %1 :x %2) carries xs)
-                                           (fn [c a] (emit (:apply c) (repeat (:dtype c)) (into [(:x c)] a))) a)))
+        applied (partial apply-carries carries (fn [c args] (emit (:apply c) (repeat (:dtype c)) args)))
         slot-ids (range (count slots))
         ;; w holds the states of a round, y the results of a step on them.
         cells (fn [array t] (mapv #(str array % "[" t "]") slot-ids))

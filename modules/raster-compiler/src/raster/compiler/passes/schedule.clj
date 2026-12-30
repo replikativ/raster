@@ -13,12 +13,14 @@
   the permission `:reassociate` (`permissions`); `max` and a choice between values do not. Any
   other fold runs as it is written, on one work-item, and `:decisions` says why."
   (:require [raster.compiler.ir.ordered :as ir]
+            [raster.compiler.ir.rewrite :as rewrite]
             [raster.compiler.ir.scalar-op :as scalar-op]
             [raster.compiler.passes.fused :as fused]
             [raster.compiler.passes.nest :as nest]))
 
 ;; What a step does to one carry x, where everything else in it reads no carry:
 ;;   :step       (op x a)
+;;   :optional   present ? (op x a) : a, with present set to one at every step
 ;;   :masked     p ? (op x a) : x
 ;;   :reset      k ? x : v
 ;;   :segmented  k ? (op x v) : v
@@ -34,6 +36,9 @@
   (let [one (ir/literal dtype 1) zero (ir/literal dtype 0)]
     (case kind
       :step {:state [a] :compose (lambda '[a b] (list op 'a 'b)) :apply (lambda '[x a] (list op 'x 'a))}
+      :optional {:state [a] :compose (lambda '[a b] (list op 'a 'b))
+                 :apply (lambda '[x p a] (list 'select 'p (list op 'x 'a) 'a))}
+      :present {:state [one] :compose (lambda '[a b] 'b) :apply (lambda '[x a] 'a)}
       :masked {:state [flag a]
                :compose (lambda '[p a q b] (list 'select 'p one 'q)
                                 (list 'select 'p (list 'select 'q (list op 'a 'b) 'a) 'b))
@@ -77,6 +82,10 @@
                        flag! (fn [yes no] (bind dtype (list 'select flag yes no)))
                        kinds (mapv #(if (atom? %) :atom (:kind %)) [yes no])]
                    (cond
+                     ;; Check the companion output after all transitions are known.
+                     (and (= :same (:kind flag)) (= [:step :atom] kinds)
+                          (= (rewrite/exact (:a yes)) (rewrite/exact no)))
+                     (assoc yes :kind :optional :presence (:carry flag))
                      (or (map? flag) (some #{:dependent} [flag yes no])) :dependent
                      (= [:atom :atom] kinds) (bind dtype (list 'select flag yes no))
                      (and (every? map? [yes no]) (not= (:carry yes) (:carry no))) :dependent
@@ -129,10 +138,18 @@
         extent (ir/line eq) reads (mapv ir/at-i reads)
         k (count identities)
         {:keys [locals params] outs :results} (analyze values eq)
-        steps (subvec outs 0 k)
+        raw (subvec outs 0 k)
+        flags (set (keep :presence raw))
+        steps (mapv (fn [j s]
+                      (if (and (flags j) (= s (ir/literal (dtypes j) 1)))
+                        {:kind :present :carry j} s))
+                    (range k) raw)
         rows (subvec results k)
         lawful? (fn [law] (every? #(or (nil? (:op %)) (scalar-op/law (:op %) law)) steps))]
     (cond
+      (some (fn [{:keys [carry presence]}]
+              (and presence (or (not= :present (:kind (steps presence)))
+                                (not= (dtypes carry) (dtypes presence))))) steps) :carry-dependence
       (not-every? true? (map-indexed (fn [j s] (and (map? s) (= j (:carry s)) (not= :same (:kind s)))) steps))
       :carry-dependence
       (not (or (lawful? :exact) (permitted :reassociate))) :order
@@ -143,15 +160,16 @@
             starts (if scan? (mapv #(vector :start id %) (range k)) [])
             common {:equation id :extent extent :order order :reads [] :rows [] :dtypes dtypes
                     :slots slots :starts starts
-                    :carries (mapv (fn [{:keys [state compose apply]} dtype]
-                                     {:compose compose :apply apply :dtype dtype :width (count state)})
-                                   rules dtypes)}
+                    :carries (mapv (fn [{:keys [state compose apply]} dtype {:keys [presence]}]
+                                     (cond-> {:compose compose :apply apply :dtype dtype :width (count state)}
+                                       presence (assoc :presence presence)))
+                                   rules dtypes steps)}
             element #(list 'lambda params (list 'region locals (into (into [] (mapcat :state) rules) %)))]
         (cond-> [(assoc common :kind :blocks :reads reads :rows (if scan? [] rows)
                         :region (element (if scan? [] (subvec outs k)))
                         ;; Each work-item may reduce its own elements when no step
                         ;; depends on its place. Otherwise the group reduces round by round.
-                        :strided? (and (not scan?) (every? #{:step :masked} (map :kind steps)) (lawful? :commutative)))
+                        :strided? (and (not scan?) (every? #{:step :masked :optional :present} (map :kind steps)) (lawful? :commutative)))
                  (assoc common :kind :combine :identities identities :finals (subvec results 0 k))]
           scan? (conj (assoc common :kind :rows :reads reads :rows rows
                              :region (element []) :step f)))))))
@@ -354,6 +372,15 @@
       (recur more (map #(drop width %) states) (into out (apply f c (map #(take width %) states))))
       out)))
 
+(defn apply-carries
+  "Apply a composed state to the incoming tuple simultaneously. An optional
+  accumulator consults the incoming presence flag, including on a scan prefix."
+  [carries evaluate xs state]
+  (per-carry (mapv #(assoc %1 :x %2) carries xs)
+             (fn [{:keys [x presence] :as c} a]
+               (evaluate c (into (cond-> [x] presence (conj (nth xs presence))) a)))
+             state))
+
 (defn- run
   "The values with the results of one launch. `cut` is the `:width` and `:limit`."
   [values algebra cut size env
@@ -364,10 +391,7 @@
         at (fn [p] (let [i (if (= :right order) (- n 1 p) p)]
                      (mapv (fn [r] (cond (ir/element? r) (nth (env (first r)) i) (ir/rank-zero? r) (env (first r)) :else i)) reads)))
         compose (fn [a b] (per-carry carries (fn [c a b] (evaluate algebra (:compose c) (:dtype c) (into (vec a) b))) a b))
-        applied (fn [xs a]
-                  (let [xs (volatile! xs)]
-                    (per-carry carries (fn [c a] (let [x (first @xs)] (vswap! xs rest)
-                                                      (evaluate algebra (:apply c) (:dtype c) (into [x] a)))) a)))
+        applied (partial apply-carries carries (fn [c args] (evaluate algebra (:apply c) (:dtype c) args)))
         put (fn [env names columns] (into env (map vector names columns)))
         ordered #(if (= :right order) (vec (rseq (vec %))) (vec %))
         columns (fn [names rows] (map (fn [j] (ordered (map #(nth % j) rows))) (range (count names))))

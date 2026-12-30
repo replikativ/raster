@@ -428,11 +428,12 @@ read their own position.
 
 A `map` is one launch of independent work-items. A fold is parallel when its
 steps compose. The pass evaluates the region over names and finds, for each
-carry x, one of four forms, where p, k, a and v read no carry:
+carry x, one of these forms, where p, k, a and v read no carry:
 
 | Step | One or more steps together |
 |---|---|
 | `(op x a)` | `(op a b)` |
+| `seen ? (op x a) : a` with simultaneous `seen ← 1` | combine nonempty contributions, apply the incoming seed only if present |
 | `p ? (op x a) : x` | which steps took part, and their `a` combined |
 | `k ? x : v` | whether x is still there, and the last v |
 | `k ? (op x a) : v` | the same, with what was combined since the last v |
@@ -443,8 +444,14 @@ block in rounds of one element per work-item, so that a round reads
 neighbouring elements. When every step commutes, each work-item instead keeps
 the sum of its own elements and the group combines once. When a row reads a
 carry, a third launch computes all rows of the equation from the start of each
-block. Otherwise the first launch writes them. The same four forms serve sums, a masked sum,
+block. Otherwise the first launch writes them. The same forms serve sums, a masked sum,
 segmented scans and the fold that finds the position of the greatest element.
+
+For the optional seed rule the flag must be another carry of the same type,
+overwritten with one on every step. Both occurrences of the contribution must
+be the same atom, including the sign of a literal zero. Applying the state
+reads the old flag. Empty groups contribute nothing, and an empty reduction
+retains both initial values. The rule uses no AD-specific names.
 
 An operation that rounds gives other numbers when its steps are combined, so
 it needs the permission `:reassociate`. `min`, `max` and the choice between

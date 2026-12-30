@@ -212,3 +212,22 @@
   (doseq [term ['(- c u) '(* (+ c u) v) '(+ c c) '(select c c u) '(select (< c u) c u)
                 (list 'select 'u greatest '(+ c v))]]
     (is (= :carry-dependence (decision term) (decision term #{:reassociate})) (pr-str term))))
+
+(deftest optional-seed
+  (let [plan (fn [seed term flag permissions]
+               (schedule/schedule
+                (program [['e '[s p] 'reduce (fold :left [99.0 seed]) '[x] [] '[c seen u] [term flag]]] '[s p])
+                permissions))
+        plus '(select seen (+ c u) u)
+        grouped #(plan %1 %2 %3 #{:reassociate})
+        run (fn [s xs cut] (schedule/interpret s [xs xs [] 0.0 (vec (repeat (count xs) 0))] cut nil))]
+    (is (= :order (-> (plan 0.0 plus 1.0 #{}) :decisions first :reason)))
+    (doseq [cut cuts
+            :let [s (grouped 0.0 plus 1.0)]]
+      (is (= [:blocks :combine] (mapv :kind (:launches s))))
+      (is (= [99.0 0.0] (run s [] cut)))
+      (is (= Double/NEGATIVE_INFINITY (/ 1.0 (first (run s [-0.0] cut)))))
+      (is (= [45.0 1.0] (run s (mapv double (range 10)) cut)))
+      (is (= [144.0 1.0] (run (grouped 1.0 plus 1.0) (mapv double (range 10)) cut))))
+    (doseq [[term flag] [[plus 'u] [plus 0.0] ['(select seen (+ c -0.0) 0.0) 1.0]]]
+      (is (= :carry-dependence (-> (grouped 0.0 term flag) :decisions first :reason))))))
