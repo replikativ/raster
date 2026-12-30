@@ -90,7 +90,7 @@
      :calls (mapv (fn [i] [(state (inc i)) body (into params (state i))]) (range n))
      :outputs (state n)}))
 
-(deftest implicit-adjoint
+(defn adjoint-examples []
   ;; At an accepted finite fixed point, solve the transpose
   ;; system by contraction, then apply the parameter VJP. The state seen
   ;; by every application of Dg is the same z*, never a solver iterate.
@@ -114,17 +114,20 @@
                       :outputs '[dt]})
         seed [1.0 2.0]
         fixed [2.0 0.8]]
-    (doseq [[g z theta expected] [[diagonal fixed [0.5 -0.25] (mapv * seed fixed fixed)]
-                                  [coupled [2.0 2.0] [1.0 2.0] [1.0 2.5]]]
-            :let [programs {:pull (reverse/vjp g) :add add}
-                  artifacts (update-vals programs artifact)
-                  run #(scope/plan artifacts (tree %))
-                  plan (run 64)
-                  [grad] (interpret plan programs [z theta seed [0.0 0.0]])]]
-      (is (= [z] (ir/interpret g [z theta])))
-      (is (= (:capacities (run 8)) (:capacities plan)))
-      (is (= 2 (count grad)))
-      (is (every? #(< (abs %) 1e-14) (map - grad expected))))))
+    (for [[g z theta expected] [[diagonal fixed [0.5 -0.25] (mapv * seed fixed fixed)]
+                               [coupled [2.0 2.0] [1.0 2.0] [1.0 2.5]]]]
+      {:update g :programs {:pull (reverse/vjp g) :add add} :tree tree
+       :args [z theta seed [0.0 0.0]] :expected expected})))
+
+(deftest implicit-adjoint
+  (doseq [{:keys [update programs tree args expected]} (adjoint-examples)
+          :let [artifacts (update-vals programs artifact)
+                plan (scope/plan artifacts (tree 64))
+                [grad] (interpret plan programs args)]]
+    (is (= [(first args)] (ir/interpret update (subvec args 0 2))))
+    (is (= (:capacities (scope/plan artifacts (tree 8))) (:capacities plan)))
+    (is (= 2 (count grad)))
+    (is (every? #(< (abs %) 1e-14) (map - grad expected)))))
 
 (def adapter
   ;; W + A B, with frozen 2x2 W and rank one factors.

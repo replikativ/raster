@@ -15,11 +15,11 @@
   (let [[schedule module sizes cut] args
         [_ {:keys [inputs values destinations]} _ outputs] (ir/bind-sizes (:program schedule) sizes)]
     (check! (nil? destinations) :destination destinations)
-    (let [{:keys [fresh capacities target]} (execution/plan schedule module sizes cut)]
+    (let [{:keys [fresh capacities target] :as batch} (execution/plan schedule module sizes cut)]
       {:inputs inputs :outputs outputs :target target
        :types (update-vals (select-keys values (concat inputs outputs))
                            #(select-keys % [:dtype :shape]))
-       :fresh fresh :bytes capacities})))
+       :fresh fresh :bytes capacities :batch batch})))
 
 (defn- bind [env names ids]
   (check! (and (vector? names) (= (count names) (count ids))) :arity names)
@@ -75,24 +75,23 @@
     (check! (and (keyword? target)
                  (= 1 (count (set (map :target (vals interfaces)))))) :target (keys artifacts))
     (check! (every? types inputs) :untyped inputs)
-    (assoc state :target target :inputs inputs :outputs outputs
-           :external (select-keys (:bytes state) (concat inputs outputs)))))
+    [(assoc state :target target :inputs inputs :outputs outputs
+            :external (select-keys (:bytes state) (concat inputs outputs)))
+     (update-vals interfaces :batch)]))
 
 (defn- private-values [{:keys [outputs calls]}]
   ;; Each caller-visible array has an independent root. A repeated result
   ;; or a returned input keeps the original identity, even across scopes.
   (into [] (comp (mapcat :fresh) (remove (set outputs))) calls))
 
-(defn- placement [{:keys [calls bytes] :as demand}]
+(defn- placement [{:keys [calls bytes] :as demand} last-use]
   ;; Give simultaneous definitions consecutive positions. Keep every
   ;; operand and result through the final position of the same call.
   (let [ids (private-values demand)
         positions (zipmap ids (range))
-        ends (reduce (fn [ends {:keys [args fresh]}]
-                       (let [at (apply max (keep positions fresh))]
-                         (reduce #(assoc %1 %2 at) ends (concat args fresh))))
-                     {} calls)
-        intervals (mapv (fn [id] [(positions id) (ends id) (max 1 (bytes id))]) ids)
+        ;; Every batch has a private workspace, including empty batches.
+        ends (mapv #(apply max (keep positions (:fresh %))) calls)
+        intervals (mapv (fn [id] [(positions id) (ends (last-use id)) (max 1 (bytes id))]) ids)
         {:keys [slots buffers]} (storage/allocate intervals true)]
     {:slots (zipmap ids (map slots (range (count ids))))
      :capacities (mapv second buffers)}))
@@ -117,22 +116,39 @@
     (check! (= (count capacities) (count (set (vals slots)))) :unused-slot capacities)
     layout))
 
+(defn prepare
+  "Build the layout and the exact local execution batches that determined
+  it together. After each batch drains, retire its workspace and every
+  private result with no remaining consumer. Inputs stay borrowed."
+  [artifacts scope]
+  (let [[d batches] (demand artifacts scope)
+        calls (:calls d)
+        last-use (reduce-kv (fn [m i {:keys [args results fresh]}]
+                              (reduce #(assoc %1 %2 i) m (concat args results [(first fresh)])))
+                            {} calls)
+        layout (merge d (replay! d (placement d last-use)))
+        ;; The local batch retires its own workspace after copying scalars.
+        kept (set (concat (:inputs d) (:outputs d) (map (comp first :fresh) calls)))
+        retire (reduce-kv (fn [v id i]
+                            (if (kept id)
+                              v (update v i conj id)))
+                          (vec (repeat (count calls) [])) last-use)]
+    {:layout layout :batches batches :retire retire}))
+
 (defn plan
   "Artifacts map keywords to [schedule module sizes cut]. A scope has
   :inputs, :calls of [results keyword-or-scope arguments] and :outputs.
   Return required logical byte capacities. Reserve distinct roots for
   :external, one per private slot in :capacities. Round per provider."
   [artifacts scope]
-  (let [d (demand artifacts scope)
-        layout (replay! d (placement d))]
-    (merge d layout)))
+  (:layout (prepare artifacts scope)))
 
 (defn verify!
   "Reconstruct all ports and uses from the original trusted compilation.
   A different safe slot assignment is legal."
   [candidate artifacts scope]
   (check! (and (map? candidate) (not (sorted? candidate)) (map? (:slots candidate))) :layout nil)
-  (let [d (demand artifacts scope)
+  (let [[d] (demand artifacts scope)
         layout {:slots (into {} (:slots candidate)) :capacities (:capacities candidate)}]
     (check! (= d (dissoc candidate :slots :capacities)) :stale nil)
     (merge d (replay! d layout))))
