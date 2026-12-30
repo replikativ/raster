@@ -1,5 +1,6 @@
 (ns raster.gpu.device-scope-test
   (:require [clojure.test :refer [deftest is]]
+            [raster.compiler.ir.axes-test :as axes]
             [raster.compiler.ir.ordered :as ir]
             [raster.compiler.passes.reverse :as reverse]
             [raster.compiler.passes.reverse-test :as recurrence]
@@ -211,3 +212,143 @@
         (is (some? (:op (error #(run x 0.25)))))
         (is (d/release! x))
         (is (= 256 (in-use gpu)))))))
+
+(defn- recording-provider []
+  (let [{:keys [fail events] :as ctx} (instrumented)
+        serial (atom 0)
+        step (fn [k & xs]
+               (swap! events conj (into [k] xs))
+               (when (and @fail (@fail k)) (throw (ex-info "Injected" {:step k}))))]
+    (update ctx :provider assoc
+            :launch-joined (fn [_ batch] (step :joined batch))
+            :record (fn [_ batch] (step :record batch) (swap! serial inc))
+            :replay #(step :replay %)
+            :destroy-recording #(step :destroy %))))
+
+(defn- launches [events]
+  (filterv #{:joined :launch :wait :record :replay :destroy} (map first @events)))
+
+(def scale-program
+  (axes/program
+   [] '[x t] '{x [2] t [] y [2]}
+   '[[e [y] (map {:axes [[i 2]]} [[x [i]] [t []]]
+                 (lambda [a b] (region [] [(raster.numeric/* a b)])))]] '[y]))
+
+(def scale-tree '{:inputs [x t] :calls [[[a] :scale [x t]] [[b] :scale [a t]]] :outputs [a b]})
+
+(deftest replay-key-and-capabilities
+  (let [{:keys [provider events]} (recording-provider)]
+    (with-open [gpu (d/open provider cut)]
+      (let [run (d/load-scope gpu {:scale scale-program} scale-tree opts)
+            a (d/put gpu (double-array 2)) b (d/put gpu (double-array 2))
+            call (fn [x t] (reset! events []) (release-all (run x t)) (launches events))]
+        (is (= [:joined :wait] (call a 0.0)))
+        (is (= [:record :replay :wait] (call a 0.0)))
+        (is (= [:replay :wait] (call a 0.0)))
+        (is (= [:destroy :joined :wait] (call a -0.0)))
+        (is (= [:record :replay :wait] (call a -0.0)))
+        (is (= [:destroy :joined :wait] (call b -0.0)))
+        (is (= [:record :replay :wait] (call b -0.0)))
+        (is (d/release! b))
+        (reset! events [])
+        (is (= :released (:reason (error #(run b -0.0)))))
+        (is (empty? @events))
+        (release-all [a]))))
+  (let [{:keys [provider events]} (recording-provider)]
+    (with-open [gpu (d/open (assoc provider :graph-supported? (constantly false)) cut)]
+      (let [load #(d/load-scope gpu {:double (fixture/twice 4)} (chain 2) (assoc opts :submission-mode %))
+            f (load :auto) a (d/put gpu (double-array 4))]
+        (is (= :submission (:declined (load :graph))))
+        (dotimes [_ 3] (release-all (f a)))
+        (is (= [:joined :wait :joined :wait :joined :wait] (launches events)))
+        (release-all [a])))))
+
+(deftest recording-failure-boundaries
+  (doseq [step [:record :replay :wait]]
+    (let [{:keys [provider events fail]} (recording-provider)]
+      (with-open [gpu (d/open provider cut)]
+        (let [run (d/load-scope gpu {:double (fixture/twice 8)} (chain 3) (assoc opts :submission-mode :graph))
+              x (d/put gpu (double-array 8))]
+          (reset! fail #{step})
+          (let [e (error #(run x))]
+            (if (= step :record)
+              (do (is (= :record (:step e)))
+                  (is (= [:record] (launches events)))
+                  (is (= 256 (in-use gpu))))
+              (do (is (some? (:op e)))
+                  (is (= (if (= step :replay) [:record :replay] [:record :replay :wait]) (launches events)))
+                  (is (= (+ 256 (:extra-bytes (meta run))) (in-use gpu))))))
+          (reset! fail nil)
+          (release-all (run x))
+          (is (= 2 (count (filter #{:record} (launches events)))))
+          (release-all [x])
+          (reset! events [])))
+      (is (= (if (= step :record) [:wait :destroy] [:wait :destroy :destroy]) (launches events)))
+      (is (< (.indexOf (mapv first @events) :destroy) (.indexOf (mapv first @events) :free))))))
+
+(deftest scalar-boundary
+  (let [{:keys [provider events]} (recording-provider)]
+    (with-open [gpu (d/open provider cut)]
+      (let [p (recurrence/recurrence 4 :left)
+            tree '{:inputs [x c] :calls [[[a b v d] :f [x c x]] [[h i j k] :f [v b x]]] :outputs [j]}
+            load #(d/load-scope gpu {:f p} tree (assoc opts :submission-mode %))]
+        (is (= :scalar-boundary (:declined (load :graph))))
+        (is (= :scalar-boundary (:declined (load :joined))))
+        (is (empty? @events))
+        (is (= :ordered (:submission-mode (meta (load :auto)))))))))
+
+(deftest native-replay
+  (when-let [provider (try (cuda/open) (catch clojure.lang.ExceptionInfo _ nil))]
+    (let [calls (atom [])
+          counted (reduce (fn [p op] (assoc p op (fn [& args] (swap! calls conj op) (apply (provider op) args))))
+                          provider [:record :replay :wait :launch :launch-joined :upload :download])]
+      (with-open [gpu (d/open counted cut)]
+        (when ((:graph-supported? provider))
+          (let [{:keys [programs tree args expected]} (second (fixture/adjoint-examples))
+                inputs (mapv #(d/put gpu (double-array %)) args)]
+            (doseq [mode [:ordered :joined :graph]
+                    :let [f (d/load-scope gpu programs (tree 8) (assoc opts :submission-mode mode))]
+                    i (range 2)]
+              (reset! calls [])
+              (let [out (apply f inputs)]
+                (is (= (case mode
+                         :ordered (vec (mapcat identity (repeat 17 [:launch :wait])))
+                         :joined [:launch-joined :wait]
+                         :graph (if (zero? i) [:record :replay :wait] [:replay :wait])) @calls))
+                (is (= [expected] (fetch out)))
+                (release-all out)))
+            (release-all inputs))
+          (let [f (d/load-scope gpu {:scale scale-program} scale-tree (assoc opts :submission-mode :graph))]
+            (doseq [t [2.0 2.0 -0.0 3.0] :let [x (d/put gpu (double-array [1.0 -2.0])) [a b] (f x t)]]
+              (is (= (mapv #(Double/doubleToRawLongBits (* % t)) [1.0 -2.0])
+                     (mapv #(Double/doubleToRawLongBits %) (d/fetch a))))
+              (is (= [(* t t) (* -2.0 t t)] (vec (d/fetch b))))
+              (release-all [a b x]))))))))
+
+(deftest evict-before-physical-free
+  (let [{:keys [provider events fail]} (recording-provider)]
+    (with-open [gpu (d/open provider cut)]
+      (let [run (d/load-scope gpu {:double (fixture/twice 8)} (chain 3) (assoc opts :submission-mode :graph))
+            x (d/put gpu (double-array 8))
+            attempts (atom 0)]
+        (release-all (run x))
+        (reset! events [])
+        (reset! fail #(and (= :allocate %) (= 1 (swap! attempts inc))))
+        ;; A larger request must evict cached free buffers and retry.
+        (let [a (d/put gpu (double-array 256))
+              actions (mapv first @events)]
+          (is (< -1 (.indexOf actions :destroy) (.indexOf actions :free)))
+          (release-all (run x))
+          (is (= [:destroy :record :replay :wait] (launches events)))
+          (release-all [x a]))))))
+
+(deftest failed-drain-keeps-executable
+  (let [{:keys [provider events fail]} (recording-provider)
+        gpu (d/open provider cut)
+        run (d/load-scope gpu {:double (fixture/twice 8)} (chain 3) (assoc opts :submission-mode :graph))
+        x (d/put gpu (double-array 8))]
+    (reset! fail #{:wait})
+    (is (:op (error #(run x))))
+    (reset! events [])
+    (is (= :wait (:step (error #(.close gpu)))))
+    (is (= [[:wait] [:close]] @events))))

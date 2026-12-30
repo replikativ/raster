@@ -168,7 +168,7 @@ driver allocations and host state are outside this limit. The budget
 alone cannot guarantee available device memory.
 
 **Execution.** Validate all actual inputs first. Take the private slots
-and fresh exported roots once per invocation under the device lock. Each
+and fresh exported roots once per invocation under the device lock. In ordered mode each
 call binds its own checked batch to these roots using the same reservation,
 launch, completion and publication path as a standalone program.
 A private lease ends after its last consumer drains. A root stays out
@@ -190,16 +190,88 @@ host transfers inside the solve. The diagonal contraction still had
 a gradient error of 0.015625 after eight steps. At 64 steps both
 examples agreed with their analytic gradients to within 1e-14.
 
-**Next boundary.** This executor serializes batches. The 64-step test
-used 129 provider submissions and 129 waits. Array residency alone
-does not remove that cost. A scalar crossing a call boundary still
-requires a host copy when produced on device. A future joined batch
-must preserve scalar dependencies, construct hazards over the final
-physical slot ranges including workspace, and join all terminal commands
-before publication. Only a proven completion edge permits reuse on
-independent queues. Transfers between devices require distinct evidence
-for source retirement and destination visibility. Cross-call donation
-and concurrent streams remain outside this contract.
+**Submission.** The default `:submission-mode :auto` chooses a joined
+batch for at least two active launches when the provider supports it.
+Use `:ordered` to drain each call for reference, `:joined` to force a
+single stream batch, or `:graph` to require native recording. An explicit
+request declines when its preconditions fail. The default retains the
+ordered path for calls that consume or export a computed scalar. Scalar
+inputs supplied by the caller work in all modes. An unused scalar
+result needs no host copy. A zero-launch scope stays ordered.
+
+### Joining and recording
+
+[`execution/join`](../../modules/raster-compiler/src/raster/compiler/passes/execution.clj)
+relocates each checked command's arguments and views to final roots,
+preserving its module key and offsets. It runs the same hazard pass used
+for local batches over the entire sequence. A read waits for overlapping
+writers. A write waits for overlapping readers and writers. Only a
+covering write can remove an earlier access from the history. Independent
+terminal nodes all belong to the completion obligation. The
+[compiler test](../../modules/raster-compiler/test/raster/compiler/passes/scope_test.clj)
+reconstructs every pair of conflicting byte ranges from local views
+and checks reachability, including shared workspace and slot reuse.
+
+A joined invocation reserves every array input for reading and each
+private slot and fresh output once for writing. Slots stay private for
+the whole batch. The owner checks current placement, capacities, leases
+and generations on each invocation. The stream implementation serializes
+a topological order. CUDA records the actual predecessor arrays with
+[cuGraphAddKernelNode](https://docs.nvidia.com/cuda/cuda-driver-api/cuda_driver_api/group__CUDA__GRAPH.html).
+The driver copies argument values at node addition. One stream wait
+after the graph launch covers every sink. Publication requires this
+completion. A failed preparation rejects the reservation. An ambiguous
+submission or wait retains both the reservation and any executable for
+teardown, without retry.
+
+**Cache.** A loaded scope has one private recording entry on its device.
+Automatic mode uses a joined stream on first use. On the next consecutive
+matching binding, it records if the provider supports the entire graph
+lifecycle. Subsequent matches replay. The signature covers physical
+allocation identities and scalar argument bits, including signed zeros.
+It is local to the compiled modules, context, commands and layout.
+A pool root can reopen with a different generation at the same address.
+A recorded command stores only the address. A fresh reservation always
+authorizes the new generation and versions. Before a physical free, the
+device discards idle recordings. A changed signature replaces the old
+entry. Recording on the second hit is a heuristic. Short runs and changing
+bindings may be cheaper with `:joined`.
+
+**Measurement.** The [probe](scope_probe.clj) runs the two-element
+diagonal fixed-point adjoint for 64 iterations with 129 kernel launches
+on an RTX 3080 Ti. It times admission through completion and release,
+excluding compilation, input upload and verification. The JDK 25 REPL was warm.
+Each mode had 75 timed calls in five rotating rounds after warmup.
+All modes returned the analytic answer. The same 1,536 extra pool bytes
+sufficed. The joined stream still issues individual kernel launches.
+
+| Mode | Host waits | Median ms | P10–P90 ms |
+|---|---:|---:|---:|
+| Ordered calls | 129 | 28.567 | 23.658–32.090 |
+| Joined stream | 1 | 3.273 | 2.771–4.019 |
+| Native graph | 1 | 0.589 | 0.425–0.950 |
+| Automatic | 1 | 0.657 | 0.404–2.285 |
+
+The first invocation with forced recording took 13.27 ms. Automatic mode
+took 4.59 ms on its first call and 8.26 ms on its recording call.
+These are single observations. A separate JDK 27 process using the
+command below gave medians of 38.932, 4.246, 0.951 and 0.898 ms in
+the same order while device tests ran concurrently. This tiny workload
+emphasizes host and launch overhead. Large compute-bound workloads need
+separate measurements.
+
+```sh
+clojure -Srepro -J--enable-native-access=ALL-UNNAMED -J--add-modules=jdk.incubator.vector -J-Xss8m \
+  -Sdeps '{:paths ["src" "modules/raster-core/src" "modules/raster-compiler/src" "modules/raster-compiler/test"]}' \
+  -M design/v0.3/scope_probe.clj
+```
+
+**Next boundary.** Scalar-producing calls that feed host arguments
+currently keep the whole scope ordered. Partitioning around these
+dependencies requires carrying leases across groups and checking any
+input overwritten later in the group. Independent queues require
+completion evidence before reuse. Cross-device transfers require
+distinct evidence for source retirement and destination visibility.
 
 ## Resident trajectory checkpoints
 

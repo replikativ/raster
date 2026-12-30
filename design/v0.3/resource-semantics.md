@@ -340,7 +340,9 @@ two Adam steps differentiated against central differences, corrupted
 layouts, and admission by the runtime interval owner. These tests use
 the ordered interpreter at call boundaries. The [resident device runner](execution.md#resident-ordered-scopes)
 also uses these slots for ordered calls, including delayed pullbacks
-and both implicit adjoint examples. Asynchronous interleavings and
+and both implicit adjoint examples. The [joined path](execution.md#joining-and-recording)
+uses the same assignment with one exclusive reservation per slot for the
+whole batch and dependency edges inside it. Multi-queue execution and
 cross-call donation remain integration work.
 
 ### Reproduction

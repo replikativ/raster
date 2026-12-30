@@ -771,5 +771,6 @@ One address space can share private slots across lexical scopes after
 their last consumers. The local command plan still owns intra-call
 workspace placement. The [resident scope runner](execution.md#resident-ordered-scopes)
 binds these slots under the interval owner, with an explicit limit on
-additional pool capacity. It drains each local batch before reuse.
-Joining batches without host waits requires a new completion argument.
+additional pool capacity. [Joined execution](execution.md#joining-and-recording)
+recomputes dependencies over physical slot ranges and reserves all roots
+until one final drain. Computed scalar boundaries retain ordered execution.

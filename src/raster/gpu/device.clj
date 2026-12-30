@@ -59,15 +59,17 @@
 (defn- close-device! [provider state]
   (locking state
     (when-not (:closed @state)
-      (let [{:keys [addresses modules pending-host]} @state
+      (let [{:keys [addresses modules pending-host recordings pending-graphs]} @state
             failure (volatile! nil)
             attempt (partial attempt! failure)]
         ;; Nothing is tried twice: a free that failed may have happened.
-        (swap! state assoc :closed true :addresses {} :free {} :modules [] :pending-host [])
+        (swap! state assoc :closed true :addresses {} :free {} :modules [] :pending-host [] :recordings {} :pending-graphs [])
         (attempt (:wait provider))
         ;; While something may still run, only the end of the context ends the
         ;; use of its buffers and its code.
         (when-not @failure
+          (doseq [graph (concat pending-graphs (keep :graph (vals recordings)))]
+            (attempt #((:destroy-recording provider) graph)))
           (doseq [^Arena arena pending-host] (attempt #(.close arena)))
           (doseq [[_ [address]] addresses] (attempt #((:free provider) address)))
           (doseq [m modules] (attempt #((:unload provider) m))))
@@ -159,6 +161,11 @@
 
 (defn- release-free! [^Device device]
   (let [state (.-state device)]
+    ;; An idle executable can reference a pool address. Forget it
+    ;; before any physical allocation goes back to the provider.
+    (doseq [[key {:keys [graph]}] (:recordings @state)]
+      (swap! state update :recordings dissoc key)
+      (when graph ((:destroy-recording (.-provider device)) graph)))
     (doseq [root (mapcat val (:free @state)) :let [[address size] (get-in @state [:addresses root])]]
       ;; It leaves the pool first: a free that failed may have happened.
       (swap! state #(-> % (update :addresses dissoc root) (update-in [:free size] (partial filterv (complement #{root})))))
@@ -303,11 +310,39 @@
                  args)])
         commands))
 
+(defn- scalar-bits [x]
+  (cond (instance? Float x) (Float/floatToRawIntBits x)
+        (instance? Double x) (Double/doubleToRawLongBits x)
+        :else x))
+
+(defn- prepare-joined!
+  "A recording stores argument bits, never admission. Root IDs fix
+  addresses until physical free. The owner checks the current generation
+  of every root on every invocation, including cache hits."
+  [^Device device {:keys [key mode]} loaded roots given bind]
+  (let [state (.-state device)
+        {:keys [launch-joined record replay destroy-recording]} (.-provider device)
+        stream (fn [] (let [batch (bind)] #(launch-joined loaded batch)))]
+    (if (= :joined mode)
+      (stream)
+      (let [signature [roots (into {} (for [[id x] given :when (number? x)] [id (scalar-bits x)]))]
+            old (get-in @state [:recordings key])
+            hit? (= signature (:signature old))]
+        (when (and old (not hit?))
+          (swap! state update :recordings dissoc key)
+          (when-let [g (:graph old)] (destroy-recording g)))
+        (if (and (= :auto mode) (not hit?))
+          (do (swap! state assoc-in [:recordings key] {:signature signature})
+              (stream))
+          (let [graph (or (when hit? (:graph old)) (record loaded (bind)))]
+            (swap! state assoc-in [:recordings key] {:signature signature :graph graph})
+            #(replay graph)))))))
+
 (defn- execute!
   "Rebind the plan to this call's allocations. Reads can alias each other.
   Every update consumes its own input. Private workspace is one exclusive
   reservation for the whole batch, including waits and all terminal work."
-  [^Device device loaded {:keys [commands fresh updates reads capacities]} roots arrays given]
+  [^Device device loaded {:keys [commands fresh updates reads capacities submission]} roots arrays given]
   (let [memory (.-memory device)
         {:keys [launch wait]} (.-provider device)
         placement (owner/placement memory (vals roots))
@@ -321,14 +356,23 @@
         lease #(.-lease ^DeviceArray (arrays %))
         writes (into (mapv span fresh) (map #(hash-map :update (lease %))) updates)
         expected {:roots placement :reads (mapv span reads) :writes (mapv span (into fresh updates))}]
-    (or (owner/invoke! memory (mapv lease reads) writes
-                       #(bind-commands commands pointers given)
-                       #(launch loaded %)
-                       ;; The synchronous provider drains the entire ordered
-                       ;; batch, including every independent terminal command.
-                       (fn [_] (wait) :success)
-                       expected)
-        (refuse! :in-use {}))))
+    (let [bind #(bind-commands commands pointers given)
+          prepare (if submission
+                    #(prepare-joined! device submission loaded roots given bind)
+                    #(let [batch (bind)] (fn [] (launch loaded batch))))]
+      (try
+        (or (owner/invoke! memory (mapv lease reads) writes prepare (fn [submit] (submit))
+                           (fn [_] (wait) :success) expected)
+            (refuse! :in-use {}))
+        (catch Throwable e
+          ;; Once submission was attempted, only a confirmed drain can
+          ;; retire the executable. Do not replay or evict it on a miss.
+          (when-let [key (:key submission)]
+            (let [state (.-state device)]
+              (when-let [g (get-in @state [:recordings key :graph])]
+                (swap! state #(-> % (update :recordings dissoc key)
+                                  (update :pending-graphs (fnil conj []) g))))))
+          (throw e))))))
 
 (defn- check-grid! [^Device device plan]
   (when-let [limit (first (:max-grid-dimensions (:facts (.-provider device))))]
@@ -404,7 +448,7 @@
   (let [taken (volatile! [])
         take! (fn [bytes] (let [root (take-root! device bytes)] (vswap! taken conj root) root))]
     (try (f take!)
-         (finally (run! (partial give-root! device) @taken)))))
+         (finally (run! (partial give-root! device) (rseq @taken))))))
 
 (defn- call [^Device device {:keys [program loaded array-inputs dimensions] :as p} args]
   (let [[_ {:keys [inputs destinations] facts :values} _ outputs] program
@@ -538,16 +582,64 @@
               (run! drop! (vals @live))
               (throw e))))))))
 
+(defn- run-joined!
+  [^Device device {:keys [inputs outputs types] :as layout}
+   {:keys [reads fresh exports capacities] :as graph} loaded args]
+  (let [given (scope-arguments device layout args)
+        arrays (select-keys given reads)
+        memory (.-memory device)]
+    (with-roots device
+      (fn [take!]
+        ;; Allocate exports first. After release, a LIFO pool can supply
+        ;; the exact same addresses for the next invocation.
+        (let [roots (into (update-vals arrays #(.-root ^DeviceArray %))
+                          (map (fn [id] [id (take! (capacities id))])) (rseq fresh))
+              leases (execute! device loaded graph roots arrays given)
+              returned (zipmap fresh leases)]
+          (try
+            (let [produced (into {} (for [id exports :let [dtype (:dtype (types id))]]
+                                      [id (DeviceArray. device (roots id) dtype
+                                                        (quot (capacities id) (bytes-of dtype)) (returned id))]))]
+              (export! device given produced outputs))
+            (catch Throwable e
+              (run! (partial owner/release! memory) (map returned exports))
+              (throw e))
+            (finally
+              (run! (partial owner/release! memory) (take (- (count fresh) (count exports)) leases)))))))))
+
+(defn- submission [provider prepared mode]
+  (let [stream? (some? (:launch-joined provider))
+        graph? (and (#{:auto :graph} mode)
+                    (every? provider [:record :replay :destroy-recording])
+                    (if-let [supported? (:graph-supported? provider)] (supported?) true))
+        auto? (= mode :auto)]
+    (cond
+      (= mode :ordered) nil
+      (and auto? (not stream?)) nil
+      (or (and (= mode :graph) (not graph?)) (and (= mode :joined) (not stream?)))
+      {:declined :submission :mode mode}
+      :else
+      (let [plan (execution/join prepared)]
+        (cond
+          (and auto? (or (:declined plan) (< (count (:commands plan)) 2))) nil
+          (:declined plan) plan
+          (empty? (:commands plan)) {:declined :empty-graph}
+          :else (assoc plan :submission {:mode (if (and auto? (not graph?)) :joined mode)
+                                         :key (Object.)}))))))
+
 (defn load-scope
   "Compile concrete immutable programs and an ordered scope for this device.
   Takes the options of lower and an optional :max-extra-bytes for additional
   in-use pool capacity, excluding the caller's arrays. Declines before
   provider compilation when over budget. The function takes resident arrays
-  and numbers in input order and always returns a vector. Release every
+  and numbers in input order and always returns a vector. :submission-mode
+  defaults to :auto. :ordered drains each call, :joined uses one stream
+  batch and :graph requires native replay. Release every
   returned array occurrence independently. Metadata describes the layout
   and the extra bytes reserved per invocation."
-  [^Device device programs tree {:keys [max-extra-bytes] :as options}]
-  (when-not (and (map? programs) (every? keyword? (keys programs))
+  [^Device device programs tree {:keys [max-extra-bytes submission-mode] :or {submission-mode :auto} :as options}]
+  (when-not (and (#{:auto :ordered :joined :graph} submission-mode)
+                 (map? programs) (every? keyword? (keys programs))
                  (or (nil? max-extra-bytes) (nat-int? max-extra-bytes)))
     (refuse! :scope {}))
   (let [plans (update-vals programs #(if (ir/concrete? %) (lower device % options)
@@ -558,14 +650,21 @@
               {:keys [capacities external inputs]} layout
               extra (reduce + 0 (map capacity (concat capacities (vals (apply dissoc external inputs)))))
               used (select-keys plans (map :callee (:calls layout)))
-              bodies (update-vals used :program)]
+              bodies (update-vals used :program)
+              graph (submission (.-provider device) prepared submission-mode)]
           (doseq [id (keys used)] (check-grid! device (batches id)))
-          (if (and max-extra-bytes (> extra max-extra-bytes))
-            {:declined :live-budget :required extra}
+          (cond
+            (and max-extra-bytes (> extra max-extra-bytes)) {:declined :live-budget :required extra}
+            (:declined graph) graph
+            :else
             (operation device
               (fn []
                 (let [{:keys [loaded] :as result} (install! device used)]
                   (if (:declined result)
                     result
-                    (with-meta (fn [& args] (operation device #(run-scope! device prepared bodies loaded args)))
-                      {:layout layout :extra-bytes extra}))))))))))
+                    (let [run (if graph
+                                #(run-joined! device layout graph loaded %)
+                                #(run-scope! device prepared bodies loaded %))]
+                      (with-meta (fn [& args] (operation device #(run args)))
+                        {:layout layout :extra-bytes extra :graph (dissoc graph :submission)
+                         :submission-mode (get-in graph [:submission :mode] :ordered)})))))))))))
