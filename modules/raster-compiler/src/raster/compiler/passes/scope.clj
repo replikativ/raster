@@ -77,7 +77,7 @@
     (check! (every? types inputs) :untyped inputs)
     [(assoc state :target target :inputs inputs :outputs outputs
             :external (select-keys (:bytes state) (concat inputs outputs)))
-     (update-vals interfaces :batch)]))
+     (update-vals interfaces :batch) (update-vals interfaces :inputs)]))
 
 (defn- private-values [{:keys [outputs calls]}]
   ;; Each caller-visible array has an independent root. A repeated result
@@ -121,7 +121,7 @@
   it together. After each batch drains, retire its workspace and every
   private result with no remaining consumer. Inputs stay borrowed."
   [artifacts scope]
-  (let [[d batches] (demand artifacts scope)
+  (let [[d batches ports] (demand artifacts scope)
         calls (:calls d)
         last-use (reduce-kv (fn [m i {:keys [args results fresh]}]
                               (reduce #(assoc %1 %2 i) m (concat args results [(first fresh)])))
@@ -133,7 +133,7 @@
                             (if (kept id)
                               v (update v i conj id)))
                           (vec (repeat (count calls) [])) last-use)]
-    {:layout layout :batches batches :retire retire}))
+    {:layout layout :batches batches :retire retire :ports ports}))
 
 (defn plan
   "Artifacts map keywords to [schedule module sizes cut]. A scope has

@@ -4,6 +4,8 @@
             [raster.compiler.ir.axes-test :as axes]
             [raster.compiler.ir.compose :as compose]
             [raster.compiler.ir.ordered :as ir]
+            [raster.compiler.passes.execution :as execution]
+            [raster.compiler.passes.execution-test :as execution-test]
             [raster.compiler.passes.reverse :as reverse]
             [raster.compiler.passes.reverse-test :as fixture]
             [raster.compiler.passes.schedule :as schedule]
@@ -268,3 +270,58 @@
           (do (vswap! found inc) (is (#{:capacity :overlap :unused-slot} failure)))
           (is (= (mapv values (:outputs tree)) (interpret bad programs (subvec values 0 2)))))))
     (is (> @found 10))))
+
+(deftest joined-dependencies
+  (let [a (artifact (twice 16))
+        join #(execution/join (scope/prepare {:f a} %))
+        {:keys [commands sinks]} (join '{:inputs [x] :calls [[[a] :f [x]] [[b] :f [a]]
+                                                           [[c] :f [x]] [[d] :f [c]]] :outputs [d b]})]
+    ;; c and a have no logical dependency. c reuses the slot last read
+    ;; while producing b, so it must wait for b.
+    (is (= [[] [0] [0 1] [2]] (mapv :waits commands)))
+    (is (= [3] sinks))
+    (is (= (second (:args (commands 0))) (second (:args (commands 2)))))
+    (is (= [0 1] (:sinks (join '{:inputs [x] :calls [[[a] :f [x]] [[b] :f [x]]] :outputs [a b]})))))
+  (let [p (fixture/recurrence 4 :left)
+        tree '{:inputs [x c] :calls [[[a b v d] :p [x c x]]] :outputs [a v]}
+        prepared #(scope/prepare {:p (artifact p)} %)]
+    (is (= :scalar-boundary (:declined (execution/join (prepared tree)))))
+    (is (seq (:commands (execution/join (prepared (assoc tree :outputs '[v]))))))))
+
+(defn- accesses
+  "Reconstruct physical reads and writes from local views, independent
+  of the joined binding recipes."
+  [{:keys [layout batches ports]}]
+  (vec
+   (mapcat
+    (fn [{:keys [callee args fresh]}]
+      (let [{:keys [commands views] :as batch} (batches callee)
+            ids (merge (zipmap (ports callee) args) (zipmap (:fresh batch) fresh))]
+        (for [{{:keys [parameters]} :launch} commands]
+          (for [{:keys [name kind]} parameters :when (not= kind :scalar)
+                :let [[root [a b]] (views name) id (ids root)] :when (< a b)]
+            [(get (:slots layout) id id) a b (= kind :input)]))))
+    (:calls layout))))
+
+(defn- graph-safe? [prepared {:keys [commands sinks]}]
+  (let [uses (accesses prepared)
+        predecessors (reduce (fn [prev {:keys [waits]}]
+                               (conj prev (into (set waits) (mapcat prev) waits))) [] commands)]
+    (and (= (count commands) (count uses))
+         (= (set (range (count uses))) (into (set sinks) (mapcat predecessors) sinks))
+         (every? true?
+                 (for [j (range (count uses)) i (range j)
+                       [r a b read?] (uses i) [s c d other-read?] (uses j)
+                       :when (and (= r s) (< a d) (< c b) (not (and read? other-read?)))]
+                   (contains? (predecessors j) i))))))
+
+(deftest all-physical-conflicts-ordered
+  (doseq [{:keys [programs tree]} (adjoint-examples)
+          :let [p (scope/prepare (update-vals programs artifact) (tree 6))
+                graph (execution/join p)]]
+    (is (graph-safe? p graph))
+    (is (not (graph-safe? p (assoc graph :sinks []))))
+    (is (not (graph-safe? p (update graph :commands #(mapv (fn [c] (assoc c :waits [])) %))))))
+  (let [p (scope/prepare {:f (artifact (ir/bind-sizes execution-test/chain {'n 17}))}
+                         '{:inputs [x] :calls [[[a b] :f [x x]] [[c d] :f [a b]]] :outputs [c d]})]
+    (is (graph-safe? p (execution/join p)))))

@@ -14,8 +14,8 @@
   "Derive hazards after placement. An overwrite must wait for previous
   readers even if the overwritten value has a different name. Forget an
   access only when a later write covers its entire interval."
-  [views launches]
-  (letfn [(step [[history waits sinks] i {:keys [parameters]}]
+  [steps]
+  (letfn [(step [[history waits sinks] i [views {:keys [parameters]}]]
             (let [uses (for [{:keys [kind name]} parameters
                              :when (not= :scalar kind)
                              :let [[root [lo hi]] (views name)]
@@ -36,7 +36,7 @@
                                  (update-in [root mode] (fnil conj []) [i lo hi]))))]
               [(reduce record history uses) (conj waits (vec before))
                (conj (reduce disj sinks before) i)]))]
-    (let [[_ waits sinks] (reduce-kv step [{} [] (sorted-set)] launches)]
+    (let [[_ waits sinks] (reduce-kv step [{} [] (sorted-set)] steps)]
       {:waits waits :sinks (vec sinks)})))
 
 (defn- arguments [sizes views {:keys [parameters numbers]}]
@@ -65,7 +65,7 @@
         capacities (assoc (select-keys bytes (concat arrays outputs)) :workspace workspace)
         views (into (into {} (for [x (concat arrays outputs)] [x [x [0 (bytes x)]]]))
                     (for [[x start] offsets] [x [:workspace [start (+ start (bytes x))]]]))
-        {:keys [waits sinks]} (dependencies views launches)]
+        {:keys [waits sinks]} (dependencies (mapv #(vector views %) launches))]
     {:target (:target module) :views views :capacities capacities
      :reads (filterv (complement updated) arrays) :updates (filterv updated arrays)
      :fresh fresh :sinks sinks
@@ -81,3 +81,41 @@
     (when-not (= candidate checked)
       (throw (ex-info "Stale execution plan" {:reason :execution})))
     checked))
+
+(defn- relocated
+  "Move each local view and argument onto the final root. Names inside
+  a kernel stay local. Only the module key and the binding recipe cross
+  the boundary."
+  [slots batch inputs {:keys [args fresh callee]}]
+  (let [id (zipmap inputs args)
+        place #(get slots % %)
+        roots (into (update-vals id place) (zipmap (:fresh batch) (map place fresh)))
+        views (update-vals (:views batch) (fn [[root span]] [(roots root) span]))
+        relocate (fn [[kind x y :as arg]]
+                   (case kind
+                     :input [:input x (id y)]
+                     :address [:address (roots x) y]
+                     :literal arg))]
+    (mapv (fn [{:keys [launch args]}]
+            [views {:launch (assoc launch :callee callee) :args (mapv relocate args)}])
+          (:commands batch))))
+
+(defn join
+  "Compose checked immutable batches from scope/prepare. Scope inputs
+  remain borrowed. Each private slot has one exclusive reservation and
+  independent array exports have their own. Recompute hazards globally,
+  including writes that reuse an earlier call's workspace. Scalars
+  computed on device and needed by the host split this execution path."
+  [{:keys [batches ports] {:keys [slots inputs outputs external capacities calls types target]} :layout}]
+  (let [given (set inputs)
+        computed-scalar? #(and (not (given %)) (empty? (:shape (types %))))]
+    (if (some computed-scalar? (concat outputs (mapcat :args calls)))
+      {:declined :scalar-boundary}
+      (let [items (into [] (mapcat #(relocated slots (batches (:callee %)) (ports (:callee %)) %)) calls)
+            {:keys [waits sinks]} (dependencies (mapv (fn [[views cmd]] [views (:launch cmd)]) items))
+            exports (into [] (comp (distinct) (remove given)) outputs)
+            scratch (vec (range (count capacities)))]
+        {:target target :sinks sinks :reads (filterv external inputs) :updates []
+         :fresh (into scratch exports) :exports exports
+         :capacities (into external (map-indexed vector capacities))
+         :commands (mapv (fn [[_ cmd] deps] (assoc cmd :waits deps)) items waits)}))))
