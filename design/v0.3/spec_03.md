@@ -758,3 +758,9 @@ dimensions. The independent width and timing results do not decide it. Rebuild a
 in place or asynchronously reusing its workspace is outside this contract.
 See [device schedules](compiler-passes.md#device-schedules) and the
 [diffusion experiment](tensors.md#9-order-of-work).
+
+The [resident trajectory contract](execution.md#resident-trajectory-checkpoints)
+extends that local plan across repeated immutable steps. Its budget covers
+live allocation capacities including optional adjoint flags. The application
+supplies limits and the terminal cotangent. The compiler chooses checkpoints
+before upload, independently of timing and provider recording support.

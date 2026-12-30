@@ -9,10 +9,12 @@
             [raster.compiler.passes.loops-test :as lt]
             [raster.compiler.passes.forward :as forward]
             [raster.compiler.passes.reverse :as rev]
+            [raster.compiler.passes.reverse-test :as reverse-test]
             [raster.compiler.passes.schedule :as schedule]
             [raster.compiler.passes.stage :as stage]
             [raster.core :refer [deftm]]
             [raster.gpu.device :as d]
+            [raster.gpu.trajectory :as traj]
             [raster.numeric :as n]
             [raster.tensor :as t :refer [tabulate dim]]))
 
@@ -141,7 +143,61 @@
        (doseq [plane actual] (is (< (abs (- (reduce + plane) (reduce + initial))) 1e-12)))
        (doseq [[g want] (map vector (:gradient full) (map diff rates))]
          (is (< (abs (- g want)) 1e-7) [g want]))
-       (d/release! k)))))
+       (d/release! k)
+       (let [auto (traj/load gpu p {:permissions #{} :map-width 64})
+             target (repeat-planes observed)
+             seed #(double-array (map - % target))
+             check (fn [limits]
+                     (d/measure-memory gpu
+                       #(auto [(double-array (repeat-planes initial)) (double-array rates)]
+                              [(count rates) rows columns] steps limits seed)))
+             baseline (check {})
+             limit (- (get-in baseline [:peak :in-use]) (* 10 (capacities (first inputs))))
+             budgeted (check {:max-live-bytes limit :max-replays 10})
+             tightest (check {:max-live-bytes (- limit (capacities (first inputs)))})
+             refused (check {:max-live-bytes (dec limit) :max-replays 10})]
+         (is (= [0 10 11] (mapv #(get-in % [:result :plan :replays]) [baseline budgeted tightest])))
+         (is (= limit (get-in refused [:result :required])))
+         (is (= :live-budget (get-in refused [:result :reason])))
+         (is (zero? (get-in refused [:peak :in-use])))
+         (doseq [{:keys [result peak end]} [baseline budgeted tightest]]
+           (is (= (get-in result [:plan :peak-bytes]) (:in-use peak)))
+           (is (zero? (:in-use end)))
+           (is (= (lt/bits (results full))
+                  (lt/bits [(vec (:terminal result)) (vec (second (:gradients result)))])))
+           (is (= (lt/bits (vec (first (:gradients (:result baseline)))))
+                  (lt/bits (vec (first (:gradients result))))))))))))
+
+(deftest trajectory-scalar-and-failures
+  (on-device
+   (fn [gpu]
+     (let [p (axes/program '[n] '[x a] '{x [:float [n]] a [:float []] y [:float [n]]}
+                           '[[e [y] (map {:axes [[i n]]} [[x [i]] [a []]]
+                                         (lambda [u v] (region [] [(raster.numeric/* u v)])))]] '[y])
+           run (traj/load gpu p {:permissions #{}})
+           inputs [(float-array [1 2 3]) 2.0]
+           try-seed #(run inputs [] 4 {} %)
+           {:keys [terminal gradients plan]} (try-seed (fn [^floats a] (aset a 0 (float 1)) (float-array [1 1 1])))
+           [dx da] gradients]
+       (is (= [16.0 32.0 48.0] (vec terminal)))
+       (is (= [16.0 16.0 16.0] (vec dx)))
+       (is (= (float 192) da))
+       (is (instance? Float da))
+       (let [a (java.util.concurrent.atomic.AtomicLong. 2)
+             g (run [(float-array [1 2 3]) a] [] 4 {}
+                    (fn [_] (.set a 3) (float-array [1 1 1])))]
+         (is (= (vec dx) (vec (first (:gradients g)))))
+         (is (= da (second (:gradients g)))))
+       (let [budget (- (:peak-bytes plan) (get-in plan [:costs :state-bytes]))
+             profile (d/measure-memory gpu #(run inputs [] 4 {:max-live-bytes budget} (fn [_] (float-array [1 1 1]))))]
+         (is (= budget (get-in profile [:peak :in-use])))
+         (is (= da (get-in profile [:result :gradients 1]))))
+       (doseq [bad [(constantly (float-array 2)) (constantly (double-array 3))
+                    (fn [_] (throw (ex-info "seed failed" {})))]]
+         (is (thrown? clojure.lang.ExceptionInfo (try-seed bad)))
+         (is (zero? (get-in (d/measure-memory gpu (constantly nil)) [:end :in-use]))))
+       (is (thrown? clojure.lang.ExceptionInfo (run inputs [2] 4 {} identity)))
+       (is (thrown? clojure.lang.ExceptionInfo (run [(double-array 3) 2] [] 4 {} identity)))))))
 
 (def ^:private right-scan
   (axes/program '[n k] '[u weights] '{u [n k] weights [k] s [n] w [n k]}
@@ -222,3 +278,36 @@
                        out (apply f args)]]
            (try (is (= (lt/bits (mapv ir/data (ir/interpret p xs))) (lt/bits (mapv d/fetch out))) [permissions k])
                 (finally (run! d/release! (remove number? (concat args out)))))))))))
+
+(deftest absent-seeds-stay-absent-across-steps
+  (on-device
+   (fn [gpu]
+     (let [run (traj/load gpu reverse-test/gated-step {:permissions #{}})
+           args [(double-array [-1]) (double-array [##-Inf])]
+           seed (constantly (double-array [1.0]))
+           full (run args [] 4 {} seed)
+           budget (- (get-in full [:plan :peak-bytes]) (get-in full [:plan :costs :state-bytes]))
+           {:keys [result peak end]} (d/measure-memory gpu #(run args [] 4 {:max-live-bytes budget} seed))]
+       (is (= 1 (get-in result [:plan :replays])))
+       (is (= budget (:in-use peak)))
+       (is (zero? (:in-use end)))
+       (doseq [outputs [full result] grad (:gradients outputs)]
+         (is (zero? (Double/doubleToRawLongBits (first grad)))))
+       (is (NaN? (ffirst (:gradients (run args [] 1 {} (constantly (double-array [0.0])))))))))))
+
+(deftest parameter-sums-skip-missing-terms
+  ;; At x=-1 and p=-1 only the first step reads p on the selected path.
+  ;; Its -0 contribution must survive the later, absent terms.
+  (on-device
+   (fn [gpu]
+     (let [p (axes/program '[n] '[x p] '{x [n] p [n] y [n]}
+                           '[[e [y] (map {:axes [[i n]]} [[x [i]] [p [i]]]
+                                         (lambda [u v] (region [] [(select (raster.numeric/< u 0.0)
+                                                                          (raster.numeric/* u v) u)])))]] '[y])
+           run (traj/load gpu p {:permissions #{}})
+           args [(double-array [-1.0]) (double-array [-1.0])]
+           seed (constantly (double-array [0.0]))
+           limit (:required (run args [] 4 {:max-live-bytes 0} seed))
+           {:keys [plan gradients]} (run args [] 4 {:max-live-bytes limit} seed)]
+       (is (= 1 (:replays plan)))
+       (is (= Long/MIN_VALUE (Double/doubleToRawLongBits (first (second gradients)))))))))

@@ -12,7 +12,7 @@ pass. Keep the following ownership split when extracting them.
 | Portable planner | Operations and versioned uses → checked dependencies, placements, views and completion obligations | CUDA handles, JVM closures, model-specific routing |
 | Runtime | Bind actual storage, recheck ranges and generations, reserve versions, submit, publish, retire | Numerical rewrites and policy inference |
 | Provider | Local command sequence → device-specific executable and completion evidence | Allocation authority and logical model state |
-| Application | Decode routes, training policy, cache retention, checkpoint and recovery choices | Raw device lifetime decisions |
+| Application | Decode routes, training policy, cache retention, checkpoint budgets and recovery choices | Raw device lifetime decisions |
 
 A fixed command template is immutable data. A value ID denotes one
 definition, even if successive invocations bind the same address. The
@@ -115,20 +115,98 @@ establish that they compute the same function.
 The runtime constructs plans internally. `verify!` reconstructs a
 canonical plan for inspection. It assumes a trusted schedule and module.
 The compiler does not verify machine code, provider ordering or physical
-disjointness of allocator returns. Recording lifetimes, independent queues,
-checkpoint selection and page routing remain separate gates. A checkpoint
-cost model must count capacity once per allocation and add retained state
-across calls. Summing view sizes double counts reused workspace.
+disjointness of allocator returns. Recording lifetimes,
+independent queues and page routing remain separate gates.
 
-The [diffusion test](../../test/raster/gpu/device_tensor_test.clj) uses
-`device/pool-capacities` to round the allocation requirements of a reverse
-call. Its inputs occupy distinct roots. At the peak, add the earlier saved
-states that are still live outside the call. For each replay block starting
-at step i, these are the earlier checkpoints and the additional recomputed
-states in that block. Both full retention and replay must agree with
-observed peak in-use capacity. This checks an explicit host checkpoint
-policy. The planner does not yet select the policy or predict device
-driver memory.
+## Resident trajectory checkpoints
+
+[`trajectory/load`](../../src/raster/gpu/trajectory.clj) compiles a
+deterministic ordered step and its pullback once on the same device.
+Its first input and only output have the same floating array shape and
+carrier. All other inputs are fixed. Declared writes are ineligible.
+The application chooses the terminal loss, the number of steps and the
+limits. The compiler chooses the partition after the sizes are known.
+
+```clojure
+(require '[raster.gpu.trajectory :as trajectory])
+(let [run (trajectory/load gpu program {:permissions #{}})]
+  (if (fn? run)
+    (run [initial rates] [3 5 7] 17
+         {:max-live-bytes 19200 :max-replays 10}
+         (fn [terminal] (double-array (map - terminal observed))))
+    run))
+```
+
+Arguments and results are host arrays or scalars. The dimensions follow
+`ir/given-sizes`. The runner uploads each array once and snapshots each
+scalar in its declared carrier. It retains only block starts on the
+forward traversal, including the initial state. It downloads and releases
+the terminal before uploading the seed. The callback receives a copy
+once. Reverse traversal reconstructs each block's missing inputs in
+forward order, then consumes them from last to first. States and state
+cotangents stay resident. Each fixed parameter's contributions are
+downloaded and accumulated on the host in reverse chronological order in
+its own carrier. Results are `:terminal`, `:gradients` in floating input
+order and `:plan`. A failed call releases every lease held by the runner.
+Uncertain submissions keep their reservations until a confirmed drain.
+
+A step boundary is internal to reverse AD. [`reverse/step-vjp`](../../modules/raster-compiler/src/raster/compiler/passes/reverse.clj)
+first propagates an always-present seed. If the resulting state cotangent
+can be absent, it repeats transposition with a presence input. A guarded
+gradient has a second output of the same shape and carrier. An absent
+term is skipped when accumulating fixed gradients. A present numerical
+zero still participates. Only the public boundary forgets absence.
+Ordinary single-call `vjp` keeps its existing ports.
+
+### Bounds and objective
+
+`device/execution-plan` uses the same checked dimensions, grid limits and
+cached plan as launch. Let F and R be the sums of `device/pool-capacities`
+for one forward and one reverse invocation, including inputs, seeds,
+outputs, flags and workspace, each allocation once. S is the rounded
+state capacity for a fresh output. M is the additional state presence array,
+zero or S. For a step returning an input lease set S and M to zero in
+the formulas below. That step adds no retained roots and needs no replay.
+
+For n positive steps and k starts, replay costs exactly n − k additional
+forward calls. This excludes the n mandatory reverse calls, each of which
+also computes its own primal. In block j (zero based) of length L, the first reverse
+call holds j + L − 1 extra states. If L > 1, the last replay call holds
+the seed and its optional mask alongside j + L − 2 extra states. With
+maximum j + L bounded by h, the block lengths fit under h, h − 1, …, 1.
+Thus the minimum height h satisfies h(h+1)/2 ≥ n. Using fewer than h
+starts cannot improve the peak and increases replay. For k ≥ h
+the least replay height m satisfies m(m−1)/2 ≥ n − k. Fill the earliest
+blocks first under m, m − 1, …, then use singletons. The predicted peak is
+
+```
+max(F, R) + (k - 1) * S                      for full retention
+max(max(F, R) + (k - 1) * S,
+    F + M + (m - 1) * S)                     with replay
+```
+
+The [planner](../../modules/raster-compiler/src/raster/compiler/passes/checkpoint.clj)
+maximizes k within that bound. The least candidate k is the larger of
+the inverse triangular bound and n minus the replay limit. Since m ≤ k
+and M ≤ S, the peak at k is at most max(F, R) + k S, the lower bound
+at k + 1. A refusal reports `:reason :live-budget` and
+`:required` bytes before any upload. Without a byte limit the plan saves
+every start. The solver stores constant-size descriptors and enumerates
+lengths only on demand. [Small cases](../../modules/raster-compiler/test/raster/compiler/passes/checkpoint_test.clj)
+check every partition against independently counted call peaks.
+
+Optimality is within this family of single-replay partitions. The limit
+covers in-use pool capacities attributable to a successful run. It excludes
+idle pool buffers, driver memory, host storage, callback work and other
+clients. It does not guarantee physical allocation success. Time remains
+a synchronous host loop. Nested rematerialization, time-varying steps,
+asynchronous execution and device-side parameter accumulation remain open.
+
+The [device tests](../../test/raster/gpu/device_test.clj) exercise budget
+refusal, launch counts, aliasing and failed transfers with a recording
+provider that needs no GPU. The [tensor tests](../../test/raster/gpu/device_tensor_test.clj)
+compare the predictions with the [CUDA measurements](tensors.md#9-order-of-work)
+and check gradients against host calculations and manual replay.
 
 ## Executable slice
 

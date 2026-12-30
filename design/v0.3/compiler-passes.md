@@ -693,6 +693,10 @@ the proofs with counting all points for small sizes.
 
 ### Bounded checkpoint replay
 
+Across invocations, [trajectory planning](execution.md#resident-trajectory-checkpoints)
+uses concrete live allocation capacities of a step and its pullback.
+Within one kernel the private scan history has a separate budget.
+
 The [checkpoint planner](../../modules/raster-compiler/src/raster/compiler/passes/checkpoint.clj)
 consumes checked ordered IR after differentiation and fusion. The ordered
 planner first attempts normal storage, including exact history reuse.

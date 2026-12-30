@@ -32,14 +32,16 @@
 
 (def ^:private bytes-of {:float 4 :double 8 :long 8})
 
-(defn- dtype-of [xs]
+(defn host-dtype
+  "Device carrier of a supported primitive array, or nil."
+  [xs]
   (condp instance? xs float/1 :float double/1 :double long/1 :long nil))
 
 (defn- new-array [dtype n]
   (case dtype :float (float-array n) :double (double-array n) :long (long-array n)))
 
 (defn- on-heap ^MemorySegment [xs]
-  (case (dtype-of xs) :float (MemorySegment/ofArray ^float/1 xs) :double (MemorySegment/ofArray ^double/1 xs)
+  (case (host-dtype xs) :float (MemorySegment/ofArray ^float/1 xs) :double (MemorySegment/ofArray ^double/1 xs)
         :long (MemorySegment/ofArray ^long/1 xs)))
 
 ;; `state` has {:addresses {root [address capacity]} :free {capacity [root …]} :next n}.
@@ -223,7 +225,7 @@
 (defn put
   "A copy of a primitive array on the device."
   [^Device device xs]
-  (let [dtype (or (dtype-of xs) (refuse! :argument {:class (class xs)}))
+  (let [dtype (or (host-dtype xs) (refuse! :argument {:class (class xs)}))
         n (java.lang.reflect.Array/getLength xs) bytes (long (* n (bytes-of dtype)))]
     (operation device
       (fn []
@@ -318,26 +320,37 @@
                        expected)
         (refuse! :in-use {}))))
 
-(defn- call [^Device device {:keys [program schedule module loaded plans input-facts]} args]
-  (let [[_ {:keys [inputs destinations where] facts :values} _ outputs] program
-        dimensions (ir/given-sizes program)
+(defn- plan-for [^Device device {:keys [program schedule module plans input-facts array-inputs dimensions]} lengths sizes-given]
+  (let [where (:where (second program))
+        _ (when-not (and (= (count array-inputs) (count lengths)) (= (count dimensions) (count sizes-given))
+                         (every? nat-int? lengths))
+            (refuse! :size {:lengths lengths :dimensions sizes-given}))
+        ;; A dead result may still impose a size constraint on the input domain.
+        sizes (ir/flat-sizes input-facts where array-inputs lengths (zipmap dimensions sizes-given))]
+    (or (get @plans sizes)
+        (let [plan (execution/plan schedule module sizes (.-cut device))
+              max-grid (first (:max-grid-dimensions (:facts (.-provider device))))]
+          (when max-grid
+            (doseq [{{:keys [name groups]} :launch} (:commands plan) :when (> groups max-grid)]
+              (refuse! :grid {:kernel name :groups groups :limit max-grid})))
+          (get (swap! plans assoc sizes plan) sizes)))))
+
+(defn execution-plan
+  "Inspect the same checked plan used at launch, without allocating buffers.
+  Give lengths of array inputs in order, then the ir/given-sizes vector."
+  [loaded lengths dimensions]
+  ((:plan-for (meta loaded)) lengths dimensions))
+
+(defn- call [^Device device {:keys [program loaded array-inputs dimensions] :as p} args]
+  (let [[_ {:keys [inputs destinations] facts :values} _ outputs] program
         _ (when-not (= (+ (count inputs) (count dimensions)) (count args))
             (refuse! :arity {:inputs inputs :arguments (count args)}))
         array? #(seq (:shape (facts %)))
         given (zipmap inputs (map (fn [id x] (argument device id (facts id) x)) inputs args))
-        names (filterv array? inputs)
-        arrays (select-keys given names)
-        ;; A dead result may still impose a size constraint on the input domain.
-        sizes (ir/flat-sizes input-facts where names (mapv #(.-length ^DeviceArray (arrays %)) names)
-                             (zipmap dimensions (drop (count inputs) args)))
+        arrays (select-keys given array-inputs)
         _ (admit! device destinations arrays)
-        {:keys [commands capacities views fresh updates] :as plan}
-        (or (get @plans sizes)
-            (get (swap! plans assoc sizes (execution/plan schedule module sizes (.-cut device))) sizes))
-        max-grid (first (:max-grid-dimensions (:facts (.-provider device))))
-        _ (when max-grid
-            (doseq [{{:keys [name groups]} :launch} commands :when (> groups max-grid)]
-              (refuse! :grid {:kernel name :groups groups :limit max-grid})))
+        {:keys [capacities views fresh updates] :as plan}
+        (plan-for device p (mapv #(.-length ^DeviceArray (arrays %)) array-inputs) (drop (count inputs) args))
         memory (.-memory device)
         taken (volatile! [])
         take! (fn [bytes] (let [root (take-root! device bytes)] (vswap! taken conj root) root))]
@@ -413,8 +426,13 @@
         #(let [{:keys [widths] :as loaded} (compile source (mapv :name kernels))
                ;; A kernel with many registers runs in smaller groups only.
                most (some (fn [{:keys [name width]}] (when (< (get widths name width) width) [width (widths name)])) kernels)
-               p (assoc plan :loaded loaded :plans (atom {}) :input-facts (:values (second program)))]
+               {:keys [inputs values]} (second (:program plan))
+               p (assoc plan :loaded loaded :plans (atom {}) :input-facts (:values (second program))
+                        :dimensions (ir/given-sizes (:program plan))
+                        :array-inputs (filterv (fn [x] (seq (:shape (values x)))) inputs))]
            (if most
              (do (unload loaded) {:declined :width :width (first most) :max-workgroup-size (second most)})
              (do (swap! (.-state device) update :modules conj loaded)
-                 (with-meta (fn [& args] (operation device (fn [] (call device p args)))) {:schedule schedule :functions (:functions module) :source source :kernels kernels :cut (cut device)}))))))))
+                 (with-meta (fn [& args] (operation device (fn [] (call device p args))))
+                   {:plan-for (partial plan-for device p) :schedule schedule
+                    :functions (:functions module) :source source :kernels kernels :cut (cut device)}))))))))

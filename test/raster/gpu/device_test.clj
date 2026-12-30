@@ -15,6 +15,7 @@
             [raster.compiler.passes.schedule-test :as st]
             [raster.compiler.training-step-test :as training]
             [raster.gpu.cuda-provider :as cuda]
+            [raster.gpu.trajectory :as traj]
             [raster.gpu.device :as device]))
 
 (def ^:private provider
@@ -465,3 +466,40 @@
         (is (= [:allocate :upload :download] @events) "failed after successful download")
         (is (device/release! a))
         (is (= [1 1] (pools gpu)))))))
+
+(deftest trajectory-admission-and-uncertain-transfer
+  (let [{:keys [provider fail events]} (fake)
+        p (axes/program '[n] '[x y] '{x [n] y [n] z [n]}
+                        '[[e [z] (map {:axes [[i n]]} [[x [i]] [y [i]]]
+                                      (lambda [u v] (region [] [(raster.numeric/* u v)])))]] '[z])]
+    (with-open [gpu (device/open provider {:width 8 :limit 4})]
+      (let [run (traj/load gpu p {:permissions #{}})
+            args [(double-array 3) (double-array 3)]
+            declined (run args [] 4 {:max-live-bytes 0} identity)]
+        (is (= :live-budget (:reason declined)))
+        (is (not-any? #{:upload :allocate :launch} @events))
+        (let [profile (device/measure-memory gpu #(run args [] 4 {:max-live-bytes (:required declined)} identity))]
+          (is (= 1 (get-in profile [:result :plan :replays])))
+          (is (= (:required declined) (get-in profile [:peak :in-use])))
+          (is (= 9 (count (filter #{:launch} @events))))
+          (is (zero? (get-in profile [:end :in-use]))))
+        (is (:op (refusal run args [] 4 {} (fn [x] (reset! fail #{:download}) x))))
+        (is (= 256 (get-in (device/measure-memory gpu (constantly nil)) [:end :in-use]))
+            "only the uncertain download stays pinned")))))
+
+(deftest retained-inputs-share-their-root
+  (let [{:keys [provider]} (fake)]
+    (with-open [gpu (device/open provider {:width 8 :limit 4})]
+      (doseq [out '[x p]]
+        (let [program (axes/program '[n] '[x p] '{x [n] p [n]} [] [out])
+              run (traj/load gpu program {:permissions #{}})
+              args [(double-array 3) (double-array 3)]
+              limit (:required (run args [] 1 {:max-live-bytes 0} identity))
+              {:keys [result peak end]}
+              (device/measure-memory gpu #(run args [] 17 {:max-live-bytes limit} identity))]
+          (is (= 0 (get-in result [:plan :costs :state-bytes])))
+          (is (= 0 (get-in result [:plan :replays])))
+          (is (= limit (get-in result [:plan :peak-bytes]) (:in-use peak)))
+          (is (zero? (:in-use end)))))
+      (is (= :destination (:declined (traj/load gpu in-place {}))))
+      (is (= :state (:declined (traj/load gpu doubled {})))))))

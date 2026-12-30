@@ -515,7 +515,10 @@ Forces between particles stay a small test.
 5. [Diffusion acceptance test](../../test/raster/gpu/device_tensor_test.clj). A staged reflecting stencil over three planes runs for 17 steps on resident arrays.
    Compare every value against a host loop, check conservation, and compare the reverse gradient of the squared observation loss for each rate with central differences.
    Saving every fourth state yields the same terminal values and rate gradients to the bit. It takes 12 extra forward steps and peaks at 7 live forward states including the current output, against 18 for full retention.
-   The host drives the time loop and adds the rate derivatives. Compiled time recurrence and automatic checkpoint placement remain open.
+   The host drives the time loop and adds the rate derivatives. The
+   [automatic policy](execution.md#resident-trajectory-checkpoints) chooses
+   variable block lengths under byte and replay limits. Compiled time
+   recurrence remains open.
 
    `(device/measure-memory gpu #(run block))` counts every buffer in the
    synchronous device pool, including seeds, pullback outputs and workspace.
@@ -527,6 +530,15 @@ Forces between particles stay a small test.
    still tracked by the pool. Driver resources, modules and allocations lost
    to an uncertain free are outside the accounting. Use a dedicated device
    for attribution and measure timing separately with observation disabled.
+
+   On the same fixture the automatic runner accounts for an additional
+   256-byte allocation for gradient presence. On the RTX 3080 Ti the
+   measured peaks matched its predictions at all three limits. Full
+   retention used 29,440 bytes, ten extra forward calls used 19,200 and
+   eleven used 18,176. With ten replays allowed, 19,199 bytes declined
+   before upload. State gradients matched full retention bit for bit.
+   Terminal values and rate gradients also matched the original manual
+   loop. All three runs returned to zero live bytes.
 6. `int8`, BLAS as a candidate, tables with several axes, segments, the model of firms.
 
 [Diffusion timing experiment](diffusion_bench.clj), RTX 3080 Ti, FP32,
