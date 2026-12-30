@@ -276,6 +276,12 @@
       '(let* [x (clojure.core/long 9223372036854775808N)] i)
       '(let* [x (clojure.core/* 2 n)] i))
     (is (= 'i (ia/without-names '(let* [x (int 5) y (clojure.core/+ x 1)] i)))))
+  (testing "range analysis preserves the identity of a local, never of a throwing computation"
+    (is (not (ia/exact? (tagged 'int '(clojure.core/- n n)))))
+    (is (= 'i (ia/without-names '(let* [x (clojure.core/- n n) y (clojure.core/inc x)] i))))
+    (is (nil? (ia/without-names '(let* [x (clojure.core/- m n) y (clojure.core/inc x)] i))))
+    (is (nil? (ia/without-names '(let* [x (clojure.core/inc n) y (clojure.core/- x x)] i))))
+    (is (nil? (ia/without-names '(let* [x ^{:raster.effect/object-operand true} (clojure.core/- n n)] i)))))
   (testing "a name with two meanings stays"
     (are [form] (nil? (ia/without-names form))
       '(let* [x (clojure.core/+ x d)] x)

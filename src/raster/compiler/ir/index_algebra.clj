@@ -95,7 +95,7 @@
 
 (defn- total?
   "Whether the legacy algebra admits this initializer on successful indices.
-  A checked operation can still throw. See erasable? for dead bindings."
+  A checked operation can still throw. See erasable-range for dead bindings."
   [expression]
   (let [operation (when (seq? expression) (descriptor/semantic-op expression))
         [_ divisor :as arguments] (when operation (descriptor/call-args expression))]
@@ -106,24 +106,39 @@
                                                (exact? expression))
           :else (and (some? (ring-operation expression)) (exact? expression)))))
 
-(defn- erasable?
-  "A discarded initializer must succeed for the entire input interval.
-  The weaker agreement on successful live indices in exact? is insufficient."
+(defn- erasable-range
+  "A range only if the dead initializer succeeds over the whole input
+  interval. Called after total? restricts the terms to index arithmetic.
+  Keep this stronger proof separate from exact? on live indices."
   [x]
-  (if-not (seq? x)
-      (or (symbol? x) (<= Long/MIN_VALUE x Long/MAX_VALUE))
-      (let [op (descriptor/semantic-op x)
-            args (descriptor/call-args x)]
-        (and (every? erasable? args)
-             (cond
-               (descriptor/cast-op? op)
-               (scalar-range/contained-in-dtype? (interval (first args)) (keyword (descriptor/cast-result-tag op)))
-               (contains? quotients op) true ; positive literal divisor, checked by total?
-               ;; A later operand can bring a throwing prefix back into range.
-               :else (let [[operator operands] (ring-operation x)
-                           type (if (narrow? x) :int :long)]
-                       (every? #(scalar-range/contained-in-dtype? % type)
-                               (reductions #(scalar-range/arithmetic operator [%1 %2]) (map interval operands)))))))))
+  (let [fits (fn [r type] (when (scalar-range/contained-in-dtype? r type) r))]
+    (cond
+      (integer? x) (scalar-range/literal x :long)
+      (symbol? x) (interval x)
+      (:raster.effect/object-operand (meta x)) nil
+      :else
+      (let [op (descriptor/semantic-op x)]
+        (cond
+          (descriptor/cast-op? op)
+          (fits (erasable-range (first (descriptor/call-args x))) (keyword (descriptor/cast-result-tag op)))
+
+          (contains? quotients op)
+          (when (every? erasable-range (descriptor/call-args x))
+            ;; total? requires a positive literal divisor.
+            (scalar-range/for-dtype :long))
+
+          :else
+          (let [[operator [a b :as operands]] (ring-operation x)
+                type (if (narrow? x) :int :long)
+                ;; Two reads of one integer local give the same number.
+                ;; Do not cancel expressions which may themselves throw.
+                cancel? (and (= :- operator) (symbol? a) (= a b))
+                start (if cancel? (scalar-range/literal 0 type) (erasable-range a))]
+            (reduce (fn [r operand]
+                      ;; Check every prefix. A later zero can hide overflow.
+                      (or (fits (scalar-range/arithmetic operator [r (erasable-range operand)]) type)
+                          (reduced nil)))
+                    start (drop (if cancel? 2 1) operands))))))))
 
 (defn- bound-names [expression]
   (mapcat (fn [form] (when (and (seq? form) (form/let-head? (first form))) (take-nth 2 (second form))))
@@ -132,7 +147,7 @@
 (defn without-names
   "Index arithmetic with the expressions of the names that it binds in their
   place. Each name must be bound once and read nowhere outside. Require
-  `total?` for live terms and also `erasable?` for dead terms. The
+  `total?` for live terms and also `erasable-range` for dead terms. The
   result may hold operations that are not `exact?`."
   [expression]
   (if (and (seq? expression) (form/let-head? (first expression)) (= 3 (count expression)))
@@ -147,7 +162,7 @@
           ;; does not count as a use. Check the substituted arithmetic.
           (when (reduce (fn [used [x init]]
                           (cond (contains? used x) (into used (util/free-syms init))
-                                (erasable? (meanings x)) used
+                                (erasable-range (meanings x)) used
                                 :else (reduced nil)))
                         (set (util/free-syms result)) (reverse (partition 2 bindings)))
             (recur (util/subst-syms meanings result))))))
