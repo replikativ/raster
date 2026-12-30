@@ -32,3 +32,40 @@
     (is (= ids (mapv second body)))
     (is (= outs (last program)))
     (is (= (mapv #(hash-map :equation %) body) (cp/regions escaped)))))
+
+(defn- partitions [n]
+  (if (zero? n) [[]]
+    (for [k (range 1 (inc n)) tail (partitions (- n k))]
+      (cons k tail))))
+
+(deftest optimal-trajectory-partition
+  ;; Enumerate actual call costs independently of the planner. Forward
+  ;; overwrites no inputs. On replay the incoming seed is also live.
+  (doseq [n (range 1 11) [f r] [[11 19] [19 11] [19 20]] mask [0 3]]
+    (let [costs {:state-bytes 3 :mask-bytes mask :forward-bytes f :reverse-bytes r}
+          peak (fn [lengths]
+                 (apply max (for [[j l] (map-indexed vector lengths)
+                                  i (range l)]
+                              (max (+ f (* 3 (+ j (min 1 i))))
+                                   (if (pos? i) (+ f mask (* 3 (+ j i))) 0)
+                                   (+ r (* 3 (+ j i)))))))
+          all (mapv #(vector (peak %) (- n (count %))) (partitions n))]
+      (doseq [budget (range 18 (+ 20 (* 3 n))) replays (range (inc n))]
+        (let [options (filter (fn [[_ r]] (<= r replays)) all)
+              feasible (filter #(<= (first %) budget) options)
+              p (cp/trajectory n costs {:max-live-bytes budget :max-replays replays})]
+          (if (seq feasible)
+            (let [ls (cp/block-lengths p)]
+              (is (and (= n (reduce + ls)) (every? pos? ls)
+                       (= (:checkpoints p) (count ls))
+                       (= (:replays p) (- n (count ls)) (apply min (map second feasible)))
+                       (<= (peak ls) budget) (= (:peak-bytes p) (peak ls)))))
+            (is (= {:kind :declined :reason :live-budget :required (apply min (map first options))} p))))))))
+
+(deftest trajectory-limits
+  (let [costs {:state-bytes 2 :forward-bytes 4 :reverse-bytes 6}]
+    (is (= [1 1 1] (cp/block-lengths (cp/trajectory 3 costs {}))))
+    (is (= 4294967296 (:checkpoints (cp/trajectory Long/MAX_VALUE costs {:max-live-bytes 8589934596}))))
+    (is (= (+' 4 (*' 2 Long/MAX_VALUE)) (:peak-bytes (cp/trajectory Long/MAX_VALUE costs {}))))
+    (doseq [[n opts] [[0 {}] [1 {:max-replays -1}] [1 {:max-live-bytes nil}] [1 {:max-bytes 2}] [1 (list :max-replays 0)]]]
+      (is (thrown? clojure.lang.ExceptionInfo (cp/trajectory n costs opts))))))

@@ -1,5 +1,5 @@
 (ns raster.compiler.passes.checkpoint
-  "Uniform segmentation for an ordered scan and a fold that share a private history."
+  "Checkpoint plans for private scan histories and repeated immutable steps."
   (:require [raster.compiler.ir.ordered :as ir]))
 
 (defn- smallest [n carry-bytes row-bytes]
@@ -83,3 +83,65 @@
           (if region
             (recur (+ i 2) (conj acc region))
             (recur (inc i) (conj acc {:equation (body i)}))))))))
+
+(defn- minimum-height [n]
+  ;; The largest trajectory with h state slots has blocks h, h-1, ..., 1.
+  (loop [lo 1 hi n]
+    (if (= lo hi) lo
+      (let [m (+ lo (quot (- hi lo) 2))]
+        (if (< (quot (*' m (inc m)) 2) n)
+          (recur (inc m) hi)
+          (recur lo m))))))
+
+(defn trajectory
+  "Plan a positive number of identical steps. Costs are live allocation
+  capacities for one complete invocation, including its inputs and scratch.
+  state-bytes is the extra cost per retained state (zero for aliases).
+  A seed costs one state plus optional mask-bytes during replay. Minimize additional
+  forward calls among partitions that replay each block once. Both limits
+  are optional. No storage proportional to the trajectory is allocated."
+  [steps costs limits]
+  (when-not (and (map? costs) (or (nil? limits) (map? limits)))
+    (throw (ex-info "Expected trajectory costs and limits as maps" {:costs costs :limits limits})))
+  (let [{:keys [state-bytes forward-bytes reverse-bytes mask-bytes] :or {mask-bytes 0}} costs
+        {:keys [max-live-bytes max-replays]} limits]
+    (when-not (and (pos-int? steps) (nat-int? state-bytes) (nat-int? mask-bytes)
+                   (<= mask-bytes state-bytes)
+                   (pos-int? forward-bytes) (pos-int? reverse-bytes)
+                   (<= state-bytes (min forward-bytes reverse-bytes))
+                   (every? #{:max-live-bytes :max-replays} (keys limits))
+                   (every? nat-int? (vals limits)))
+      (throw (ex-info "Invalid trajectory costs or limits"
+                      {:steps steps :costs costs :limits limits})))
+    (let [base (max forward-bytes reverse-bytes)
+          ;; With k starts, m = first block length. Only replay blocks
+          ;; pay for the extra mask. They can fit m-1, m-2, ... extra
+          ;; steps, so choose the smallest m covering steps-k.
+          first-length #(if (= steps %) 1 (inc (minimum-height (- steps %))))
+          peak (fn [k]
+                 (let [m (first-length k)]
+                   (max (+' base (*' state-bytes (dec k)))
+                        (if (= m 1) 0 (+' forward-bytes mask-bytes (*' state-bytes (dec m)))))))
+          least (max (minimum-height steps) (- steps (or max-replays steps)))
+          ;; m <= k and the mask costs at most S. Thus peak(k) is at
+          ;; most base + k*S, the lower bound on peak(k+1).
+          required (peak least)]
+      (if (and max-live-bytes (< max-live-bytes required))
+        {:kind :declined :reason :live-budget :required required}
+        (let [k (if (and max-live-bytes (pos? state-bytes))
+                  (inc (min (dec steps) (quot (- max-live-bytes base) state-bytes)))
+                  steps)]
+          {:kind :trajectory :steps steps :checkpoints k :first-length (first-length k)
+           :replays (- steps k) :peak-bytes (peak k)})))))
+
+(defn block-lengths
+  "Fill the earliest blocks first, reserving one step for each later
+  block. Each earlier start costs a slot during reverse traversal."
+  [{:keys [steps checkpoints first-length kind]}]
+  {:pre [(= :trajectory kind)]}
+  (letfn [(blocks [n k m]
+            (lazy-seq
+             (when (pos? k)
+               (let [length (min m (- n (dec k)))]
+                 (cons length (blocks (- n length) (dec k) (max 1 (dec m))))))))]
+    (blocks steps checkpoints first-length)))

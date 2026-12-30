@@ -161,7 +161,7 @@
               (into active (filter #(ir/floating (:dtype (values %)))) ids) active))
           (set wrt) body))
 
-(defn- joint [[_ {:keys [values inputs] :as program-facts} body outs] wrt]
+(defn- joint [[_ {:keys [values inputs] :as program-facts} body outs] wrt mode]
   (let [active (influenced values body wrt)
         sizes (get program-facts :sizes [])
         reserved (-> (set (keys values)) (into (map second body)) (into sizes))
@@ -179,6 +179,7 @@
                    id))
         numbers (filterv (comp ir/floating dtype) outs)
         seeds (mapv (comp value! port) numbers)
+        mask (when (= :guarded mode) (value! (port (first numbers))))
         reverse-body (volatile! [])
         emit! (fn [ports op]
                 (let [ids (mapv value! ports)]
@@ -199,20 +200,35 @@
                             (first (emit! [(port x)]
                                           (list 'map attrs (reads-of @types dx at)
                                                 (list 'lambda '[x0 x1] (list 'region [] [(list 'select 'x1 'x0 (zero (dtype x)))]))))))))]
-    (doseq [[x seed] (map vector numbers seeds)] (add! x [seed]))
+    (doseq [[x seed] (map vector numbers seeds)] (add! x (cond-> [seed] mask (conj mask))))
     (let [context {:sizes sizes :where (:where program-facts) :values #(deref types) :active active :bar #(@bars %) :emit! emit! :add! add! :value! value!}
           pull (fn [[_ _ results :as equation]]
                  (cond (not-any? @bars results) equation
                        (in-place? values @bars equation) (reversed! context equation)
                        :else (transpose/transpose! context equation)))]
       (let [forward (reverse (mapv pull (rseq body)))
-            outputs (into outs (map #(bar % (@bars %))) wrt)
+            ;; A repeated step has an internal boundary. Preserve absence
+            ;; there, materializing a same-shape flag for optional ports.
+            guarded (mapv #(and (some? mode) (not= 1 (count (@bars %)))) wrt)
+            flag (fn [x]
+                   (let [[_ m :as dx] (@bars x)]
+                     (cond
+                       (nil? dx) (bar x nil)
+                       (= (shape x) (:shape (@types m))) m
+                       :else (let [[attrs at] (everywhere (shape x))]
+                               (first (emit! [(port x)]
+                                             (list 'map attrs [(read-flag @types m at)]
+                                                   '(lambda [m] (region [] [m])))))))))
+            outputs (into outs (mapcat (fn [x optional?]
+                                         (cond-> [(bar x (@bars x))] optional? (conj (flag x))))
+                                       wrt guarded))
             equations (into (vec forward) @reverse-body)
-            facts (cond-> {:values @types :inputs (into inputs seeds) :effects #{}
+            facts (cond-> {:values @types :inputs (cond-> (into inputs seeds) mask (conj mask)) :effects #{}
                            :equations (zipmap (map second equations) (repeat {:effects #{} :aliases {}}))}
                     (seq sizes) (assoc :sizes sizes)
                     (:where program-facts) (assoc :where (:where program-facts)))]
-        (ir/validate! (list 'soac-program facts equations outputs))))))
+        {:program (ir/validate! (list 'soac-program facts equations outputs))
+         :guarded guarded}))))
 
 (defn vjp
   "Inputs are primals then one seed per output, but none for a position. Results
@@ -228,7 +244,30 @@
                     (vector? wrt) (= (count wrt) (count (set wrt)))
                     (every? (set inputs) wrt))
        (throw (ex-info "Expected distinct input names in :wrt" {:declined :wrt})))
-     (joint program wrt))))
+     (:program (joint program wrt nil)))))
+
+(defn step-vjp
+  "One floating state in the first input and only output. Each gradient
+  with a true entry in :guarded is followed by a same-shape presence flag.
+  When the state needs a flag, consume one after the output seed as well.
+  Re-transpose only if a present terminal seed can yield an absent carry."
+  [program]
+  (let [[_ {:keys [inputs values destinations] :as facts} _ outputs] (ir/validate! program)
+        wrt (ir/differentiable-inputs facts)
+        state (values (first inputs))
+        result (values (first outputs))]
+    (when destinations
+      (throw (ex-info "Step declares writes" {:declined :destination})))
+    (when-not (and (= 1 (count outputs)) (seq (:shape state))
+                   (= (first wrt) (first inputs)) (= (:dtype state) (:dtype result))
+                   (= (:shape state) (:shape result)))
+      (throw (ex-info "Expected one repeated floating state" {:declined :state})))
+    (let [dense (joint program wrt :step)]
+      (if-not (first (:guarded dense)) dense
+        (let [guarded (joint program wrt :guarded)]
+          (when-not (first (:guarded guarded))
+            (throw (ex-info "Inconsistent step adjoint" {:declined :recurrence})))
+          guarded)))))
 
 (defn- subprogram [facts inputs body outputs needed]
   ;; Keep the size parameters this partition mentions, and those `needed`. One that no

@@ -388,3 +388,24 @@
     (let [fused (fusion/fuse (simplify/simplify d)) {:keys [forward saved] :as split} (r/linearize fused) w [0.0 [1.0 5.0 1.0 1.0] 2.0]]
       (is (some #(= :long (get-in (second forward) [:values % :dtype])) saved))
       (is (= (ir/interpret (r/vjp fused) (into whole w)) (delayed split whole w))))))
+
+(def gated-step
+  (let [a (fixture/tensor [1])]
+    (list 'soac-program
+          {:inputs '[x p] :effects #{} :values {'x a 'p a 'y a}
+           :equations {'e {:effects #{} :aliases {}}}}
+          '[(= e [y] (map {:axes [[i 1]]} [[x [i]] [p [i]]]
+                          (lambda [u v] (region [] [(select (raster.numeric/< u 0.0)
+                                                           (raster.numeric/* u v) 0.0)]))))]
+          '[y])))
+
+(deftest repeated-step-keeps-absent-cotangents
+  (let [{:keys [program guarded]} (r/step-vjp gated-step)]
+    (is (= [true true] guarded))
+    (doseq [p [-1.0 ##-Inf]]
+      (let [[_ dx mx] (ir/interpret program [[1.0] [p] [1.0] [1.0]])
+            [_ dx mx dp mp] (ir/interpret program [[-1.0] [p] dx mx])]
+        (is (= [[0.0] [0.0] [0.0] [0.0]] [dx mx dp mp]))
+        (is (zero? (Double/doubleToRawLongBits (first dx))))))
+    ;; An explicit numeric zero still participates.
+    (is (NaN? (first (second (ir/interpret program [[-1.0] [##-Inf] [0.0] [1.0]])))))))
