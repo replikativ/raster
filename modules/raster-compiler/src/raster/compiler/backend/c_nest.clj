@@ -33,6 +33,44 @@
                (every? (fn [[op]] (and (not (#{'select 'convert} op)) (lanewise op dtype))) operations))
       {:dtype dtype :loads (vec loads)})))
 
+(defn- grid-point
+  "Decode a row-major work-item. A strip pads its last axis so the group
+  has a single outer coordinate. The inactive lanes must reach barriers."
+  [line {:keys [item group]} {:keys [width axes tile]} extent index]
+  (line "long linear = " group " * (long)" width " + " item ";")
+  (when-not tile (line "if (linear >= n) return;"))
+  (doseq [[i d] (reverse axes)]
+    ;; A constant zero extent has no launch. Avoid a literal division by zero.
+    (let [n (extent (if (= d 0) 1 d))
+          strip? (and tile (= i (first (peek axes))))
+          size (if strip? (str "((" n " + " (dec width) "L) / " width " * " width ")") n)]
+      (line "const long " (index i) " = linear % " size ";")
+      (when strip? (line "const int active = " (index i) " < " n ";"))
+      (line "linear /= " size ";"))))
+
+(defn- shared-fold
+  "Every lane copies and waits, including a partial last group. Only active
+  lanes evaluate the step. A second barrier protects the next overwrite."
+  [{:keys [line fresh]} {:keys [shared barrier item]} {:keys [width tile]}
+   i n down? dtype reads operand step]
+  (let [{:keys [depth ports]} tile
+        buffers (mapv (fn [p] [p (fresh) (dtype (first (reads p)))]) ports)
+        position (if down? (str n " - 1 - base - slot") "base + slot")]
+    (doseq [[_ b d] buffers] (line shared (name d) " " b "[" depth "];"))
+    (line "for (long base = 0; base < " n "; base += " depth "L) {")
+    (line "const long count = " n " - base < " depth " ? " n " - base : " depth ";")
+    (line "for (long slot = " item "; slot < count; slot += " width ") {")
+    (line "const long " i " = " position ";")
+    (doseq [[p b d] buffers] (line b "[slot] = " (operand (reads p) d) ";"))
+    (line "}")
+    (line barrier)
+    (line "if (active) for (long slot = 0; slot < count; ++slot) {")
+    (line "const long " i " = " position ";")
+    (step (into {} (map (fn [[p b]] [p (str b "[slot]")])) buffers))
+    (line "}")
+    (line barrier)
+    (line "}")))
+
 (defn emit
   "The lines of a group of equations (`raster.compiler.passes.nest`): its loops, as the tree says. The last node at the top is cut
   into units, and gets those `from` to `to`. What is before it runs with the first ones. The loops under a copy that is written back are there up to three times: for
@@ -113,7 +151,9 @@
                                         (bind d (if (seq inside)
                                                   (str "(" (str/join " && " inside) ") ? " (at (first r) offset) " : " (scalar/literal dialect (nth r 2)))
                                                   (at (first r) offset))))))
-                point (fn [carries] (scalar/emit-region dialect w f types (into (vec carries) (mapv operand reads (subvec types k)))))
+                point (fn [carries shared]
+                        (let [load #(or (get shared %1) (operand %2 %3))]
+                          (scalar/emit-region dialect w f types (into (vec carries) (mapv load (range) reads (subvec types k))))))
                 store (fn [ys xs]
                         (doseq [[y x] (map vector ys xs)]
                           (if (locals y)
@@ -133,25 +173,30 @@
                            xs (ir/region f types (into carries operands)
                                          {:constant #(all (scalar/literal dialect %)) :apply (fn [op args d] (fresh-vector (apply (lanewise op d) args)))})]
                        (doseq [[y x] (map vector results xs)] (line "rstr_store_" t "(&" (copied scope y) ", " x ");")))
-              :point (store results (point []))
+              :point (store results (point [] nil))
               :start (store results (map scalar identities))
-              :step (store results (point (mapv (fn [y] (bind (dtype y) (or (copied scope y) (at y (offset y (places y)))))) results)))
-              :add (let [[y] results d (dtype y) [x] (point []) place (bind :long (offset y (places y)))]
+              :step (store results (point (mapv (fn [y] (bind (dtype y) (or (copied scope y) (at y (offset y (places y)))))) results) nil))
+              :add (let [[y] results d (dtype y) [x] (point [] nil) place (bind :long (offset y (places y)))]
                      (line (at y place) " = "
                            (first (scalar/emit-region dialect w (list 'lambda '[a b] (list 'region [] [(list scalar-op/accumulation 'a 'b)])) [d d] [(at y place) x]))
                            ";"))
-              :fold (let [carries (vec (repeatedly k fresh))]
+              :fold (let [carries (vec (repeatedly k fresh))
+                          step (fn [shared]
+                                 (let [out (point carries shared)]
+                                   (store (subvec results k) (subvec out k))
+                                   ;; All at once: an x may be the old value of another name.
+                                   (doseq [[c x] (mapv vector carries (mapv bind dtypes (subvec out 0 k)))] (line c " = " x ";"))))]
                       ;; A part that is not the first goes on where the last one stopped.
                       (doseq [[c d x y] (map vector carries dtypes identities results)]
                         (line (name d) " " c " = " (when extra (str "from ? " (at y 0) " : ")) (scalar x) ";"))
-                      ((reduce (fn [inside [j [i]]] #(around scope i (= :right order) (and extra (zero? j)) inside))
-                               (fn []
-                                 (let [out (point carries)]
-                                   (store (subvec results k) (subvec out k))
-                                   ;; All at once: an x may be the old value of another name.
-                                   (doseq [[c x] (mapv vector carries (mapv bind dtypes (subvec out 0 k)))] (line c " = " x ";"))))
-                               (reverse (map-indexed vector over))))
-                      (store (subvec results 0 k) carries)))))
+                      (if (:tile grid)
+                        (let [[[i d]] over]
+                          (shared-fold w dialect grid (index i) (extent d) (= :right order) dtype reads operand step)
+                          (open "if (active)"))
+                        ((reduce (fn [inside [j [i]]] #(around scope i (= :right order) (and extra (zero? j)) inside))
+                                 #(step nil) (reverse (map-indexed vector over)))))
+                      (store (subvec results 0 k) carries)
+                      (when (:tile grid) (close))))))
         equation (into {} (map (juxt second identity)) equations)
         write (fn write [scope cut? [tag x order & more]]
                 (case tag
@@ -200,14 +245,7 @@
         (run! (partial write false) (pop tree))
         (close)))
     (if grid
-      ;; The device planner has checked one complete mapped prefix.
-      ;; Decompose its row-major index, leaving the fold loops intact.
-      (do (line "long linear = " (:group dialect) " * (long)" (:width grid) " + " (:item dialect) ";")
-          (line "if (linear >= n) return;")
-          (doseq [[i d] (reverse (:axes grid))]
-            (let [size (extent (if (= d 0) 1 d))]
-              (line "const long " (index i) " = linear % " size ";")
-              (line "linear /= " size ";")))
+      (do (grid-point line dialect grid extent index)
           (write false (:leaf grid)))
       (do (write true (peek tree))
           (line "return 0;")))

@@ -185,11 +185,15 @@
               (if (keyword? planned) [(sequential eq planned)] planned)))))
 
 (defn units
-  "How many units a launch of this `:extent` has: a dimension, [:parts dimension t] for blocks, or [:grid d …] for a mapped domain."
+  "How many units a launch of this `:extent` has: a dimension, [:parts dimension t] for blocks, or [:grid d …] for a mapped domain, or [:strips width d …] with its last axis padded to a group."
   [size extent]
   (if (vector? extent)
     (case (first extent)
       :grid (reduce *' (map size (rest extent)))
+      :strips (let [[_ width & dims] extent
+                    n (size (last dims))
+                    padded (*' width (quot (+' n (dec width)) width))]
+                (reduce *' padded (map size (butlast dims))))
       :parts (let [[_ n t] extent] (quot (+ (size n) (dec t)) t)))
     (size extent)))
 
@@ -260,16 +264,49 @@
        (catch clojure.lang.ExceptionInfo e
          (if (:declined (ex-data e)) (ex-data e) (throw e)))))))
 
+(defn- share-reads
+  "The group stays in one row. It may copy a read once per folded position
+  when that read cannot depend on the column. No destinations may alias it."
+  [depth {{:keys [axes]} :grid {:keys [equations values]} :source :as launch}]
+  (let [[_ id _ [op {:keys [over]} reads]] (first equations)
+        column (first (peek axes))
+        folded (ffirst over)
+        ;; Port identity is significant. Two equal Clojure reads may
+        ;; specify opposite signs of zero at a boundary.
+        ports (vec (for [[port r] (map-indexed vector reads) :when (vector? r)
+                         :let [names (set (mapcat ir/index-names (second r)))]
+                         :when (and (names folded) (not (names column)))]
+                     port))]
+    (when-not (and (pos-int? depth) (< depth ir/most-elements)
+                   (#{'reduce 'scan} op) column (= 1 (count over)) (seq ports))
+      (throw (ex-info "No shareable fold read" {:declined :tile :equation id :depth depth})))
+    (let [bytes (*' depth (transduce (map #(ir/element-bytes (ir/read-dtype values (reads %)))) + ports))]
+      (assoc-in launch [:grid :tile] {:depth depth :ports ports :bytes bytes}))))
+
 (defn device
-  "A checked schedule with a launch boundary between equations. This
-  keeps cross-item temporaries in workspace, never a per-thread register.
-  One-dimensional cooperative folds retain their chosen partition."
-  [program permissions target map-width]
-  (let [body (nth (ir/validate! program) 2)
-        choice {:apart (set (map second body))
-                :folds (into {} (for [[_ id _ [kind]] body :when (= 'reduce kind)] [id :points]))}
-        planned (schedule program permissions {:target target :choice choice :grid? true})]
-    (cond-> planned (not (:declined planned)) (assoc :map-width map-width))))
+  "Separate the residual equations after fusion. One-dimensional cooperative
+  folds retain their partition. Optional tiles map residual equation ids to
+  a number of ordered steps whose invariant reads the group copies together."
+  ([program permissions target map-width] (device program permissions target map-width {}))
+  ([program permissions target map-width tiles]
+   (let [[_ {:keys [destinations]} body] (ir/validate! program)
+         choice {:apart (set (map second body))
+                 :folds (into {} (for [[_ id _ [kind]] body :when (= 'reduce kind)] [id :points]))}
+         planned (schedule program permissions {:target target :choice choice :grid? true})
+         grids (into #{} (keep #(when (:grid %) (first (:equations %)))) (:launches planned))]
+     (cond
+       (:declined planned) planned
+       (not (pos-int? map-width)) {:declined :width :width map-width}
+       (not (and (map? tiles) (every? grids (keys tiles)))) {:declined :tile :tiles tiles}
+       (and (seq tiles) (seq destinations)) {:declined :tile :rule :destination}
+       :else
+       (try
+         (let [launches (mapv (fn [{[id] :equations :as l}]
+                                (if (contains? tiles id) (share-reads (tiles id) l) l))
+                              (:launches planned))]
+           (assoc planned :map-width map-width :launches launches :tiles tiles))
+         (catch clojure.lang.ExceptionInfo e
+           (if (:declined (ex-data e)) (ex-data e) (throw e))))))))
 
 (def default-cut
   "The cut (`blocks`) of a program whose caller names none, on every target."

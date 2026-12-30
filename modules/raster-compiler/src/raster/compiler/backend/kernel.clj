@@ -244,10 +244,15 @@
   they have a text: one per launch, in order, as `module` describes them."
   [{:keys [launches values] :as schedule} width]
   (mapv (fn [i {:keys [kind equation equations extent slots points] :as launch}]
-          (let [one? (#{:sequential :nest} kind)]
-            {:name (str "k" i) :kind kind :equations (or equations [equation]) :extent extent :points (or points [[]])
-             :width (cond one? 1 (#{:map :grid} kind) (get schedule :map-width width) :else width) :parameters (parameters schedule launch)
-             :shared-bytes (if one? 0 (* width (transduce (map #(ir/element-bytes (:dtype (values %)))) + slots)))}))
+          (let [one? (#{:sequential :nest} kind)
+                threads (cond one? 1 (#{:map :grid} kind) (get schedule :map-width width) :else width)
+                tile (get-in launch [:grid :tile])]
+            {:name (str "k" i) :kind kind :equations (or equations [equation]) :points (or points [[]])
+             ;; Derive both padding and indexing from the selected kernel width.
+             :extent (if tile (into [:strips threads] (rest extent)) extent)
+             :width threads :parameters (parameters schedule launch)
+             :shared-bytes (or (:bytes tile)
+                               (if one? 0 (* width (transduce (map #(ir/element-bytes (:dtype (values %)))) + slots))))}))
         (range) launches))
 
 (defn module

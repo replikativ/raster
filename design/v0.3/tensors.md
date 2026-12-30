@@ -361,12 +361,29 @@ For GPUs 0.2 has more than the new route, and nothing of it is given up:
 |---|---|
 | A description of a device from its driver, a catalogue and measurements, each fact with its origin (`compiler/core/hardware`, `runtime/hardware`) | `target/device-profile` retains the origin of each fact. The driver sets the limits. |
 | An estimate of the time from operations, bytes and launches (`roofline-time-ns`) for schedules, and the balance of computing and memory in fusion | `target/estimate-ns` for supplied work counts. Width search measures every candidate. |
-| Tiles and candidates from the registers and the matrix unit (`derive-gemm-tile`, `gemm-tile-candidates`) | On the CPU. For a GPU they come with its node of the tree |
+| Tiles and candidates from the registers and the matrix unit (`derive-gemm-tile`, `gemm-tile-candidates`) | CPU register tiles and CUDA shared read tiles. Matrix-unit selection remains open. |
 | Alternatives measured, the winner stored with device, driver, source, sizes and numerical mode (`gpu/dispatch-tuning`, `gpu/program-tuning`) | `raster.tuning` over trees, on the CPU. `raster.gpu.device-tuning` for independent launch widths |
 
 **Device grids.** The [CUDA schedule](compiler-passes.md#device-schedules) covers rectangular maps and per-point ordered scans and reductions.
 The host supplies flat resident arrays followed by dimensions that cannot be read from vector lengths.
 Check shapes, relations and driver grid limits before taking workspace. Dimension products can end in a zero even after large leading factors.
+
+**Shared reads.** For example, `(device/load gpu p {:map-width 64 :tiles {'e 32}})`
+requests shared reads over 32 consecutive fold positions for equation `e`
+of the simplified, fused program. The group covers contiguous columns in one row.
+A read may be shared if its index map uses the folded axis and is independent
+of the column. A matrix product can share a strip of the left operand while
+each lane reads its own column of the right operand. The same rule covers
+scans and multiple reads with distinct boundary values. The pass keeps their
+port numbers, including reads differing only in the sign of a fallback zero.
+
+Only read-only programs with one folded axis and at least one mapped axis
+can use this choice. Unknown names, missing opportunities and invalid depths
+decline with `:tile`. The kernel's static shared bytes must fit the device.
+Choose widths and tiles through `device/lower` or `device/load`. The derived
+launch descriptors are internal. Width search keeps requested depths fixed.
+A trial on a 384-square double product found no convincing speedup from
+shared reads, so they remain opt-in.
 
 **Device choices.** The compiler accepts a description of a machine as a value.
 `device/profile` combines driver facts, an exact catalogue entry when available,

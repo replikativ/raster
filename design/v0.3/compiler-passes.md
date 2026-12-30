@@ -413,6 +413,14 @@ writes the initial values. Values that cross launches live in workspace or
 an input or output buffer. A scatter or an incompatible tree declines with
 `:nest`. A dynamic table check declines with `:index`.
 
+For an explicit [shared read tile](tensors.md#6-schedules), the logical grid
+remains unchanged. Kernel lowering derives the physical `:strips` extent from
+the chosen width, padding each row separately. All lanes, even inactive ones,
+cooperate to fill the shared buffers and meet both barriers per tile. Only
+active lanes compute the step and write outputs. The second barrier finishes
+all uses before any lane can overwrite a shared slot. A reverse-order fold
+visits the same positions in the same order as its untiled form.
+
 The following cooperative schedule applies to single-axis equations that
 read their own position.
 

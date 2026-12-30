@@ -82,3 +82,41 @@
                (doseq [[g want] (map vector gradient (map diff rates))]
                  (is (< (abs (- g want)) 1e-7) [g want])))))
        (run! d/release! (conj history k))))))
+
+(def ^:private right-scan
+  (axes/program '[n k] '[u weights] '{u [n k] weights [k] s [n] w [n k]}
+                '[[e [s w] (scan {:axes [[i n]] :over [[j k]] :order :right :identities [0.5] :dtypes [:double]}
+                                 [[u [i j]] [weights [j]] [weights [(- j 1)] -1.0]]
+                                 (lambda [r a b c]
+                                   (region [(let-value q :double (raster.numeric/- r (raster.numeric/* a (raster.numeric/+ b c))))]
+                                           [q q])))]]
+                '[s w]))
+
+(deftest ordered-shared-reads
+  (on-device
+   (fn [gpu]
+     (doseq [[p arguments] [(axes/cases :product)
+                            [right-scan (fn [n _ k]
+                                          [(ir/tensor [n k] (mapv #(Math/cos (double %)) (range (* n k))))
+                                           (mapv double (range k))])]]
+             [width depth] [[3 7] [32 4] [64 1]]
+             :let [f (d/load gpu p {:permissions #{} :map-width width :tiles {'e depth}})]
+             dims [[0 3 2] [5 0 1] [3 5 0] [7 9 13] [33 65 8] [3 2 1]]
+             :let [xs (apply arguments dims)
+                   args (mapv #(if (number? %) % (d/put gpu %)) (lt/native p xs))
+                   out (apply f args)]]
+       (is (= (lt/bits (mapv ir/data (ir/interpret p xs))) (lt/bits (mapv d/fetch out))) [width depth dims])
+       (run! d/release! (remove number? (concat args out)))))))
+
+(deftest shared-reads-distinguish-the-sign-of-zero
+  (on-device
+   (fn [gpu]
+     (let [p (axes/program [] '[x] '{x [1] s [5]}
+                           '[[e [s] (reduce {:axes [[j 5]] :over [[l 1]] :order :left :identities [1.0] :dtypes [:double]}
+                                           [[x [(- l 1)] 0.0] [x [(- l 1)] -0.0]]
+                                           (lambda [acc a b] (region [] [(raster.numeric/- b a)])))]] '[s])
+           f (d/load gpu p {:permissions #{} :tiles {'e 3}})
+           x (d/put gpu (double-array [1.0]))
+           y (f x)]
+       (is (= (lt/bits [[-0.0 -0.0 -0.0 -0.0 -0.0]]) (lt/bits [(d/fetch y)])))
+       (run! d/release! [x y])))))

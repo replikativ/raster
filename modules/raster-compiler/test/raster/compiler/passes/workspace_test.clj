@@ -73,3 +73,11 @@
     (is (= [:grid] (mapv :kind (:launches s)) (get-in s [:decisions 0 :launches])))
     (is (= 0 (get-in plan [:bytes 'y]) (:workspace plan)))
     (is (empty? (:launches plan)))))
+
+(deftest shared-strips-follow-the-selected-width
+  (let [s (assoc (schedule/device axes/product #{} nil 3 {'e 4}) :map-width 4)
+        m (kernel/module s :cuda-c 8)
+        p (workspace/plan s m '{n 2 m 5 k 7} cut)]
+    (is (= '[:grid n m] (get-in s [:launches 0 :extent])))
+    (is (= '[:strips 4 n m] (get-in m [:kernels 0 :extent])))
+    (is (= 4 (get-in p [:launches 0 :groups])))))

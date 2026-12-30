@@ -294,8 +294,9 @@
 
 (defn lower
   "Plan the device program without compilation or allocation. The optional
-  :map-width changes only independent work, never the partition of a fold."
-  [^Device device program {:keys [permissions map-width] :or {permissions schedule/default-permissions}}]
+  :map-width changes only independent work. :tiles maps equation names after
+  fusion to the depth of a shared copy for an ordered fold."
+  [^Device device program {:keys [permissions map-width tiles] :or {permissions schedule/default-permissions tiles {}}}]
   (let [{:keys [target facts]} (.-provider device)
         width (:width (cut device))
         independent (if (nil? map-width) width map-width)
@@ -306,7 +307,7 @@
         (let [program (fusion/fuse (simplify/simplify program))
               [_ {:keys [destinations]} _ outputs] program
               unreturned (first (remove (set outputs) (keys destinations)))
-              schedule (schedule/device program permissions {:fused? (= :cuda-c target)} independent)
+              schedule (schedule/device program permissions {:fused? (= :cuda-c target)} independent tiles)
               module (if (:declined schedule) schedule (kernel/module schedule target width))
               shared (reduce max 0 (map :shared-bytes (:kernels module)))
               room (:shared-local-memory facts)]

@@ -383,3 +383,15 @@
         (is (= :nest (:declined (device/load gpu axes/binned {}))))
         (is (= @events before))
         (device/release! x)))))
+
+(deftest shared-read-admission
+  (let [{:keys [provider events]} (fake)]
+    (with-open [gpu (device/open (assoc provider :facts {:shared-local-memory 32}) {:width 8 :limit 4})]
+      (doseq [tiles [nil [] '{wrong 4} '{e 0} '{e -1} '{e 1.5} '{f 4}]]
+        (is (= :tile (:declined (device/load gpu axes/product {:tiles tiles}))) tiles))
+      (is (= :tile (:declined (device/load gpu axes/smooth {:tiles '{e 4}}))))
+      (is (= 40 (:shared-bytes (device/load gpu axes/product {:tiles '{e 5}}))))
+      (is (empty? @events))
+      (let [f (device/load gpu axes/product {:tiles '{e 4}})]
+        (is (= [32 0] (mapv :shared-bytes (:kernels (meta f)))))
+        (is (= [0] (get-in (meta f) [:schedule :launches 0 :grid :tile :ports])))))))
