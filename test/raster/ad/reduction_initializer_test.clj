@@ -142,3 +142,20 @@
         (let [events (atom 0)]
           (is (= (* 3.0 (Math/pow 2.0 (max 0 size))) (invoke 2.0 size events)))
           (is (= (max 0 size) @events)))))))
+
+(deftest qualified-log-can-replay-in-an-additive-reduction
+  (let [x (with-meta 'x {:raster.type/tag 'double})
+        acc (with-meta 'acc {:raster.type/tag 'double})
+        step (list 'clojure.core/+ acc (list 'java.lang.Math/log x))
+        record (with-bindings {#'reverse/*gensym-counter* (atom 0)}
+                 (#'reverse/gen-reverse-additive-reduce
+                   (list 'raster.par/reduce acc 0.0 'i 3 step) [x]))
+        bindings (vec (concat (:forward-bindings record)
+                              [(:d-acc-sym record) 1.0]
+                              (mapcat identity (:backward-maps record))
+                              (mapcat identity (:backward-reduces record))))]
+    (is (= :none (:residual-kind record)))
+    (let [run (eval (list 'fn [x]
+                          (list 'let* bindings
+                                [(:reduce-result-sym record) (first (:d-scalar-syms record))])))]
+      (is (= [(* 3.0 (Math/log 2.0)) 1.5] (run 2.0))))))

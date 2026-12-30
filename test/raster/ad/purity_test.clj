@@ -91,3 +91,9 @@
       (is (seq warnings))
       (is (= :impure-op-in-ad-path (:warning (first warnings))))
       (is (= 'println (:op (first warnings)))))))
+
+(deftest lowered-math-uses-the-same-purity-contract
+  (doseq [op '[java.lang.Math/log java.lang.Math/exp java.lang.Math/sqrt]]
+    (is (= :pure (purity/pure-op? op))))
+  (doseq [op '[Math/random java.lang.Math/random java.lang.Math/unknown other.Math/log]]
+    (is (not= :pure (purity/pure-op? op)))))

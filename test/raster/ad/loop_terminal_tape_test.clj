@@ -152,3 +152,48 @@
         (is (= [expected derivative nil] (gradient x cnt)))
         (is (= 2 (.get ^java.util.concurrent.atomic.AtomicLong terminal-draws))
             "the pullback must not replay either terminal effect")))))
+
+(deftm shared-step [x :- Double counts :- (Array long) cnt :- Long] :- Double
+  (loop [i 1 a x b x]
+    (if (< i cnt)
+      (let [tick (aset counts 0 (inc (aget counts 0)))
+            z (n/* x (double tick))]
+        (recur (inc i) (n/+ a z) (n/+ b z)))
+      (n/+ a b))))
+
+(deftest shared-step-runs-once-for-all-active-carries
+  (doseq [compiled? [false true]
+          :let [gradient (rev/value+grad #'shared-step :wrt [0] :compile? compiled?)]
+          [cnt expected dx] [[1 4.0 2.0] [2 8.0 4.0] [3 16.0 8.0]]]
+    (let [counts (long-array 1)]
+      (is (= expected (shared-step 2.0 counts cnt)))
+      (aset counts 0 0)
+      (is (= [expected dx nil nil] (gradient 2.0 counts cnt)))
+      (is (= [(dec cnt)] (vec counts))))))
+
+(deftm shared-result [x :- Double cnt :- Long] :- Double
+  (loop [i 1 a x b x]
+    (if (< i cnt)
+      (let [z (n/* a b)]
+        (recur (inc i) z z))
+      (n/+ a b))))
+
+(deftest shared-result-retains-both-cotangents
+  (let [[value pb] (rev/vjp #'shared-result 2.0 3)]
+    (is (= 32.0 value))
+    (is (= [64.0 nil] (pb 1.0)))
+    (is (= [128.0 nil] (pb 2.0)))))
+
+(deftm shared-statement [x :- Double counts :- (Array long) cnt :- Long] :- Double
+  (loop [i 1 a x b x]
+    (if (< i cnt)
+      (let [j (inc i)]
+        (aset counts 0 (inc (aget counts 0)))
+        (recur j (n/* a x) (n/+ b x)))
+      (n/+ a b))))
+
+(deftest shared-statement-retains-effects-and-inactive-locals
+  (let [counts (long-array 1)
+        gradient (rev/value+grad #'shared-statement :wrt [0])]
+    (is (= [14.0 15.0 nil nil] (gradient 2.0 counts 3)))
+    (is (= [2] (vec counts)))))
