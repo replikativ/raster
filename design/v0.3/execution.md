@@ -118,6 +118,89 @@ The compiler does not verify machine code, provider ordering or physical
 disjointness of allocator returns. Recording lifetimes,
 independent queues and page routing remain separate gates.
 
+## Resident ordered scopes
+
+[`device/load-scope`](../../src/raster/gpu/device.clj) realizes the
+[lexical resource plan](resource-semantics.md#composition-across-lexical-scopes)
+on one open device. Its inputs are a map from keywords to concrete
+immutable programs, the call tree, and the same numerical and scheduling
+options as `device/lower`. For example, suppose `p` maps one array to
+one array of the same type, and `x` already lives on `gpu`.
+
+```clojure
+(let [tree '{:inputs [x]
+             :calls [[[a] :step [x]] [[b] :step [a]]
+                     [[c] :step [b]] [[d] :step [c]]]
+             :outputs [d x d]}
+      run (device/load-scope gpu {:step p} tree
+                             {:permissions #{} :max-extra-bytes 1048576})]
+  (if (:declined run)
+    run
+    (let [results (run x)]
+      (try
+        {:extra-bytes (:extra-bytes (meta run))
+         :answer (device/fetch (first results))}
+        (finally (run! device/release! results))))))
+```
+
+The result is always a vector. Each occurrence of an array owns a
+separate lease, even when the caller also holds the input. Scalar
+results are JVM numbers. For delayed derivatives use `:programs` and
+`:scope` from one alternative of `scope/pullbacks`. Retain every
+exported capture needed by later backward calls.
+
+**Compilation.** The compiler lowers each program with the device cut,
+target limits and requested permissions. [`scope/prepare`](../../modules/raster-compiler/src/raster/compiler/passes/scope.clj)
+derives the layout, local batches and retirement lists together. One
+last-use calculation determines both interval ends and lease retirement.
+A separate replay checks slot collisions. Only referenced programs are
+installed. Compilation or width failure rolls back the whole group,
+attempting every unload once. The callable closes over the original
+batches and compiled modules. Metadata is for inspection.
+
+**Budget.** Round each private slot and each distinct fresh exported
+array to the pool allocation unit, currently 256 bytes with a one-unit
+minimum. Their sum is `:extra-bytes`. A smaller `:max-extra-bytes`
+declines with `:live-budget` and `:required` before provider compilation.
+The pool can satisfy the reservation with previously freed allocations.
+Already held inputs, other users, cached free storage, executable code,
+driver allocations and host state are outside this limit. The budget
+alone cannot guarantee available device memory.
+
+**Execution.** Validate all actual inputs first. Take the private slots
+and fresh exported roots once per invocation under the device lock. Each
+call binds its own checked batch to these roots using the same reservation,
+launch, completion and publication path as a standalone program.
+A private lease ends after its last consumer drains. A root stays out
+of the free pool across all local calls even while it has no lease.
+After the final call, move or fork outputs before returning unused
+roots. On failure, release intermediates and try to close every acquired
+root. Uncertain work still holds its own reservations, preventing reuse.
+
+**Evidence.** The [device tests](../../test/raster/gpu/device_scope_test.clj)
+inspect the actual address arguments on an instrumented provider and
+exercise partial allocation, compilation, unload, launch, wait and scalar
+copy failures. CUDA tests cover empty arrays, duplicates, first and
+second derivatives, escaping environments and fixed-point adjoints.
+On an RTX 3080 Ti, both two-element adjoint examples needed five
+private slots and one fresh output. The measured extra capacity was
+1,536 bytes for both 8 and 64 iterations. Four borrowed array roots
+used another 1,024 bytes. Warm runs made no provider allocations or
+host transfers inside the solve. The diagonal contraction still had
+a gradient error of 0.015625 after eight steps. At 64 steps both
+examples agreed with their analytic gradients to within 1e-14.
+
+**Next boundary.** This executor serializes batches. The 64-step test
+used 129 provider submissions and 129 waits. Array residency alone
+does not remove that cost. A scalar crossing a call boundary still
+requires a host copy when produced on device. A future joined batch
+must preserve scalar dependencies, construct hazards over the final
+physical slot ranges including workspace, and join all terminal commands
+before publication. Only a proven completion edge permits reuse on
+independent queues. Transfers between devices require distinct evidence
+for source retirement and destination visibility. Cross-call donation
+and concurrent streams remain outside this contract.
+
 ## Resident trajectory checkpoints
 
 [`trajectory/load`](../../src/raster/gpu/trajectory.clj) compiles a

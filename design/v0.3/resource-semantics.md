@@ -338,10 +338,10 @@ Additional cases cover nested reverse transforms, multiple seeds,
 retained and replayed captures, a frozen matrix with a rank-one update,
 two Adam steps differentiated against central differences, corrupted
 layouts, and admission by the runtime interval owner. These tests use
-the ordered interpreter at call boundaries. Device command generation
-contributes the local storage requirements. A provider consuming the
-global slot plan, arbitrary asynchronous interleavings and cross-call
-donation remain integration work.
+the ordered interpreter at call boundaries. The [resident device runner](execution.md#resident-ordered-scopes)
+also uses these slots for ordered calls, including delayed pullbacks
+and both implicit adjoint examples. Asynchronous interleavings and
+cross-call donation remain integration work.
 
 ### Reproduction
 

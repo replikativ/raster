@@ -22,6 +22,7 @@
             [raster.compiler.passes.execution :as execution]
             [raster.compiler.passes.fusion :as fusion]
             [raster.compiler.passes.schedule :as schedule]
+            [raster.compiler.passes.scope :as scope]
             [raster.compiler.passes.simplify :as simplify]
             [raster.compiler.target :as target]
             [raster.runtime.hardware-catalogue :as catalogue]
@@ -44,6 +45,15 @@
   (case (host-dtype xs) :float (MemorySegment/ofArray ^float/1 xs) :double (MemorySegment/ofArray ^double/1 xs)
         :long (MemorySegment/ofArray ^long/1 xs)))
 
+(defn- attempt!
+  "Try every cleanup exactly once and preserve the original failure."
+  [failure f]
+  (try (f)
+       (catch Throwable e
+         (if-let [^Throwable first @failure]
+           (when-not (identical? first e) (.addSuppressed first e))
+           (vreset! failure e)))))
+
 ;; `state` has {:addresses {root [address capacity]} :free {capacity [root …]} :next n}.
 ;; Its monitor covers each operation from the admission to the last clean-up.
 (defn- close-device! [provider state]
@@ -51,7 +61,7 @@
     (when-not (:closed @state)
       (let [{:keys [addresses modules pending-host]} @state
             failure (volatile! nil)
-            attempt (fn [f] (try (f) (catch Throwable e (if-let [^Throwable first @failure] (.addSuppressed first e) (vreset! failure e)))))]
+            attempt (partial attempt! failure)]
         ;; Nothing is tried twice: a free that failed may have happened.
         (swap! state assoc :closed true :addresses {} :free {} :modules [] :pending-host [])
         (attempt (:wait provider))
@@ -320,6 +330,12 @@
                        expected)
         (refuse! :in-use {}))))
 
+(defn- check-grid! [^Device device plan]
+  (when-let [limit (first (:max-grid-dimensions (:facts (.-provider device))))]
+    (doseq [{{:keys [name groups]} :launch} (:commands plan) :when (> groups limit)]
+      (refuse! :grid {:kernel name :groups groups :limit limit})))
+  plan)
+
 (defn- plan-for [^Device device {:keys [program schedule module plans input-facts array-inputs dimensions]} lengths sizes-given]
   (let [where (:where (second program))
         _ (when-not (and (= (count array-inputs) (count lengths)) (= (count dimensions) (count sizes-given))
@@ -328,11 +344,7 @@
         ;; A dead result may still impose a size constraint on the input domain.
         sizes (ir/flat-sizes input-facts where array-inputs lengths (zipmap dimensions sizes-given))]
     (or (get @plans sizes)
-        (let [plan (execution/plan schedule module sizes (.-cut device))
-              max-grid (first (:max-grid-dimensions (:facts (.-provider device))))]
-          (when max-grid
-            (doseq [{{:keys [name groups]} :launch} (:commands plan) :when (> groups max-grid)]
-              (refuse! :grid {:kernel name :groups groups :limit max-grid})))
+        (let [plan (check-grid! device (execution/plan schedule module sizes (.-cut device)))]
           (get (swap! plans assoc sizes plan) sizes)))))
 
 (defn execution-plan
@@ -341,49 +353,73 @@
   [loaded lengths dimensions]
   ((:plan-for (meta loaded)) lengths dimensions))
 
+(defn- batch!
+  "Run one checked batch with caller-supplied fresh roots. Return only
+  newly produced values, one lease per array. The workspace lease ends
+  after copying scalars. The caller still owns the physical roots."
+  [^Device device loaded program {:keys [capacities views fresh updates] :as plan} given allocated]
+  (let [[_ {:keys [destinations values]} _ outputs] program
+        memory (.-memory device)
+        arrays (select-keys given (into (:reads plan) updates))
+        roots (into (update-vals arrays #(.-root ^DeviceArray %)) (zipmap fresh allocated))
+        leases (execute! device loaded plan roots arrays given)
+        published (into (subvec fresh 1) updates)
+        lease-of (zipmap published (rest leases))]
+    (try
+      (into {}
+            (for [x (distinct outputs) :when (not (contains? given x))
+                  :let [id (get destinations x x) dtype (:dtype (values x))]]
+              [x (if-let [lease (lease-of id)]
+                   (DeviceArray. device (roots id) dtype (quot (capacities id) (bytes-of dtype)) lease)
+                   (let [[root [offset]] (views x)]
+                     (java.lang.reflect.Array/get
+                      (download! device (roots root) (first leases) offset dtype 1) 0)))]))
+      (catch Throwable e
+        (run! (partial owner/release! memory) (rest leases))
+        (doseq [id updates] (give-root! device (roots id)))
+        (throw e))
+      (finally (owner/release! memory (first leases))))))
+
+(defn- export!
+  "Move the first owned occurrence. Fork each borrow and each repeat."
+  [^Device device given produced outputs]
+  (let [memory (.-memory device)]
+    (first
+     (reduce (fn [[results seen] id]
+               (let [x (get produced id (given id))
+                     fork? (and (instance? DeviceArray x) (or (seen id) (contains? given id)))]
+                 [(conj results
+                        (if fork?
+                          (let [^DeviceArray a x]
+                            (DeviceArray. device (.-root a) (.-dtype a) (.-length a)
+                                          (or (owner/fork! memory (.-lease a)) (refuse! :released {:input id}))))
+                          x))
+                  (conj seen id)]))
+             [[] #{}] outputs))))
+
+(defn- with-roots
+  "Return every unleased, drained root to the pool, including on a
+  partial allocation failure. A pending reservation prevents recycling."
+  [device f]
+  (let [taken (volatile! [])
+        take! (fn [bytes] (let [root (take-root! device bytes)] (vswap! taken conj root) root))]
+    (try (f take!)
+         (finally (run! (partial give-root! device) @taken)))))
+
 (defn- call [^Device device {:keys [program loaded array-inputs dimensions] :as p} args]
   (let [[_ {:keys [inputs destinations] facts :values} _ outputs] program
         _ (when-not (= (+ (count inputs) (count dimensions)) (count args))
             (refuse! :arity {:inputs inputs :arguments (count args)}))
-        array? #(seq (:shape (facts %)))
         given (zipmap inputs (map (fn [id x] (argument device id (facts id) x)) inputs args))
         arrays (select-keys given array-inputs)
         _ (admit! device destinations arrays)
-        {:keys [capacities views fresh updates] :as plan}
-        (plan-for device p (mapv #(.-length ^DeviceArray (arrays %)) array-inputs) (drop (count inputs) args))
-        memory (.-memory device)
-        taken (volatile! [])
-        take! (fn [bytes] (let [root (take-root! device bytes)] (vswap! taken conj root) root))]
-    (try
-      (let [roots (into (update-vals arrays #(.-root ^DeviceArray %))
-                        (map (fn [x] [x (take! (capacities x))])) fresh)
-            leases (execute! device loaded plan roots arrays given)
-            published (into (subvec fresh 1) updates)
-            lease-of (zipmap published (rest leases))
-            place #(get destinations % %)
-            array (fn [x lease]
-                    (let [^DeviceArray a (arrays (place x)) dtype (:dtype (facts x))]
-                      (DeviceArray. device (if a (.-root a) (roots x)) dtype (if a (.-length a) (quot (capacities x) (bytes-of dtype))) lease)))
-            ;; The launches are done: what fails from here on fails for good.
-            scalars (try (into {} (for [x (distinct outputs) :when (and (not (array? x)) (views x))
-                                          :let [[root [offset]] (views x)]]
-                                    [x (java.lang.reflect.Array/get
-                                        (download! device (roots root) (first leases) offset (:dtype (facts x)) 1) 0)]))
-                         (catch Throwable e
-                           (doseq [x published] (release! (array x (lease-of x))))
-                           (throw e))
-                         (finally (owner/release! memory (first leases))))
-            results (first
-                     (reduce (fn [[out seen] x]
-                               (let [lease (when (array? x) (or (lease-of (place x)) (.-lease ^DeviceArray (arrays x))))]
-                                 [(conj out (cond (nil? lease) (if (contains? given x) (given x) (scalars x))
-                                                  ;; An input, or an output for the second time.
-                                                  (or (seen x) (not (lease-of (place x)))) (array x (owner/fork! memory lease))
-                                                  :else (array x lease)))
-                                  (conj seen x)]))
-                             [[] #{}] outputs))]
-        (if (next results) results (first results)))
-      (finally (run! (partial give-root! device) @taken)))))
+        {:keys [capacities fresh] :as plan}
+        (plan-for device p (mapv #(.-length ^DeviceArray (arrays %)) array-inputs) (drop (count inputs) args))]
+    (with-roots device
+      (fn [take!]
+        (let [produced (batch! device loaded program plan given (mapv (comp take! capacities) fresh))
+              results (export! device given produced outputs)]
+          (if (next results) results (first results)))))))
 
 (defn lower
   "Plan the device program without compilation or allocation. The optional
@@ -411,28 +447,125 @@
             (and room (< room shared)) {:declined :width :width width :shared-bytes shared :shared-local-memory room}
             :else {:program program :schedule schedule :module module})))))
 
+(defn- install!
+  "Compile a group atomically under the device monitor. No executable
+  escapes on a late width refusal or a failure compiling another leaf."
+  [^Device device plans]
+  (let [{:keys [compile unload]} (.-provider device)
+        staged (volatile! [])
+        failure (volatile! nil)]
+    (try
+      (let [result
+            (reduce-kv
+             (fn [acc id {{:keys [source kernels]} :module}]
+               (let [{:keys [widths] :as loaded} (compile source (mapv :name kernels))]
+                 (vswap! staged conj loaded)
+                 (if-let [[width most] (some (fn [{:keys [name width]}]
+                                                (when (< (get widths name width) width)
+                                                  [width (widths name)])) kernels)]
+                   (reduced {:declined :width :width width :max-workgroup-size most})
+                   (assoc-in acc [:loaded id] loaded))))
+             {:loaded {}} plans)]
+        (when-not (:declined result)
+          (swap! (.-state device) update :modules into @staged)
+          (vreset! staged []))
+        result)
+      (catch Throwable e (vreset! failure e))
+      (finally
+        (doseq [m @staged] (attempt! failure #(unload m)))
+        (some-> ^Throwable @failure throw)))))
+
 (defn load
   "Compile a program for this device or return the decline of a pass.
   Takes the options of `lower`. The returned function takes resident arrays
   and numbers followed by the dimensions in ir/given-sizes order. Tensor
   storage is flat, last axis fastest. Metadata gives the schedule, kernels, cut and source."
   [^Device device program options]
-  (let [{:keys [compile unload]} (.-provider device)
-        {:keys [module schedule] :as plan} (lower device program options)
-        {:keys [source kernels]} module]
+  (let [{:keys [module schedule] :as plan} (lower device program options)]
     (if (:declined plan)
       plan
       (operation device
-        #(let [{:keys [widths] :as loaded} (compile source (mapv :name kernels))
-               ;; A kernel with many registers runs in smaller groups only.
-               most (some (fn [{:keys [name width]}] (when (< (get widths name width) width) [width (widths name)])) kernels)
-               {:keys [inputs values]} (second (:program plan))
-               p (assoc plan :loaded loaded :plans (atom {}) :input-facts (:values (second program))
-                        :dimensions (ir/given-sizes (:program plan))
-                        :array-inputs (filterv (fn [x] (seq (:shape (values x)))) inputs))]
-           (if most
-             (do (unload loaded) {:declined :width :width (first most) :max-workgroup-size (second most)})
-             (do (swap! (.-state device) update :modules conj loaded)
-                 (with-meta (fn [& args] (operation device (fn [] (call device p args))))
-                   {:plan-for (partial plan-for device p) :schedule schedule
-                    :functions (:functions module) :source source :kernels kernels :cut (cut device)}))))))))
+        (fn []
+          (let [{:keys [loaded] :as result} (install! device {:program plan})
+                {:keys [inputs values]} (second (:program plan))
+                p (assoc plan :loaded (:program loaded) :plans (atom {}) :input-facts (:values (second program))
+                         :dimensions (ir/given-sizes (:program plan))
+                         :array-inputs (filterv (fn [x] (seq (:shape (values x)))) inputs))]
+            (if (:declined result)
+              result
+              (with-meta (fn [& args] (operation device #(call device p args)))
+                {:plan-for (partial plan-for device p) :schedule schedule :functions (:functions module)
+                 :source (:source module) :kernels (:kernels module) :cut (cut device)}))))))))
+
+;; Finite ordered scopes. The compiler owns value identities, retirement
+;; and placement. The device owns actual roots and the leases on them.
+
+(defn- scope-arguments [device {:keys [inputs types bytes]} args]
+  (when-not (= (count inputs) (count args))
+    (refuse! :arity {:inputs inputs :arguments (count args)}))
+  (let [given (zipmap inputs (map #(argument device %1 (types %1) %2) inputs args))
+        arrays (select-keys given (filter bytes inputs))]
+    (doseq [[id ^DeviceArray a] arrays]
+      (when-not (= (bytes id) (* (.-length a) (bytes-of (.-dtype a))))
+        (refuse! :size {:input id :length (.-length a)})))
+    (admit! device nil arrays)
+    given))
+
+(defn- run-scope!
+  [^Device device {:keys [layout batches retire]} programs loaded args]
+  (let [{:keys [outputs calls capacities slots external]} layout
+        given (scope-arguments device layout args)
+        live (volatile! {})
+        drop! (fn [x]
+                (when (instance? DeviceArray x)
+                  (owner/release! (.-memory device) (.-lease ^DeviceArray x))))]
+    (with-roots device
+      (fn [take!]
+        (let [pool (mapv take! capacities)
+              exported (update-vals (apply dissoc external (:inputs layout)) take!)
+              root #(if-some [slot (slots %)] (pool slot) (exported %))]
+          (try
+            (doseq [[{:keys [callee args fresh results]} expired] (map vector calls retire)]
+              (let [[_ {:keys [inputs]} _ names :as program] (programs callee)
+                    local (zipmap inputs (map #(get @live % (given %)) args))
+                    produced (batch! device (loaded callee) program (batches callee) local (mapv root fresh))
+                    ids (zipmap names results)]
+                (vswap! live into (map (fn [[id value]] [(ids id) value])) produced)
+                (doseq [id expired] (drop! (@live id)))
+                (vswap! live #(apply dissoc % expired))))
+            (export! device given @live outputs)
+            (catch Throwable e
+              (run! drop! (vals @live))
+              (throw e))))))))
+
+(defn load-scope
+  "Compile concrete immutable programs and an ordered scope for this device.
+  Takes the options of lower and an optional :max-extra-bytes for additional
+  in-use pool capacity, excluding the caller's arrays. Declines before
+  provider compilation when over budget. The function takes resident arrays
+  and numbers in input order and always returns a vector. Release every
+  returned array occurrence independently. Metadata describes the layout
+  and the extra bytes reserved per invocation."
+  [^Device device programs tree {:keys [max-extra-bytes] :as options}]
+  (when-not (and (map? programs) (every? keyword? (keys programs))
+                 (or (nil? max-extra-bytes) (nat-int? max-extra-bytes)))
+    (refuse! :scope {}))
+  (let [plans (update-vals programs #(if (ir/concrete? %) (lower device % options)
+                                         {:declined :symbolic-extent}))]
+    (or (some #(when (:declined %) %) (vals plans))
+        (let [artifacts (update-vals plans (fn [{:keys [schedule module]}] [schedule module {} (cut device)]))
+              {:keys [layout batches] :as prepared} (scope/prepare artifacts tree)
+              {:keys [capacities external inputs]} layout
+              extra (reduce + 0 (map capacity (concat capacities (vals (apply dissoc external inputs)))))
+              used (select-keys plans (map :callee (:calls layout)))
+              bodies (update-vals used :program)]
+          (doseq [id (keys used)] (check-grid! device (batches id)))
+          (if (and max-extra-bytes (> extra max-extra-bytes))
+            {:declined :live-budget :required extra}
+            (operation device
+              (fn []
+                (let [{:keys [loaded] :as result} (install! device used)]
+                  (if (:declined result)
+                    result
+                    (with-meta (fn [& args] (operation device #(run-scope! device prepared bodies loaded args)))
+                      {:layout layout :extra-bytes extra}))))))))))

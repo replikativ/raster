@@ -769,5 +769,7 @@ before upload, independently of timing and provider recording support.
 now covers ordered nested calls and escaped derivative environments.
 One address space can share private slots across lexical scopes after
 their last consumers. The local command plan still owns intra-call
-workspace placement. The global layout has interpreter and owner tests.
-Provider binding must precede any claim of native cross-call reuse.
+workspace placement. The [resident scope runner](execution.md#resident-ordered-scopes)
+binds these slots under the interval owner, with an explicit limit on
+additional pool capacity. It drains each local batch before reuse.
+Joining batches without host waits requires a new completion argument.
