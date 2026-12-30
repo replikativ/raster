@@ -81,3 +81,12 @@
     (is (= '[:grid n m] (get-in s [:launches 0 :extent])))
     (is (= '[:strips 4 n m] (get-in m [:kernels 0 :extent])))
     (is (= 4 (get-in p [:launches 0 :groups])))))
+
+(deftest a-module-must-match-its-schedule
+  (let [s (schedule/device axes/product #{} nil 4 {'e 4})
+        m (kernel/module s :cuda-c 8)
+        sizes '{n 2 m 5 k 7}
+        p (workspace/plan s m sizes cut)]
+    (doseq [stale [(assoc s :map-width 3) (schedule/device axes/product #{} nil 4)]]
+      (is (= :kernels (try (workspace/verify! p stale m sizes cut) nil
+                           (catch clojure.lang.ExceptionInfo e (:reason (ex-data e)))))))))

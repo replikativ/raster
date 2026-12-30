@@ -1,0 +1,62 @@
+(ns raster.compiler.passes.launch
+  "The calling convention of a scheduled program. Before emitting code,
+  give each launch its ordered parameters, physical extent, work-group
+  width and static shared bytes. Bind concrete sizes separately at call
+  time. Neither operation loads a backend or inspects a device."
+  (:require [raster.compiler.ir.ordered :as ir]
+            [raster.compiler.passes.schedule :as schedule]))
+
+(defn- parameters
+  "The parameters of a launch in order: a buffer once per storage, then scalar
+  inputs by value, then what the caller computes from the size."
+  [{:keys [program values]} {:keys [kind reads rows finals slots starts identities source locals]}]
+  (let [[_ {:keys [inputs destinations] facts :values}] program
+        by-value? #(and (some #{%} inputs) (empty? (:shape (facts %))))
+        place #(get destinations % %)
+        ;; Of a group: what it reads and has not written, and what it writes and others need or has more than one number.
+        made (into [] (mapcat #(nth % 2)) (:equations source))
+        needed (when source (remove (set made) (mapcat ir/operands (:equations source))))
+        scalars (if source
+                  (filter #(empty? (:shape (facts %))) needed)
+                  (concat (map first (filter ir/rank-zero? reads)) (filter symbol? identities)))
+        [slots-read slots-written starts-read starts-written]
+        (case kind :blocks [[] slots [] []] :combine [slots [] [] starts] :rows [[] [] starts []] [[] [] [] []])
+        reads (concat (map place (if source (filter #(seq (:shape (facts %))) needed) (map first (filter ir/element? reads))))
+                      (remove by-value? scalars) slots-read starts-read)
+        writes (concat finals (map place (if source (remove locals made) rows)) slots-written starts-written)
+        read? (set reads) written? (set writes)]
+    (vec (concat
+          (map-indexed (fn [i x] {:name x :c-name (str "b" i) :dtype (:dtype (values x))
+                                  :kind (cond (not (written? x)) :input (read? x) :inout :else :output)})
+                       (distinct (concat reads writes)))
+          (map-indexed (fn [i x] {:name x :c-name (str "s" i) :dtype (:dtype (values x)) :kind :scalar})
+                       (distinct (filter by-value? scalars)))
+          (map (fn [x] {:name x :c-name (name x) :dtype :long :kind :scalar})
+               (case kind (:map :sequential :grid) [:n] :combine [:blocks] :nest [] [:n :chunk]))
+          (when source
+            (map-indexed (fn [i size] {:name [:size size] :c-name (str "n" i) :dtype :long :kind :scalar}) (ir/sizes program)))))))
+
+(defn kernels
+  "What is known of the kernels of a schedule for work-groups of `width` before
+  emission. There is one entry per launch in program order."
+  [{:keys [launches values] :as schedule} width]
+  (mapv (fn [i {:keys [kind equation equations extent slots points] :as launch}]
+          (let [one? (#{:sequential :nest} kind)
+                threads (cond one? 1 (#{:map :grid} kind) (get schedule :map-width width) :else width)
+                tile (get-in launch [:grid :tile])]
+            {:name (str "k" i) :kind kind :equations (or equations [equation]) :points (or points [[]])
+             ;; Derive both padding and indexing from the selected kernel width.
+             :extent (if tile (into [:strips threads] (rest extent)) extent)
+             :width threads :parameters (parameters schedule launch)
+             :shared-bytes (or (:bytes tile)
+                               (if one? 0 (* width (transduce (map #(ir/element-bytes (:dtype (values %)))) + slots))))}))
+        (range) launches))
+
+(defn sizes
+  "What a launch of a kernel over n elements needs: its number of work-groups, and the
+  numbers of its parameters :n, :chunk and :blocks. `cut` is that of
+  `schedule/blocks`, with the width of the module. No launch is needed when `:groups` is 0."
+  [{:keys [kind width]} n cut]
+  (let [{:keys [chunk blocks]} (schedule/blocks n cut)]
+    {:groups (case kind (:map :grid) (cond-> (quot n width) (pos? (rem n width)) inc) (:sequential :combine :nest) 1 blocks)
+     :numbers {:n n :chunk chunk :blocks blocks}}))

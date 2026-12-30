@@ -5,7 +5,7 @@
   when no launch needs both. `verify!` computes again what follows from the
   program, its module, the sizes and the cut, and replays the launches to check
   the places."
-  (:require [raster.compiler.backend.kernel :as kernel]
+  (:require [raster.compiler.passes.launch :as launch]
             [raster.compiler.ir.ordered :as ir]
             [raster.compiler.passes.schedule :as schedule]))
 
@@ -51,7 +51,7 @@
         elements (fn [{:keys [elements]}]
                    (if (= :blocks (first elements)) (:blocks (schedule/blocks (size (second elements)) cut)) (reduce *' (map size elements))))
         own (own-outputs program)]
-    {:launches (into [] (comp (map (fn [{:keys [extent] :as k}] (merge k (kernel/sizes k (schedule/units size extent) cut))))
+    {:launches (into [] (comp (map (fn [{:keys [extent] :as k}] (merge k (launch/sizes k (schedule/units size extent) cut))))
                               (filter (comp pos? :groups)))
                      kernels)
      :bytes (update-vals values (fn [v] (* (elements v) (ir/element-bytes (:dtype v)))))
@@ -69,6 +69,7 @@
   (let [[_ {:keys [inputs destinations]} _ outputs] program
         fail! (fn [reason x] (throw (ex-info "Invalid workspace" {:reason reason :value x})))
         _ (when-not (= width (:width cut)) (fail! :width [width (:width cut)]))
+        _ (when-not (= (:kernels module) (launch/kernels schedule width)) (fail! :kernels (:kernels module)))
         _ (doseq [[k x] (derived schedule module sizes cut) :when (not= x (plan k))] (fail! k (plan k)))
         span (fn [x] [(offsets x) (+ (offsets x) (bytes x))])
         meet? (fn [x y] (when (and (offsets x) (offsets y))

@@ -740,4 +740,16 @@ edited or searched, and they are part of the order in the design:
 * Permissions as a set and not one keyword. (Done, with a report of the functions that are called.)
 * One way to execute: `raster.gpu.device` compiles and runs beside the executor of §5.2, and has to become a part of it.
 * A record of what each rewrite did, on the equations, as `:decisions` has it for schedules only.
-* `passes/workspace.clj` takes the kernels' parameters from `backend/kernel.clj`, against the order of the layers (R2).
+* Resolved the R2 dependency in the launch interface. `passes/launch` defines
+  parameters and physical extents for both C and CUDA. Workspace planning
+  and code emission consume that description independently. The workspace
+  checker validates the module's descriptors against its schedule. This
+  check does not establish equivalence of the emitted machine code.
+
+The current search surface is narrower than arbitrary schedule editing.
+The CPU accepts checked loop choices. The synchronous CUDA experiment
+varies independent widths with fixed fold order and optional shared read
+tiles. Rebuild a schedule from those choices. Rewriting a compiled module
+in place or asynchronously reusing its workspace is outside this contract.
+See [device schedules](compiler-passes.md#device-schedules) and the
+[diffusion experiment](tensors.md#9-order-of-work).

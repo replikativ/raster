@@ -398,8 +398,10 @@ recursive duplication of shared shifts during source generation.
 
 [`schedule`](../../modules/raster-compiler/src/raster/compiler/passes/schedule.clj)
 turns a fused program into launches: data that says what each one reads and
-writes, over how many elements, with its arithmetic still as regions. Target facts can guide the choice and enable a permitted contraction. [`kernel/module`](../../modules/raster-compiler/src/raster/compiler/backend/kernel.clj)
-writes the source text of the launches in one C dialect, CUDA so far. Both are
+writes, over how many elements, with its arithmetic still as regions. Target facts can guide the choice and enable a permitted contraction. [`launch/kernels`](../../modules/raster-compiler/src/raster/compiler/passes/launch.clj)
+describes each signature, extent and work-group shape before any target text is emitted.
+[`kernel/module`](../../modules/raster-compiler/src/raster/compiler/backend/kernel.clj)
+writes the source text of the launches in one C dialect, CUDA so far. All three are
 pure JVM code in `raster-compiler` (spec, 13).
 
 For several axes, `schedule/device` separates the residual equations after
@@ -472,7 +474,7 @@ it on the JVM. Checks:
 
 [`workspace/plan`](../../modules/raster-compiler/src/raster/compiler/passes/workspace.clj)
 then places the temporaries of one call in one buffer, for given sizes. Two
-values share bytes when no launch needs both. `verify!` computes the launches, their
+values share bytes when no launch needs both. `verify!` first checks that the module has the descriptors for this schedule and width. It then computes the launches, their
 groups and numbers, and the bytes of each value again from the program, the module,
 the sizes and the cut. It then replays the launches: each one, like the caller after the
 last one, reads what an input holds or what the last writer of these bytes put

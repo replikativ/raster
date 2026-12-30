@@ -11,6 +11,7 @@
             [raster.compiler.ir.ordered :as ir]
             [raster.compiler.backend.c-nest :as c-nest]
             [raster.compiler.backend.c-scalar :as scalar]
+            [raster.compiler.passes.launch :as launch]
             [raster.compiler.passes.schedule :refer [per-carry]]
             [raster.compiler.passes.workspace :as workspace]))
 
@@ -236,7 +237,7 @@
           wrong (zipmap checked (rest (range)))
           size-names (zipmap (ir/sizes program) (range))
           dialect (kernel/with-functions dialect permissions)
-          kernels (kernel/kernels schedule width)
+          kernels (launch/kernels schedule width)
           array? #(seq (:shape (facts %)))
           arrays (into (filterv array? inputs) (workspace/own-outputs program))
           numbers (filterv (complement array?) inputs)

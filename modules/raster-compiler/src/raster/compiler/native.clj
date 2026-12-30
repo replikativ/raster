@@ -15,7 +15,7 @@
   not cut further, and neither is the combination of all groups."
   (:require [clojure.string :as str]
             [raster.compiler.backend.c :as c]
-            [raster.compiler.backend.kernel :as kernel]
+            [raster.compiler.passes.launch :as launch]
             [raster.compiler.ir.ordered :as ir]
             [raster.compiler.passes.fusion :as fusion]
             [raster.compiler.passes.schedule :as schedule]
@@ -136,7 +136,7 @@
   (let [[_ {facts :values} _ outputs] program
         {:keys [offsets workspace] own :outputs} (workspace/plan schedule module sizes cut)
         size #(get sizes % %)
-        numbers (mapv (fn [{:keys [extent] :as k}] (:numbers (kernel/sizes k (schedule/units size extent) cut))) kernels)
+        numbers (mapv (fn [{:keys [extent] :as k}] (:numbers (launch/sizes k (schedule/units size extent) cut))) kernels)
         ;; The points that one unit of a kernel takes, and all.
         inner (fn [{:keys [points]}] (transduce (map #(ir/elements (map size %))) + points))
         work (reduce + (map (fn [k {:keys [n]}] (* n (inner k))) kernels numbers))
