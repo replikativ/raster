@@ -264,10 +264,10 @@
        (catch clojure.lang.ExceptionInfo e
          (if (:declined (ex-data e)) (ex-data e) (throw e)))))))
 
-(defn- share-reads
+(defn- shared-ports
   "The group stays in one row. It may copy a read once per folded position
   when that read cannot depend on the column. No destinations may alias it."
-  [depth {{:keys [axes]} :grid {:keys [equations values]} :source :as launch}]
+  [{{:keys [axes]} :grid {:keys [equations values]} :source}]
   (let [[_ id _ [op {:keys [over]} reads]] (first equations)
         column (first (peek axes))
         folded (ffirst over)
@@ -277,11 +277,23 @@
                          :let [names (set (mapcat ir/index-names (second r)))]
                          :when (and (names folded) (not (names column)))]
                      port))]
-    (when-not (and (pos-int? depth) (< depth ir/most-elements)
-                   (#{'reduce 'scan} op) column (= 1 (count over)) (seq ports))
-      (throw (ex-info "No shareable fold read" {:declined :tile :equation id :depth depth})))
-    (let [bytes (*' depth (transduce (map #(ir/element-bytes (ir/read-dtype values (reads %)))) + ports))]
-      (assoc-in launch [:grid :tile] {:depth depth :ports ports :bytes bytes}))))
+    (when (and (#{'reduce 'scan} op) column (= 1 (count over)) (seq ports))
+      {:ports ports :bytes-per-step (transduce (map #(ir/element-bytes (ir/read-dtype values (reads %)))) + ports)})))
+
+(defn tile-options
+  "For each eligible untiled grid, the shared bytes per step of a tile."
+  [{:keys [program launches]}]
+  (when-not (seq (:destinations (second program)))
+    (into {} (for [{:keys [grid equations] :as l} launches
+                   :when (and grid (nil? (:tile grid)))
+                   :let [option (shared-ports l)] :when option]
+               [(first equations) (:bytes-per-step option)]))))
+
+(defn- share-reads [depth launch]
+  (let [{:keys [ports bytes-per-step]} (shared-ports launch)]
+    (when-not (and (pos-int? depth) (< depth ir/most-elements) ports)
+      (throw (ex-info "No shareable fold read" {:declined :tile :equation (first (:equations launch)) :depth depth})))
+    (assoc-in launch [:grid :tile] {:depth depth :ports ports :bytes (*' depth bytes-per-step)})))
 
 (defn device
   "Separate the residual equations after fusion. One-dimensional cooperative

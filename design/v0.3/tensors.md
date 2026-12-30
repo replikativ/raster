@@ -362,7 +362,7 @@ For GPUs 0.2 has more than the new route, and nothing of it is given up:
 | A description of a device from its driver, a catalogue and measurements, each fact with its origin (`compiler/core/hardware`, `runtime/hardware`) | `target/device-profile` retains the origin of each fact. The driver sets the limits. |
 | An estimate of the time from operations, bytes and launches (`roofline-time-ns`) for schedules, and the balance of computing and memory in fusion | `target/estimate-ns` for supplied work counts. Width search measures every candidate. |
 | Tiles and candidates from the registers and the matrix unit (`derive-gemm-tile`, `gemm-tile-candidates`) | CPU register tiles and CUDA shared read tiles. Matrix-unit selection remains open. |
-| Alternatives measured, the winner stored with device, driver, source, sizes and numerical mode (`gpu/dispatch-tuning`, `gpu/program-tuning`) | `raster.tuning` over trees, on the CPU. `raster.gpu.device-tuning` for independent launch widths |
+| Alternatives measured, the winner stored with device, driver, source, sizes and numerical mode (`gpu/dispatch-tuning`, `gpu/program-tuning`) | `raster.tuning` over trees, on the CPU. `raster.gpu.device-tuning` for independent launch widths and shared reads |
 
 **Device grids.** The [CUDA schedule](compiler-passes.md#device-schedules) covers rectangular maps and per-point ordered scans and reductions.
 The host supplies flat resident arrays followed by dimensions that cannot be read from vector lengths.
@@ -395,7 +395,13 @@ For a grid that does not fit, reject before reserving any storage.
 
 `device/load` accepts `:map-width` for independent work. Cooperative folds retain their
 original cut, so changing this width cannot change the order of a reduction.
-The first experiment varies a single width across the independent launches.
+Search varies a single width across the independent launches. With
+`:search-tiles? true` it also tries up to twelve additional programs at the
+starting width. Each adds one tile on an eligible grid, keeping fixed tiles.
+Depths start at a warp, a quarter warp and two warps, clipped to shared memory.
+Both hardware facts are required for this extra search. The runner checks
+the bits of the complete output, then repeats a promising timing against
+the baseline. The cache distinguishes search modes and fixed tiles.
 It does not choose fusion, the partition of reductions or a library implementation.
 This experiment measures the synchronous resident runner. It does not yet select a LinkPlan or use the distributed executor. The cache requires device and compiler identity, including NVRTC version, options and virtual headers for CUDA. Use a dedicated device scope to release all compiled variants together:
 
