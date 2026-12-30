@@ -97,3 +97,13 @@
       (is (= [[2.0 5.0 2.0]] (rest (ir/interpret (f/jvp p) (into args [[2.0 2.0 2.0] [5.0 5.0 5.0]])))))))
   (let [p (pointwise 1 '(raster.numeric/max 1.0 (raster.math/log x)))]
     (is (= [[1.0] [0.0] [0.0]] (ir/interpret (r/vjp p) [[0.0] [0.0] [1.0]])))))
+
+(deftest hyperbolic-tangent
+  (let [p (pointwise 5 '(raster.math/tanh x))
+        x [-1.25 0.0 0.25 ##Inf ##NaN] seed [0.5 -2.0 3.0 1.0 1.0]]
+    (doseq [d [(second (ir/interpret (f/jvp p) [x seed seed seed]))
+               (second (ir/interpret (r/vjp p) [x seed seed]))]]
+      (doseq [i (range 3)]
+        (is (< (abs (- (d i) (/ (seed i) (Math/pow (Math/cosh (x i)) 2)))) 1e-14)))
+      (is (zero? (d 3)))
+      (is (NaN? (d 4))))))

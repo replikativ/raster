@@ -108,3 +108,11 @@
             :vjp (fn [ctx _ r dz] [(apply-seed ctx r dz)])}]
   (doseq [op '[raster.numeric/sqrt raster.math/sqrt]]
     (register! op rule)))
+
+;; Use the same rounded primal for both directions.
+(let [apply-seed (fn [{:keys [bind literal]} r seed]
+                   (bind 'raster.numeric/* seed
+                         (bind 'raster.numeric/- (literal 1) (bind 'raster.numeric/* r r))))]
+  (register! 'raster.math/tanh
+             {:jvp (fn [ctx _ [dx] r] (apply-seed ctx r dx))
+              :vjp (fn [ctx _ r dz] [(apply-seed ctx r dz)])}))
