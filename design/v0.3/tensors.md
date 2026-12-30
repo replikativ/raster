@@ -194,6 +194,20 @@ products can use their instructions freely. The report says what was used and wh
 
 ## 5. Derivatives
 
+**Forward mode.** A missing derivative contribution differs from a numeric
+zero. Multiplying a zero seed by infinity can produce NaN. A missing term
+must not enter the derivative sum. At a fold, infer whether each tangent is
+absent, present or conditional by iterating the carry transfer to stability.
+Propagate conditional presence across reads, choices and equations. Emit a
+flag only when needed. Expose an absent result as positive zero at the public
+port. This rule also applies when a literal is named or a producer is fused.
+
+This can cost an extra tensor or a second scatter. Operations with more than
+two independent presence flags decline with `:derivative`. A presence carry
+can stop the parallel fold recognizer even with `:reassociate`. Recovering
+that parallelism needs a composition rule for optional contributions that
+preserves empty inputs, signed zero and non-finite cases.
+
 Built 2026-12-28 in [`transpose`](../../modules/raster-compiler/src/raster/compiler/passes/transpose.clj). Reverse AD exchanges reading and
 writing. At one point, the region has a cotangent for each number that it reads. An element gets the sum of those of all points that read it,
 and the index map of the read says which these are:

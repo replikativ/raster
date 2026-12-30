@@ -12,13 +12,7 @@
   `observe`. A claim passes while its defect is as described. When the
   required outcome appears it fails and says so: make the claim a plain
   test of the owner and delete it here."
-  (:require [clojure.test :as t :refer [deftest is]]
-            [raster.math]
-            [raster.numeric]
-            [raster.par]
-            [raster.compiler.ir.ordered :as ir]
-            [raster.compiler.passes.forward :as forward]
-            [raster.compiler.passes.fusion-test :as ft]))
+  (:require [clojure.test :as t :refer [deftest is]]))
 
 (defn- show
   "A value as data that `=` compares: an array with its tag, a float
@@ -75,18 +69,3 @@
             {:threw 'java.lang.ArithmeticException}]
            (map observe [#(long-array [0 1]) #(float ##NaN) #(throw (ex-info "" {:reason :size}))
                          #(throw (RuntimeException. (ex-info "" {:declined :size}))) #(quot 1 0)])))))
-
-;; 13. The start of a fold that is a literal has no tangent, but the carry of
-;; the tangent starts at a number.
-
-(def ^:private seeds
-  (let [p (@#'ft/program
-           '[[e0 [a] reduce {:extent n :order :left :dtypes [:double] :identities [2.0]}
-              [x] [] [r x] [(* r x)]]] '[a])]
-    [{:finding 13 :claim "the derivative of `(* 2.0 x)` at infinity, computed by a fold"
-      :run #(ir/interpret (forward/jvp p) [[##Inf] [0.0] [0.0] 0.0 [0] [1.0] [0.0] [0.0] 0.0])
-      :today {:value [##Inf :NaN]}
-      :required {:value [##Inf 2.0]}}]))
-
-(deftest open-claims
-  (run! check! seeds))
