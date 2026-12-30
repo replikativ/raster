@@ -311,7 +311,7 @@
             (= 'raster.tensor/dim f) (let [k (part k) shape (shape-at state scope a)] (when (int? k) (nth shape k nil)))
             (= 'clojure.core/nth f) (let [k (part k)] (when (and (int? k) (= :local (:op a))) (nth (:shape (names (:name a))) k nil)))
             (= 'clojure.core/long f) (parts identity)
-            (= 'clojure.core/int f) (parts #(when (<= (places/magnitude %) ir/most-elements) %))
+            (= 'clojure.core/int f) (parts #(when (< (places/magnitude %) ir/most-elements) %))
             (str/ends-with? (str f) "-int") nil
             (descriptor/addition-op? f) (parts (fn [& es] (cons '+ es)))
             (descriptor/subtraction-op? f) (parts (fn ([a] (list '- 0 a)) ([a b & more] (reduce #(list '- %1 %2) (list '- a b) more))))

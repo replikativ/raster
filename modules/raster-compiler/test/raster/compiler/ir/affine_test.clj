@@ -28,8 +28,17 @@
 
 (deftest relations-that-are-admitted
   (is (affine/relation? '#{n m} '[<= n (+ m 1)]))
+  (is (not (affine/relation? '#{n} '[= n (* 4294967296 4294967296 0)])))
   (doseq [r '[[< n m] [<= n] (<= n m) [<= n k] [<= n (* n m)] [<= 1 (- n 0 -1)] [<= 1 (- n)] [= n (* 4611686018427387904 m)]]]
     (is (not (affine/relation? '#{n m} r)) (pr-str r))))
+
+(deftest every-intermediate-must-fit
+  (is (= 0 (affine/magnitude '(* 4294967296 0 4294967296))))
+  (is (= Integer/MAX_VALUE (affine/magnitude 'i) (affine/magnitude '(at t [i]))))
+  (is (= 4611686018427387904 (affine/magnitude '(* 2147483648 2147483648))))
+  (doseq [e '[(* 4294967296 4294967296 0) (* 0 (* 4294967296 4294967296))
+              (at t [(* 4294967296 4294967296 0)]) (* 0 9223372036854775808N)]]
+    (is (nil? (affine/magnitude e)) (pr-str e))))
 
 (defn- evaluate [env x]
   (cond (symbol? x) (env x) (integer? x) x :else (apply (case (first x) + + - - * *) (map (partial evaluate env) (rest x)))))

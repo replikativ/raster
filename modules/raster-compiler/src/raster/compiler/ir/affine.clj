@@ -41,16 +41,28 @@
   [form x y]
   (let [k (form x)] (scaled k (minus {y 1} (dissoc form x)))))
 
-(defn- magnitude
-  "A bound of an expression over sizes, each of which is at most 2^31."
+(def most-elements "Exclusive limit on extents and the magnitude of a table entry used as an index." 2147483648)
+
+(defn magnitude
+  "An absolute bound on an index expression, or nil unless its evaluation
+  stays within 2^62. Bound every prefix in evaluation order, since a later
+  zero can hide overflow. A table read also evaluates its own indices."
   [e]
-  (cond (integer? e) (abs (bigint e)) (symbol? e) 2147483648 :else (reduce (if (= '* (first e)) *' +') (map magnitude (rest e)))))
+  (let [bounded (fn [n] (when (<= n (bit-shift-left 1 62)) n))]
+    (cond (integer? e) (bounded (abs (bigint e)))
+          (symbol? e) (dec most-elements)
+          (= 'at (first e)) (when (every? magnitude (nth e 2)) (dec most-elements))
+          :else (let [product? (= '* (first e))
+                      combine (if product? *' +')]
+                  (reduce (fn [bound x]
+                            (or (when-let [n (magnitude x)] (bounded (combine bound n))) (reduced nil)))
+                          (if product? 1 0) (rest e))))))
 
 (defn relation?
   "Whether x is a relation between linear expressions over the names that `known?` has, each of 64 bits."
   [known? x]
   (and (vector? x) (= 3 (count x)) (contains? '#{<= =} (first x))
-       (every? (fn [e] (when-let [form (linear e)] (and (every? known? (keys (dissoc form 1))) (<= (magnitude e) (bit-shift-left 1 62))))) (rest x))))
+       (every? (fn [e] (when-let [form (linear e)] (and (every? known? (keys (dissoc form 1))) (magnitude e)))) (rest x))))
 
 (defn holds?
   "Whether a relation holds for numbers. `value` gives that of an expression."

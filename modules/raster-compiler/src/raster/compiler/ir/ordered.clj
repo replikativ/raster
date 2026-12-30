@@ -36,7 +36,7 @@
 
 (defn real-literal? [x] (or (double? x) (instance? Float x)))
 
-(def most-elements "No Java array has as many elements, and no axis is as long." 2147483648)
+(def most-elements "No Java array has as many elements, and no axis is as long." affine/most-elements)
 
 (def floating "The carriers of numbers." #{:float :double})
 
@@ -687,20 +687,27 @@
         (refuse! "The sizes are not as the program needs them" {:reason :size :size relation}))
       sizes)))
 
+(defn- indices
+  "The index expressions evaluated by an equation, including positions read as numbers."
+  [[_ _ _ [_ {:keys [to]} reads]]]
+  (concat to (mapcat #(if (vector? %) (second %) [%]) reads)))
+
 (defn checks-index?
   "Whether an equation reads or writes at a place that a table gives."
-  [[_ _ _ [_ {:keys [to]} reads]]]
-  (boolean (some seq (concat (map tables to) (map #(if (vector? %) (mapcat tables (second %)) (tables %)) reads)))))
+  [eq]
+  (boolean (some (comp seq tables) (indices eq))))
 
 (defn declined-extent
-  "The decline of a program with a constant extent, or a number of elements of
-  one value, that is no index of a JVM array; else nil. Ask it of the program as
-  given: a rewrite can remove the equation and with it the failure."
+  "Decline an extent or element count too large for a JVM array, or an
+  index calculation without a safe bound. Check before rewriting, since a
+  rewrite can remove the equation and with it the failure."
   [[_ {:keys [values]} body]]
-  (when-let [extent (->> (concat (mapcat (fn [[_ _ _ [_ attrs]]] (map second (axes-of attrs))) body)
-                                 (map #(reduce *' (filter integer? (:shape %))) (vals values)))
-                         (some #(when (and (integer? %) (< Integer/MAX_VALUE %)) %)))]
-    {:declined :extent :extent extent}))
+  (if-let [extent (->> (concat (mapcat (fn [[_ _ _ [_ attrs]]] (map second (axes-of attrs))) body)
+                               (map #(reduce *' (filter integer? (:shape %))) (vals values)))
+                       (some #(when (and (integer? %) (< Integer/MAX_VALUE %)) %)))]
+    {:declined :extent :extent extent}
+    (when-let [e (first (remove affine/magnitude (mapcat indices body)))]
+      {:declined :index :expression e})))
 
 (defn infer-sizes
   "Read the size binding from argument lengths, in input order. `given`

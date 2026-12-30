@@ -200,6 +200,9 @@
   (let [xs (elements (tabulate [i (dim a 0) j (dim a 1)] (aget a i j)))] (broadcast [xs] (n/* 2.0 xs))))
 (deftm cubed [n :- Long] :- (Array double) (tabulate [i (- (* n n n) (* n n n))] 1.0))
 (deftm narrowed [n :- Long] :- (Array double) (tabulate [i (- (int (* n n)) (* n n))] 1.0))
+(deftm narrowed-size [n :- Long] :- (Array double) (tabulate [i (int n)] 1.0))
+(deftm narrowed-limit [n :- Long] :- (Array double) (tabulate [i (- (int 2147483648) n)] 1.0))
+(deftm narrowed-next [n :- Long] :- (Array double) (tabulate [i (- (int (+ n 1)) n)] 1.0))
 (deftm cubed-unread [n :- Long] :- (Array double) (tabulate [i 1] (let [x (* n n n)] 1.0)))
 (deftm first-place [xs :- (Array long)] :- (Array double) (tabulate [i 1] (let [x (aget xs 0)] 1.0)))
 (deftm first-place-before [xs :- (Array long)] :- (Array double) (let [x (aget xs 0)] (tabulate [i 1] 1.0)))
@@ -212,6 +215,11 @@
     (doseq [v [#'arrays/aget #'dim #'arrays/alength]]
       (is (= :stale (try (with-redefs-fn {v identity} guard!) (catch clojure.lang.ExceptionInfo e (:declined (ex-data e))))) (str v))))
   (is (= :stale (try (with-redefs-fn {#'shape identity} (:guard! (stage/stage #'turned {:dtype :double}))) (catch clojure.lang.ExceptionInfo e (:declined (ex-data e)))))))
+
+(deftest checked-int-needs-a-bound-below-two-to-the-31
+  (is (:program (stage/stage #'narrowed-size {:dtype :double})))
+  (is (= :extent (:declined (declined #'narrowed-limit))))
+  (is (= :extent (:declined (declined #'narrowed-next)))))
 
 (deftest what-is-not-staged-says-why
   (is (= [:range :guarded-index :guarded-index :extent :nested-local :view :array-expression]

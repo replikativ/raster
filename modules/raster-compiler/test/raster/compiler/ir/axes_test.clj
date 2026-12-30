@@ -212,6 +212,19 @@
                     'v 'u)]
     (doseq [[_ compile!] routes :let [f (compile! p)] :when f] (is (= {:declined :checked-write} f)))))
 
+(deftest overflow-before-a-zero-factor
+  ;; Even a dead equation evaluates its indices. Check before it disappears.
+  (doseq [outputs ['[y] '[x]]]
+    (let [p (program [] '[x] '{x [] y [:long [2 2]]}
+                     '[[e [y] (map {:axes [[i 2] [j 2]]} [(* 4294967296 4294967296 0 i)]
+                                   (lambda [a] (region [] [a])))]] outputs)
+          refusal {:declined :index :expression '(* 4294967296 4294967296 0 i)}]
+      (is (thrown? ArithmeticException (ir/interpret p [1.0])))
+      (is (= refusal (ir/declined-extent p) (jvm/compile-program p) (native/lower p {})))
+      ;; Emission also guards the indices of the remaining, renamed loops.
+      (when (= '[y] outputs)
+        (is (= :index (:declined (kernel/module (schedule/device p #{} nil 4) :cuda-c 4))))))))
+
 (deftest what-is-easily-lost
   (let [agree (fn [p args]
                 (let [outcome (fn [f] (try (f) (catch clojure.lang.ExceptionInfo e (or (:declined (ex-data e)) (:reason (ex-data e))))))

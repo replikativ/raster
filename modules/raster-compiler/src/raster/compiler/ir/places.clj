@@ -8,13 +8,8 @@
 (defn magnitude
   "A bound of an index expression, or a decline if the expression or a part of it may leave the numbers of 64 bits."
   [e]
-  (let [bound (cond (integer? e) (abs (bigint e))
-                    ;; Extents, positions and what a table gives.
-                    (or (symbol? e) (= 'at (first e))) ir/most-elements
-                    :else (reduce (if (= '* (first e)) *' +') (map magnitude (rest e))))]
-    (when (< (bit-shift-left 1 62) bound)
-      (throw (ex-info "An index expression that may leave the numbers of 64 bits" {:declined :index :expression e})))
-    bound))
+  (or (affine/magnitude e)
+      (throw (ex-info "An index expression that may leave the numbers of 64 bits" {:declined :index :expression e}))))
 
 (declare index)
 
