@@ -4,6 +4,7 @@
   A provider can serialize all commands. Any weaker ordering must respect
   the waits and join every sink before publishing the results."
   (:require [raster.compiler.ir.ordered :as ir]
+            [raster.compiler.passes.launch :as launch]
             [raster.compiler.passes.schedule :as schedule]
             [raster.compiler.passes.workspace :as workspace]))
 
@@ -59,7 +60,7 @@
             (throw (ex-info "Incomplete shape binding" {:reason :size :sizes sizes})))
         _ (ir/flat-sizes values where [] [] sizes)
         {:keys [launches bytes outputs workspace offsets]} (workspace/plan schedule module sizes cut)
-        arrays (filterv #(seq (:shape (values %))) inputs)
+        arrays (filterv #(launch/buffer? schedule %) inputs)
         updated (set (vals destinations))
         fresh (into [:workspace] outputs)
         capacities (assoc (select-keys bytes (concat arrays outputs)) :workspace workspace)
@@ -86,7 +87,7 @@
   "Move each local view and argument onto the final root. Names inside
   a kernel stay local. Only the module key and the binding recipe cross
   the boundary."
-  [slots batch inputs {:keys [args fresh callee]}]
+  [slots batch inputs module-id {:keys [args fresh]}]
   (let [id (zipmap inputs args)
         place #(get slots % %)
         roots (into (update-vals id place) (zipmap (:fresh batch) (map place fresh)))
@@ -97,21 +98,22 @@
                      :address [:address (roots x) y]
                      :literal arg))]
     (mapv (fn [{:keys [launch args]}]
-            [views {:launch (assoc launch :callee callee) :args (mapv relocate args)}])
+            [views {:launch (assoc launch :callee module-id) :args (mapv relocate args)}])
           (:commands batch))))
 
 (defn join
   "Compose checked immutable batches from scope/prepare. Scope inputs
   remain borrowed. Each private slot has one exclusive reservation and
-  independent array exports have their own. Recompute hazards globally,
-  including writes that reuse an earlier call's workspace. Scalars
-  computed on device and needed by the host split this execution path."
-  [{:keys [batches ports] {:keys [slots inputs outputs external capacities calls types target]} :layout}]
+  independent exports have their own. Recompute hazards globally,
+  including writes that reuse an earlier call's workspace. Computed
+  scalar ports must have been materialized by scope/prepare."
+  [{:keys [batches ports abi] {:keys [slots inputs outputs external capacities calls bytes target]} :layout}]
   (let [given (set inputs)
-        computed-scalar? #(and (not (given %)) (empty? (:shape (types %))))]
-    (if (some computed-scalar? (concat outputs (mapcat :args calls)))
+        by-value? #(not (or (given %) (contains? bytes %)))]
+    (if (some by-value? (concat outputs (mapcat :args calls)))
       {:declined :scalar-boundary}
-      (let [items (into [] (mapcat #(relocated slots (batches (:callee %)) (ports (:callee %)) %)) calls)
+      (let [items (into [] (mapcat (fn [{k :callee :as call}]
+                                     (relocated slots (batches k) (ports k) (abi k) call))) calls)
             {:keys [waits sinks]} (dependencies (mapv (fn [[views cmd]] [views (:launch cmd)]) items))
             exports (into [] (comp (distinct) (remove given)) outputs)
             scratch (vec (range (count capacities)))]

@@ -39,20 +39,23 @@
           [{} 0] (sort-by (juxt (comp - bytes) lives str) (keys lives))))
 
 (defn own-outputs
-  "The array outputs of a program that are neither an input nor written in one, each once."
-  [[_ {:keys [inputs destinations values]} _ outputs]]
-  (into [] (comp (distinct) (filter #(seq (:shape (values %)))) (remove (into (set inputs) (keys destinations)))) outputs))
+  "Distinct buffer outputs that neither alias inputs nor write into them."
+  ([program] (own-outputs program nil))
+  ([[_ {:keys [inputs destinations]} _ outputs :as program] resident-scalars]
+   (let [schedule {:program program :resident-scalars resident-scalars}]
+     (into [] (comp (distinct) (filter #(launch/buffer? schedule %))
+                    (remove (into (set inputs) (keys destinations)))) outputs))))
 
 (defn- derived
   "The part of a plan that is no choice: all but the places."
-  [{:keys [program values]} {:keys [kernels]} sizes cut]
+  [{:keys [program values resident-scalars]} {:keys [kernels]} sizes cut]
   (let [[_ {:keys [inputs]}] program
         size #(get sizes % %)
         elements (fn [{:keys [elements]}]
                    (if (= :blocks (first elements))
                      (:groups (launch/sizes {:kind :blocks} (schedule/units size (second elements)) cut))
                      (reduce *' (map size elements))))
-        own (own-outputs program)]
+        own (own-outputs program resident-scalars)]
     {:launches (into [] (comp (map (fn [{:keys [extent] :as k}] (merge k (launch/sizes k (schedule/units size extent) cut))))
                               (filter (comp pos? :groups)))
                      kernels)

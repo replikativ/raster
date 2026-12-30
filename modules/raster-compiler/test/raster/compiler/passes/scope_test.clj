@@ -325,3 +325,28 @@
   (let [p (scope/prepare {:f (artifact (ir/bind-sizes execution-test/chain {'n 17}))}
                          '{:inputs [x] :calls [[[a b] :f [x x]] [[c d] :f [a b]]] :outputs [c d]})]
     (is (graph-safe? p (execution/join p)))))
+
+(deftest materialized-scalar-ports
+  (let [tree '{:inputs [x c] :calls [[[a b v d] :p [x c x]] [[h i j k] :p [v b x]]]
+               :outputs [j a h h c]}
+        artifacts {:p (artifact (fixture/recurrence 4 :left))}
+        {:keys [layout modules] :as p} (scope/prepare artifacts tree true)
+        graph (execution/join p)
+        users (mapv (comp :parameters :launch) (:commands graph))
+        kinds (mapv #(into {} (map (juxt :name :kind)) %) users)]
+    (is (= layout (scope/verify! layout artifacts tree true)))
+    (is (= :stale (reason scope/verify! layout artifacts tree)))
+    (is (= 2 (count modules)))
+    (is (= [:scalar :input] (mapv #(get % 'start) kinds)))
+    (is (= 8 (get-in layout [:bytes [0 'v]])))
+    (is (= 3 (count (:exports graph))))
+    (is (= [0] (:waits (second (:commands graph)))))
+    (is (graph-safe? p graph)))
+  ;; Live and discarded scalar results need distinct storage plans, but
+  ;; the input calling convention and compiled code are identical.
+  (let [p (scope/prepare {:p (artifact (fixture/recurrence 4 :left))}
+                         '{:inputs [x c] :calls [[[a b v d] :p [x c x]] [[h i j k] :p [v c x]]]
+                           :outputs [j a]} true)]
+    (is (= 2 (count (:batches p))))
+    (is (= 1 (count (:modules p))))
+    (is (graph-safe? p (execution/join p)))))

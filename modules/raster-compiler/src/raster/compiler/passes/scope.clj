@@ -1,8 +1,9 @@
 (ns raster.compiler.passes.scope
   "Compose checked invocations in one address space. Lexical names stay
   local. Storage belongs to a definition and follows every use across
-  calls. One call drains and copies out scalars before its successor."
-  (:require [raster.compiler.ir.ordered :as ir]
+  calls. Joinable calls exchange computed scalars through typed buffers."
+  (:require [raster.compiler.backend.kernel :as kernel]
+            [raster.compiler.ir.ordered :as ir]
             [raster.compiler.passes.execution :as execution]
             [raster.compiler.passes.reverse :as reverse]
             [raster.compiler.storage :as storage]))
@@ -15,11 +16,9 @@
   (let [[schedule module sizes cut] args
         [_ {:keys [inputs values destinations]} _ outputs] (ir/bind-sizes (:program schedule) sizes)]
     (check! (nil? destinations) :destination destinations)
-    (let [{:keys [fresh capacities target] :as batch} (execution/plan schedule module sizes cut)]
-      {:inputs inputs :outputs outputs :target target
-       :types (update-vals (select-keys values (concat inputs outputs))
-                           #(select-keys % [:dtype :shape]))
-       :fresh fresh :bytes capacities :batch batch})))
+    {:inputs inputs :outputs outputs :target (:target module)
+     :types (update-vals (select-keys values (concat inputs outputs))
+                         #(select-keys % [:dtype :shape]))}))
 
 (defn- bind [env names ids]
   (check! (and (vector? names) (= (count names) (count ids))) :arity names)
@@ -32,18 +31,17 @@
   (check! (and (vector? names) (every? #(contains? env %) names)) :unbound names)
   (mapv env names))
 
-(defn- invoke [state path callee {:keys [inputs outputs types fresh bytes]} args]
+(defn- invoke [state path callee {:keys [inputs outputs types]} args]
   (let [i (count (:calls state))
         ids (bind {} inputs args)
         value #(get ids % [i %])
-        entry {:path path :callee callee :args args :results (mapv value outputs)
-               :fresh (mapv value fresh)}
+        entry {:path path :callee callee :args args :results (mapv value outputs)}
         record (fn [table facts]
                  (reduce-kv (fn [table x fact]
                               (let [id (value x)]
                                 (check! (= fact (get table id fact)) :port [path x])
                                 (assoc table id fact))) table facts))]
-    [(-> state (update :calls conj entry) (update :types record types) (update :bytes record bytes))
+    [(-> state (update :calls conj entry) (update :types record types))
      (:results entry)]))
 
 (defn- expand [interfaces state path scope args]
@@ -64,20 +62,75 @@
          [state (bind {} (:inputs scope) args)] (:calls scope))]
     [state (lookup env (:outputs scope))]))
 
-(defn- demand [artifacts scope]
+(defn- link [artifacts scope]
   (check! (and (map? artifacts) (every? keyword? (keys artifacts))
                (vector? (:inputs scope))) :scope scope)
   (let [interfaces (update-vals artifacts interface)
         target (:target (first (vals interfaces)))
         inputs (mapv #(vector :input %) (:inputs scope))
         [{:keys [types] :as state} outputs]
-        (expand interfaces {:calls [] :types {} :bytes {}} [] scope inputs)]
+        (expand interfaces {:calls [] :types {}} [] scope inputs)]
     (check! (and (keyword? target)
                  (= 1 (count (set (map :target (vals interfaces)))))) :target (keys artifacts))
     (check! (every? types inputs) :untyped inputs)
-    [(assoc state :target target :inputs inputs :outputs outputs
-            :external (select-keys (:bytes state) (concat inputs outputs)))
-     (update-vals interfaces :batch) (update-vals interfaces :inputs)]))
+    [(assoc state :target target :inputs inputs :outputs outputs) interfaces]))
+
+(defn- variants
+  "A leaf can receive both a host argument and a computed scalar on
+  different calls. Share a module exactly where its port convention agrees."
+  [{:keys [calls types inputs outputs]} interfaces]
+  (let [live (into (set outputs) (mapcat :args) calls)
+        resident (into #{} (comp (remove (set inputs)) (filter #(empty? (:shape (types %))))) live)]
+    (mapv (fn [{:keys [callee args results]}]
+            (let [{:keys [inputs outputs]} (interfaces callee)
+                  ports (zipmap (concat inputs outputs) (concat args results))
+                  indirect (into #{} (keep (fn [[name id]] (when (resident id) name))) ports)]
+              (if (seq indirect) [callee indirect] callee)))
+          calls)))
+
+(defn- leaf [key]
+  (if (keyword? key) key (first key)))
+
+(defn- specialize [artifacts interfaces conventions]
+  ;; Result buffers change the storage plan but never the generated
+  ;; signature. Only incoming scalar pointers need a different module.
+  (let [ports (into {} (for [k conventions] [k (:inputs (interfaces (leaf k)))]))
+        abi (into {} (for [[k inputs] ports
+                           :let [ptrs (when (vector? k) (filterv (second k) inputs))]]
+                       [k (if (seq ptrs) [(leaf k) ptrs] (leaf k))]))
+        modules (into {}
+                      (for [id (distinct (vals abi))
+                            :let [[schedule module] (artifacts (leaf id))
+                                  m (if (keyword? id) module
+                                        (kernel/module (assoc schedule :resident-scalars (set (second id)))
+                                                       (:target module) (:width module)))]]
+                        (do (check! (not (:declined m)) :module m) [id m])))
+        batches (into {}
+                      (for [k conventions
+                            :let [[schedule _ sizes cut] (artifacts (leaf k))
+                                  s (cond-> schedule (vector? k) (assoc :resident-scalars (second k)))]]
+                        [k (execution/plan s (modules (abi k)) sizes cut)]))]
+    {:ports ports :abi abi :modules modules :batches batches
+     :resident-scalars? (boolean (some vector? conventions))}))
+
+(defn- demand [artifacts scope resident?]
+  (let [[{:keys [calls inputs outputs] :as linked} interfaces] (link artifacts scope)
+        choices (if resident? (variants linked interfaces) (mapv :callee calls))
+        {:keys [ports batches] :as physical} (specialize artifacts interfaces (distinct choices))
+        place (fn [[calls bytes] i {:keys [args] :as call}]
+                (let [k (choices i)
+                      {:keys [fresh capacities]} (batches k)
+                      given (zipmap (ports k) args)
+                      value #(get given % [i %])
+                      record (fn [m name n]
+                               (let [id (value name)]
+                                 (check! (= n (get m id n)) :capacity id)
+                                 (assoc m id n)))]
+                  [(conj calls (assoc call :callee k :fresh (mapv value fresh)))
+                   (reduce-kv record bytes capacities)]))
+        [calls bytes] (reduce-kv place [[] {}] calls)]
+    [(assoc linked :calls calls :bytes bytes :external (select-keys bytes (concat inputs outputs)))
+     physical]))
 
 (defn- private-values [{:keys [outputs calls]}]
   ;; Each caller-visible array has an independent root. A repeated result
@@ -117,23 +170,22 @@
     layout))
 
 (defn prepare
-  "Build the layout and the exact local execution batches that determined
-  it together. After each batch drains, retire its workspace and every
-  private result with no remaining consumer. Inputs stay borrowed."
-  [artifacts scope]
-  (let [[d batches ports] (demand artifacts scope)
-        calls (:calls d)
-        last-use (reduce-kv (fn [m i {:keys [args results fresh]}]
-                              (reduce #(assoc %1 %2 i) m (concat args results [(first fresh)])))
-                            {} calls)
-        layout (merge d (replay! d (placement d last-use)))
-        ;; The local batch retires its own workspace after copying scalars.
-        kept (set (concat (:inputs d) (:outputs d) (map (comp first :fresh) calls)))
-        retire (reduce-kv (fn [v id i]
-                            (if (kept id)
-                              v (update v i conj id)))
-                          (vec (repeat (count calls) [])) last-use)]
-    {:layout layout :batches batches :retire retire :ports ports}))
+  "Build one layout and its local batches together. With resident? true,
+  route computed rank-zero ports through buffers for joined execution.
+  The default ordered convention copies scalar results out of workspace."
+  ([artifacts scope] (prepare artifacts scope false))
+  ([artifacts scope resident?]
+   (let [[d physical] (demand artifacts scope resident?)
+         calls (:calls d)
+         last-use (reduce-kv (fn [m i {:keys [args results fresh]}]
+                               (reduce #(assoc %1 %2 i) m (concat args results [(first fresh)])))
+                             {} calls)
+         layout (merge d (replay! d (placement d last-use)))
+         ;; The local batch retires its own workspace after copying scalars.
+         kept (set (concat (:inputs d) (:outputs d) (map (comp first :fresh) calls)))
+         retire (reduce-kv (fn [v id i] (if (kept id) v (update v i conj id)))
+                           (vec (repeat (count calls) [])) last-use)]
+     (assoc physical :layout layout :retire retire))))
 
 (defn plan
   "Artifacts map keywords to [schedule module sizes cut]. A scope has
@@ -146,12 +198,13 @@
 (defn verify!
   "Reconstruct all ports and uses from the original trusted compilation.
   A different safe slot assignment is legal."
-  [candidate artifacts scope]
-  (check! (and (map? candidate) (not (sorted? candidate)) (map? (:slots candidate))) :layout nil)
-  (let [[d] (demand artifacts scope)
-        layout {:slots (into {} (:slots candidate)) :capacities (:capacities candidate)}]
-    (check! (= d (dissoc candidate :slots :capacities)) :stale nil)
-    (merge d (replay! d layout))))
+  ([candidate artifacts scope] (verify! candidate artifacts scope false))
+  ([candidate artifacts scope resident?]
+   (check! (and (map? candidate) (not (sorted? candidate)) (map? (:slots candidate))) :layout nil)
+   (let [[d] (demand artifacts scope resident?)
+         layout {:slots (into {} (:slots candidate)) :capacities (:capacities candidate)}]
+     (check! (= d (dissoc candidate :slots :capacities)) :stale nil)
+     (merge d (replay! d layout)))))
 
 (defn- pullback-tree
   [{:keys [mode forward backward borrowed retained saved seeds]} pulls escape?]

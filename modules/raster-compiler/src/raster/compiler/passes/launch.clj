@@ -6,12 +6,17 @@
   (:require [raster.compiler.ir.ordered :as ir]
             [raster.compiler.passes.schedule :as schedule]))
 
+(defn buffer?
+  "Arrays and explicitly resident rank-zero ports cross the ABI by address."
+  [{:keys [program resident-scalars]} x]
+  (or (contains? resident-scalars x) (seq (:shape (get-in (second program) [:values x])))))
+
 (defn- parameters
   "The parameters of a launch in order: a buffer once per storage, then scalar
   inputs by value, then what the caller computes from the size."
-  [{:keys [program values]} {:keys [kind reads rows finals slots starts identities source locals domain]}]
+  [{:keys [program values] :as schedule} {:keys [kind reads rows finals slots starts identities source locals domain]}]
   (let [[_ {:keys [inputs destinations] facts :values}] program
-        by-value? #(and (some #{%} inputs) (empty? (:shape (facts %))))
+        by-value? #(and (some #{%} inputs) (not (buffer? schedule %)))
         place #(get destinations % %)
         ;; Of a group: what it reads and has not written, and what it writes and others need or has more than one number.
         made (into [] (mapcat #(nth % 2)) (:equations source))
