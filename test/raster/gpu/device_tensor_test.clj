@@ -51,6 +51,44 @@
            (let [c (at i j)]
              (+ c (* k (- (+ (+ (at (dec i) j) (at (inc i) j)) (+ (at i (dec j)) (at i (inc j)))) (* 4.0 c)))))))))
 
+(defn- trajectory
+  "Keep only block starts on the forward traversal. Replay each block up to
+  its last input during the reverse traversal. Count live primal states,
+  excluding the extra primal returned by the VJP, seeds and workspace."
+  [gpu step back initial observed rates steps block]
+  (let [live (atom 1) peak (atom 1) calls (atom 0)
+        upload #(d/put gpu (double-array %))
+        advance (fn [x] (let [y (step x)]
+                          (swap! calls inc)
+                          (swap! peak max (swap! live inc))
+                          y))
+        drop-state (fn [x] (is (d/release! x)) (swap! live dec))
+        [last-state saved]
+        (loop [i 0 x (upload initial) saved []]
+          (if (= i steps)
+            [x saved]
+            (let [y (advance x) keep? (zero? (mod i block))]
+              (when-not keep? (drop-state x))
+              (recur (inc i) y (if keep? (conj saved [i x]) saved)))))
+        terminal (vec (d/fetch last-state))
+        residual (mapv - terminal observed)]
+    (drop-state last-state)
+    (loop [blocks (rseq saved) seed (upload residual) gradient (mapv (constantly 0.0) rates)]
+      (if-let [[i start] (first blocks)]
+        (let [states (vec (take (min block (- steps i)) (iterate advance start)))
+              [seed gradient]
+              (reduce (fn [[dy total] x]
+                        (let [[primal dx dk] (back x dy)
+                              total (mapv + total (d/fetch dk))]
+                          (run! d/release! [dy dk primal])
+                          (drop-state x)
+                          [dx total]))
+                      [seed gradient] (rseq states))]
+          (recur (next blocks) seed gradient))
+        (do (d/release! seed)
+            (is (zero? @live))
+            {:terminal terminal :gradient gradient :peak @peak :replayed (- @calls steps)})))))
+
 (deftest resident-diffusion-and-its-pullback
   (on-device
    (fn [gpu]
@@ -59,29 +97,28 @@
            back (loaded gpu (rev/vjp p) 64)
            rows 5 columns 7 cells (* rows columns)
            initial (mapv #(Math/sin (double %)) (range cells))
-           rates [0.05 0.125 0.2] steps 4
+           observed (mapv #(Math/cos (double %)) (range cells))
+           rates [0.05 0.125 0.2] steps 17
            solve #(nth (iterate (fn [u] (host-step u % rows columns)) initial) steps)
-           loss (fn [rate] (reduce + (map * initial (solve rate))))
+           loss (fn [rate] (let [r (mapv - (solve rate) observed)] (* 0.5 (reduce + (map * r r)))))
            h 1e-6
            diff #(/ (- (loss (+ % h)) (loss (- % h))) (* 2 h))
-           upload #(d/put gpu (double-array %))
-           k (upload rates)
-           xs (vec (apply concat (repeat (count rates) initial)))
-           history (vec (take (inc steps) (iterate #(step % k (count rates) rows columns) (upload xs))))
-           actual (partition cells (d/fetch (peek history)))]
+           k (d/put gpu (double-array rates))
+           repeat-planes #(vec (apply concat (repeat (count rates) %)))
+           run (fn [block] (trajectory gpu #(step % k (count rates) rows columns)
+                                       #(back %1 k %2 (count rates) rows columns)
+                                       (repeat-planes initial) (repeat-planes observed) rates steps block))
+           full (run 1) segmented (run 4)
+           results (juxt :terminal :gradient)
+           actual (partition cells (:terminal full))]
+       (is (= (lt/bits (results full)) (lt/bits (results segmented))))
+       (is (= [18 7] (mapv :peak [full segmented])))
+       (is (= [0 12] (mapv :replayed [full segmented])))
        (is (= (lt/bits (mapv solve rates)) (lt/bits actual)))
        (doseq [plane actual] (is (< (abs (- (reduce + plane) (reduce + initial))) 1e-12)))
-       ;; Only partial derivatives of the three rates leave the device during the backward sweep.
-       (loop [states (rseq (pop history)) seed (upload xs) gradient [0.0 0.0 0.0]]
-         (if (seq states)
-           (let [[primal du dk] (back (first states) k seed (count rates) rows columns)
-                 total (mapv + gradient (d/fetch dk))]
-             (run! d/release! [seed dk primal])
-             (recur (next states) du total))
-           (do (d/release! seed)
-               (doseq [[g want] (map vector gradient (map diff rates))]
-                 (is (< (abs (- g want)) 1e-7) [g want])))))
-       (run! d/release! (conj history k))))))
+       (doseq [[g want] (map vector (:gradient full) (map diff rates))]
+         (is (< (abs (- g want)) 1e-7) [g want]))
+       (d/release! k)))))
 
 (def ^:private right-scan
   (axes/program '[n k] '[u weights] '{u [n k] weights [k] s [n] w [n k]}

@@ -501,7 +501,10 @@ Forces between particles stay a small test.
    section 2), with relations of sizes, positions as numbers and in tests, borders, parts of longer arrays and inner parts of a plane.
 3. Derivatives (done, section 5), then fusion: a map in its only reader (done), and loops that equations share, as steps of a schedule.
 4. The checker (done), also for loops that a caller writes (`:loops`). Tiles and packing on the CPU and the permission `:contract` (done). `candidates`, `measure`, `search` and `keep!` on the CPU (done). GPU profiles, measured independent widths and multidimensional CUDA grids are in section 6. General cooperative tiling and device placement remain open.
-5. [Diffusion acceptance test](../../test/raster/gpu/device_tensor_test.clj). A staged reflecting stencil over three planes runs four times on resident arrays. Compare every value against a host loop, check conservation, and compare the accumulated reverse gradient of each rate with central differences. The host drives the time loop, retains the states and adds the rate derivatives. Compiled time recurrence and checkpoint placement remain open.
+5. [Diffusion acceptance test](../../test/raster/gpu/device_tensor_test.clj). A staged reflecting stencil over three planes runs for 17 steps on resident arrays.
+   Compare every value against a host loop, check conservation, and compare the reverse gradient of the squared observation loss for each rate with central differences.
+   Saving every fourth state yields the same terminal values and rate gradients to the bit. It takes 12 extra forward steps and peaks at 7 live forward states including the current output, against 18 for full retention.
+   These are counts of live state handles. The pool keeps released allocations, and seeds, pullback outputs and workspace are separate. The host drives the time loop and adds the rate derivatives. Compiled time recurrence and automatic checkpoint placement remain open.
 6. `int8`, BLAS as a candidate, tables with several axes, segments, the model of firms.
 
 The plan of section 7 starts with step 2, as places of buffers are a part of each schedule.
