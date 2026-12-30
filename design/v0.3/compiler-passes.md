@@ -515,7 +515,11 @@ last one, reads what an input holds or what the last writer of these bytes put
 there. It relies on the schedule and on `schedule/blocks`. A checker that does not is
 needed before schedules can be edited or searched ([spec](spec_03.md#15-from-one-axis-to-tensors)).
 
-[`raster.gpu.device`](../../src/raster/gpu/device.clj) runs the result:
+[`passes.execution`](../../modules/raster-compiler/src/raster/compiler/passes/execution.clj)
+binds the active workspace to argument recipes and dependencies. A checked
+[local batch](execution.md#compiled-local-batches) can serve repeated calls
+of one shape. [`raster.gpu.device`](../../src/raster/gpu/device.clj)
+reserves each call against its current allocations and runs the result.
 
 ```clojure
 (with-open [gpu (device/open)]
@@ -537,14 +541,18 @@ than it has (`:width`), and a cut wider than the device allows is refused when i
 
 A device does one operation at a time, and the other threads wait. That covers
 an operation from its admission to its clean-up, so closing the device or giving
-an array up waits for a running call. When a launch or a copy fails, nobody knows
-what still runs. Its buffers then stay reserved until the device is closed, and the
-host memory of such a copy is never freed. If the wait at closing fails as well, no buffer is freed
-and no code unloaded by itself: only the end of the context ends their use. After
-the launches are done, a failure (of the copy of a number to the host) is
-final: the call throws, its buffers are free again and an array that it wrote in
-place is gone. The device test checks these orders on a provider that computes
-nothing.
+an array up waits for a running call. A failure during preparation rejects
+the reservation. A failed submission or wait leaves its buffers reserved.
+Both CUDA copy directions use the launch stream. A successful drain at close
+releases pending host staging memory before device teardown. If that drain
+fails, the runtime skips individual frees and unloads, including the host
+allocations that could still be in use.
+
+A scalar download has a separate read reservation after kernel completion.
+On a failed download the call throws, releases unpublished results and drops
+the workspace lease. The pending read still pins its source allocation.
+An in-place update has already consumed the original input. The device
+tests inject failures during these transitions.
 
 One step in `float` on an RTX 3080 Ti, in microseconds, least of 20 rounds with
 the loss copied to the host. All columns were measured one after the other, on a

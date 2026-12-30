@@ -19,7 +19,7 @@
 
 (defn open
   "The operations on device 0. An address is a number. `:launch` and nothing else
-  returns before the device is done; `:wait` waits for every launch."
+  returns before the device is done. `:wait` covers all copies and launches."
   []
   (let [{:keys [context stream compute-capability] :as state} (driver/invoke! :initialize [0])
         native! (fn [operation & args] (binding [driver/*context* context] (driver/invoke! operation args)))
@@ -42,11 +42,14 @@
      :unload (fn [{:keys [module]}] (when module (native! :module-unload module)))
      :allocate (fn [bytes] (native! :allocate bytes))
      :free (fn [address] (native! :free address))
-     ;; The synchronous copy may return before the last bytes are on the device.
+     ;; Both directions use the batch stream. If either copy throws,
+     ;; the same drain at teardown covers a possibly outstanding copy.
      :upload (fn [address ^MemorySegment host]
                (native! :upload-async address host (.byteSize host) stream)
                (native! :stream-sync stream))
-     :download (fn [address ^MemorySegment host] (native! :download address host (.byteSize host)))
+     :download (fn [address ^MemorySegment host]
+                 (native! :download-async address host (.byteSize host) stream)
+                 (native! :stream-sync stream))
      ;; Launches [kernel arguments], one after the other.
      :launch (fn [{:keys [functions]} launches]
                (with-open [arena (Arena/ofConfined)]

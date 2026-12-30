@@ -15,14 +15,14 @@
   A device does one operation at a time, on whichever thread, and an operation
   returns when the device is done. When a launch or a copy fails, nobody knows
   what still runs, so its buffers stay out of use until the device is closed, and
-  its memory on the host is never freed."
+  its host memory stays reserved until a confirmed drain."
   (:refer-clojure :exclude [load])
   (:require [raster.compiler.backend.kernel :as kernel]
             [raster.compiler.ir.ordered :as ir]
+            [raster.compiler.passes.execution :as execution]
             [raster.compiler.passes.fusion :as fusion]
             [raster.compiler.passes.schedule :as schedule]
             [raster.compiler.passes.simplify :as simplify]
-            [raster.compiler.passes.workspace :as workspace]
             [raster.compiler.target :as target]
             [raster.runtime.hardware-catalogue :as catalogue]
             [raster.runtime.owner :as owner])
@@ -47,15 +47,16 @@
 (defn- close-device! [provider state]
   (locking state
     (when-not (:closed @state)
-      (let [{:keys [addresses modules]} @state
+      (let [{:keys [addresses modules pending-host]} @state
             failure (volatile! nil)
             attempt (fn [f] (try (f) (catch Throwable e (if-let [^Throwable first @failure] (.addSuppressed first e) (vreset! failure e)))))]
         ;; Nothing is tried twice: a free that failed may have happened.
-        (swap! state assoc :closed true :addresses {} :free {} :modules [])
+        (swap! state assoc :closed true :addresses {} :free {} :modules [] :pending-host [])
         (attempt (:wait provider))
         ;; While something may still run, only the end of the context ends the
         ;; use of its buffers and its code.
         (when-not @failure
+          (doseq [^Arena arena pending-host] (attempt #(.close arena)))
           (doseq [[_ [address]] addresses] (attempt #((:free provider) address)))
           (doseq [m modules] (attempt #((:unload provider) m))))
         (attempt (:close provider))
@@ -138,6 +139,12 @@
 
 (defn- capacity [bytes] (* 256 (max 1 (quot (+ bytes 255) 256))))
 
+(defn pool-capacities
+  "Rounded bytes per logical allocation of an execution plan. Count each
+  fresh allocation once. Inputs may already be held or alias each other."
+  [plan]
+  (update-vals (:capacities plan) capacity))
+
 (defn- release-free! [^Device device]
   (let [state (.-state device)]
     (doseq [root (mapcat val (:free @state)) :let [[address size] (get-in @state [:addresses root])]]
@@ -178,19 +185,40 @@
                  (give-root! device (.-root a))
                  true)))))
 
-(defn- operate!
-  "Run `work` under a reservation of leases and writes; the leases of what it
-  wrote, or nil when the owner refuses."
-  [^Device device reads writes work]
-  (owner/invoke! (.-memory device) reads writes (constantly nil) (fn [_] (work)) (fn [_] :success)))
-
-(defn- with-host-memory
-  "Call f with `bytes` bytes of host memory for a copy. When it fails, the device
-  may still be at work on them, so they are not freed."
-  [bytes f]
-  (let [arena (Arena/ofConfined) y (f (.allocate arena (long bytes) 8))]
-    (.close arena)
-    y))
+(defn- transfer!
+  "Stage host memory before submission. Only a provider failure can leave
+  a transfer outstanding. A different thread may drain and close later."
+  [^Device device op pointer xs bytes reads writes expected]
+  (let [memory (.-memory device)
+        copy (op (.-provider device))
+        arena (when (pos? bytes) (Arena/ofShared))
+        pending (volatile! false)
+        downloaded (volatile! nil)
+        prepare (fn []
+                  (when arena
+                    (let [host (.allocate ^Arena arena (long bytes) 8)]
+                      (when (= op :upload)
+                        (MemorySegment/copy (on-heap xs) 0 host 0 bytes))
+                      host)))
+        submit (fn [host]
+                 (when host
+                   (vreset! pending true)
+                   (copy pointer host)
+                   (vreset! pending false))
+                 host)]
+    (try
+      (let [leases (owner/invoke! memory reads writes prepare submit
+                                  (fn [host] (vreset! downloaded host) :success)
+                                  expected)]
+        ;; A JVM copy failure cannot undo confirmed device completion.
+        (when (and leases @downloaded (= op :download))
+          (MemorySegment/copy ^MemorySegment @downloaded 0 (on-heap xs) 0 bytes))
+        leases)
+      (finally
+        (when arena
+          (if @pending
+            (swap! (.-state device) update :pending-host (fnil conj []) arena)
+            (.close ^Arena arena)))))))
 
 (defn put
   "A copy of a primitive array on the device."
@@ -199,24 +227,25 @@
         n (java.lang.reflect.Array/getLength xs) bytes (long (* n (bytes-of dtype)))]
     (operation device
       (fn []
-        (let [root (take-root! device bytes)
-              copy (fn [^MemorySegment host]
-                     (MemorySegment/copy (on-heap xs) 0 host 0 bytes)
-                     ((:upload (.-provider device)) (address device root) host))]
+        (let [root (take-root! device bytes)]
           (try
-            (let [[lease] (operate! device [] [[root [0 bytes]]] #(when (pos? bytes) (with-host-memory bytes copy)))]
+            (let [[lease] (or (transfer! device :upload (address device root) xs bytes [] [[root [0 bytes]]] nil)
+                              (refuse! :in-use {}))]
               (DeviceArray. device root dtype n lease))
             (finally (give-root! device root))))))))
 
 (defn- download!
-  "A new primitive array of n numbers from an address."
-  [^Device device from dtype n]
-  (let [xs (new-array dtype n) bytes (long (* n (bytes-of dtype)))]
-    (when (pos? bytes)
-      (with-host-memory bytes
-        (fn [^MemorySegment host]
-          ((:download (.-provider device)) from host)
-          (MemorySegment/copy host 0 (on-heap xs) 0 bytes))))
+  "Read a range under its own reservation. If the provider throws, releasing
+  the caller's lease must not allow the pool to recycle the source."
+  [^Device device root lease offset dtype n]
+  (let [memory (.-memory device)
+        bytes (* n (bytes-of dtype))
+        span [offset (+ offset bytes)]
+        expected {:roots (owner/placement memory [root]) :reads [[root span]] :writes []}
+        xs (new-array dtype n)]
+    (when-not (transfer! device :download (+ (address device root) offset) xs bytes
+                         [{:lease lease :span span}] [] expected)
+      (refuse! :released {:root root}))
     xs))
 
 (defn fetch
@@ -225,9 +254,8 @@
   (let [device ^Device (.-device a)]
     (operation device
       (fn []
-        ;; No launch runs, so a lease that is held is all that the copy needs.
         (when-not (owner/holds? (.-memory device) (.-lease a)) (refuse! :released {:array a}))
-        (download! device (address device (.-root a)) (.-dtype a) (.-length a))))))
+        (download! device (.-root a) (.-lease a) 0 (.-dtype a) (.-length a))))))
 
 ;; Programs.
 
@@ -249,6 +277,47 @@
     (when (and (not= id d) (= (.-root a) (.-root ^DeviceArray (arrays d))))
       (refuse! :alias {:destination d :input id}))))
 
+(defn- bind-commands
+  "Resolve the fixed argument layout under reservation, before submission.
+  A failure here has touched no device contents."
+  [commands addresses given]
+  (mapv (fn [{:keys [launch waits args]}]
+          [(assoc launch :waits waits)
+           (mapv (fn [[kind x y]]
+                   (case kind
+                     :address [:long (+ (addresses x) y)]
+                     :input [x (given y)]
+                     :literal [x y]))
+                 args)])
+        commands))
+
+(defn- execute!
+  "Rebind the plan to this call's allocations. Reads can alias each other.
+  Every update consumes its own input. Private workspace is one exclusive
+  reservation for the whole batch, including waits and all terminal work."
+  [^Device device loaded {:keys [commands fresh updates reads capacities]} roots arrays given]
+  (let [memory (.-memory device)
+        {:keys [launch wait]} (.-provider device)
+        placement (owner/placement memory (vals roots))
+        addresses (:addresses @(.-state device))
+        pointers (update-vals roots #(first (addresses %)))
+        _ (doseq [[id root] roots
+                  :let [[_ size] (get placement root)]]
+            (when-not (and size (= size (second (addresses root))) (<= (capacities id) size))
+              (refuse! :placement {:allocation id})))
+        span (fn [x] [(roots x) [0 (capacities x)]])
+        lease #(.-lease ^DeviceArray (arrays %))
+        writes (into (mapv span fresh) (map #(hash-map :update (lease %))) updates)
+        expected {:roots placement :reads (mapv span reads) :writes (mapv span (into fresh updates))}]
+    (or (owner/invoke! memory (mapv lease reads) writes
+                       #(bind-commands commands pointers given)
+                       #(launch loaded %)
+                       ;; The synchronous provider drains the entire ordered
+                       ;; batch, including every independent terminal command.
+                       (fn [_] (wait) :success)
+                       expected)
+        (refuse! :in-use {}))))
+
 (defn- call [^Device device {:keys [program schedule module loaded plans input-facts]} args]
   (let [[_ {:keys [inputs destinations where] facts :values} _ outputs] program
         dimensions (ir/given-sizes program)
@@ -262,50 +331,33 @@
         sizes (ir/flat-sizes input-facts where names (mapv #(.-length ^DeviceArray (arrays %)) names)
                              (zipmap dimensions (drop (count inputs) args)))
         _ (admit! device destinations arrays)
-        {:keys [launches bytes offsets] own :outputs room :workspace}
+        {:keys [commands capacities views fresh updates] :as plan}
         (or (get @plans sizes)
-            (get (swap! plans assoc sizes (workspace/plan schedule module sizes (.-cut device))) sizes))
+            (get (swap! plans assoc sizes (execution/plan schedule module sizes (.-cut device))) sizes))
         max-grid (first (:max-grid-dimensions (:facts (.-provider device))))
         _ (when max-grid
-            (doseq [{:keys [name groups]} launches :when (> groups max-grid)]
+            (doseq [{{:keys [name groups]} :launch} commands :when (> groups max-grid)]
               (refuse! :grid {:kernel name :groups groups :limit max-grid})))
-        written (set (vals destinations))
-        {:keys [launch wait]} (.-provider device)
         memory (.-memory device)
         taken (volatile! [])
         take! (fn [bytes] (let [root (take-root! device bytes)] (vswap! taken conj root) root))]
     (try
-      (let [scratch (take! room)
-            roots (into {} (map (fn [x] [x (take! (bytes x))])) own)
-            base (address device scratch)
-            addresses (-> (update-vals offsets #(+ base %))
-                          (into (map (fn [[x root]] [x (address device root)])) roots)
-                          (into (map (fn [[id ^DeviceArray a]] [id (address device (.-root a))])) arrays))
-            work (fn []
-                   (launch loaded (mapv (fn [{:keys [parameters numbers] :as l}]
-                                          [l (mapv (fn [{:keys [name dtype kind]}]
-                                                     (if (= :scalar kind)
-                                                       [dtype (if (vector? name) (sizes (second name)) (get numbers name (given name)))]
-                                                       [:long (addresses name)]))
-                                                   parameters)])
-                                        launches))
-                   (wait))
-            updated (vec (distinct (vals destinations)))
-            writes (-> [[scratch [0 room]]]
-                       (into (map (fn [x] [(roots x) [0 (bytes x)]])) own)
-                       (into (map (fn [d] {:update (.-lease ^DeviceArray (arrays d))})) updated))
-            reads (vec (for [[id ^DeviceArray a] arrays :when (not (written id))] (.-lease a)))
-            leases (or (operate! device reads writes work) (refuse! :in-use {}))
-            lease-of (zipmap (concat own updated) (rest leases))
+      (let [roots (into (update-vals arrays #(.-root ^DeviceArray %))
+                        (map (fn [x] [x (take! (capacities x))])) fresh)
+            leases (execute! device loaded plan roots arrays given)
+            published (into (subvec fresh 1) updates)
+            lease-of (zipmap published (rest leases))
             place #(get destinations % %)
             array (fn [x lease]
                     (let [^DeviceArray a (arrays (place x)) dtype (:dtype (facts x))]
-                      (DeviceArray. device (if a (.-root a) (roots x)) dtype (if a (.-length a) (quot (bytes x) (bytes-of dtype))) lease)))
+                      (DeviceArray. device (if a (.-root a) (roots x)) dtype (if a (.-length a) (quot (capacities x) (bytes-of dtype))) lease)))
             ;; The launches are done: what fails from here on fails for good.
-            scalars (try (into {} (for [x (distinct outputs) :when (and (not (array? x)) (offsets x))]
-                                    [x (java.lang.reflect.Array/get (download! device (addresses x) (:dtype (facts x)) 1) 0)]))
+            scalars (try (into {} (for [x (distinct outputs) :when (and (not (array? x)) (views x))
+                                          :let [[root [offset]] (views x)]]
+                                    [x (java.lang.reflect.Array/get
+                                        (download! device (roots root) (first leases) offset (:dtype (facts x)) 1) 0)]))
                          (catch Throwable e
-                           (doseq [x (concat own updated)] (release! (array x (lease-of x))))
+                           (doseq [x published] (release! (array x (lease-of x))))
                            (throw e))
                          (finally (owner/release! memory (first leases))))
             results (first

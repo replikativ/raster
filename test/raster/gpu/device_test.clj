@@ -240,12 +240,16 @@
         (is (= [0 2] (pools gpu)))
         ;; The number that goes to the host is lost, and with it the array that was written.
         (reset! fail #{:download})
-        (is (= {:step :download} (apply refusal f given)))
-        (is (= [2 3] (pools gpu)) "the workspace and x")
+        (is (:op (apply refusal f given)))
+        (is (= [1 3] (pools gpu)) "x is free, the scalar download still holds workspace")
         (is (= :released (:reason (apply refusal f given))))
-        (is (= {:step :download} (refusal device/fetch y)))
+        (is (:op (refusal device/fetch y)))
         (reset! fail #{})
-        (let [[_ z] (f y (device/put gpu (double-array 100)))]
+        (let [a (device/put gpu (double-array 100))]
+          (is (= :in-use (:reason (refusal f y a))) "an uncertain read prevents overwriting y")
+          (is (device/release! y))
+          (is (device/release! a)))
+        (let [[_ z] (f (device/put gpu (double-array 100)) (device/put gpu (double-array 100)))]
           (is (device/release! z)))
         ;; Nobody knows what a failed launch still does: its buffers wait for the end.
         (let [x (device/put gpu (double-array 100)) y (device/put gpu (double-array 100)) before (first (pools gpu))]
@@ -412,3 +416,52 @@
         (is (= {:reserved 768 :in-use 768 :free 768} (:peak first-use) (:peak reuse)))
         (is (thrown? Exception (device/measure-memory gpu #(throw (Exception. "stop")))))
         (is (empty? (.getWatches ^clojure.lang.IRef (.-state ^raster.gpu.device.Device gpu))))))))
+
+(deftest an-uncertain-array-download-keeps-the-source
+  (let [{:keys [provider fail events]} (fake)
+        pending (atom nil)
+        download (:download provider)
+        provider (assoc provider :download (fn [p host] (reset! pending host) (download p host)))]
+    (with-open [gpu (device/open provider {:width 8 :limit 4})]
+      (let [x (device/put gpu (double-array 8))]
+        (reset! fail #{:download})
+        (is (:op (refusal device/fetch x)))
+        (is (device/release! x))
+        (is (= [0 1] (pools gpu)))
+        (is (.isAlive (.scope ^java.lang.foreign.MemorySegment @pending)))
+        (let [other (device/put gpu (double-array 8))]
+          (is (= 2 (count (filter #{:allocate} @events))))
+          (is (device/release! other))
+          (is (= [1 2] (pools gpu))))))
+    (is (not (.isAlive (.scope ^java.lang.foreign.MemorySegment @pending)))
+        "a confirmed drain at close releases the pending host allocation")))
+
+(deftest a-shape-plan-is-rebound-to-the-current-inputs
+  (let [{:keys [provider]} (fake)
+        calls (atom [])
+        provider (assoc provider :launch (fn [_ batch] (swap! calls conj batch)))]
+    (with-open [gpu (device/open provider {:width 8 :limit 4})]
+      (let [f (device/load gpu doubled {})
+            inputs (repeatedly 2 #(device/put gpu (double-array 8)))
+            [x y] inputs]
+        (doseq [a [x y x]]
+          (let [out (f a a)] (run! device/release! out)))
+        (let [[i j k] (map #(get-in % [0 1 0]) @calls)]
+          (is (= :long (first i)))
+          (is (= i k))
+          (is (not= i j)))
+        (run! device/release! inputs)))))
+
+(deftest host-copy-errors-do-not-pin-device-storage
+  (let [{:keys [provider events]} (fake)
+        host-failure (fn [f] (with-redefs-fn {#'device/on-heap (fn [_] (throw (ex-info "host copy" {:step :host})))}
+                               #(refusal f)))]
+    (with-open [gpu (device/open provider {:width 8 :limit 4})]
+      (is (= {:step :host} (host-failure #(device/put gpu (double-array 4)))))
+      (is (= [:allocate] @events) "failed while preparing the upload")
+      (is (= [1 1] (pools gpu)))
+      (let [a (device/put gpu (double-array 4))]
+        (is (= {:step :host} (host-failure #(device/fetch a))))
+        (is (= [:allocate :upload :download] @events) "failed after successful download")
+        (is (device/release! a))
+        (is (= [1 1] (pools gpu)))))))

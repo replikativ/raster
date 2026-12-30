@@ -5,6 +5,7 @@
             [raster.arrays :refer [aget]]
             [raster.compiler.ir.axes-test :as axes]
             [raster.compiler.ir.ordered :as ir]
+            [raster.compiler.passes.execution :as execution]
             [raster.compiler.passes.loops-test :as lt]
             [raster.compiler.passes.forward :as forward]
             [raster.compiler.passes.reverse :as rev]
@@ -96,7 +97,8 @@
    (fn [gpu]
      (let [p (:program (stage/stage #'step-plane {:dtype :double}))
            step (loaded gpu p 32)
-           back (loaded gpu (rev/vjp p) 64)
+           reverse (rev/vjp p)
+           back (loaded gpu reverse 64)
            rows 5 columns 7 cells (* rows columns)
            initial (mapv #(Math/sin (double %)) (range cells))
            observed (mapv #(Math/cos (double %)) (range cells))
@@ -110,12 +112,26 @@
            run (fn [block] (trajectory gpu #(step % k (count rates) rows columns)
                                        #(back %1 k %2 (count rates) rows columns)
                                        (repeat-planes initial) (repeat-planes observed) rates steps block))
+           ;; Each reverse call holds one plane stack, the rates and one
+           ;; seed, plus fresh outputs and workspace. Earlier saved states
+           ;; are distinct allocations outside that invocation.
+           {:keys [schedule module]} (d/lower gpu reverse {:permissions #{} :map-width 64})
+           [_ {:keys [inputs values where]}] reverse
+           n (* cells (count rates))
+           sizes (ir/flat-sizes values where inputs [n (count rates) n]
+                                (zipmap (ir/given-sizes reverse) [(count rates) rows columns]))
+           capacities (d/pool-capacities (execution/plan schedule module sizes (d/cut gpu)))
+           predicted (fn [block]
+                       (let [retained (apply max (for [i (range 0 steps block)]
+                                                   (+ (quot i block) (dec (min block (- steps i))))))]
+                         (+ (reduce + (vals capacities)) (* retained (capacities (first inputs))))))
            retained (d/measure-memory gpu #(run 1))
            replay (d/measure-memory gpu #(run 4))
            full (:result retained) segmented (:result replay)
            results (juxt :terminal :gradient)
            actual (partition cells (:terminal full))]
        (is (= (lt/bits (results full)) (lt/bits (results segmented))))
+       (is (= (mapv predicted [1 4]) (mapv #(get-in % [:peak :in-use]) [retained replay])))
        (is (< (get-in replay [:peak :in-use]) (get-in retained [:peak :in-use])))
        (doseq [profile [retained replay]]
          (is (= (get-in profile [:start :in-use]) (get-in profile [:end :in-use]))))

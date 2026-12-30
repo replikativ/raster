@@ -59,6 +59,77 @@ of GPU libraries, and native bindings behind provider boundaries. The small
 CPU path must load without hardware discovery. Do not create another
 frontend, AD-specific allocator, or decoder-specific executor.
 
+## Compiled local batches
+
+The synchronous device runner consumes
+[`passes.execution/plan`](../../modules/raster-compiler/src/raster/compiler/passes/execution.clj).
+This is the first local subset of the link contract. Its source is the
+checked workspace for one concrete shape of an already compiled module.
+The separate design experiments below still cover broader command graphs.
+
+```clojure
+(require '[raster.gpu.device :as device]
+         '[raster.compiler.passes.execution :as execution])
+(let [{:keys [schedule module]} (device/lower gpu program options)
+      p (execution/plan schedule module sizes (device/cut gpu))]
+  (select-keys p [:target :capacities :views :commands :sinks]))
+```
+
+Here `sizes` binds every symbolic dimension of the lowered program. The
+normal resident call infers it and checks actual input lengths first.
+Each loaded function caches these plans by shape. A command names a launch
+and its argument recipe. Scalar inputs remain symbolic. Dimensions and
+geometry become literals. Each address is an allocation ID plus byte
+offset. Neither native pointers nor caller leases enter the cached plan.
+The module supplies code identity. Comparing two plans alone cannot
+establish that they compute the same function.
+
+* `:views` gives logical allocation IDs and half-open byte ranges.
+  `:capacities` gives required bytes before pool rounding. A fresh
+  workspace is private to one invocation. Each independent output
+  array gets one allocation. Returning an existing input or a repeated
+  result creates another lease. Only the checked `ir/place` form can
+  request an update and consume a caller's lease.
+* `:waits` names earlier active commands by index. A read follows
+  overlapping writers. An output or update follows overlapping readers
+  and writers. Forget a prior access only when a subsequent write covers
+  all its bytes. This includes reuse between unrelated workspace values.
+  Empty spans have no hazards. Every command reaches a terminal index in
+  `:sinks`, including commands independent of the last launch.
+* Rebind input roots, fresh allocations and current generation/capacity
+  evidence each time. The owner checks all expected concrete read and
+  write ranges in the same transaction that reserves them. Input
+  allocations may coincide for reads only. The device serializes calls
+  and the provider drains the entire ordered batch before publication.
+  Host binding failure rejects the reservation and restores consumed
+  leases. Once submission is attempted, an exception leaves the operation
+  uncertain. No other implementation is tried.
+* Scalar downloads after a call and explicit array fetches reserve their
+  source range separately. A failed download keeps this read outstanding
+  after its source lease is released. The pool cannot recycle that
+  allocation and a destructive update cannot overwrite those bytes.
+  Host staging allocation and upload preparation precede submission.
+  The provider must drain before teardown can free allocations. The CUDA
+  provider uses one stream for launches and both copy directions.
+
+The runtime constructs plans internally. `verify!` reconstructs a
+canonical plan for inspection. It assumes a trusted schedule and module.
+The compiler does not verify machine code, provider ordering or physical
+disjointness of allocator returns. Recording lifetimes, independent queues,
+checkpoint selection and page routing remain separate gates. A checkpoint
+cost model must count capacity once per allocation and add retained state
+across calls. Summing view sizes double counts reused workspace.
+
+The [diffusion test](../../test/raster/gpu/device_tensor_test.clj) uses
+`device/pool-capacities` to round the allocation requirements of a reverse
+call. Its inputs occupy distinct roots. At the peak, add the earlier saved
+states that are still live outside the call. For each replay block starting
+at step i, these are the earlier checkpoints and the additional recomputed
+states in that block. Both full retention and replay must agree with
+observed peak in-use capacity. This checks an explicit host checkpoint
+policy. The planner does not yet select the policy or predict device
+driver memory.
+
 ## Executable slice
 
 [command_plan.clj](command_plan.clj) accepts an already topologically

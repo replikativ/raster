@@ -308,7 +308,7 @@ adds executable traces and four arithmetic lemmas with explicit assumptions.
 | C | C2 JVM/CPU AOT entry | `compile-aot` without gpu on the classpath | Opus / Sol |
 | C | [C3 Reverse AD](package_C3_reverse_ad.md) | ported onto C1; R7 | Opus / Sol |
 | D | D1 `raster-gpu` IR + emit | V5–V8, C-family emitters. Started: [device schedules](compiler-passes.md#device-schedules) for map, reduce and scan, CUDA only | Sol / Opus |
-| D | D2 Executor | §5.2 written fresh against one driver (CUDA here), then a second device API. Started: `raster.gpu.device`, one device, calls that wait | Sol / Opus |
+| D | D2 Executor | §5.2 written fresh against one driver (CUDA here), then a second device API. Started with [shape-bound local batches](execution.md#compiled-local-batches), one device and calls that wait | Sol / Opus |
 | D | D3 `raster-state` | snapshot/restore and paged-KV on the executor | Sol / Opus |
 | D | D4 Decoder cut-over | `pretrained-rstr` on `Compiled`; remaining declines listed | Fable / both |
 | D | D5 `raster-dl` | ported; GPU rows of G1 | Sol / Opus |
@@ -738,7 +738,9 @@ edited or searched, and they are part of the order in the design:
 
 * A checker that does not trust the pass that made the schedule.
 * Permissions as a set and not one keyword. (Done, with a report of the functions that are called.)
-* One way to execute: `raster.gpu.device` compiles and runs beside the executor of §5.2, and has to become a part of it.
+* One way to execute. `raster.gpu.device` consumes a checked local plan
+  with concrete placement evidence at reservation. Unification with the
+  recorded graph experiments in §5.2 remains open.
 * A record of what each rewrite did, on the equations, as `:decisions` has it for schedules only.
 * Resolved the R2 dependency in the launch interface. `passes/launch` defines
   parameters and physical extents for both C and CUDA. Workspace planning
