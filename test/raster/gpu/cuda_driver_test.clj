@@ -165,3 +165,26 @@
                         (try (driver/invoke! :initialize [0]) nil (catch Throwable e e))))
         (is (= ["cuCtxPushCurrent_v2" "cuStreamDestroy_v2" "cuCtxPopCurrent_v2"
                 "cuDevicePrimaryCtxRelease_v2"] (take-last 4 @calls)))))))
+
+(deftest native-graph-dependency-arrays
+  (with-raw
+    (fn [calls fault _]
+      (let [graph (MemorySegment/ofAddress 21)
+            call {:function (MemorySegment/ofAddress 22) :parameters (MemorySegment/ofAddress 23)
+                  :geometry {:group-count [1] :workgroup-size [8] :shared-memory-bytes 0}}
+            parents (atom [])]
+        (reset! fault
+                {"cuGraphAddKernelNode"
+                 (fn [[out g deps n params]]
+                   (is (= graph g))
+                   (is (= 22 (.address (.get ^MemorySegment params ValueLayout/ADDRESS (long 0)))))
+                   (is (= 23 (.address (.get ^MemorySegment params ValueLayout/ADDRESS (long 40)))))
+                   (swap! parents conj
+                          (mapv #(.address (.getAtIndex ^MemorySegment deps ValueLayout/ADDRESS (long %))) (range n)))
+                   (.set ^MemorySegment out ValueLayout/ADDRESS (long 0)
+                         (MemorySegment/ofAddress (+ 100 (count @parents)))))})
+        (driver/invoke! :graph-add-batch [graph (mapv #(assoc call :waits %) [[] [] [0 1] [1 2]])])
+        (is (= [[] [] [101 102] [102 103]] @parents))
+        (is (= 1 (count (filter #{"cuCtxPushCurrent_v2"} @calls))))
+        (driver/invoke! :graph-add [graph (MemorySegment/ofAddress 401) call])
+        (is (= [401] (last @parents)))))))

@@ -17,9 +17,38 @@
         (.set slots ValueLayout/ADDRESS at (.asSlice values at 8))))
     slots))
 
+(defn- command [arena functions [{:keys [name groups width waits]} arguments]]
+  {:waits waits :function (functions name) :parameters (parameters arena arguments)
+   :geometry {:group-count [groups] :workgroup-size [width] :shared-memory-bytes 0}})
+
+(defn- commands [arena modules launches]
+  (mapv (fn [[{:keys [callee]} :as launch]]
+          (command arena (:functions (modules callee)) launch))
+        launches))
+
+(defn- record!
+  "The driver copies kernel argument values at node addition. Retire the
+  definition once instantiated. Only the executable survives recording."
+  [native! modules launches]
+  (with-open [arena (Arena/ofConfined)]
+    (let [graph (native! :graph-create)
+          cleanup (fn [^Throwable e op x]
+                    (try (native! op x)
+                         (catch Throwable u (when-not (identical? u e) (.addSuppressed e u))))
+                    (throw e))
+          executable
+          (try
+            (native! :graph-add-batch graph (commands arena modules launches))
+            (native! :graph-instantiate graph)
+            (catch Throwable e (cleanup e :graph-destroy graph)))]
+      (try
+        (native! :graph-destroy graph)
+        executable
+        (catch Throwable e (cleanup e :executable-destroy executable))))))
+
 (defn open
-  "The operations on device 0. An address is a number. `:launch` and nothing else
-  returns before the device is done. `:wait` covers all copies and launches."
+  "The operations on device 0. An address is a number. Launch and replay
+  return before the device is done. `:wait` covers all copies and launches."
   []
   (let [{:keys [context stream compute-capability] :as state} (driver/invoke! :initialize [0])
         native! (fn [operation & args] (binding [driver/*context* context] (driver/invoke! operation args)))
@@ -50,15 +79,15 @@
      :download (fn [address ^MemorySegment host]
                  (native! :download-async address host (.byteSize host) stream)
                  (native! :stream-sync stream))
-     ;; Launches [kernel arguments], one after the other.
      :launch (fn [{:keys [functions]} launches]
                (with-open [arena (Arena/ofConfined)]
-                 ;; The driver copies the arguments before it returns.
-                 (native! :launch-batch
-                          (mapv (fn [[{:keys [name groups width]} arguments]]
-                                  {:function (functions name) :parameters (parameters arena arguments)
-                                   :geometry {:group-count [groups] :workgroup-size [width] :shared-memory-bytes 0}})
-                                launches)
-                          stream)))
+                 (native! :launch-batch (mapv #(command arena functions %) launches) stream)))
+     :launch-joined (fn [modules launches]
+                      (with-open [arena (Arena/ofConfined)]
+                        (native! :launch-batch (commands arena modules launches) stream)))
+     :graph-supported? driver/graph-supported?
+     :record (partial record! native!)
+     :replay #(native! :graph-launch % stream)
+     :destroy-recording #(native! :executable-destroy %)
      :wait (fn [] (native! :stream-sync stream))
      :close (fn [] (driver/invoke! :destroy-runtime [state]))}))

@@ -18,6 +18,15 @@
                 (try (SymbolLookup/libraryLookup name (Arena/global))
                      (catch Exception _ nil))) ["libcuda.so.1" "libcuda.so"])
         (throw (ex-info "CUDA driver is unavailable" {:reason :cuda-driver-unavailable})))))
+
+(defn graph-supported?
+  "Check the entire recording lifecycle before advertising native replay."
+  []
+  (and (= 8 (.byteSize ValueLayout/ADDRESS))
+       (every? #(.isPresent (.find ^SymbolLookup @library ^String %))
+               ["cuGraphCreate" "cuGraphAddKernelNode" "cuGraphInstantiateWithFlags"
+                "cuGraphLaunch" "cuGraphExecDestroy" "cuGraphDestroy"])))
+
 (def ^:private handles (atom {}))
 
 (definterface NativeCall (^Object invoke [^"[Ljava.lang.Object;" arguments]))
@@ -150,18 +159,19 @@
     (mapv int (concat (xyz (:group-count geometry)) (xyz (:workgroup-size geometry))
                       [(:shared-memory-bytes geometry)]))))
 
-(defn- add-node! [^Arena arena graph previous {:keys [function geometry parameters]}]
+(defn- add-node! [^Arena arena graph parents {:keys [function geometry parameters]}]
   ;; Unversioned driver symbol takes CUDA_KERNEL_NODE_PARAMS_v1.
   ;; On the 64-bit ABI: pointer, seven uints, padding, params, null extra.
   (let [p (.allocate arena 56 8)
-        deps (if previous (.allocate arena ValueLayout/ADDRESS) MemorySegment/NULL)]
-    (.set p ValueLayout/ADDRESS 0 function)
+        n (count parents)
+        ^MemorySegment deps (if (pos? n) (.allocate arena (long (* n 8)) 8) MemorySegment/NULL)]
+    (.set p ValueLayout/ADDRESS 0 ^MemorySegment function)
     (doseq [[i v] (map-indexed vector (kernel-dimensions geometry))]
       (.set p ValueLayout/JAVA_INT (long (+ 8 (* i 4))) (int v)))
-    (.set p ValueLayout/ADDRESS 40 parameters)
-    (when previous (.set deps ValueLayout/ADDRESS 0 previous))
+    (.set p ValueLayout/ADDRESS 40 ^MemorySegment parameters)
+    (dotimes [i n] (.setAtIndex deps ValueLayout/ADDRESS (long i) ^MemorySegment (nth parents i)))
     (output! arena PTR "cuGraphAddKernelNode" [PTR PTR I64 PTR]
-             [graph deps (long (if previous 1 0)) p])))
+             [graph deps (long n) p])))
 
 (defn- native-invoke [operation args]
   (with-open [arena (Arena/ofConfined)]
@@ -194,7 +204,15 @@
                       (when-not (= 8 (.byteSize ValueLayout/ADDRESS))
                         (throw (ex-info "CUDA graph requires a 64-bit pointer ABI" {})))
                       (output! arena PTR "cuGraphCreate" [I32] [(int 0)]))
-      :graph-add (apply add-node! arena args)
+      :graph-add (let [[graph previous call] args]
+                   (add-node! arena graph (if previous [previous] []) call))
+      :graph-add-batch
+      (let [[graph calls] args]
+        ;; One context and arena for the entire topologically ordered batch.
+        (reduce (fn [nodes {:keys [waits] :as call}]
+                  (conj nodes (add-node! arena graph (mapv nodes waits) call)))
+                [] calls)
+        nil)
       :graph-instantiate (output! arena PTR "cuGraphInstantiateWithFlags" [PTR I64]
                                   [(first args) (long 0)])
       :graph-launch (raw! "cuGraphLaunch" [PTR PTR] args)
