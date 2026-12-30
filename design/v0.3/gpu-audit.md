@@ -95,3 +95,27 @@ pretrained-rstr paths separately before retiring the descriptor route.
 The separate finetune source pinned by `test/raster/acceptance/finetune_chain.clj` was
 unavailable here. Its recorded source selection and actual training parity remain distinct
 checks. No downstream model execution or performance claims are implied by this audit.
+
+## Follow-up from the reduction and checkpoint review
+
+The reference revision for this comparison is `676ac1f2`. Preserve these
+tests as design inputs when replacing the corresponding implementations.
+
+* [Cooperative segment folds](../../src/raster/compiler/passes/parallel/segfoldmap_body.clj)
+  include multiple folds and a row epilogue. The new device scheduler covers
+  rectangular reductions with independent mapped points. Test irregular
+  lengths, mixed dependent folds and cooperative epilogues separately. Keep
+  empty lanes absent, including when the value type has a signed zero.
+* [Register tiles](../../src/raster/compiler/passes/parallel/register_tiled_body.clj)
+  separate contiguous physical loads from canonical shared layout. Preserve
+  transposed reads, mixed precision, register costs including widened values,
+  guarded tails and bank traffic when topology is known. The new search
+  currently explores invariant reads along one ordered fold.
+* [Attention device cases](../../test/raster/gpu/attention_device_test.clj)
+  include an empty query segment between two live sequences. Vary physical
+  routing independently of logical visibility. Share a score across value
+  components and specify the merge order for bounded history tiles before
+  comparing with prefill and cached decode.
+* [Diffusion](tensors.md#9-order-of-work) now measures pool capacities.
+  Compare future checkpoint placement against both replay work and peak
+  in-use bytes. A lower live peak alone does not return memory to the driver.

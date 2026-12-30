@@ -395,3 +395,20 @@
       (let [f (device/load gpu axes/product {:tiles '{e 4}})]
         (is (= [32 0] (mapv :shared-bytes (:kernels (meta f)))))
         (is (= [0] (get-in (meta f) [:schedule :launches 0 :grid :tile :ports])))))))
+
+(deftest buffer-capacities-include-reuse-and-transient-peaks
+  (let [{:keys [provider]} (fake)]
+    (with-open [gpu (device/open provider {:width 8 :limit 4})]
+      (let [cycle (fn []
+                    (let [a (device/put gpu (double-array 33))
+                          b (device/put gpu (double-array 1))]
+                      (device/release! a)
+                      (device/release! b)))
+            first-use (device/measure-memory gpu cycle)
+            reuse (device/measure-memory gpu cycle)]
+        (is (true? (:result first-use)))
+        (is (= {:reserved 0 :in-use 0 :free 0} (:start first-use)))
+        (is (= {:reserved 768 :in-use 0 :free 768} (:end first-use) (:start reuse) (:end reuse)))
+        (is (= {:reserved 768 :in-use 768 :free 768} (:peak first-use) (:peak reuse)))
+        (is (thrown? Exception (device/measure-memory gpu #(throw (Exception. "stop")))))
+        (is (empty? (.getWatches ^clojure.lang.IRef (.-state ^raster.gpu.device.Device gpu))))))))

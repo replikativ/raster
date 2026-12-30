@@ -108,6 +108,34 @@
     (when (:closed @(.-state device)) (refuse! :closed {}))
     (f)))
 
+(defn- pool-bytes [{:keys [addresses free]}]
+  (let [reserved (reduce + 0 (map second (vals addresses)))
+        available (reduce-kv (fn [total size roots] (+ total (* size (count roots)))) 0 free)]
+    {:reserved reserved :free available :in-use (- reserved available)}))
+
+(defn measure-memory
+  "Run a zero-argument function and report :result, :start, :end and
+  componentwise :peak capacities in bytes. Counts every change to this
+  device's buffer pool during the interval, including other threads.
+  :reserved includes reusable :free buffers. :in-use includes workspace
+  and any buffers held after a failed operation. Excludes driver overhead,
+  modules and host allocations. Observation adds work to each pool change."
+  [^Device device f]
+  (let [state (.-state device)
+        key (Object.)
+        peak (volatile! {})
+        observe (fn [_ _ _ after] (vswap! peak (partial merge-with max) (pool-bytes after)))
+        start (operation device
+                         (fn []
+                           (vreset! peak (pool-bytes @state))
+                           (add-watch state key observe)
+                           @peak))]
+    (try
+      (let [result (f)]
+        (locking state
+          {:result result :start start :end (pool-bytes @state) :peak @peak}))
+      (finally (locking state (remove-watch state key))))))
+
 (defn- capacity [bytes] (* 256 (max 1 (quot (+ bytes 255) 256))))
 
 (defn- release-free! [^Device device]

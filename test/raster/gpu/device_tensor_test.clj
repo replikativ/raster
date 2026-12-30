@@ -110,10 +110,15 @@
            run (fn [block] (trajectory gpu #(step % k (count rates) rows columns)
                                        #(back %1 k %2 (count rates) rows columns)
                                        (repeat-planes initial) (repeat-planes observed) rates steps block))
-           full (run 1) segmented (run 4)
+           retained (d/measure-memory gpu #(run 1))
+           replay (d/measure-memory gpu #(run 4))
+           full (:result retained) segmented (:result replay)
            results (juxt :terminal :gradient)
            actual (partition cells (:terminal full))]
        (is (= (lt/bits (results full)) (lt/bits (results segmented))))
+       (is (< (get-in replay [:peak :in-use]) (get-in retained [:peak :in-use])))
+       (doseq [profile [retained replay]]
+         (is (= (get-in profile [:start :in-use]) (get-in profile [:end :in-use]))))
        (is (= [18 7] (mapv :peak [full segmented])))
        (is (= [0 12] (mapv :replayed [full segmented])))
        (is (= (lt/bits (mapv solve rates)) (lt/bits actual)))

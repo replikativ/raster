@@ -515,7 +515,18 @@ Forces between particles stay a small test.
 5. [Diffusion acceptance test](../../test/raster/gpu/device_tensor_test.clj). A staged reflecting stencil over three planes runs for 17 steps on resident arrays.
    Compare every value against a host loop, check conservation, and compare the reverse gradient of the squared observation loss for each rate with central differences.
    Saving every fourth state yields the same terminal values and rate gradients to the bit. It takes 12 extra forward steps and peaks at 7 live forward states including the current output, against 18 for full retention.
-   These are counts of live state handles. The pool keeps released allocations, and seeds, pullback outputs and workspace are separate. The host drives the time loop and adds the rate derivatives. Compiled time recurrence and automatic checkpoint placement remain open.
+   The host drives the time loop and adds the rate derivatives. Compiled time recurrence and automatic checkpoint placement remain open.
+
+   `(device/measure-memory gpu #(run block))` counts every buffer in the
+   synchronous device pool, including seeds, pullback outputs and workspace.
+   It returns the result alongside start, end and independent peak byte counts.
+   In this three-plane FP64 test, retaining every step peaked at 29,184 bytes
+   in use and replay at 18,944. The second run reused the first pool. Both
+   peaked at 29,184 bytes reserved, including free buffers. Each returned to
+   256 bytes in use for the rates. Counts are rounded capacities of allocations
+   still tracked by the pool. Driver resources, modules and allocations lost
+   to an uncertain free are outside the accounting. Use a dedicated device
+   for attribution and measure timing separately with observation disabled.
 6. `int8`, BLAS as a candidate, tables with several axes, segments, the model of firms.
 
 [Diffusion timing experiment](diffusion_bench.clj), RTX 3080 Ti, FP32,
